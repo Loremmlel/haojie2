@@ -36,8 +36,12 @@ class WebTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "历史测评每个对手局数须为偶数"):
             validate({"history_evaluation_games": 3})
         self.assertEqual(
-            {f["key"] for f in schema()} | {"device"}, set(asdict(Config()))
+            {f["key"] for f in schema()} | {"device", "recipe"}, set(asdict(Config()))
         )
+        self.assertEqual(validate({"recipe": "comparison"})["recipe"], "comparison")
+        self.assertEqual(validate({"recipe": "comparison"})["learning_rate"], 0.00006)
+        with self.assertRaisesRegex(ValueError, "原训练方案"):
+            validate({"recipe": "comparison"}, defaults())
         for changes in (
             {"workers": 1.5},
             {"batch": float("nan")},

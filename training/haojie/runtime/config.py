@@ -59,8 +59,72 @@ class Config:
     evaluation_seconds: float = 7200
     history_evaluation_games: int = 32
     temperature: float = 1
+    recipe: str = "classic"
+    curriculum_fraction: float = 0.5
+    reply_interval: int = 256
+    value_game_budget: int = 0
+
+    @property
+    def comparison(self):
+        return self.recipe == "comparison"
+
+    @classmethod
+    def fresh(cls, recipe="classic"):
+        if recipe == "comparison":
+            return cls(
+                recipe=recipe,
+                workers=min(8, cpu_limit()),
+                games_per_worker=12,
+                depth=32,
+                sample_reuse=1.5,
+                publish_updates=256,
+                history_games=16,
+                replay_mib=6144,
+                max_ply=80,
+                full_game_fraction=0.5,
+                warmup_games=20,
+                warmup_updates=768,
+                history_fraction=0.15,
+                learning_rate=0.00006,
+                save_seconds=900,
+                evaluation_seconds=0,
+                history_evaluation_games=0,
+            )
+        return cls(recipe=recipe, workers=min(8, cpu_limit()))
+
+    @property
+    def checkpoint_format(self):
+        return (
+            "haojie-classic-training-v4"
+            if self.comparison
+            else "haojie-classic-training-v3"
+        )
+
+    @classmethod
+    def from_checkpoint(cls, saved):
+        if saved.get("format") not in (
+            "haojie-classic-training-v3",
+            "haojie-classic-training-v4",
+        ):
+            raise ValueError("只接受 v3 或 v4 普通局训练恢复点")
+        config = cls(**saved["config"])
+        if saved.get("format") != config.checkpoint_format:
+            raise ValueError("恢复点格式与训练方案不匹配")
+        return config
 
     def validate(self):
+        if self.recipe not in ("classic", "comparison"):
+            raise ValueError("训练方案须为 classic 或 comparison")
+        if self.comparison and self.simulations < 8:
+            raise ValueError("对照深搜至少需要 8 次模拟")
+        if not 0 <= self.curriculum_fraction <= 1:
+            raise ValueError("中局起点比例须在 0 到 1 之间")
+        if self.reply_interval < 0:
+            raise ValueError("回应抽查间隔不能为负")
+        if self.value_game_budget < 0 or (
+            self.value_game_budget and not self.comparison
+        ):
+            raise ValueError("逐局价值额度仅支持 comparison，额度须非负")
         for key in (
             "workers",
             "games_per_worker",

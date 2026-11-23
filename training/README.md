@@ -24,6 +24,8 @@ NumPy 固定为 **2.5.3**。原生搜索直接使用 `_generator` 导出的分�
 
 ## 运行与恢复
 
+长期普通局自对弈可显式选择 `--recipe comparison`（v4）。可从早期模型仅导入权重，在新目录学习，用相同保存格式在 3060 与 Colab 间接力。启动参数、普通局面对照方法和诊断命令见[运行方案](../docs/ai/SELFPLAY-COMPARISON.md)，云端入口见[Colab 续训笔记本](colab/continue.ipynb)。以下未特别说明的默认参数和目标属于 classic（v3）。
+
 ### Web 控制台
 
 ```powershell
@@ -64,7 +66,7 @@ training/.venv/Scripts/python.exe -m training.haojie run --directory artifacts/c
 
 默认每 3600 秒（1 小时）自动保存，`--save-seconds` 可调整。保存先暂停原生推进，收回已发出的神经响应并排空正式记录，再通过屏障取得固定快照；周期保存随即恢复采集与学习，序列化和写盘由后台线程完成。一次只保留一个在写快照，正常停止等待最新快照落盘。`checkpoint_pause_seconds` / `checkpoint_write_seconds` 分别报告取快照暂停 / 后台写盘耗时。快照只复制模型、优化器与续训所需的小型状态，不持有回放张量；周期保存保留当前进程的内存题库。恢复模型、AdamW、随机数、预训练进度、校准器、历史池、数据进度，以及自对弈阶段的在途棋局、手工 AI 预算与缓存计划。未完成搜索按原命令起点和固定模型重新计算。改变线程或并行局数时重分配原局，多出的局保存在待恢复队列中；学习率同时更新优化器参数组。
 
-续训、评测和基准只接受 `haojie-classic-training-v3` 检查点，评测也可读取历史池权重。没有旧格式导入或迁移；新训练使用新目录。网络和监督仍为当前的分层解码 v2。
+续训和评测支持 `haojie-classic-training-v3` 与 `haojie-classic-training-v4`，评测也可读取历史池权重；历史吞吐基准使用含回放 v3。续训沿用原方案；`--init-weights` 在新目录重新初始化优化器和进度。两套方案共用分层解码 v2。
 
 回放只在内存中保存，默认最多 **256 局、8192 MiB 张量**（`--replay-games`、`--replay-mib`），超限按最早入池整局淘汰。元数据和终局标签直接更新共享内存对象，训练抽样不读取文件。预算不含原生环境、在途待打包样本、命令和时间线元数据；单个片段超过预算会报错，需增大预算。状态输出提供 `replay_bytes`、`replay_games` 和 `replay_limit_bytes`。
 

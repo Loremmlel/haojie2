@@ -1,15 +1,22 @@
 //! 完整命令级随机图搜索；在神经请求处挂起，单局模拟按原顺序串行推进。
+mod comparison;
 use super::{
     ffi::{Bundle, Front, Host, Info},
     random::Random,
     timing::{self, Phase},
 };
 use crate::model::Command;
+use comparison::{Comparison, Evidence};
 use indexmap::IndexMap;
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
 };
+
+pub enum Boundary {
+    Terminal(f64),
+    Position(Info, Arc<Bundle>),
+}
 
 pub trait Environment {
     fn info(&self, id: u64) -> Result<Info, String>;
@@ -17,6 +24,17 @@ pub trait Environment {
     fn decode(&mut self, id: u64, prefix: usize) -> Result<Front, String>;
     fn sample(&mut self, id: u64, command: &Command, seed: u32) -> Result<Info, String>;
     fn discard_sample(&mut self, id: u64);
+    fn proven_root_win(&self, _command: &Command, _actor: usize) -> Result<bool, String> {
+        Ok(false)
+    }
+    fn response_boundary(
+        &mut self,
+        _command: &Command,
+        _actor: usize,
+        _seed: u32,
+    ) -> Result<Option<Boundary>, String> {
+        Ok(None)
+    }
 }
 
 #[cfg(test)]
@@ -138,7 +156,7 @@ mod tests {
         let mut answer = None;
         loop {
             match search.advance(graph, &mut rng, answer).unwrap() {
-                Progress::Done(result) => return result,
+                Progress::Done(result) => return *result,
                 Progress::Request(request) => {
                     answer = Some(Reply {
                         values: if request.kind == 0 {
@@ -151,6 +169,109 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn ordinary_comparison_teaches_low_prior_reply_and_preserves_unseen_mass() {
+        struct Ordinary(Graph, HashMap<u64, Vec<u32>>, Vec<(bool, u32)>, bool);
+        impl Environment for Ordinary {
+            fn info(&self, id: u64) -> Result<Info, String> {
+                let mut v = self.0.info(id)?;
+                v.actor = if id == 0 { 1 } else { 2 };
+                Ok(v)
+            }
+            fn encode(&mut self, id: u64) -> Result<(Info, Arc<Bundle>), String> {
+                Ok((self.info(id)?, self.0.encode(id)?.1))
+            }
+            fn decode(&mut self, id: u64, prefix: usize) -> Result<Front, String> {
+                let mut front = self.0.decode(id, prefix)?;
+                if self.3
+                    && let Some(cmd) = &mut front.command
+                    && cmd.x > Some(1.)
+                {
+                    cmd.x = Some(1.);
+                }
+                Ok(front)
+            }
+            fn sample(&mut self, id: u64, command: &Command, seed: u32) -> Result<Info, String> {
+                let next = if id == 0 {
+                    let a = command.x.unwrap() as u64;
+                    self.1.entry(a).or_default().push(seed);
+                    a + 1
+                } else {
+                    id
+                };
+                self.info(next)
+            }
+            fn discard_sample(&mut self, _: u64) {}
+            fn response_boundary(
+                &mut self,
+                command: &Command,
+                _: usize,
+                seed: u32,
+            ) -> Result<Option<Boundary>, String> {
+                let incumbent = command.x == Some(0.);
+                self.2.push((incumbent, seed));
+                Ok(Some(Boundary::Terminal(if incumbent { 1. } else { -1. })))
+            }
+        }
+        let mut env = Ordinary(Graph::new(5), HashMap::new(), Vec::new(), false);
+        let execute = |env: &mut Ordinary, verify_reply: bool| {
+            let first_logit = if env.3 { 1. } else { 1.4 };
+            let mut rng = super::super::random::testing();
+            let mut search = Search::new(64, 16, false)
+                .compare_root(true)
+                .check_reply(verify_reply);
+            let mut reply = None;
+            loop {
+                match search.advance(env, &mut rng, reply).unwrap() {
+                    Progress::Done(r) => break r,
+                    Progress::Request(q) => {
+                        let values = if q.kind == 0 {
+                            vec![if q.context == 1 { 0.6 } else { -0.5 }]
+                        } else {
+                            vec![first_logit, 0., 0., 0., 0.]
+                        };
+                        reply = Some(Reply { values, version: 1 });
+                    }
+                }
+            }
+        };
+        let r = execute(&mut env, false);
+        let e = r.evidence.unwrap();
+        assert!(e.taught && !e.proven && e.advantage > 1. && e.after > e.before);
+        assert_eq!(e.paired, 16);
+        assert_eq!(r.edges[0].command.x, Some(0.));
+        assert_eq!(r.policy[e.challenger], 1.);
+        let chosen = r.edges[e.challenger].command.x.unwrap() as u64;
+        assert_eq!(env.1[&chosen], env.1[&0]);
+        let target = &r.supervision[0].target;
+        let prior = 1. / (1.4_f64.exp() + 4.);
+        assert!(f64::from(target[chosen as usize]) > prior);
+        for (i, &x) in target.iter().enumerate().skip(1) {
+            if i != chosen as usize {
+                assert!((f64::from(x) - prior).abs() < 1e-6);
+            }
+        }
+        assert!((target.iter().sum::<f32>() - 1.).abs() < 1e-6);
+        let checked = execute(&mut env, true);
+        let e = checked.evidence.unwrap();
+        assert_eq!(e.reply_pairs, 2);
+        assert!(e.tree_advantage > 1. && e.reply_advantage == -2.);
+        assert!(e.reply_veto && !e.taught && checked.supervision.is_empty());
+        for pair in env.2.as_chunks::<2>().0 {
+            assert!(pair[0].0 && !pair[1].0 && pair[0].1 == pair[1].1);
+        }
+        let mut aliases = Ordinary(Graph::new(5), HashMap::new(), Vec::new(), true);
+        let grouped = execute(&mut aliases, false);
+        assert_eq!(grouped.edges.len(), 2);
+        let e = grouped.evidence.as_ref().unwrap();
+        assert_eq!(e.incumbent, 1);
+        assert!(e.before < 0.5 && e.taught && e.preferred == e.incumbent);
+        assert_eq!(aliases.1[&0], aliases.1[&1]);
+        assert_eq!(aliases.1[&0].len(), 32);
+        let target = &grouped.supervision[0].target;
+        assert!(target[1..].iter().all(|&p| (p - target[1]).abs() < 1e-6));
     }
 
     #[test]
@@ -228,6 +349,17 @@ mod tests {
     }
 }
 impl Environment for Host {
+    fn response_boundary(
+        &mut self,
+        command: &Command,
+        actor: usize,
+        seed: u32,
+    ) -> Result<Option<Boundary>, String> {
+        self.reply_boundary(command, actor, seed)
+    }
+    fn proven_root_win(&self, command: &Command, actor: usize) -> Result<bool, String> {
+        self.certain_root_win(command, actor)
+    }
     fn info(&self, id: u64) -> Result<Info, String> {
         self.info_typed(id)
     }
@@ -259,7 +391,7 @@ pub struct Reply {
 }
 pub enum Progress {
     Request(Request),
-    Done(SearchResult),
+    Done(Box<SearchResult>),
 }
 
 pub struct EdgeResult {
@@ -283,12 +415,14 @@ pub struct SearchResult {
     pub version: i64,
     pub graph_nodes: usize,
     pub transpositions: usize,
+    pub evidence: Option<Evidence>,
 }
 
 struct Prefix {
     next: Vec<usize>,
     options: Option<Arc<[f32]>>,
     prior: Vec<f64>,
+    proposal: Option<Vec<f64>>,
     remaining: Vec<f64>,
 }
 struct Edge {
@@ -353,6 +487,10 @@ struct Expansion {
     logp: f64,
 }
 enum Pending {
+    Boundary {
+        index: usize,
+        sign: f64,
+    },
     Encode {
         node: usize,
         root: bool,
@@ -382,6 +520,8 @@ pub struct Search {
     pending: Option<Pending>,
     transpositions: usize,
     finished: bool,
+    comparison: Option<Comparison>,
+    check_reply: bool,
 }
 
 // NumPy 对连续浮点数组使用八路分组的成对求和；保留原精度与分组顺序。
@@ -446,6 +586,24 @@ impl Search {
             pending: None,
             transpositions: 0,
             finished: false,
+            comparison: None,
+            check_reply: false,
+        }
+    }
+
+    pub fn compare_root(mut self, enabled: bool) -> Self {
+        self.comparison = (enabled && self.simulations >= 8).then(Comparison::default);
+        self
+    }
+
+    pub fn check_reply(mut self, enabled: bool) -> Self {
+        self.check_reply = enabled;
+        self
+    }
+
+    pub fn propose(&mut self, path: Vec<(usize, usize)>) {
+        if let Some(c) = &mut self.comparison {
+            c.guide = Some(path);
         }
     }
 
@@ -459,6 +617,9 @@ impl Search {
             parent.edges[edge].visits += 1;
             parent.edges[edge].total += value;
             parent.visits += 1;
+        }
+        if let (Some(c), Some(&(_, edge))) = (&mut self.comparison, self.path.first()) {
+            c.observe(edge, value);
         }
         self.completed += 1;
         self.current = None;
@@ -481,18 +642,26 @@ impl Search {
         } else {
             vec![1.0]
         };
-        if self.noise && node == 0 && prefix == 0 && prior.len() > 1 {
+        let comparison = self.comparison.is_some() && node == 0;
+        if self.noise && !comparison && node == 0 && prefix == 0 && prior.len() > 1 {
             for (probability, noise) in prior.iter_mut().zip(rng.dirichlet(next.len())) {
                 *probability = 0.75 * *probability + 0.25 * noise;
             }
         }
         let length = prior.len();
+        let proposal = comparison.then(|| {
+            prior
+                .iter()
+                .map(|p| 0.75 * p + 0.25 / length as f64)
+                .collect()
+        });
         self.nodes[node].prefixes.insert(
             prefix,
             Prefix {
                 next,
                 options,
                 prior,
+                proposal,
                 remaining: vec![1.0; length],
             },
         );
@@ -503,7 +672,17 @@ impl Search {
         self.finished = true;
         let root = &self.nodes[0];
         let total: u64 = root.edges.iter().map(|edge| edge.visits).sum();
-        let policy = if self.simulations == 0 {
+        let evidence = self.comparison.as_ref().map(|c| c.evidence(root));
+        let policy = if let Some(note) = &evidence {
+            let mut p = vec![0.; root.edges.len()];
+            if self.noise && !note.taught && note.challenger != note.incumbent {
+                p[note.incumbent] = 0.5;
+                p[note.challenger] = 0.5;
+            } else {
+                p[note.preferred] = 1.;
+            }
+            p
+        } else if self.simulations == 0 {
             vec![1.0]
         } else {
             if total == 0 {
@@ -514,36 +693,40 @@ impl Search {
                 .map(|edge| (edge.visits as f64 / total as f64) as f32)
                 .collect()
         };
-        let mut targets: IndexMap<usize, Vec<f64>> = IndexMap::new();
-        for (edge, &mass) in root.edges.iter().zip(&policy) {
-            for (probability, path) in &edge.paths {
-                for &(prefix, choice) in path {
-                    let branch = &root.prefixes[&prefix];
-                    if branch.prior.len() == 1 {
-                        continue;
+        let supervision = if let Some(note) = evidence.as_ref().filter(|n| !n.proven) {
+            comparison::targets(root, note)
+        } else {
+            let mut targets: IndexMap<usize, Vec<f64>> = IndexMap::new();
+            for (edge, &mass) in root.edges.iter().zip(&policy) {
+                for (probability, path) in &edge.paths {
+                    for &(prefix, choice) in path {
+                        let branch = &root.prefixes[&prefix];
+                        if branch.prior.len() == 1 {
+                            continue;
+                        }
+                        let target = targets
+                            .entry(prefix)
+                            .or_insert_with(|| vec![0.0; branch.prior.len()]);
+                        target[choice] += mass as f64 * probability / edge.prior;
                     }
-                    let target = targets
-                        .entry(prefix)
-                        .or_insert_with(|| vec![0.0; branch.prior.len()]);
-                    target[choice] += mass as f64 * probability / edge.prior;
                 }
             }
-        }
-        let supervision = targets
-            .into_iter()
-            .filter_map(|(prefix, target)| {
-                let total = sum_f64(&target);
-                (total > 0.0).then(|| Supervision {
-                    options: root.prefixes[&prefix].options.as_ref().unwrap().clone(),
-                    target: target
-                        .into_iter()
-                        .map(|v| (v / total) as f32)
-                        .collect::<Vec<_>>()
-                        .into(),
-                    weight: total,
+            targets
+                .into_iter()
+                .filter_map(|(prefix, target)| {
+                    let total = sum_f64(&target);
+                    (total > 0.0).then(|| Supervision {
+                        options: root.prefixes[&prefix].options.as_ref().unwrap().clone(),
+                        target: target
+                            .into_iter()
+                            .map(|v| (v / total) as f32)
+                            .collect::<Vec<_>>()
+                            .into(),
+                        weight: total,
+                    })
                 })
-            })
-            .collect();
+                .collect()
+        };
         Ok(SearchResult {
             info: root.info.clone(),
             bundle: self.root_bundle.take(),
@@ -562,6 +745,7 @@ impl Search {
             version: root.version,
             graph_nodes: self.nodes.len(),
             transpositions: self.transpositions,
+            evidence,
         })
     }
 
@@ -578,6 +762,13 @@ impl Search {
         if let Some(pending) = self.pending.take() {
             let answer = answer.ok_or("缺少神经响应")?;
             match pending {
+                Pending::Boundary { index, sign } => {
+                    let value = *answer.values.first().ok_or("空回应边界估值")? as f64;
+                    self.comparison
+                        .as_mut()
+                        .unwrap()
+                        .record_reply(index, value * sign);
+                }
                 Pending::Encode { node, root } => {
                     self.nodes[node].value = *answer.values.first().ok_or("空价值响应")? as f64;
                     self.nodes[node].version = answer.version;
@@ -606,7 +797,7 @@ impl Search {
                 let front = environment.decode(0, prefix)?;
                 if let Some(command) = front.command {
                     self.finished = true;
-                    return Ok(Progress::Done(SearchResult {
+                    return Ok(Progress::Done(Box::new(SearchResult {
                         info: environment.info(0)?,
                         bundle: None,
                         edges: vec![EdgeResult {
@@ -620,7 +811,8 @@ impl Search {
                         version: -1,
                         graph_nodes: 0,
                         transpositions: 0,
-                    }));
+                        evidence: None,
+                    })));
                 }
                 if front.next.len() != 1 {
                     break;
@@ -635,12 +827,47 @@ impl Search {
                 node: 0,
                 root: true,
             });
-            return Ok(Progress::Request(self.nodes[0].request(0, Some(bundle), Arc::from([]))));
+            return Ok(Progress::Request(self.nodes[0].request(
+                0,
+                Some(bundle),
+                Arc::from([]),
+            )));
         }
 
         loop {
-            if self.simulations > 0 && self.completed == self.simulations {
-                return Ok(Progress::Done(self.finish()?));
+            if (self.simulations > 0 && self.completed == self.simulations)
+                || self.comparison.as_ref().is_some_and(|c| c.proven.is_some())
+            {
+                if self.check_reply
+                    && let Some(c) = &mut self.comparison
+                    && c.proven.is_none()
+                    && let Some((i, edge, seed)) = c.next_reply(rng)
+                {
+                    let actor = self.nodes[0].info.actor;
+                    match environment.response_boundary(
+                        &self.nodes[0].edges[edge].command,
+                        actor,
+                        seed,
+                    )? {
+                        None => (),
+                        Some(Boundary::Terminal(v)) => c.record_reply(i, v),
+                        Some(Boundary::Position(info, bundle)) => {
+                            self.pending = Some(Pending::Boundary {
+                                index: i,
+                                sign: if info.actor == actor { 1. } else { -1. },
+                            });
+                            return Ok(Progress::Request(Request {
+                                kind: 0,
+                                context: info.id,
+                                key: info.key,
+                                bundle: Some(bundle),
+                                options: Arc::from([]),
+                            }));
+                        }
+                    }
+                    continue;
+                }
+                return Ok(Progress::Done(Box::new(self.finish()?)));
             }
             if self.current.is_none() {
                 self.current = Some(0);
@@ -655,8 +882,20 @@ impl Search {
                 continue;
             }
             if self.expansion.is_none() {
-                let limit = (2.0 * (self.nodes[node].visits as f64 + 1.0).sqrt()).ceil() as usize;
-                if self.nodes[node].available > 0.0 && self.nodes[node].edges.len() < limit.max(1) {
+                let limit = if node == 0 && self.comparison.is_some() {
+                    (self.simulations.isqrt() / 2).clamp(4, 16)
+                } else {
+                    (2.0 * (self.nodes[node].visits as f64 + 1.0).sqrt()).ceil() as usize
+                };
+                let proposals_left = node != 0
+                    || self
+                        .comparison
+                        .as_ref()
+                        .is_none_or(|c| c.proposed_paths < 4 * limit);
+                if proposals_left
+                    && self.nodes[node].available > 0.0
+                    && self.nodes[node].edges.len() < limit.max(1)
+                {
                     self.expansion = Some(Expansion {
                         node,
                         prefix: 0,
@@ -678,14 +917,20 @@ impl Search {
                             let branch = parent.prefixes.get_mut(&p).unwrap();
                             branch.remaining[choice] = available;
                             available = branch
-                                .prior
+                                .proposal
+                                .as_ref()
+                                .unwrap_or(&branch.prior)
                                 .iter()
                                 .zip(&branch.remaining)
                                 .map(|(p, r)| p * r)
                                 .sum();
                         }
                         parent.available = available;
-                        let prior = expansion.logp.exp();
+                        let prior = if node == 0 && self.comparison.is_some() {
+                            expansion.logp.exp().max(f64::MIN_POSITIVE)
+                        } else {
+                            expansion.logp.exp()
+                        };
                         let key = serde_json::to_string(&command).map_err(|e| e.to_string())?;
                         let index = if let Some(&index) = parent.by_command.get(&key) {
                             parent.edges[index].prior += prior;
@@ -726,7 +971,9 @@ impl Search {
                 }
                 let branch = &self.nodes[node].prefixes[&prefix];
                 let mut weights: Vec<_> = branch
-                    .prior
+                    .proposal
+                    .as_ref()
+                    .unwrap_or(&branch.prior)
                     .iter()
                     .zip(&branch.remaining)
                     .map(|(p, r)| p * r)
@@ -738,26 +985,90 @@ impl Search {
                 for value in &mut weights {
                     *value /= total;
                 }
-                let choice = rng.choice(&weights)?;
+                let guide = self
+                    .comparison
+                    .as_ref()
+                    .and_then(|c| c.guide.as_ref())
+                    .filter(|p| {
+                        node == 0
+                            && self.nodes[0].edges.len() == 1
+                            && self.nodes[0].edges[0].paths[0].1 != **p
+                    })
+                    .and_then(|p| p.get(expansion.trace.len()))
+                    .filter(|(at, i)| *at == prefix && weights[*i] > 0.);
+                let choice = if let Some(&(_, i)) = guide {
+                    i
+                } else if node == 0 && self.comparison.is_some() && self.nodes[0].edges.is_empty() {
+                    (0..branch.prior.len())
+                        .reduce(|a, b| {
+                            if branch.prior[b] > branch.prior[a] {
+                                b
+                            } else {
+                                a
+                            }
+                        })
+                        .unwrap()
+                } else {
+                    rng.choice(&weights)?
+                };
                 expansion.logp += branch.prior[choice].max(1e-300).ln();
                 expansion.trace.push((prefix, choice));
                 expansion.prefix = branch.next[choice];
                 self.expansion = Some(expansion);
             }
-            let edge = chosen
-                .map(Ok)
-                .unwrap_or_else(|| self.nodes[node].select())?;
-            if self.simulations == 0 {
-                return Ok(Progress::Done(self.finish()?));
+            // 根的候选发现不消费模拟。别名不会挤占某个命令的筛选次数或错开决赛种子。
+            if node == 0
+                && chosen.is_some()
+                && let Some(c) = &mut self.comparison
+            {
+                c.proposed_paths += 1;
+                continue;
             }
+            let edge = if let Some(edge) = chosen {
+                edge
+            } else if node == 0
+                && let Some(c) = &mut self.comparison
+            {
+                c.select(&self.nodes[0], self.simulations)
+            } else {
+                self.nodes[node].select()?
+            };
+            if self.simulations == 0 {
+                return Ok(Progress::Done(Box::new(self.finish()?)));
+            }
+            let seed = if node == 0
+                && let Some(c) = &mut self.comparison
+            {
+                c.seed(self.nodes[node].edges[edge].visits as usize, rng)
+            } else {
+                rng.simulation_seed()
+            };
             let result = environment.sample(
                 self.nodes[node].info.id,
                 &self.nodes[node].edges[edge].command,
-                rng.simulation_seed(),
+                seed,
             )?;
             self.path.push((node, edge));
             if let Some(winner) = &result.winner {
                 environment.discard_sample(result.id);
+                if node == 0
+                    && let Some(c) = &mut self.comparison
+                {
+                    c.saw_root_terminal = true;
+                }
+                if node == 0
+                    && let Some(c) = &mut self.comparison
+                    && winner.as_u64() == Some(self.nodes[0].info.actor as u64)
+                    && !c.checked.contains(&edge)
+                {
+                    c.checked.push(edge);
+                    if environment.proven_root_win(
+                        &self.nodes[0].edges[edge].command,
+                        self.nodes[0].info.actor,
+                    )? {
+                        c.proven = Some(edge);
+                    }
+                }
                 let value = if winner == "draw" {
                     0.0
                 } else if winner.as_u64() == Some(result.actor as u64) {
@@ -788,9 +1099,11 @@ impl Search {
                     node: child,
                     root: false,
                 });
-                return Ok(Progress::Request(
-                    self.nodes[child].request(0, Some(bundle), Arc::from([])),
-                ));
+                return Ok(Progress::Request(self.nodes[child].request(
+                    0,
+                    Some(bundle),
+                    Arc::from([]),
+                )));
             }
         }
     }

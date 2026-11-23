@@ -48,7 +48,14 @@ def server(controller, port):
                     since = int(parse_qs(url.query).get("since", [0])[0])
                     self.reply(200, controller.snapshot(since))
                 elif url.path == "/api/schema":
-                    self.reply(200, dict(defaults=defaults(), fields=schema()))
+                    self.reply(
+                        200,
+                        dict(
+                            defaults=defaults(),
+                            comparison=defaults("comparison"),
+                            fields=schema(),
+                        ),
+                    )
                 else:
                     self.reply(404, {"error": "页面不存在"})
             except (ValueError, OSError) as error:

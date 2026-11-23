@@ -269,7 +269,9 @@ class NativePool:
             if rng is not None
             else (previous or {}).get(
                 "rng",
-                np.random.default_rng(game["seed"] ^ 0xA53113).bit_generator.state,
+                np.random.default_rng(
+                    game.get("search_seed", game["seed"] ^ 0xA53113)
+                ).bit_generator.state,
             )
         )
         rng = rng_transport(rng, True)

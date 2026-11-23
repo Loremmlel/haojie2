@@ -1,6 +1,7 @@
 """验收分层概率、图复用、原生 BF16、真实/软目标边界和阶段恢复。"""
 
 import tempfile
+import copy
 import unittest
 from types import SimpleNamespace
 from pathlib import Path
@@ -16,6 +17,7 @@ from training.haojie.runtime.storage import GameBuffer, Replay
 from training.haojie.runtime.config import Config
 from training.haojie.runtime.trainer import Trainer
 from training.haojie.runtime.targets import Calibration
+from training.haojie.runtime.optimizer import CompensatedAdamW
 
 
 def bundle(n=3):
@@ -112,6 +114,300 @@ class TrainingTests(unittest.TestCase):
         self.assertEqual(
             collate_options([options], "cpu")[2][0, 0].tolist(), [257, 299, 259]
         )
+
+    def test_relative_scores_survive_bf16_common_offset_and_weights_roundtrip(self):
+        torch.manual_seed(9)
+        model = Network(ModelConfig(width=32))
+        with torch.no_grad():
+            model.policy[-1].bias.fill_(8192)
+        options = np.zeros((3, 704), np.float32)
+        options[:, 32:40] = np.arange(3)[:, None] * 10
+        context = model.encode(*collate_states([bundle()], "cpu"))[0]
+        args = collate_options([options], "cpu")
+        self.assertEqual(model.decode(context, *args).unique().numel(), 1)
+        model.enable_relative_policy()
+        relative = model.decode(context, *args)
+        self.assertEqual(float(relative[0, 0].detach()), 0.0)
+        self.assertGreater(relative.unique().numel(), 1)
+        restored = Network.from_weights(model.state_dict(), "cpu")
+        self.assertTrue(torch.equal(restored.decode(context, *args), relative))
+
+    def test_compensated_adamw_decay_and_exact_next_update_after_resume(self):
+        p = torch.nn.Parameter(torch.tensor([1.0], dtype=torch.bfloat16))
+        opt = CompensatedAdamW([p], 0.00006, 0)
+        opt.state[p]["exp_avg_sq"].fill_(1)
+        p.grad = torch.zeros_like(p)
+        for _ in range(1000):
+            opt.step()
+        self.assertAlmostEqual(
+            float(opt.state[p]["exp_avg_sq"]), 0.999**1000, delta=0.005
+        )
+        other = torch.nn.Parameter(p.detach().clone())
+        restored = CompensatedAdamW([other], 0.00006, 0)
+        restored.load_state_dict(copy.deepcopy(opt.state_dict()))
+        for _ in range(150):
+            p.grad = torch.ones_like(p)
+            other.grad = p.grad.clone()
+            opt.step()
+            restored.step()
+        self.assertLess(float(p.detach()), 1.0)
+        self.assertTrue(torch.equal(p, other))
+        for key, value in opt.state[p].items():
+            self.assertEqual(
+                value.dtype, torch.int64 if key == "step" else torch.bfloat16
+            )
+            self.assertTrue(torch.equal(value, restored.state[other][key]))
+
+    def test_comparison_value_only_and_game_holdout_stay_separate(self):
+        rng = np.random.default_rng(10)
+        with tempfile.TemporaryDirectory() as directory:
+            trainer = Trainer(
+                directory,
+                Config(device="cpu", recipe="comparison", warmup_games=5),
+                initial_weights=Network(ModelConfig(width=32)).state_dict(),
+            )
+            games = [trainer.game() for _ in range(5)]
+            self.assertTrue(games[-1]["holdout"])
+            self.assertTrue(all(not g.get("holdout") for g in games[:-1]))
+            decisions = [
+                (np.zeros((2, 704), np.float32), np.array([0.4, 0.6], np.float32), 1.0)
+            ]
+            for game in (games[-1], games[0]):
+                writer = GameBuffer(game, comparison=True)
+                writer.sample(bundle(), decisions, 1, 1, 0)
+                writer.transition(
+                    dict(ply=1, winner=2, metrics=[0.0] * 4), {"type": "end"}
+                )
+                data = writer.flush()
+                trainer.event({"type": "data", "data": data})
+            self.assertEqual(len(trainer.replay.games), 1)
+            self.assertEqual(
+                trainer.replay.games[0]["metadata"]["game"]["id"], games[0]["id"]
+            )
+            self.assertTrue(
+                all(
+                    r[3] == 1 and not r[6] and r[9]
+                    for r in trainer.replay.batch(
+                        8, rng, comparison=True, demo_values=True
+                    )
+                )
+            )
+            self.assertTrue(
+                all(r[3] == 0 for r in trainer.replay.batch(8, rng, comparison=True))
+            )
+            replay = Replay()
+            writer = GameBuffer({"id": 20, "opponent": "self"}, comparison=True)
+            writer.sample(bundle(), [], 1, 1, 9, keep_value=True)
+            writer.transition(
+                dict(ply=1, winner=None, metrics=[0.0] * 4), {"type": "end"}
+            )
+            replay.add(writer.flush())
+            self.assertEqual(replay.batch(4, rng, comparison=True), [])
+            writer.transition(dict(ply=2, winner=1, metrics=[0.0] * 4), {"type": "end"})
+            self.assertTrue(
+                all(
+                    not r[1] and r[2:4] == (1.0, 1.0)
+                    for r in replay.batch(4, rng, comparison=True)
+                )
+            )
+
+    def test_resumable_outcome_anchor_uses_actual_winner_and_new_course_seed(self):
+        with tempfile.TemporaryDirectory() as directory, Environment(73) as env:
+            trainer = Trainer(
+                directory,
+                Config(device="cpu", recipe="comparison", warmup_games=0, batch=4),
+                initial_weights=Network(ModelConfig(width=32)).state_dict(),
+            )
+            position = env.call("snapshot")
+            public = env.call("observe")
+            trainer.starts["6/64"] = dict(environment=position, metrics=[0.0] * 4)
+            game = dict(id=27, seed=995, learner=1, opponent="self", start_id="6/64")
+            child = trainer.start_snapshot(game)["environment"]
+            self.assertEqual(position["state"]["seed"], 73)
+            self.assertEqual(
+                (child["state"]["seed"], child["state"]["rng"]), (995, 995)
+            )
+            env.call("restore", snapshot=child)
+            self.assertEqual(env.call("observe"), public)
+            actor = env.call("info")["actor"]
+            meta = dict(last_value_position=child)
+            trainer.event(
+                dict(
+                    type="done", game={**game, "holdout": True}, winner=actor, data=meta
+                )
+            )
+            self.assertFalse(trainer.outcome_anchors)
+            trainer.event(dict(type="done", game=game, winner=actor, data=meta))
+            trainer.checkpoint({})
+            restored = Trainer(directory, trainer.config, resume=True)
+            writer = GameBuffer(game, comparison=True)
+            opt = np.zeros((2, 704), np.float32)
+            writer.sample(
+                bundle(), [(opt, np.array([0.5, 0.5], np.float32), 1.0)], actor, 1, 0
+            )
+            restored.replay.add(writer.flush())
+            sample = restored.training_batch()[-1]
+            self.assertEqual(
+                (sample[1], sample[2], sample[3], sample[6], sample[9]),
+                ([], 1.0, 1 / 8, True, False),
+            )
+            with Environment(91) as opening:
+                commands = []
+                for _ in range(64):
+                    command = opening.call("teacher-next", difficulty="easy")["command"]
+                    self.assertFalse(
+                        opening.call("apply", command=command).get("rejected")
+                    )
+                    commands.append(command)
+                expected = opening.call("snapshot")
+            # 模拟旧恢复点中已走过前缀的长局。重建只需前 64 步，后续棋谱不参与补录。
+            restored.remember_outcome(
+                "self/9",
+                dict(id=9, seed=91, opponent="self"),
+                dict(commands=commands + [None] * 256, last_value_position=expected),
+                1,
+            )
+            self.assertEqual(restored.outcome_anchors["self/9"]["prefixes"], [expected])
+
+    def test_game_value_prior_sign_and_weight_roundtrip(self):
+        model = Network(ModelConfig(width=32), relative_policy=True)
+        before = model.policy[2].weight.detach().clone()
+        model.enable_per_game_value()
+        s, r, o, g = bundle(4)
+        s[1, :3] = [1, 0, 1]
+        s[2, :3] = [1, 0, -1]
+        s[3, :3] = [2, 0, 1]
+        s[1, 12] = np.log1p(300) / 8
+        s[2, 12] = np.log1p(150) / 8
+        tensors = collate_states([(s, r, o, g)], "cpu")
+        expected = np.tanh((150 / 300 + 1 / 32) / 2)
+        value = model.encode(*tensors)[1]
+        self.assertAlmostEqual(value.item(), expected, delta=0.015)
+        self.assertTrue(torch.equal(before, model.policy[2].weight))
+        restored = Network.from_weights(model.state_dict(), "cpu")
+        self.assertTrue(torch.equal(value, restored.encode(*tensors)[1]))
+        s[:, 2] *= -1
+        self.assertAlmostEqual(
+            model.encode(*collate_states([(s, r, o, g)], "cpu"))[1].item(),
+            -value.item(),
+            places=4,
+        )
+
+    def test_value_budget_counts_origin_and_survives_restart(self):
+        with tempfile.TemporaryDirectory() as directory, Environment(19) as env:
+            cfg = Config(
+                device="cpu",
+                recipe="comparison",
+                warmup_games=0,
+                batch=4,
+                value_game_budget=3,
+            )
+            trainer = Trainer(
+                directory,
+                cfg,
+                initial_weights=Network(ModelConfig(width=32)).state_dict(),
+            )
+            game = dict(id=15, opponent="self", learner=1, seed=19)
+            board = env.call("snapshot")
+            trainer.outcome_anchors["self/15"] = dict(
+                environment=board, origin="self", natural=True, winner=1
+            )
+            writer = GameBuffer(game, comparison=True)
+            writer.sample(
+                bundle(),
+                [
+                    (
+                        np.zeros((2, 704), np.float32),
+                        np.array([0.5, 0.5], np.float32),
+                        1.0,
+                    )
+                ],
+                1,
+                1,
+                0,
+            )
+            writer.transition(dict(ply=2, metrics=[0.0] * 4, winner=1), {"type": "end"})
+            data = writer.flush()
+            trainer.replay.add(data)
+            batch = trainer.training_batch()
+            self.assertEqual([p[10] for p in batch if p[6]], ["opening"])
+            self.assertTrue(all(p[3] == 0 for p in batch if p[1]))
+            trainer.update(batch)
+            self.assertEqual(trainer.stats["opening_value_samples"], 1)
+            trainer.checkpoint({})
+            resumed = Trainer(directory, cfg, resume=True)
+            resumed.replay.add(data)
+            resumed.stats["updates"] = 4
+            draws = sum(p[6] for _ in range(6) for p in resumed.training_batch())
+            self.assertEqual(draws, 2)
+            self.assertEqual(resumed.outcome_anchors["self/15"]["draws"], 3)
+            self.assertEqual(resumed.stats["value_source_games"], 1)
+            with self.assertRaisesRegex(ValueError, "另开"):
+                Trainer(
+                    directory, Config(device="cpu", recipe="comparison"), resume=True
+                )
+
+    def test_reference_forecast_rebuilds_the_same_held_out_position(self):
+        with tempfile.TemporaryDirectory() as directory, Environment(19) as env:
+            trainer = Trainer(
+                directory,
+                Config(
+                    device="cpu",
+                    recipe="comparison",
+                    warmup_games=0,
+                    value_game_budget=8,
+                ),
+                initial_weights=Network(ModelConfig(width=32)).state_dict(),
+            )
+            trainer.forecast_models["initial"] = Network(ModelConfig(width=32)).eval()
+            move = {"type": "summon", "ultimate": False}
+            self.assertFalse(env.call("apply", command=move).get("rejected"))
+            info, bundle = env.encode()
+            writer = SimpleNamespace(game={"seed": 19}, data={"commands": [move]})
+            record = {"comparison": {"actor": info["actor"], "ply": info["ply"]}}
+            from_replay = trainer.reference_forecast(writer, record)
+            from_sample = trainer.reference_forecast(
+                writer, {**record, "sample": {"bundle": bundle}}
+            )
+            self.assertEqual(from_replay, from_sample)
+            self.assertEqual(set(from_replay), {"initial", "public_only"})
+            self.assertFalse(trainer.outcome_anchors)
+
+    def test_comparison_fork_keeps_training_sources_and_excludes_holdouts(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            cfg = Config(device="cpu", recipe="comparison", warmup_games=0)
+            source = Trainer(
+                root / "parent",
+                cfg,
+                initial_weights=Network(ModelConfig(width=32)).state_dict(),
+            )
+            source.next_game = 45
+            source.stats["updates"] = 17
+            source.outcome_anchors["self/9"] = {"winner": 1, "draws": 3}
+            source.starts["9/64"] = {"source_game": 9}
+            source.value_holdout.append({"game": 8, "origin": "self"})
+            parent = source.checkpoint_snapshot({})
+            child = Trainer(
+                root / "child",
+                Config(
+                    device="cpu",
+                    recipe="comparison",
+                    warmup_games=0,
+                    value_game_budget=8,
+                ),
+                initial_weights=parent["model"],
+                fork=parent,
+            )
+            self.assertEqual(child.parent, {"run": "parent", "updates": 17})
+            self.assertEqual((child.next_game, child.stats["updates"]), (45, 0))
+            self.assertEqual(child.outcome_anchors["self/9"]["draws"], 3)
+            self.assertEqual(child.starts, source.starts)
+            self.assertEqual(child.value_holdout, [])
+            self.assertTrue(
+                torch.equal(child.model.policy[2].weight, source.model.policy[2].weight)
+            )
+            self.assertIn("per_game_value_v1", child.model.state_dict())
 
     def test_ragged_batches_preserve_padding_and_unrounded_indices(self):
         rng = np.random.default_rng(17)

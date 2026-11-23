@@ -14,7 +14,7 @@ type Field = {
   integer: boolean;
   initial: boolean;
 };
-type Schema = { defaults: Config; fields: Field[] };
+type Schema = { defaults: Config; comparison: Config; fields: Field[] };
 type Snapshot = {
   run: string | null;
   state: string;
@@ -519,41 +519,63 @@ export default function App() {
                 <small>新建独立目录，保存点不会覆盖其他训练。</small>
               </label>
             )}
-            {groups.map((group, index) => (
-              <details key={group} open={index === 0} className="parameter-group">
-                <summary>
-                  {group}
-                  <span aria-hidden="true">＋</span>
-                </summary>
-                <div className="fields">
-                  {schema?.fields
-                    .filter((f) => f.group === group)
-                    .map((f) => (
-                      <label className="field" key={f.key} htmlFor={f.key}>
-                        {f.label}
-                        <input
-                          id={f.key}
-                          type="number"
-                          min={f.min}
-                          max={f.max}
-                          step={f.step}
-                          value={draft[f.key] ?? ''}
-                          disabled={pending || (!creating && f.initial)}
-                          aria-describedby={`${f.key}-help`}
-                          aria-invalid={error.startsWith(f.label) || undefined}
-                          onChange={(e) =>
-                            setDraft((v) => ({
-                              ...v,
-                              [f.key]: e.target.value === '' ? '' : Number(e.target.value),
-                            }))
-                          }
-                        />
-                        <small id={`${f.key}-help`}>{f.help}</small>
-                      </label>
-                    ))}
-                </div>
-              </details>
-            ))}
+            <label className="field" htmlFor="recipe">
+              训练方案
+              <select
+                id="recipe"
+                value={draft.recipe || 'classic'}
+                disabled={!creating || pending || !schema}
+                onChange={(e) => {
+                  const old = draft.recipe === 'comparison' ? schema!.comparison : schema!.defaults;
+                  const preset =
+                    e.target.value === 'comparison' ? schema!.comparison : schema!.defaults;
+                  const custom = Object.entries(draft).filter(
+                    ([key, value]) => key !== 'recipe' && value !== old[key],
+                  );
+                  setDraft({ ...preset, ...Object.fromEntries(custom) });
+                }}
+              >
+                <option value="classic">经典自对弈 · v3</option>
+                <option value="comparison">根命令对照 · v4</option>
+              </select>
+            </label>
+            {groups
+              .filter((group) => group !== '对照训练' || draft.recipe === 'comparison')
+              .map((group, index) => (
+                <details key={group} open={index === 0} className="parameter-group">
+                  <summary>
+                    {group}
+                    <span aria-hidden="true">＋</span>
+                  </summary>
+                  <div className="fields">
+                    {schema?.fields
+                      .filter((f) => f.group === group)
+                      .map((f) => (
+                        <label className="field" key={f.key} htmlFor={f.key}>
+                          {f.label}
+                          <input
+                            id={f.key}
+                            type="number"
+                            min={f.min}
+                            max={f.max}
+                            step={f.step}
+                            value={draft[f.key] ?? ''}
+                            disabled={pending || (!creating && f.initial)}
+                            aria-describedby={`${f.key}-help`}
+                            aria-invalid={error.startsWith(f.label) || undefined}
+                            onChange={(e) =>
+                              setDraft((v) => ({
+                                ...v,
+                                [f.key]: e.target.value === '' ? '' : Number(e.target.value),
+                              }))
+                            }
+                          />
+                          <small id={`${f.key}-help`}>{f.help}</small>
+                        </label>
+                      ))}
+                  </div>
+                </details>
+              ))}
             <div className="parameter-footer">
               <p>
                 {state?.running

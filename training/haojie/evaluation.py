@@ -5,6 +5,7 @@ import math
 import os
 from pathlib import Path
 import time
+from collections import Counter, deque
 
 import numpy as np
 import psutil
@@ -12,16 +13,65 @@ import torch
 
 from .model import Network, collate_states, collate_options, device_for_bf16
 from .native_pool import NativePool
+from .profiling import Profile
+from .runtime.compute import Compute
 from .runtime.config import Config
 from .runtime.storage import atomic_json
 
 
-def load(path, device):
+def read_weights(path):
     saved = torch.load(path, map_location="cpu", weights_only=False)
-    if "format" in saved and saved["format"] != "haojie-classic-training-v3":
-        raise ValueError("评测只接受 v3 检查点或历史池权重")
-    weights = saved["model"] if "format" in saved else saved
-    return Network.from_weights(weights, device).eval()
+    if "format" in saved:
+        Config.from_checkpoint(saved)
+        return saved["model"]
+    return saved
+
+
+def load(path, device):
+    return Network.from_weights(read_weights(path), device).eval()
+
+
+def average_recent_weights(directory, output):
+    """用保存点与此前最近三个历史版本生成单个冻结评测权重。"""
+    directory, output = Path(directory), Path(output)
+    if output.exists():
+        raise FileExistsError("平均版权重需要新的文件名")
+    saved = torch.load(
+        directory / "checkpoint.pt", map_location="cpu", weights_only=False
+    )
+    Config.from_checkpoint(saved)
+    latest = saved["stats"]["updates"]
+    history = []
+    for path in (directory / "models").glob("model-*.pt"):
+        version = path.stem.removeprefix("model-")
+        if version.isdigit() and int(version) < latest:
+            history.append((int(version), path))
+    history = sorted(history)[-3:]
+    if len(history) != 3:
+        raise ValueError("平均四份权重需要当前保存点之前的三个历史版本")
+    weights = [read_weights(path) for _, path in history] + [saved["model"]]
+    del saved
+    result = {}
+    for name, current in weights[-1].items():
+        first, second, third = (w[name] for w in weights[:-1])
+        if current.is_floating_point():
+            # 成对在 BF16 中取平均，与清晨实打使用的冻结权重完全对应。
+            earlier = first * 0.5 + second * 0.5
+            later = third * 0.5 + current * 0.5
+            result[name] = earlier * 0.5 + later * 0.5
+        else:
+            if not all(torch.equal(t, current) for t in (first, second, third)):
+                raise ValueError("所选历史版本的模型标记不同")
+            result[name] = current
+    output.parent.mkdir(parents=True, exist_ok=True)
+    destination = output.open("xb")
+    try:
+        with destination:
+            torch.save(result, destination)
+    except BaseException:
+        output.unlink(missing_ok=True)
+        raise
+    return [v for v, _ in history] + [latest]
 
 
 def infer(network, request, device, contexts):
@@ -133,6 +183,7 @@ def play_game(
     started = time.perf_counter()
     last_progress = started
     config = Config(
+        recipe="comparison" if "relative_policy_v1" in model._buffers else "classic",
         workers=1,
         games_per_worker=1,
         warmup_games=0,
@@ -186,6 +237,148 @@ def play_game(
             if progress and records and time.perf_counter() - last_progress >= 10:
                 progress(records[-1]["steps"])
                 last_progress = time.perf_counter()
+
+
+class FrozenNetworks(Compute):
+    def __init__(self, config, models):
+        self.config = config
+        self.device = device_for_bf16(config.device)
+        self.profile = Profile()
+        self.contexts, self.stats, self.models = {}, Counter(), models
+
+    def inference_model(self, version):
+        return self.models[version]
+
+
+def play_frozen_pairs(
+    models,
+    fixtures,
+    device,
+    simulations,
+    depth,
+    max_commands,
+    seconds,
+    progress=None,
+    observe_position=None,
+):
+    """并行推进固定镜像局。同一公开局面的两边共用预算，截止时逐局保留棋谱与未知结果。"""
+    if not fixtures or seconds <= 0 or max_commands < 1 or simulations < 1 or depth < 1:
+        raise ValueError("限时换边验收需要正的局数、时间、深度与预算")
+    waiting = deque(enumerate(fixtures))
+    slots = min(16, len(fixtures))
+    workers = min(8, slots)
+    config = Config(
+        recipe=(
+            "comparison"
+            if any("relative_policy_v1" in m._buffers for m in models)
+            else "classic"
+        ),
+        device=str(device),
+        workers=workers,
+        games_per_worker=math.ceil(slots / workers),
+        simulations=simulations,
+        fast_simulations=simulations,
+        depth=depth,
+        temperature=0,
+        max_commands=max_commands,
+        teacher_label_interval=0,
+        reply_interval=0,
+    )
+    inference = FrozenNetworks(config, models)
+    active, steps, done = {}, {}, 0
+    start = last_progress = time.monotonic()
+    deadline = start + seconds
+    with NativePool(config) as pool:
+
+        def fill(lane):
+            if not waiting:
+                return
+            number, row = waiting.popleft()
+            game = native_game(row, number, scripted=row["right"] is None)
+            game["actor_version"] = row["left"]
+            if row["right"] is not None:
+                game["version"] = row["right"]
+            pool.assign(
+                lane,
+                game,
+                rng=np.random.default_rng(row["seed"] ^ 0x98AA).bit_generator.state,
+            )
+            active[lane] = (row, [], 0.0)
+
+        for lane in range(slots):
+            fill(lane)
+        while active and time.monotonic() < deadline:
+            batch = pool.take_requests(config.inference_batch, wait_ms=2)
+            if batch is not None:
+                with batch:
+                    jobs = []
+                    for req in batch.requests:
+                        if steps.get(req.lane) != req.step:
+                            inference.contexts.pop(req.lane, None)
+                            steps[req.lane] = req.step
+                        jobs.append((req.model, req, req.lane))
+                    batch.reply(inference.infer(jobs), [job[0] for job in jobs])
+            records = pool.take_records()
+            ended = []
+            for record in records:
+                lane = record["lane"]
+                row, moves, _ = active[lane]
+                moves.append(record["command"])
+                info = record["info"]
+                active[lane] = row, moves, info["ply"]
+                if observe_position is not None and not record["done"]:
+                    observe_position(row, moves, info)
+                if record["done"]:
+                    ended.append(
+                        (
+                            lane,
+                            row,
+                            dict(
+                                winner=info["winner"],
+                                steps=len(moves),
+                                ply=info["ply"],
+                                commands=moves,
+                                truncation=record["truncation"],
+                                seconds=time.monotonic() - start,
+                            ),
+                        )
+                    )
+            pool.ack_records([r["lane"] for r in records])
+            for lane, row, result in ended:
+                del active[lane]
+                inference.contexts.pop(lane, None)
+                steps.pop(lane, None)
+                done += 1
+                yield row, result
+                if time.monotonic() < deadline:
+                    fill(lane)
+            if progress and time.monotonic() - last_progress >= 15:
+                progress(
+                    dict(
+                        finished=done,
+                        active={str(lane): len(v[1]) for lane, v in active.items()},
+                        elapsed=round(time.monotonic() - start, 1),
+                    )
+                )
+                last_progress = time.monotonic()
+    for row, moves, ply in active.values():
+        yield row, dict(
+            winner=None,
+            steps=len(moves),
+            ply=ply,
+            commands=moves,
+            truncation="wall_clock",
+            seconds=time.monotonic() - start,
+        )
+    for _, row in waiting:
+        yield row, dict(
+            winner=None,
+            steps=0,
+            ply=0,
+            commands=[],
+            truncation="not_started",
+            seconds=time.monotonic() - start,
+        )
 
 
 def evaluate_round(directory):
@@ -287,19 +480,36 @@ def evaluate(args):
         with frozen_other.open("xb") as stream:
             torch.save(other.state_dict(), stream)
     summary = {"wins": 0, "losses": 0, "draws": 0, "unknown": 0}
-    with path.open("x", encoding="utf-8") as output:
-        for number, row in enumerate(
-            paired_games(args.seed, args.games, (args.opponent,))
-        ):
-            result = play_game(
-                model,
-                other,
-                device,
-                native_game(row, number, scripted),
-                args.simulations,
-                args.max_commands,
-                depth=args.depth,
+    rows = list(paired_games(args.seed, args.games, (args.opponent,)))
+    if getattr(args, "seconds", 0):
+        fixtures = [dict(**row, left=0, right=None if scripted else 1) for row in rows]
+        matches = play_frozen_pairs(
+            [model] if scripted else [model, other],
+            fixtures,
+            device,
+            args.simulations,
+            args.depth,
+            args.max_commands,
+            args.seconds,
+        )
+    else:
+        matches = (
+            (
+                row,
+                play_game(
+                    model,
+                    other,
+                    device,
+                    native_game(row, number, scripted),
+                    args.simulations,
+                    args.max_commands,
+                    depth=args.depth,
+                ),
             )
+            for number, row in enumerate(rows)
+        )
+    with path.open("x", encoding="utf-8") as output:
+        for row, result in matches:
             winner = result["winner"]
             category = (
                 "unknown"
@@ -323,5 +533,8 @@ def evaluate(args):
             }
             output.write(json.dumps(record) + "\n")
             output.flush()
-            print(json.dumps(record), flush=True)
+            print(
+                json.dumps({k: v for k, v in record.items() if k != "commands"}),
+                flush=True,
+            )
     print(json.dumps(summary), flush=True)

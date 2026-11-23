@@ -4,6 +4,7 @@ import gc
 import tempfile
 import unittest
 import weakref
+import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
@@ -12,6 +13,8 @@ import torch
 
 from training.haojie.runtime.config import Config
 from training.haojie.runtime.gpu import Executor
+from training.haojie.model import ModelConfig, Network
+from training.haojie.transfer import export_run
 from training.haojie.runtime.storage import GameBuffer, Replay
 from training.haojie.runtime.trainer import Trainer
 from training.tests.bench_pipeline import equal_tree
@@ -33,6 +36,37 @@ def sample(writer, step=1, winner=None):
 
 
 class StorageTests(unittest.TestCase):
+    def test_v4_handoff_preserves_saved_evidence_and_separates_unsaved_tail(self):
+        with tempfile.TemporaryDirectory() as temp:
+            parent = Path(temp)
+            directory = parent / "源运行"
+            config = Config(device="cpu", recipe="comparison", warmup_games=0)
+            trainer = Trainer(
+                directory,
+                config,
+                initial_weights=Network(ModelConfig(width=32)).state_dict(),
+            )
+            ledger = directory / "comparison-trials.jsonl"
+            ledger.write_bytes(b'{"game":1}\n')
+            trainer.checkpoint({})
+            with ledger.open("ab") as stream:
+                stream.write(b'{"game":2}\n')
+            archive = parent / "handoff.zip"
+            info = export_run(directory, archive)
+            self.assertEqual((info["recipe"], info["history"]), ("comparison", [0]))
+            with zipfile.ZipFile(archive) as handoff:
+                self.assertEqual(handoff.read("run/" + ledger.name), b'{"game":1}\n')
+                self.assertIn("run/models/model-00000000.pt", handoff.namelist())
+                self.assertIn(
+                    "native/engine/src/learning/search/comparison.rs",
+                    handoff.namelist(),
+                )
+            restored = Trainer(directory, config, resume=True)
+            self.assertEqual(restored.game()["actor_version"], 0)
+            self.assertEqual(ledger.read_bytes(), b'{"game":1}\n')
+            (tail,) = directory.glob("comparison-trials-after-save-*.jsonl")
+            self.assertEqual(tail.read_bytes(), b'{"game":2}\n')
+
     def test_legacy_replay_load_and_compact_checkpoint_preserve_learning_state(self):
         with tempfile.TemporaryDirectory() as directory:
             torch.set_num_threads(1)

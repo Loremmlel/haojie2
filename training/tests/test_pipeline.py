@@ -161,6 +161,60 @@ def paused_snapshot(pool):
 
 
 class PipelineTests(unittest.TestCase):
+    def test_comparison_public_search_ignores_private_environment_random_state(self):
+        with Environment(91) as env:
+            for command in (
+                {"type": "summon", "ultimate": False},
+                {"type": "summon", "ultimate": False},
+                {"type": "begin"},
+            ):
+                env.call("apply", command=command)
+            snapshot = env.call("snapshot")
+        config = Config(
+            workers=1,
+            games_per_worker=1,
+            recipe="comparison",
+            simulations=16,
+            full_fraction=1,
+            depth=8,
+            reply_interval=7,
+            teacher_label_interval=0,
+            temperature=0,
+        )
+        outputs = []
+        for seed in (103, 109):
+            game = dict(
+                id=6,
+                seed=seed,
+                search_seed=988,
+                learner=1,
+                opponent="self",
+                ply_limit=0,
+            )
+            board = {
+                **snapshot,
+                "state": {**snapshot["state"], "seed": seed, "rng": seed},
+            }
+            with NativePool(config, audit=True) as pool:
+                pool.assign(
+                    0,
+                    game,
+                    dict(environment=board, steps=0, teacher=None, root_version=None),
+                )
+                rec = next_record(pool)
+                note = rec["comparison"]
+                self.assertTrue(note["reply_attempted"])
+                self.assertEqual(note["root_value"], 0.125)
+                outputs.append(
+                    (
+                        rec["command"],
+                        note,
+                        rec["audit"]["edges"],
+                        rec["audit"]["rng_after"],
+                    )
+                )
+        self.assertEqual(outputs[0], outputs[1])
+
     def test_request_cleanup_preserves_first_failure(self):
         config = Config(workers=1, games_per_worker=1, warmup_games=0)
         for inference_failure in [False, True]:

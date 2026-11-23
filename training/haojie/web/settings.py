@@ -2,7 +2,7 @@
 
 import math
 from dataclasses import asdict
-from ..runtime.config import Config, cpu_limit
+from ..runtime.config import Config
 
 # 名称、分组和范围只描述可操作参数，最终组合约束由 Config 检查。
 FIELDS = [
@@ -49,6 +49,33 @@ FIELDS = [
     ("full_fraction", "深搜比例", "搜索", 0, 1, 0.05, "深搜步形成策略监督"),
     ("depth", "搜索深度", "搜索", 1, 128, 1, "以完整命令计数"),
     ("temperature", "采样温度", "搜索", 0, 5, 0.1, "0 为选择访问次数最多的动作"),
+    (
+        "curriculum_fraction",
+        "中局起点比例",
+        "对照训练",
+        0,
+        1,
+        0.05,
+        "在自对弈中从已有公开局势另开一局的比例",
+    ),
+    (
+        "reply_interval",
+        "成对回应间隔",
+        "对照训练",
+        0,
+        100000,
+        1,
+        "按命令序号抽取深搜位置，0 关闭额外回应",
+    ),
+    (
+        "value_game_budget",
+        "每局价值额度",
+        "对照训练",
+        0,
+        512,
+        1,
+        "正数启用公开棋势残差与逐局价值学习。0 沿用原价值头。",
+    ),
     (
         "learning_rate",
         "学习率",
@@ -204,12 +231,11 @@ FIELDS = [
 INITIAL = {"seed", "warmup_games", "warmup_updates", "device"}
 
 
-def defaults():
-    return asdict(Config(workers=min(8, cpu_limit())))
+def defaults(recipe="classic"):
+    return asdict(Config.fresh(recipe))
 
 
 def schema():
-    values = defaults()
     return [
         dict(
             key=k,
@@ -219,7 +245,7 @@ def schema():
             max=high,
             step=step,
             help=help_text,
-            integer=isinstance(values[k], int),
+            integer=Config.__annotations__[k] is int,
             initial=k in INITIAL,
         )
         for k, label, group, low, high, step, help_text in FIELDS
@@ -230,7 +256,8 @@ def validate(values, previous=None):
     unknown = set(values) - set(defaults())
     if unknown:
         raise ValueError("未知参数：" + ", ".join(sorted(unknown)))
-    config = {**defaults(), **(previous or {}), **values}
+    recipe = values.get("recipe", (previous or {}).get("recipe", "classic"))
+    config = {**defaults(recipe), **(previous or {}), **values}
     for field in schema():
         value = config[field["key"]]
         if (
@@ -249,6 +276,12 @@ def validate(values, previous=None):
             config[field["key"]] = int(value)
     if config["device"] not in ("cuda", "cpu"):
         raise ValueError("设备仅支持 cuda 或 cpu")
+    if previous and config["recipe"] != previous.get("recipe", "classic"):
+        raise ValueError("续训须沿用原训练方案")
+    if previous and bool(config["value_game_budget"]) != bool(
+        previous.get("value_game_budget", 0)
+    ):
+        raise ValueError("切换价值头请另开新目录")
     if previous and any(config[k] != previous[k] for k in INITIAL):
         raise ValueError("随机种子、预训练和设备仅能在新建训练时修改")
     if config["workers"] * config["games_per_worker"] > 1024:

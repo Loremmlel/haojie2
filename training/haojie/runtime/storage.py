@@ -4,6 +4,8 @@ import copyreg
 import json
 import os
 import pickle
+import shutil
+import tempfile
 from collections import OrderedDict
 from pathlib import Path
 import numpy as np
@@ -30,9 +32,42 @@ def atomic_json(path, value):
     os.replace(temporary, path)
 
 
+AUDIT_FILES = (
+    "comparison-examples.jsonl",
+    "comparison-trials.jsonl",
+    "value-forecasts.jsonl",
+)
+
+
+def audit_offsets(directory):
+    return {
+        name: (directory / name).stat().st_size if (directory / name).exists() else 0
+        for name in AUDIT_FILES
+    }
+
+
+def restore_audits(directory, offsets):
+    # 意外断电前可能已经记了尚未保存的分歧。保留这些原始字节，续训从同一保存边界计数。
+    for name in AUDIT_FILES:
+        path = directory / name
+        if name in offsets and path.exists() and path.stat().st_size > offsets[name]:
+            with path.open("r+b") as stream, tempfile.NamedTemporaryFile(
+                dir=directory,
+                prefix=path.stem + "-after-save-",
+                suffix=".jsonl",
+                delete=False,
+            ) as tail:
+                stream.seek(offsets[name])
+                shutil.copyfileobj(stream, tail)
+                tail.flush()
+                os.fsync(tail.fileno())
+                stream.truncate(offsets[name])
+
+
 class GameBuffer:
-    def __init__(self, game, previous=None):
+    def __init__(self, game, previous=None, *, comparison=False):
         self.game = game
+        self.comparison = comparison
         self.samples = []
         self.data = previous or {
             "chunks": [],
@@ -55,8 +90,18 @@ class GameBuffer:
         if self.metadata.get("format") != "autoregressive-v2":
             raise ValueError("轨迹格式不兼容，请新建训练目录")
 
-    def sample(self, bundle, decisions, actor, ply, version, teacher_prefixes=0):
-        if decisions:
+    def sample(
+        self,
+        bundle,
+        decisions,
+        actor,
+        ply,
+        version,
+        teacher_prefixes=0,
+        *,
+        keep_value=False,
+    ):
+        if decisions or keep_value:
             self.samples.append(
                 (
                     bundle,
@@ -89,7 +134,9 @@ class GameBuffer:
                 return np.cumsum([0] + [len(a) for a in arrays])
 
             all_decisions = [d for sample in decisions for d in sample]
-            options, targets, weights = zip(*all_decisions)
+            options, targets, weights = (
+                zip(*all_decisions) if all_decisions else ((), (), ())
+            )
             chunk = dict(
                 states=np.concatenate(states),
                 records=np.concatenate(records),
@@ -100,8 +147,12 @@ class GameBuffer:
                 relation_offsets=np.cumsum([0] + [len(s) ** 2 for s in states]),
                 decision_offsets=offsets(decisions),
                 option_offsets=offsets(options),
-                options=np.concatenate(options),
-                targets=np.concatenate(targets),
+                options=(
+                    np.concatenate(options)
+                    if options
+                    else np.empty((0, 704), np.float32)
+                ),
+                targets=np.concatenate(targets) if targets else np.empty(0, np.float32),
                 weights=np.asarray(weights),
                 actors=np.asarray(actors),
                 plies=np.asarray(plies),
@@ -110,6 +161,13 @@ class GameBuffer:
                 teacher_prefixes=np.asarray(teacher_prefixes, dtype=np.int32),
             )
             self.data["chunks"].append(chunk)
+            if self.comparison:
+                chunk["policy_rows"] = np.flatnonzero(
+                    np.diff(chunk["decision_offsets"])
+                ).astype(np.int32)
+                self.metadata["policy_samples"] = self.metadata.get(
+                    "policy_samples", 0
+                ) + len(chunk["policy_rows"])
             self.data["bytes"] += sum(a.nbytes for a in chunk.values())
             self.metadata["samples"] += len(self.samples)
             self.samples.clear()
@@ -139,24 +197,56 @@ class Replay:
             old["chunks"].clear()
             old["bytes"] = 0
 
-    def batch(self, size, rng):
+    def batch(
+        self, size, rng, *, demo_values=False, comparison=False, policy_only=False
+    ):
         available = []
         for game in self.games:
-            if game["chunks"]:
-                available.append((game, game["metadata"]))
+            chunks, meta = game["chunks"], game["metadata"]
+            only_policy = (
+                policy_only
+                or comparison
+                and not (
+                    meta["winner"] is not None
+                    and (meta["game"]["opponent"] == "self" or demo_values)
+                )
+            )
+            if only_policy:
+                chunks = [c for c in chunks if len(c["policy_rows"])]
+            if chunks:
+                available.append((chunks, meta, only_policy))
         if not available:
             return []
         terminal = [
             p
             for p in available
-            if p[1]["winner"] is not None and p[1]["game"]["opponent"] == "self"
+            if not policy_only
+            and p[1]["winner"] is not None
+            and p[1]["game"]["opponent"] == "self"
         ]
         result = []
+        prioritized = size
+        if comparison:
+            # 同一来源棋谱切出的多个起点仍属同一来源。先有多局胜负，才把半批给终局。
+            origins = {
+                str(m["game"].get("start_id", m["game"]["id"])).split("/")[0]
+                for _, m, _ in terminal
+            }
+            prioritized = min(size, 2 * (size * len(origins) // 32))
         for sample_index in range(size):
-            population = terminal if terminal and sample_index % 2 == 0 else available
-            game, meta = population[int(rng.integers(len(population)))]
-            data = game["chunks"][int(rng.integers(len(game["chunks"])))]
-            i = int(rng.integers(len(data["actors"])))
+            population = (
+                terminal
+                if terminal and sample_index < prioritized and sample_index % 2 == 0
+                else available
+            )
+            chunks, meta, only_policy = population[int(rng.integers(len(population)))]
+            data = chunks[int(rng.integers(len(chunks)))]
+            if only_policy:
+                i = int(
+                    data["policy_rows"][int(rng.integers(len(data["policy_rows"])))]
+                )
+            else:
+                i = int(rng.integers(len(data["actors"])))
 
             def segment(key, offsets, index=i):
                 return data[key][data[offsets][index] : data[offsets][index + 1]]
@@ -182,14 +272,25 @@ class Replay:
             ]
             actor = int(data["actors"][i])
             winner = meta["winner"]
-            valid = winner is not None and meta["game"]["opponent"] == "self"
+            valid = (
+                not policy_only
+                and winner is not None
+                and meta["game"]["opponent"] == "self"
+            )
             value = (
                 0.0 if winner in (None, "draw") else (1.0 if winner == actor else -1.0)
             )
-            value_weight = 1.0 if valid else 0.0
+            demo_value = (
+                demo_values
+                and winner is not None
+                and meta["game"]["opponent"] == "demo"
+            )
+            value_weight = 1.0 if valid or demo_value else 0.0
             soft = (
                 meta.get("soft_target")
-                if meta["game"]["opponent"] == "self" and winner is None
+                if not policy_only
+                and meta["game"]["opponent"] == "self"
+                and winner is None
                 else None
             )
             if soft:
@@ -200,7 +301,11 @@ class Replay:
             future = next(
                 (v for v in timeline[step:] if v[0] >= data["plies"][i] + 2), None
             )
-            current = timeline[step - 1][1:] if step else [0.0] * 4
+            current = (
+                timeline[step - 1][1:]
+                if step
+                else meta["game"].get("initial_metrics", [0.0] * 4)
+            )
             aux = (
                 ((np.asarray(future[1:]) - current) * (1 if actor == 1 else -1)).astype(
                     np.float32
@@ -223,6 +328,8 @@ class Replay:
                         if "teacher_prefixes" in data
                         else False
                     ),
+                    demo_value,
+                    "curriculum" if "start_id" in meta["game"] else "opening",
                 )
             )
         return result

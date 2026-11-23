@@ -226,6 +226,67 @@ impl Host {
                "state":self.positions[&0].state})
     }
 
+    pub fn board_turn(&self) -> bool {
+        let state = &self.positions[&0].state;
+        state.phase == "play" && state.pending.is_empty()
+    }
+
+    pub fn certain_root_win(&self, command: &Command, actor: usize) -> Result<bool, String> {
+        // 正式 RNG 留在权威环境。只有完整枚举的非空概率树能证明这条命令必胜。
+        let view = runtime::public_view(&self.positions[&0].state, actor)?.into_position();
+        let d = crate::ai::distribution::distribution(
+            &view,
+            command,
+            64,
+            0,
+            0,
+            None,
+            &crate::ai::keys::Keys::new(&Value::Null),
+            &self.catalog,
+        )?;
+        Ok(!d.sampled
+            && !d.outcomes.is_empty()
+            && d.outcomes
+                .iter()
+                .all(|o| o.state.extra.get("winner").and_then(Value::as_u64) == Some(actor as u64)))
+    }
+
+    pub fn reply_boundary(
+        &mut self,
+        command: &Command,
+        actor: usize,
+        seed: u32,
+    ) -> Result<Option<super::search::Boundary>, String> {
+        let public = runtime::public_view(&self.positions[&0].state, actor)?.into_position();
+        let Some(state) = crate::ai::search::training_reply_boundary(
+            &public,
+            command,
+            actor,
+            seed,
+            &self.catalog,
+        )?
+        else {
+            return Ok(None);
+        };
+        if let Some(winner) = state.extra.get("winner").filter(|w| !w.is_null()) {
+            let v = if winner == "draw" {
+                0.
+            } else if winner.as_u64() == Some(actor as u64) {
+                1.
+            } else {
+                -1.
+            };
+            return Ok(Some(super::search::Boundary::Terminal(v)));
+        }
+        let id = self.next;
+        self.next += 1;
+        self.positions.insert(id, Position::new(state));
+        let result = self.encode_typed(id, false);
+        self.discard_sample(id);
+        let (info, bundle) = result?;
+        Ok(Some(super::search::Boundary::Position(info, bundle)))
+    }
+
     pub fn restore(&mut self, snapshot: &Value) -> Result<Info, String> {
         if snapshot["format"] != "haojie-classic-environment-v1"
             || snapshot["ruleset"] != crate::model::RULESET
@@ -261,9 +322,9 @@ impl Host {
         self.teacher.clone()
     }
     /// 只问当前公开局面；不读取或推进同局手工对手的行动计划。
-    pub fn teacher_advice(&mut self) -> Result<Command, String> {
+    pub fn teacher_advice(&mut self, difficulty: &str) -> Result<Command, String> {
         let opponent_plan = std::mem::take(&mut self.teacher);
-        let advice = self.teacher_next("easy");
+        let advice = self.teacher_next(difficulty);
         self.teacher = opponent_plan;
         advice
     }

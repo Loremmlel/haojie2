@@ -63,6 +63,8 @@ struct Config {
     teacher_label_interval: u64,
     max_commands: u64,
     audit: bool,
+    comparison: bool,
+    reply_interval: u64,
     profile: bool,
 }
 impl Config {
@@ -78,6 +80,8 @@ impl Config {
             teacher_label_interval: v["teacher_label_interval"].as_u64().unwrap_or(16),
             max_commands: v["max_commands"].as_u64().unwrap_or(20000),
             audit: v["audit"].as_bool().unwrap_or(false),
+            comparison: v["recipe"] == "comparison",
+            reply_interval: v["reply_interval"].as_u64().unwrap_or(256),
             profile: std::env::var("HAOJIE_PROFILE").is_ok_and(|v| v == "1"),
         };
         if result.workers == 0

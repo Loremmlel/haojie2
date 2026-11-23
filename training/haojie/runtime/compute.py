@@ -8,6 +8,7 @@ from torch.nn import functional as F
 
 from ..model import Network, collate_states, collate_options, device_for_bf16
 from ..profiling import Profile
+from .optimizer import CompensatedAdamW
 
 
 class Compute:
@@ -20,10 +21,22 @@ class Compute:
         torch.manual_seed(self.config.seed)
         self.device = torch.device(device)
         self.model = (
-            Network().to(self.device)
+            Network(relative_policy=self.config.comparison).to(self.device)
             if weights is None
             else Network.from_weights(weights, self.device)
         )
+        if self.config.comparison:
+            self.model.enable_relative_policy()
+            if self.config.value_game_budget:
+                self.model.enable_per_game_value()
+            elif "per_game_value_v1" in self.model._buffers:
+                raise ValueError("逐局价值权重需要正的 value_game_budget")
+            self.optimizer = CompensatedAdamW(
+                self.model.parameters(), self.config.learning_rate, 0.0001
+            )
+            return
+        if "relative_policy_v1" in self.model._buffers:
+            raise ValueError("相对打分权重须用于 comparison 训练")
         self.optimizer = torch.optim.AdamW(
             self.model.parameters(),
             lr=self.config.learning_rate,
@@ -44,14 +57,16 @@ class Compute:
             return
         self.model.to(device)
         for state in self.optimizer.state.values():
-            for key in ("exp_avg", "exp_avg_sq"):
-                state[key] = state[key].to(device)
+            for key, value in state.items():
+                if key != "step":
+                    state[key] = value.to(device)
         self.device = device
 
     def restore_optimizer(self, state):
         self.optimizer.load_state_dict(state)
-        for group in self.optimizer.param_groups:
-            group["foreach"] = False
+        if not self.config.comparison:
+            for group in self.optimizer.param_groups:
+                group["foreach"] = False
         for value in self.optimizer.state.values():
             value["step"] = value["step"].to(device="cpu", dtype=torch.int64)
 
@@ -272,14 +287,32 @@ class Compute:
                     0, indices, -(target * logp).sum(-1) * weight
                 )
             policy_loss = policy_losses.mean()
-            value_loss = ((values - returns).square() * value_weight).sum() / (
-                value_weight > 0
-            ).sum().clamp_min(1).to(torch.bfloat16)
+            denominator = (
+                len(batch)
+                if self.config.comparison
+                else (value_weight > 0).sum().clamp_min(1).to(torch.bfloat16)
+            )
+            value_loss = (
+                (values - returns).square() * value_weight
+            ).sum() / denominator
             aux_loss = (
                 F.smooth_l1_loss(predicted_aux, auxiliary, reduction="none").mean(-1)
                 * aux_mask
             ).sum() / aux_mask.sum().clamp_min(1).to(torch.bfloat16)
             loss = policy_loss + value_loss + 0.1 * aux_loss
+            if self.config.value_game_budget:
+                # 真实终局少时，未获结果的普通局面约束残差幅度。独立自然局积累后逐渐放开。
+                support = (
+                    self.stats.get("opening_value_samples", 0)
+                    / self.config.value_game_budget
+                )
+                prior = self.model.public_value_logit(
+                    tensors[0], tensors[1], tensors[5]
+                ).tanh()
+                prior_loss = (values - prior).square().mean() / (
+                    len(batch) * (1 + support / 32)
+                )
+                loss = loss + prior_loss
         with self.profile.stage("training.finite_check"):
             if not torch.isfinite(loss):
                 raise FloatingPointError("非有限损失")
@@ -296,8 +329,16 @@ class Compute:
             self.stats["updates"] += 1
             self.stats["trained_samples"] += len(batch)
             self.stats["value_samples"] += sum(b[6] for b in batch)
+            for key in ("opening", "curriculum"):
+                name = key + "_value_samples"
+                self.stats[name] = self.stats.get(name, 0) + sum(
+                    len(b) > 10 and b[10] == key and b[6] for b in batch
+                )
             self.stats["soft_value_samples"] += sum(b[7] for b in batch)
             self.stats["trained_teacher_positions"] += sum(b[8] for b in batch)
+            self.stats["demo_value_samples"] = self.stats.get(
+                "demo_value_samples", 0
+            ) + sum(len(b) > 9 and b[9] for b in batch)
             self.stats["loss"] = {
                 "policy": float(policy_loss.detach()),
                 "value": float(value_loss.detach()),

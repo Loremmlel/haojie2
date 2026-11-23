@@ -62,11 +62,16 @@ class Network(nn.Module):
     @classmethod
     def from_weights(cls, weights, device):
         # v3 恢复点与独立历史权重都保留状态投影；先按实际宽度建网，再严格加载。
-        model = cls(ModelConfig(width=weights["state.weight"].shape[0])).to(device)
+        model = cls(
+            ModelConfig(width=weights["state.weight"].shape[0]),
+            relative_policy="relative_policy_v1" in weights,
+        ).to(device)
+        if "per_game_value_v1" in weights:
+            model.enable_per_game_value()
         model.load_state_dict(weights)
         return model
 
-    def __init__(self, config=None):
+    def __init__(self, config=None, *, relative_policy=False):
         super().__init__()
         self.config = config or ModelConfig()
         d = self.config.width
@@ -87,12 +92,41 @@ class Network(nn.Module):
             nn.Linear(d, 128), nn.GELU(), nn.Linear(128, 1), nn.Tanh()
         )
         self.auxiliary = nn.Sequential(nn.Linear(d, 64), nn.GELU(), nn.Linear(64, 4))
+        if relative_policy:
+            self.enable_relative_policy()
         self.bfloat16()
+
+    def enable_relative_policy(self):
+        # 标记随独立历史权重一起保存，评测旧模型仍采用其原打分方式。
+        if "relative_policy_v1" not in self._buffers:
+            self.register_buffer(
+                "relative_policy_v1", self.state.weight.new_ones((), dtype=torch.int64)
+            )
 
     def embed(self, features, ids):
         scaled = features.clone()
         scaled[..., :11].div_(256)
         return self.state(scaled) + self.roles(ids[..., 0]) + self.kinds(ids[..., 1])
+
+    @torch.no_grad()
+    def enable_per_game_value(self):
+        if "per_game_value_v1" not in self._buffers:
+            self.register_buffer(
+                "per_game_value_v1", self.state.weight.new_ones((), dtype=torch.int64)
+            )
+            # 新支线只重置残差的最终投影，策略、共享主干和价值特征层保留。
+            self.value[2].weight.zero_()
+            self.value[2].bias.zero_()
+
+    @staticmethod
+    def public_value_logit(states, mask, state_ids):
+        # 两项均来自现有公开实体编码，所属方以当前操作者为正。基地生命槽是 log1p(hp)/8。
+        roles = state_ids[..., 0]
+        owners = states[..., 2]
+        base_hp = (states[..., 12].masked_fill(~((roles == 1) & mask), 0) * 8).expm1()
+        base_gap = (base_hp * owners).sum(-1) / 300
+        unit_gap = owners.masked_fill(~((roles == 2) & mask), 0).sum(-1) / 32
+        return (0.5 * (base_gap + unit_gap)).clamp(-1, 1)
 
     def encode(
         self,
@@ -123,7 +157,12 @@ class Network(nn.Module):
         for block in self.blocks:
             x = block(x, bias)
         x = self.norm(x)
-        return x, self.value(x[:, 0]).squeeze(-1), self.auxiliary(x[:, 0])
+        if "per_game_value_v1" in self._buffers:
+            residual = self.value[2](self.value[1](self.value[0](x[:, 0]))).squeeze(-1)
+            value = (self.public_value_logit(states, mask, state_ids) + residual).tanh()
+        else:
+            value = self.value(x[:, 0]).squeeze(-1)
+        return x, value, self.auxiliary(x[:, 0])
 
     def decode(self, context, actions, mask, indices):
         scaled = actions.clone()
@@ -141,9 +180,14 @@ class Network(nn.Module):
         target = context.gather(
             1, indices[..., 1, None].expand(-1, -1, context.shape[-1])
         )
-        logits = self.policy(
-            torch.cat((a, source, target, context[:, 0, None].expand_as(a)), -1)
-        ).squeeze(-1)
+        features = torch.cat((a, source, target, context[:, 0, None].expand_as(a)), -1)
+        if "relative_policy_v1" in self._buffers:
+            # 第零项是每组首个合法候选。先抵消公共量，避免大绝对分数落入同一 BF16 档。
+            hidden = self.policy[1](self.policy[0](features))
+            scores = F.linear(hidden - hidden[:, :1], self.policy[2].weight)
+        else:
+            scores = self.policy(features)
+        logits = scores.squeeze(-1)
         return logits.masked_fill(~mask, -torch.inf)
 
     def description(self):
@@ -154,6 +198,9 @@ class Network(nn.Module):
             "action_width": ACTION_WIDTH,
             "dtype": "bfloat16",
             "format": "entity-autoregressive-v2",
+            "policy_scoring": (
+                "relative" if "relative_policy_v1" in self._buffers else "absolute"
+            ),
         }
 
 

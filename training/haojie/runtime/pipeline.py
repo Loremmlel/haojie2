@@ -66,9 +66,11 @@ class Coordinator:
         with self.profile.stage("coordinator.assign"):
             self.active[lane] = game
             self.writers[lane] = GameBuffer(
-                game, restored["buffer"] if restored else None
+                game,
+                restored["buffer"] if restored else None,
+                comparison=self.trainer.config.comparison,
             )
-            self.pool.assign(lane, game, restored)
+            self.pool.assign(lane, game, restored or self.trainer.start_snapshot(game))
 
     def fill(self, lane):
         restored = self.pending.popleft() if self.pending else None
@@ -99,6 +101,74 @@ class Coordinator:
         for record in records:
             lane = record["lane"]
             writer = self.writers[lane]
+            comparison = record.get("comparison")
+            if (
+                comparison
+                and "root_value" in comparison
+                and comparison["board_turn"]
+                and not comparison["saw_root_terminal"]
+                and writer.game["opponent"] == "self"
+            ):
+                # 每阶段第一道普通根先记预测，游戏结束后才结算；每局最多三项，直接复用已有神经前向。
+                ply = comparison["ply"]
+                stage = "early" if ply <= 10 else "middle" if ply <= 40 else "late"
+                forecasts = writer.data.setdefault("forecasts", {})
+                if stage not in forecasts:
+                    forecasts[stage] = dict(
+                        ply=ply,
+                        step=writer.metadata["steps"],
+                        actor=comparison["actor"],
+                        version=comparison["version"],
+                        probability=(1 + comparison["root_value"]) / 2,
+                    )
+                    if trainer.forecast_models and "start_id" not in writer.game:
+                        forecasts[stage]["references"] = trainer.reference_forecast(
+                            writer, record
+                        )
+            if comparison and record.get("sample"):
+                trainer.record_comparison(record, writer)
+            anchor = writer.data.pop("next_anchor", None)
+            if (
+                anchor
+                and record.get("sample")
+                and record["sample"]["decisions"]
+                and len(trainer.anchors) < 128
+            ):
+                trainer.anchors.append(
+                    {"environment": anchor, "command": record["command"]}
+                )
+            if "start_environment" in record:
+                if writer.game.get("holdout"):
+                    writer.data.setdefault("value_positions", []).append(
+                        record["start_environment"]
+                    )
+                else:
+                    key = f"{writer.game['id']}/{record['steps']}"
+                    writer.data["last_value_position"] = record["start_environment"]
+                    trainer.starts[key] = {
+                        "environment": record["start_environment"],
+                        "metrics": record["info"]["metrics"],
+                    }
+                    if writer.game["opponent"] == "demo":
+                        writer.data["next_anchor"] = record["start_environment"]
+                    if len(trainer.starts) > 96:
+                        del trainer.starts[next(iter(trainer.starts))]
+            if "value_environment" in record:
+                writer.data["last_value_position"] = record["value_environment"]
+            milestones = (
+                (64, 256, 768, 1536, 3072, 6144)
+                if config.value_game_budget
+                else (64, 256)
+            )
+            if (
+                record["steps"] in milestones
+                and writer.game["opponent"] == "self"
+                and not writer.game.get("holdout")
+                and ("start_environment" in record or "value_environment" in record)
+            ):
+                writer.data.setdefault("value_prefixes", {})[str(record["steps"])] = (
+                    writer.data["last_value_position"]
+                )
             if (
                 writer.game["id"] != record["game"]["id"]
                 or record["steps"] != writer.metadata["steps"] + 1
@@ -113,6 +183,7 @@ class Coordinator:
                     sample["ply"],
                     sample["version"],
                     sample["teacher_prefixes"],
+                    keep_value=comparison is not None and not config.value_game_budget,
                 )
                 if sample["teacher_prefixes"]:
                     trainer.stats["teacher_labeled_positions"] += 1
@@ -129,7 +200,7 @@ class Coordinator:
                 trainer.event(
                     {
                         "type": "done",
-                        "game": writer.game,
+                        "game": record["game"],
                         "winner": info["winner"],
                         "steps": writer.metadata["steps"],
                         "ply": info["ply"],
@@ -284,7 +355,7 @@ class Coordinator:
                     or (trainer.phase == "self" and trainer.credit >= config.batch)
                 ):
                     with self.profile.stage("coordinator.replay_batch"):
-                        batch = trainer.replay.batch(config.batch, trainer.rng)
+                        batch = trainer.training_batch()
                     if batch:
                         self.local.learn(batch)
                 with self.profile.stage("coordinator.receive_records"):

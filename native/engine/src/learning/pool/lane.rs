@@ -12,6 +12,8 @@ use crate::{
 use serde_json::{Value, json};
 use std::sync::Arc;
 
+type LearningSample = (Info, Arc<Bundle>, Vec<Supervision>, i64, usize);
+
 pub enum Advanced {
     Request(Request),
     Record(Record),
@@ -27,6 +29,7 @@ pub struct Lane {
     rng: Random,
     root_rng: Option<Random>,
     root_teacher: Option<Value>,
+    advice: Option<Command>,
     search: Option<Search>,
     answer: Option<Reply>,
     deep: bool,
@@ -62,6 +65,7 @@ impl Lane {
             rng,
             root_rng: None,
             root_teacher: None,
+            advice: None,
             search: None,
             answer: None,
             deep: false,
@@ -75,7 +79,10 @@ impl Lane {
         {
             self.game["version"].as_i64().unwrap_or(-1)
         } else {
-            self.root_version.unwrap_or(-1)
+            self.game["actor_version"]
+                .as_i64()
+                .or(self.root_version)
+                .unwrap_or(-1)
         }
     }
 
@@ -127,7 +134,10 @@ impl Lane {
                     .unwrap_or("easy")
                     .to_owned();
                 let command = self.host.teacher_next(&difficulty)?;
-                let sample = if self.game["opponent"] == "demo" && !evaluation {
+                let sample = if self.game["opponent"] == "demo"
+                    && !evaluation
+                    && self.game["holdout"] != true
+                {
                     let (info, bundle) = self.host.encode_typed(0, true)?;
                     Some((info, bundle, self.teacher_decisions(&command, 1.)?, -1, 0))
                 } else {
@@ -135,24 +145,59 @@ impl Lane {
                 };
                 return Ok(Advanced::Record(self.commit(command, sample, None)?));
             }
-            self.search = Some(Search::new(
-                if self.deep {
-                    self.config.simulations
-                } else {
-                    self.config.fast_simulations
-                },
-                self.config.depth,
-                !evaluation && self.game["opponent"] != "evaluation",
-            ));
+            self.search = Some(
+                Search::new(
+                    if self.deep {
+                        self.config.simulations
+                    } else {
+                        self.config.fast_simulations
+                    },
+                    self.config.depth,
+                    !evaluation && self.game["opponent"] != "evaluation",
+                )
+                .compare_root(self.config.comparison && self.deep)
+                .check_reply(
+                    self.config.comparison
+                        && self.deep
+                        && self.config.reply_interval > 0
+                        && self
+                            .steps
+                            .wrapping_add(self.game["id"].as_u64().unwrap_or(0))
+                            .wrapping_add(1)
+                            .is_multiple_of(self.config.reply_interval),
+                ),
+            );
         }
         match self.search.as_mut().unwrap().advance(
             &mut self.host,
             &mut self.rng,
             self.answer.take(),
         )? {
-            Progress::Request(request) => Ok(Advanced::Request(request)),
+            Progress::Request(request) => {
+                // 根编码只在有真实选择时请求。复用教师标注的位置，将其作为一个挑战者。
+                if request.kind == 0
+                    && request.context == 0
+                    && self.deep
+                    && self.config.comparison
+                    && !evaluation
+                    && self.game["holdout"] != true
+                    && self.config.teacher_label_interval > 0
+                    && (self.game["opponent"] == "self"
+                        || self.game["learner"] == self.info.actor as u64)
+                    && (self.steps + self.game["id"].as_u64().unwrap_or(0))
+                        .is_multiple_of(self.config.teacher_label_interval)
+                {
+                    let command = self.host.teacher_advice("medium")?;
+                    self.search
+                        .as_mut()
+                        .unwrap()
+                        .propose(self.host.trace_typed(0, &command)?);
+                    self.advice = Some(command);
+                }
+                Ok(Advanced::Request(request))
+            }
             Progress::Done(result) => {
-                let index = if self.config.temperature == 0. {
+                let mut index = if self.config.temperature == 0. {
                     let mut best = 0;
                     for i in 1..result.policy.len() {
                         if result.policy[i] > result.policy[best] {
@@ -172,6 +217,27 @@ impl Lane {
                     }
                     self.rng.choice(&probability)?
                 };
+                // 从开局就免回合截断的自对弈中取固定子集；每局最多随机分配一次 A/B。
+                // 两条命令只有实际执行的一条取得真实结果；这个观测与搜索估值分开。
+                if !evaluation
+                    && self.game["opponent"] == "self"
+                    && self.game["ply_limit"] == 0
+                    && self.game["id"].as_u64().unwrap_or(0).is_multiple_of(4)
+                    && self.game["comparison_trial"].is_null()
+                    && let Some(n) = &result.evidence
+                    && n.taught
+                    && !n.saw_root_terminal
+                    && self.host.board_turn()
+                    && n.preferred != n.incumbent
+                    && n.before < 0.5 - 1e-7
+                {
+                    let chose_b = self.rng.random() < 0.5;
+                    index = if chose_b { n.challenger } else { n.incumbent };
+                    self.game["comparison_trial"] = json!({"step":self.steps,"actor":result.info.actor,
+                        "version":result.version,"advantage":n.advantage,"chose_b":chose_b,
+                        "reference":n.reference,"before":n.before,
+                        "a":result.edges[n.incumbent].command,"b":result.edges[n.challenger].command});
+                }
                 let command = result.edges[index].command.clone();
                 let learning = self.game["opponent"] == "self"
                     || self.game["opponent"] == "demo"
@@ -180,6 +246,7 @@ impl Lane {
                 let mut sample = None;
                 if learning
                     && !evaluation
+                    && self.game["holdout"] != true
                     && let Some(bundle) = &result.bundle
                 {
                     let mut decisions = if self.deep {
@@ -189,18 +256,29 @@ impl Lane {
                     };
                     let interval = self.config.teacher_label_interval;
                     let mut teacher_prefixes = 0;
-                    if interval > 0
+                    if !result.evidence.as_ref().is_some_and(|e| e.taught)
+                        && interval > 0
                         && self
                             .steps
                             .wrapping_add(self.game["id"].as_u64().unwrap_or(0))
                             .is_multiple_of(interval)
                     {
-                        let advice = self.host.teacher_advice()?;
-                        let labels = self.teacher_decisions(&advice, 0.5)?;
+                        let advice = match self.advice.take() {
+                            Some(advice) => advice,
+                            None => self.host.teacher_advice(if self.config.comparison {
+                                "medium"
+                            } else {
+                                "easy"
+                            })?,
+                        };
+                        let labels = self.teacher_decisions(
+                            &advice,
+                            if self.config.comparison { 0.25 } else { 0.5 },
+                        )?;
                         teacher_prefixes = labels.len();
                         decisions.extend(labels);
                     }
-                    if !decisions.is_empty() {
+                    if !decisions.is_empty() || result.evidence.is_some() {
                         sample = Some((
                             result.info.clone(),
                             bundle.clone(),
@@ -222,10 +300,11 @@ impl Lane {
     fn commit(
         &mut self,
         command: Command,
-        sample: Option<(Info, Arc<Bundle>, Vec<Supervision>, i64, usize)>,
+        sample: Option<LearningSample>,
         result: Option<&SearchResult>,
     ) -> Result<Record, String> {
         let _scope = timing::scope(Phase::CommitRecord);
+        let board_turn = result.is_some_and(|r| r.evidence.is_some()) && self.host.board_turn();
         let info = self.host.apply(&command)?;
         self.steps += 1;
         let limit = self.game["ply_limit"].as_u64().unwrap_or(0);
@@ -254,8 +333,43 @@ impl Lane {
         });
         let mut metadata = json!({"game":self.game,"info":info.value(),"command":command,
             "steps":self.steps,"done":self.done,"truncation":truncation,"sample":sample});
+        if let Some(r) = result
+            && let Some(e) = &r.evidence
+        {
+            let mut note = json!(e);
+            note["a"] = json!(r.edges[e.incumbent].command);
+            note["b"] = json!(r.edges[e.challenger].command);
+            note["actor"] = json!(r.info.actor);
+            note["ply"] = json!(r.info.ply);
+            note["version"] = json!(r.version);
+            note["board_turn"] = json!(board_turn);
+            metadata["comparison"] = note;
+        }
         if truncation.is_some() {
             metadata["environment"] = self.host.snapshot();
+        }
+        if self.config.comparison
+            && !self.done
+            && self.game["evaluation"] != true
+            && self.game["start_id"].is_null()
+            && matches!(self.steps, 64 | 256 | 768 | 1536)
+            && (self.game["holdout"] == true
+                || self.game["opponent"] == "demo"
+                || (self.game["opponent"] == "self"
+                    && self.game["id"].as_u64().unwrap_or(0).is_multiple_of(8)))
+        {
+            metadata["start_environment"] = self.host.snapshot();
+        }
+        if self.config.comparison
+            && !self.done
+            && self.game["opponent"] == "self"
+            && self.game["holdout"] != true
+            && self.game["evaluation"] != true
+            && (matches!(self.steps, 8 | 64) || self.steps.is_multiple_of(256))
+            && metadata.get("start_environment").is_none()
+        {
+            // 每局只留最近一个候选训练局面，等自然终局后才能关联真实价值。
+            metadata["value_environment"] = self.host.snapshot();
         }
         if self.config.audit {
             let mut audit = json!({"rng_after":self.rng.snapshot()});
@@ -271,6 +385,7 @@ impl Lane {
         self.search = None;
         self.root_rng = None;
         self.root_teacher = None;
+        self.advice = None;
         self.root_version = None;
         Ok(Record { metadata, arrays })
     }

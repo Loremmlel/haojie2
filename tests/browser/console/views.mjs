@@ -15,7 +15,7 @@ const schema = JSON.parse(
     [
       '-B',
       '-c',
-      'import json; from training.haojie.web.settings import defaults,schema; print(json.dumps(dict(defaults=defaults(),fields=schema())))',
+      'import json; from training.haojie.web.settings import defaults,schema; print(json.dumps(dict(defaults=defaults(),comparison=defaults("comparison"),fields=schema())))',
     ],
     { encoding: 'utf8', windowsHide: true },
   ),
@@ -215,6 +215,18 @@ try {
     history_evaluation: null,
   };
   await page.locator('#run-name').waitFor();
+  await page.locator('#recipe').selectOption('comparison');
+  assert.equal(
+    Number(await page.locator('#learning_rate').inputValue()),
+    schema.comparison.learning_rate,
+  );
+  assert.equal(await page.locator('#reply_interval').count(), 1);
+  await page.locator('#recipe').selectOption('classic');
+  assert.equal(
+    Number(await page.locator('#learning_rate').inputValue()),
+    schema.defaults.learning_rate,
+  );
+  assert.equal(await page.locator('#reply_interval').count(), 0);
   assert.equal(await page.getByRole('button', { name: '开始训练', exact: true }).isEnabled(), true);
   assert.equal(await page.locator('.trend-line').count(), 0);
   await page.getByRole('alert').filter({ hasText: '合成评测失败' }).waitFor();
