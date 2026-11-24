@@ -178,6 +178,7 @@ class PipelineTests(unittest.TestCase):
             full_fraction=1,
             depth=8,
             reply_interval=7,
+            confirm_reversals=1,
             teacher_label_interval=0,
             temperature=0,
         )

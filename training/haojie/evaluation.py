@@ -51,17 +51,19 @@ def average_recent_weights(directory, output):
         raise ValueError("平均四份权重需要当前保存点之前的三个历史版本")
     weights = [read_weights(path) for _, path in history] + [saved["model"]]
     del saved
+    if any(w.keys() != weights[-1].keys() for w in weights[:-1]):
+        raise ValueError("所选历史版本的模型结构不同")
     result = {}
     for name, current in weights[-1].items():
         first, second, third = (w[name] for w in weights[:-1])
-        if current.is_floating_point():
+        if current.is_floating_point() and name != "material_value_projection":
             # 成对在 BF16 中取平均，与清晨实打使用的冻结权重完全对应。
             earlier = first * 0.5 + second * 0.5
             later = third * 0.5 + current * 0.5
             result[name] = earlier * 0.5 + later * 0.5
         else:
             if not all(torch.equal(t, current) for t in (first, second, third)):
-                raise ValueError("所选历史版本的模型标记不同")
+                raise ValueError("所选历史版本的模型标记或冻结投影不同")
             result[name] = current
     output.parent.mkdir(parents=True, exist_ok=True)
     destination = output.open("xb")
@@ -260,12 +262,17 @@ def play_frozen_pairs(
     seconds,
     progress=None,
     observe_position=None,
+    parallel_games=16,
+    start_position=None,
 ):
     """并行推进固定镜像局。同一公开局面的两边共用预算，截止时逐局保留棋谱与未知结果。"""
-    if not fixtures or seconds <= 0 or max_commands < 1 or simulations < 1 or depth < 1:
+    if (
+        not fixtures
+        or min(seconds, max_commands, simulations, depth, parallel_games) <= 0
+    ):
         raise ValueError("限时换边验收需要正的局数、时间、深度与预算")
     waiting = deque(enumerate(fixtures))
-    slots = min(16, len(fixtures))
+    slots = min(parallel_games, len(fixtures))
     workers = min(8, slots)
     config = Config(
         recipe=(
@@ -298,10 +305,14 @@ def play_frozen_pairs(
             game["actor_version"] = row["left"]
             if row["right"] is not None:
                 game["version"] = row["right"]
+            restored = {"environment": start_position(row)} if start_position else None
             pool.assign(
                 lane,
                 game,
-                rng=np.random.default_rng(row["seed"] ^ 0x98AA).bit_generator.state,
+                restored,
+                rng=np.random.default_rng(
+                    row.get("search_seed", row["seed"] ^ 0x98AA)
+                ).bit_generator.state,
             )
             active[lane] = (row, [], 0.0)
 

@@ -108,23 +108,37 @@ class Coordinator:
                 and comparison["board_turn"]
                 and not comparison["saw_root_terminal"]
                 and writer.game["opponent"] == "self"
+                and not (config.audit_openings and record["done"])
             ):
-                # 每阶段第一道普通根先记预测，游戏结束后才结算；每局最多三项，直接复用已有神经前向。
+                # 每阶段第一道普通根先记预测，游戏结束后才结算；行为值直接复用已有神经前向。
                 ply = comparison["ply"]
                 stage = "early" if ply <= 10 else "middle" if ply <= 40 else "late"
                 forecasts = writer.data.setdefault("forecasts", {})
-                if stage not in forecasts:
-                    forecasts[stage] = dict(
+                marks = [(forecasts, stage)]
+                board = hasattr(trainer.model, "board_value")
+                if board and 25 <= ply <= 40 and "start_id" not in writer.game:
+                    checks = writer.data.setdefault("middle_checks", {})
+                    marks.append((checks, "ply25" if ply < 35 else "ply35"))
+                for collection, name in marks:
+                    if name in collection:
+                        continue
+                    position = collection[name] = dict(
                         ply=ply,
                         step=writer.metadata["steps"],
                         actor=comparison["actor"],
                         version=comparison["version"],
                         probability=(1 + comparison["root_value"]) / 2,
                     )
-                    if trainer.forecast_models and "start_id" not in writer.game:
-                        forecasts[stage]["references"] = trainer.reference_forecast(
-                            writer, record
+                    if (
+                        trainer.forecast_models or board
+                    ) and "start_id" not in writer.game:
+                        position["references"] = trainer.reference_forecast(
+                            writer, record, position
                         )
+                    if config.audit_openings and "start_id" not in writer.game:
+                        trainer.audit_prediction(writer.game, name, position)
+                if config.confirm_reversals:
+                    trainer.audit_confirmation(comparison, writer)
             if comparison and record.get("sample"):
                 trainer.record_comparison(record, writer)
             anchor = writer.data.pop("next_anchor", None)

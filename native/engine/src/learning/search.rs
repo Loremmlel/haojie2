@@ -173,7 +173,13 @@ mod tests {
 
     #[test]
     fn ordinary_comparison_teaches_low_prior_reply_and_preserves_unseen_mass() {
-        struct Ordinary(Graph, HashMap<u64, Vec<u32>>, Vec<(bool, u32)>, bool);
+        struct Ordinary(
+            Graph,
+            HashMap<u64, Vec<u32>>,
+            Vec<(bool, u32)>,
+            bool,
+            Option<f64>,
+        );
         impl Environment for Ordinary {
             fn info(&self, id: u64) -> Result<Info, String> {
                 let mut v = self.0.info(id)?;
@@ -212,16 +218,19 @@ mod tests {
             ) -> Result<Option<Boundary>, String> {
                 let incumbent = command.x == Some(0.);
                 self.2.push((incumbent, seed));
-                Ok(Some(Boundary::Terminal(if incumbent { 1. } else { -1. })))
+                Ok(self
+                    .4
+                    .map(|v| Boundary::Terminal(if incumbent { v } else { -v })))
             }
         }
-        let mut env = Ordinary(Graph::new(5), HashMap::new(), Vec::new(), false);
-        let execute = |env: &mut Ordinary, verify_reply: bool| {
+        let mut env = Ordinary(Graph::new(5), HashMap::new(), Vec::new(), false, Some(1.));
+        let execute = |env: &mut Ordinary, verify_reply: bool, confirm: bool| {
             let first_logit = if env.3 { 1. } else { 1.4 };
             let mut rng = super::super::random::testing();
             let mut search = Search::new(64, 16, false)
                 .compare_root(true)
-                .check_reply(verify_reply);
+                .check_reply(verify_reply)
+                .confirm_reversals(confirm);
             let mut reply = None;
             loop {
                 match search.advance(env, &mut rng, reply).unwrap() {
@@ -237,10 +246,14 @@ mod tests {
                 }
             }
         };
-        let r = execute(&mut env, false);
+        let r = execute(&mut env, false, false);
         let e = r.evidence.unwrap();
         assert!(e.taught && !e.proven && e.advantage > 1. && e.after > e.before);
         assert_eq!(e.paired, 16);
+        assert_eq!(
+            (e.tree_visits, e.tree_max_depth, e.tree_later_ply),
+            (64, 2, 0)
+        );
         assert_eq!(r.edges[0].command.x, Some(0.));
         assert_eq!(r.policy[e.challenger], 1.);
         let chosen = r.edges[e.challenger].command.x.unwrap() as u64;
@@ -254,7 +267,7 @@ mod tests {
             }
         }
         assert!((target.iter().sum::<f32>() - 1.).abs() < 1e-6);
-        let checked = execute(&mut env, true);
+        let checked = execute(&mut env, true, false);
         let e = checked.evidence.unwrap();
         assert_eq!(e.reply_pairs, 2);
         assert!(e.tree_advantage > 1. && e.reply_advantage == -2.);
@@ -262,14 +275,23 @@ mod tests {
         for pair in env.2.as_chunks::<2>().0 {
             assert!(pair[0].0 && !pair[1].0 && pair[0].1 == pair[1].1);
         }
-        let mut aliases = Ordinary(Graph::new(5), HashMap::new(), Vec::new(), true);
-        let grouped = execute(&mut aliases, false);
+        for (response, teach) in [(None, false), (Some(0.), false), (Some(-1.), true)] {
+            env.4 = response;
+            let strict = execute(&mut env, false, true);
+            let e = strict.evidence.unwrap();
+            assert!(e.tree_reversal && e.reply_attempted);
+            assert_eq!(e.taught, teach);
+            assert_eq!(!strict.supervision.is_empty(), teach);
+        }
+        let mut aliases = Ordinary(Graph::new(5), HashMap::new(), Vec::new(), true, None);
+        let grouped = execute(&mut aliases, false, true);
         assert_eq!(grouped.edges.len(), 2);
         let e = grouped.evidence.as_ref().unwrap();
         assert_eq!(e.incumbent, 1);
         assert!(e.before < 0.5 && e.taught && e.preferred == e.incumbent);
         assert_eq!(aliases.1[&0], aliases.1[&1]);
         assert_eq!(aliases.1[&0].len(), 32);
+        assert!(aliases.2.is_empty());
         let target = &grouped.supervision[0].target;
         assert!(target[1..].iter().all(|&p| (p - target[1]).abs() < 1e-6));
     }
@@ -522,6 +544,7 @@ pub struct Search {
     finished: bool,
     comparison: Option<Comparison>,
     check_reply: bool,
+    confirm_reversals: bool,
 }
 
 // NumPy 对连续浮点数组使用八路分组的成对求和；保留原精度与分组顺序。
@@ -588,6 +611,7 @@ impl Search {
             finished: false,
             comparison: None,
             check_reply: false,
+            confirm_reversals: false,
         }
     }
 
@@ -601,13 +625,18 @@ impl Search {
         self
     }
 
+    pub fn confirm_reversals(mut self, enabled: bool) -> Self {
+        self.confirm_reversals = enabled;
+        self
+    }
+
     pub fn propose(&mut self, path: Vec<(usize, usize)>) {
         if let Some(c) = &mut self.comparison {
             c.guide = Some(path);
         }
     }
 
-    fn backup(&mut self, mut actor: usize, mut value: f64) {
+    fn backup(&mut self, mut actor: usize, mut value: f64, leaf_ply: f64) {
         for &(node, edge) in self.path.iter().rev() {
             let parent = &mut self.nodes[node];
             if parent.info.actor != actor {
@@ -619,7 +648,13 @@ impl Search {
             parent.visits += 1;
         }
         if let (Some(c), Some(&(_, edge))) = (&mut self.comparison, self.path.first()) {
-            c.observe(edge, value);
+            // 用单方回合号衡量是否看到对手的回合；同一回合里的反应也会切换操作者。
+            c.observe(
+                edge,
+                value,
+                self.path.len(),
+                leaf_ply > self.nodes[0].info.ply,
+            );
         }
         self.completed += 1;
         self.current = None;
@@ -672,7 +707,10 @@ impl Search {
         self.finished = true;
         let root = &self.nodes[0];
         let total: u64 = root.edges.iter().map(|edge| edge.visits).sum();
-        let evidence = self.comparison.as_ref().map(|c| c.evidence(root));
+        let evidence = self
+            .comparison
+            .as_ref()
+            .map(|c| c.evidence(root, self.confirm_reversals));
         let policy = if let Some(note) = &evidence {
             let mut p = vec![0.; root.edges.len()];
             if self.noise && !note.taught && note.challenger != note.incumbent {
@@ -774,7 +812,7 @@ impl Search {
                     self.nodes[node].version = answer.version;
                     if !root {
                         let child = &self.nodes[node];
-                        self.backup(child.info.actor, child.value);
+                        self.backup(child.info.actor, child.value, child.info.ply);
                     }
                 }
                 Pending::Decode {
@@ -838,9 +876,10 @@ impl Search {
             if (self.simulations > 0 && self.completed == self.simulations)
                 || self.comparison.as_ref().is_some_and(|c| c.proven.is_some())
             {
-                if self.check_reply
-                    && let Some(c) = &mut self.comparison
+                if let Some(c) = &mut self.comparison
                     && c.proven.is_none()
+                    && (self.check_reply
+                        || (self.confirm_reversals && c.needs_confirmation(&self.nodes[0])))
                     && let Some((i, edge, seed)) = c.next_reply(rng)
                 {
                     let actor = self.nodes[0].info.actor;
@@ -878,7 +917,11 @@ impl Search {
             }
             let node = self.current.unwrap();
             if self.simulations > 0 && self.level >= self.depth {
-                self.backup(self.nodes[node].info.actor, self.nodes[node].value);
+                self.backup(
+                    self.nodes[node].info.actor,
+                    self.nodes[node].value,
+                    self.nodes[node].info.ply,
+                );
                 continue;
             }
             if self.expansion.is_none() {
@@ -1076,7 +1119,7 @@ impl Search {
                 } else {
                     -1.0
                 };
-                self.backup(result.actor, value);
+                self.backup(result.actor, value, result.ply);
                 continue;
             }
             if let Some(&child) = self.graph.get(&result.key) {
@@ -1084,7 +1127,11 @@ impl Search {
                 environment.discard_sample(result.id);
                 self.transpositions += 1;
                 if self.seen.contains(&result.key) {
-                    self.backup(self.nodes[child].info.actor, self.nodes[child].value);
+                    self.backup(
+                        self.nodes[child].info.actor,
+                        self.nodes[child].value,
+                        self.nodes[child].info.ply,
+                    );
                 } else {
                     self.seen.insert(result.key);
                     self.current = Some(child);

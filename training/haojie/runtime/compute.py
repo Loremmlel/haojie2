@@ -300,8 +300,8 @@ class Compute:
                 * aux_mask
             ).sum() / aux_mask.sum().clamp_min(1).to(torch.bfloat16)
             loss = policy_loss + value_loss + 0.1 * aux_loss
-            if self.config.value_game_budget:
-                # 真实终局少时，未获结果的普通局面约束残差幅度。独立自然局积累后逐渐放开。
+            if self.config.value_game_budget and not hasattr(self.model, "board_value"):
+                # 共享主干残差在真终局少时约束幅度；独立读出只用已知胜负学习。
                 support = (
                     self.stats.get("opening_value_samples", 0)
                     / self.config.value_game_budget
@@ -319,6 +319,9 @@ class Compute:
         self.profile.collect()
         with self.profile.stage("training.backward", cuda=cuda):
             loss.backward()
+            if hasattr(self.model, "board_value") and not any(row[3] for row in batch):
+                # 纯策略批次也跳过这个参数的 AdamW 动量和衰减。
+                self.model.board_value.weight.grad = None
         with self.profile.stage("training.clip_grad", cuda=cuda):
             norm = torch.nn.utils.clip_grad_norm_(
                 self.model.parameters(), 1.0, error_if_nonfinite=True

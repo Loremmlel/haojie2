@@ -58,6 +58,50 @@ class Block(nn.Module):
         return x + self.ffn(self.norm2(x))
 
 
+class BoardValue(nn.Linear):
+    """按局学习的公开局面读出；策略主干的更新不会改变这些输入。"""
+
+    def __init__(self, device):
+        super().__init__(8, 1, bias=False, device=device, dtype=torch.bfloat16)
+        nn.init.zeros_(self.weight)
+
+    @staticmethod
+    def piece_counts(states, mask, state_ids):
+        # 同一棋种的在场数量按操作者分正负，反应附带的旧快照不另算一枚。
+        live = mask & (state_ids[..., 0] == 2) & (states[..., 4] == 0)
+        counts = states.new_zeros((states.shape[0], 128))
+        return counts.scatter_add_(
+            1, state_ids[..., 1], states[..., 2].masked_fill(~live, 0)
+        )
+
+    @staticmethod
+    def features(states, mask, state_ids, relations):
+        roles, owner = state_ids[..., 0], states[..., 2]
+        base = owner.masked_fill(~((roles == 1) & mask), 0)
+        # 反应里附带的单位快照有父实体，棋盘兵力只计当前在场单位。
+        unit = owner.masked_fill(~((roles == 2) & (states[..., 4] == 0) & mask), 0)
+        hand = owner.masked_fill(~((roles == 3) & mask), 0)
+        facts = (states[..., 12:15] * 8).expm1()
+        attack = (states[..., 48] * 8).expm1().clamp(0, 150)
+        # 公开编码的前两座基地依次属于观察方与对手。距离、射程都用已有规则几何。
+        target = torch.where(unit > 0, relations[:, :, 2, 2], relations[:, :, 1, 2])
+        reach = relations[:, :, 1, 3] * 100
+        pressure = attack / (1 + (target * 22 - reach).clamp_min(0) * 0.5)
+        return torch.stack(
+            [
+                (base * facts[..., 0]).sum(-1) / 300,
+                unit.sum(-1) / 8,
+                3 - 2 * states[:, 1, 8],
+                (base * facts[..., 1]).sum(-1) / 4,
+                (unit * facts[..., 2]).sum(-1) / 300,
+                (unit * attack).sum(-1) / 100,
+                (unit * pressure).sum(-1) / 50,
+                hand.sum(-1) / 4,
+            ],
+            dim=-1,
+        ).clamp(-4, 4)
+
+
 class Network(nn.Module):
     @classmethod
     def from_weights(cls, weights, device):
@@ -68,6 +112,10 @@ class Network(nn.Module):
         ).to(device)
         if "per_game_value_v1" in weights:
             model.enable_per_game_value()
+        if "board_value.weight" in weights:
+            model.enable_board_value()
+        if "material_value_projection" in weights:
+            model.enable_material_value(weights["material_value_projection"])
         model.load_state_dict(weights)
         return model
 
@@ -118,6 +166,21 @@ class Network(nn.Module):
             self.value[2].weight.zero_()
             self.value[2].bias.zero_()
 
+    def enable_board_value(self):
+        self.enable_per_game_value()
+        if not hasattr(self, "board_value"):
+            self.board_value = BoardValue(self.state.weight.device)
+
+    def enable_material_value(self, projection):
+        self.enable_board_value()
+        if projection.shape != (6, 8 + self.kinds.num_embeddings):
+            raise ValueError("棋种价值投影需要六项公开评分和对应的实体列")
+        # 教师投影在发布前拟合并冻结；后续真终局只更新八项胜负读出。
+        self.register_buffer(
+            "material_value_projection",
+            projection.detach().to(self.state.weight).clone(),
+        )
+
     @staticmethod
     def public_value_logit(states, mask, state_ids):
         # 两项均来自现有公开实体编码，所属方以当前操作者为正。基地生命槽是 log1p(hp)/8。
@@ -157,7 +220,25 @@ class Network(nn.Module):
         for block in self.blocks:
             x = block(x, bias)
         x = self.norm(x)
-        if "per_game_value_v1" in self._buffers:
+        if hasattr(self, "board_value"):
+            facts = BoardValue.features(states, mask, state_ids, relations)
+            if "material_value_projection" in self._buffers:
+                counts = BoardValue.piece_counts(states, mask, state_ids)
+                # 教师分数按双方差值拟合，投影不使用绝对先后手。
+                inputs = torch.cat(
+                    (
+                        facts[:, :2],
+                        torch.zeros_like(facts[:, 2:3]),
+                        facts[:, 3:],
+                        (counts / 2).clamp(-4, 4),
+                    ),
+                    -1,
+                )
+                material = F.linear(inputs, self.material_value_projection).clamp(-3, 3)
+                facts = torch.cat((facts[:, :2], material), -1)
+            prior = self.public_value_logit(states, mask, state_ids)
+            value = (prior + self.board_value(facts).squeeze(-1)).tanh()
+        elif "per_game_value_v1" in self._buffers:
             residual = self.value[2](self.value[1](self.value[0](x[:, 0]))).squeeze(-1)
             value = (self.public_value_logit(states, mask, state_ids) + residual).tanh()
         else:

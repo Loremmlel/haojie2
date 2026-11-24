@@ -2,7 +2,6 @@
 
 import copy
 import json
-import os
 from pathlib import Path
 import time
 from dataclasses import asdict
@@ -21,6 +20,7 @@ from .storage import (
     atomic_json,
     audit_offsets,
     clean_storage,
+    replace_saved_file,
     restore_audits,
 )
 from .compute import Compute
@@ -291,7 +291,7 @@ class Trainer(Compute):
                 game["opponent"] == "self"
                 and not game["ply_limit"]
                 and "start_id" not in game
-                and number % 16 == 5
+                and (number - 5) % self.config.holdout_interval == 0
             )
         ):
             game["holdout"] = True
@@ -356,6 +356,44 @@ class Trainer(Compute):
                 )
             stats["comparison_examples"] += 1
             stats["comparison_joint_examples"] += 1
+
+    def audit_confirmation(self, note, writer):
+        # 在整局留出里按遇见顺序封存中盘树内翻案。回应确认和未确认各取每局第一例。
+        if (
+            not writer.game.get("holdout")
+            or writer.game["opponent"] != "self"
+            or "start_id" in writer.game
+            or not 10 < note["ply"] <= 40
+            or not note["board_turn"]
+            or note["saw_root_terminal"]
+        ):
+            return
+        for key in ("tree_visits", "tree_depth_sum", "tree_later_ply"):
+            metric = "holdout_middle_" + key
+            self.stats[metric] = self.stats.get(metric, 0) + note[key]
+        if not note["tree_reversal"] or note["before"] >= 0.5 - 1e-7:
+            return
+        group = (
+            "confirmed" if note["taught"] and note["reply_confirms"] else "unconfirmed"
+        )
+        metric = "holdout_middle_" + group
+        self.stats[metric] = self.stats.get(metric, 0) + 1
+        sampled = "audit_" + group
+        if writer.data.get(sampled) or self.stats.get(sampled, 0) >= 24:
+            return
+        row = dict(
+            game=writer.game,
+            step=writer.metadata["steps"],
+            commands=writer.data["commands"],
+            evidence=note,
+            group=group,
+        )
+        with (self.directory / "comparison-audit.jsonl").open(
+            "a", encoding="utf-8"
+        ) as out:
+            out.write(json.dumps(row, separators=(",", ":")) + "\n")
+        writer.data[sampled] = True
+        self.stats[sampled] = self.stats.get(sampled, 0) + 1
 
     def resolve(self, index, request):
         binding = (index, request["lane"])
@@ -513,9 +551,22 @@ class Trainer(Compute):
             )
         return rows
 
+    def audit_prediction(self, game, mark, position):
+        row = dict(
+            game=game["id"],
+            seed=game["seed"],
+            mark=mark,
+            position=position,
+            recorded=time.time(),
+        )
+        with (self.directory / "opening-predictions.jsonl").open(
+            "a", encoding="utf-8"
+        ) as out:
+            out.write(json.dumps(row, separators=(",", ":")) + "\n")
+
     @torch.inference_mode()
-    def reference_forecast(self, writer, record):
-        from ..model import Network, collate_states
+    def reference_forecast(self, writer, record, position=None):
+        from ..model import BoardValue, Network, collate_states
 
         sample = record.get("sample")
         if sample:
@@ -540,6 +591,19 @@ class Trainer(Compute):
         if self.config.value_game_budget:
             public = Network.public_value_logit(tensors[0], tensors[1], tensors[5])
             references["public_only"] = (1 + float(public.tanh().item())) / 2
+            if position is not None and hasattr(self.model, "board_value"):
+                position["prior"] = public.item()
+                position["x"] = BoardValue.features(
+                    tensors[0], tensors[1], tensors[5], tensors[7]
+                )[0].tolist()
+                if "material_value_projection" in self.model._buffers:
+                    counts = BoardValue.piece_counts(
+                        tensors[0], tensors[1], tensors[5]
+                    )[0]
+                    position["pieces"] = {
+                        int(i): int(counts[i])
+                        for i in counts.nonzero().flatten().tolist()
+                    }
         return references
 
     def remember_outcome(self, key, game, data, winner):
@@ -598,6 +662,26 @@ class Trainer(Compute):
             self.stats["samples"] += fresh
         elif event["type"] == "done":
             game = event["game"]
+            if (
+                self.config.audit_openings
+                and game["opponent"] == "self"
+                and "start_id" not in game
+            ):
+                row = dict(
+                    game=game["id"],
+                    seed=game["seed"],
+                    holdout=bool(game.get("holdout")),
+                    winner=event["winner"],
+                    steps=event["steps"],
+                    ply=event["ply"],
+                    truncation=event["truncation"],
+                    commands=event["data"]["commands"],
+                    finished=time.time(),
+                )
+                with (self.directory / "opening-games.jsonl").open(
+                    "a", encoding="utf-8"
+                ) as out:
+                    out.write(json.dumps(row, separators=(",", ":")) + "\n")
             forecasts = event.get("data", {}).get("forecasts")
             if forecasts:
                 row = dict(
@@ -609,6 +693,8 @@ class Trainer(Compute):
                     holdout=bool(game.get("holdout")),
                     forecasts=forecasts,
                 )
+                if "middle_checks" in event["data"]:
+                    row["middle_checks"] = event["data"]["middle_checks"]
                 with (self.directory / "value-forecasts.jsonl").open(
                     "a", encoding="utf-8"
                 ) as output:
@@ -834,7 +920,7 @@ class Trainer(Compute):
         started = time.perf_counter()
         path = self.directory / "checkpoint.pt"
         torch.save(payload, path.with_suffix(".tmp"), pickle_module=CheckpointPickle)
-        os.replace(path.with_suffix(".tmp"), path)
+        replace_saved_file(path.with_suffix(".tmp"), path)
         return time.perf_counter() - started, {e["version"] for e in payload["pool"]}
 
     def checkpoint(self, workers, weights=None):

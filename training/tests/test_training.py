@@ -2,6 +2,7 @@
 
 import tempfile
 import copy
+import json
 import unittest
 from types import SimpleNamespace
 from pathlib import Path
@@ -293,6 +294,86 @@ class TrainingTests(unittest.TestCase):
             places=4,
         )
 
+    def test_board_value_is_independent_of_policy_updates_and_loads_for_play(self):
+        model = Network(ModelConfig(width=32), relative_policy=True)
+        model.enable_board_value()
+        s, r, o, g = bundle(5)
+        s[1:3, 0] = 1
+        s[1:3, 2] = [1, -1]
+        s[1:3, 8] = [1, 2]
+        s[3:, 0] = 2
+        s[3:, 2] = [1, -1]
+        s[3:, 48] = np.log1p(50) / 8
+        g[3, 2, 2], g[4, 1, 2] = 1 / 22, 12 / 22
+        with torch.no_grad():
+            model.board_value.weight[0, 6] = 1
+        tensors = collate_states([(s, r, o, g)], "cpu")
+        value = model.encode(*tensors)[1]
+        self.assertGreater(value.item(), 0.4)
+        value.sum().backward()
+        self.assertEqual(model.board_value.weight.grad.dtype, torch.bfloat16)
+        self.assertIsNone(model.state.weight.grad)
+        with torch.no_grad():
+            model.state.weight.fill_(8)
+            model.norm.bias.fill_(3)
+        frozen = Network.from_weights(model.state_dict(), "cpu")
+        self.assertTrue(torch.equal(frozen.encode(*tensors)[1], value))
+        # 反应来源是快照，几何接近敌方基地也不再算一份在场威胁。
+        s[3, 4] = 5
+        self.assertLess(
+            frozen.encode(*collate_states([(s, r, o, g)], "cpu"))[1].item(), 0
+        )
+
+    def test_frozen_material_projection_scores_public_kinds_and_roundtrips(self):
+        model = Network(ModelConfig(width=32), relative_policy=True)
+        projection = torch.zeros(6, 136, dtype=torch.bfloat16)
+        projection[0, 8 + 3], projection[0, 8 + 4] = 1, -1
+        model.enable_material_value(projection)
+        with torch.no_grad():
+            model.board_value.weight[0, 2] = 1
+        s, r, o, g = bundle(5)
+        s[1:3, 0] = 1
+        s[1:3, 2] = [1, -1]
+        s[1:3, 8] = [1, 2]
+        s[3:, 0] = 2
+        s[3:, 1] = [3, 4]
+        s[3:, 2] = [1, -1]
+        before = model.encode(*collate_states([(s, r, o, g)], "cpu"))[1]
+        self.assertAlmostEqual(before.item(), np.tanh(1.0), delta=0.004)
+        before.sum().backward()
+        self.assertFalse(model.material_value_projection.requires_grad)
+        self.assertIsNone(model.state.weight.grad)
+        self.assertGreater(model.board_value.weight.grad.abs().sum().item(), 0)
+        restored = Network.from_weights(model.state_dict(), "cpu")
+        self.assertTrue(
+            torch.equal(
+                before, restored.encode(*collate_states([(s, r, o, g)], "cpu"))[1]
+            )
+        )
+        s[3:, 1] = [4, 3]
+        self.assertEqual(
+            restored.encode(*collate_states([(s, r, o, g)], "cpu"))[1].item(),
+            -before.item(),
+        )
+
+    def test_board_value_optimizer_only_steps_with_a_real_label(self):
+        with tempfile.TemporaryDirectory() as directory, Environment(9) as env:
+            model = Network(ModelConfig(width=32), relative_policy=True)
+            model.enable_board_value()
+            cfg = Config(
+                recipe="comparison", device="cpu", warmup_games=0, value_game_budget=8
+            )
+            trainer = Trainer(directory, cfg, initial_weights=model.state_dict())
+            _, state = env.encode()
+            rest = (np.zeros(4, np.float32), True, False, False, False)
+            trainer.update([(state, [], 1.0, 1.0, *rest)])
+            param = trainer.model.board_value.weight
+            before = param.detach().clone()
+            trainer.update([(state, [], 0.0, 0.0, *rest)])
+            self.assertEqual(trainer.optimizer.state[param]["step"].item(), 1)
+            self.assertTrue(torch.equal(param, before))
+            self.assertGreater(before.abs().sum().item(), 0)
+
     def test_value_budget_counts_origin_and_survives_restart(self):
         with tempfile.TemporaryDirectory() as directory, Environment(19) as env:
             cfg = Config(
@@ -356,6 +437,7 @@ class TrainingTests(unittest.TestCase):
                     recipe="comparison",
                     warmup_games=0,
                     value_game_budget=8,
+                    audit_openings=1,
                 ),
                 initial_weights=Network(ModelConfig(width=32)).state_dict(),
             )
@@ -363,7 +445,10 @@ class TrainingTests(unittest.TestCase):
             move = {"type": "summon", "ultimate": False}
             self.assertFalse(env.call("apply", command=move).get("rejected"))
             info, bundle = env.encode()
-            writer = SimpleNamespace(game={"seed": 19}, data={"commands": [move]})
+            writer = SimpleNamespace(
+                game={"id": 5, "seed": 19, "opponent": "self", "holdout": True},
+                data={"commands": [move]},
+            )
             record = {"comparison": {"actor": info["actor"], "ply": info["ply"]}}
             from_replay = trainer.reference_forecast(writer, record)
             from_sample = trainer.reference_forecast(
@@ -372,6 +457,78 @@ class TrainingTests(unittest.TestCase):
             self.assertEqual(from_replay, from_sample)
             self.assertEqual(set(from_replay), {"initial", "public_only"})
             self.assertFalse(trainer.outcome_anchors)
+            position = dict(step=1, references=from_replay)
+            trainer.audit_prediction(writer.game, "early", position)
+            path = Path(directory)
+            receipt = json.loads((path / "opening-predictions.jsonl").read_text())
+            self.assertEqual(receipt["position"], position)
+            self.assertFalse((path / "opening-games.jsonl").exists())
+            trainer.event(
+                dict(
+                    type="done",
+                    game=writer.game,
+                    data=writer.data,
+                    winner=None,
+                    steps=1,
+                    ply=info["ply"],
+                    truncation="command_limit",
+                )
+            )
+            played = json.loads((path / "opening-games.jsonl").read_text())
+            self.assertEqual(
+                (played["commands"], played["winner"], played["holdout"]),
+                ([move], None, True),
+            )
+
+    def test_audit_keeps_first_middle_reversal_per_held_out_game_and_group(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config = Config(
+                device="cpu",
+                recipe="comparison",
+                warmup_games=0,
+                confirm_reversals=1,
+                holdout_interval=4,
+                teacher_fraction=0,
+                history_fraction=0,
+                full_game_fraction=1,
+            )
+            trainer = Trainer(
+                directory,
+                config,
+                initial_weights=Network(ModelConfig(width=32)).state_dict(),
+            )
+            games = [trainer.game() for _ in range(6)]
+            self.assertEqual([g["id"] for g in games if g.get("holdout")], [1, 5])
+            writer = SimpleNamespace(
+                game=games[0], data={"commands": []}, metadata={"steps": 0}
+            )
+            note = dict(
+                ply=25,
+                board_turn=True,
+                saw_root_terminal=False,
+                tree_visits=64,
+                tree_depth_sum=180,
+                tree_later_ply=12,
+                tree_reversal=True,
+                before=0.2,
+                taught=True,
+                reply_confirms=True,
+            )
+            trainer.audit_confirmation(note, writer)
+            writer.game = games[1]
+            trainer.audit_confirmation({**note, "ply": 5}, writer)
+            trainer.audit_confirmation(note, writer)
+            trainer.audit_confirmation(note, writer)
+            trainer.audit_confirmation(
+                {**note, "taught": False, "reply_confirms": False}, writer
+            )
+            path = Path(directory) / "comparison-audit.jsonl"
+            rows = [json.loads(line) for line in path.read_text().splitlines()]
+            self.assertEqual(
+                [(r["game"]["id"], r["group"]) for r in rows],
+                [(1, "confirmed"), (1, "unconfirmed")],
+            )
+            self.assertEqual(trainer.stats["holdout_middle_tree_visits"], 192)
 
     def test_comparison_fork_keeps_training_sources_and_excludes_holdouts(self):
         with tempfile.TemporaryDirectory() as directory:

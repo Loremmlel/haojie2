@@ -1,6 +1,7 @@
 """内存回放、历史权重和 v3 恢复点的完整生命周期验收。"""
 
 import gc
+import os
 import tempfile
 import unittest
 import weakref
@@ -15,7 +16,7 @@ from training.haojie.runtime.config import Config
 from training.haojie.runtime.gpu import Executor
 from training.haojie.model import ModelConfig, Network
 from training.haojie.transfer import export_run
-from training.haojie.runtime.storage import GameBuffer, Replay
+from training.haojie.runtime.storage import GameBuffer, Replay, atomic_json
 from training.haojie.runtime.trainer import Trainer
 from training.tests.bench_pipeline import equal_tree
 from training.tests.test_training import bundle
@@ -36,6 +37,28 @@ def sample(writer, step=1, winner=None):
 
 
 class StorageTests(unittest.TestCase):
+    def test_atomic_status_retries_windows_reader_lock(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "status.json"
+            atomic_json(path, 1)
+            original = os.replace
+            locked = PermissionError("目标被读者占用")
+            locked.winerror = 5
+            attempts = []
+
+            def replace(source, target):
+                attempts.append(path.read_text(encoding="utf-8"))
+                if len(attempts) == 1:
+                    raise locked
+                original(source, target)
+
+            with patch(
+                "training.haojie.runtime.storage.os.replace", side_effect=replace
+            ):
+                atomic_json(path, 2)
+            self.assertEqual(attempts, ["1", "1"])
+            self.assertEqual(path.read_text(encoding="utf-8"), "2")
+
     def test_v4_handoff_preserves_saved_evidence_and_separates_unsaved_tail(self):
         with tempfile.TemporaryDirectory() as temp:
             parent = Path(temp)

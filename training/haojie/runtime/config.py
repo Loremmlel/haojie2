@@ -62,6 +62,9 @@ class Config:
     recipe: str = "classic"
     curriculum_fraction: float = 0.5
     reply_interval: int = 256
+    confirm_reversals: int = 0
+    holdout_interval: int = 16
+    audit_openings: int = 0
     value_game_budget: int = 0
 
     @property
@@ -121,6 +124,16 @@ class Config:
             raise ValueError("中局起点比例须在 0 到 1 之间")
         if self.reply_interval < 0:
             raise ValueError("回应抽查间隔不能为负")
+        if self.holdout_interval < 2:
+            raise ValueError("整盘留出的局号间隔至少为 2")
+        if self.audit_openings not in (0, 1) or (
+            self.audit_openings and not self.comparison
+        ):
+            raise ValueError("自然局逐谱审计只支持 comparison，取 0 或 1")
+        if self.confirm_reversals not in (0, 1) or (
+            self.confirm_reversals and not self.comparison
+        ):
+            raise ValueError("改招回应确认只支持 comparison，取 0 或 1")
         if self.value_game_budget < 0 or (
             self.value_game_budget and not self.comparison
         ):

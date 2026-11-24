@@ -16,6 +16,9 @@ pub(super) struct Comparison {
     pub(super) proven: Option<usize>,
     pub(super) saw_root_terminal: bool,
     response: Option<ReplyCheck>,
+    depth_sum: usize,
+    max_depth: usize,
+    later_ply: usize,
 }
 
 struct ReplyCheck {
@@ -43,6 +46,12 @@ pub struct Evidence {
     pub reply_veto: bool,
     pub reply_advantage: f64,
     pub tree_advantage: f64,
+    pub tree_reversal: bool,
+    pub reply_confirms: bool,
+    pub tree_visits: usize,
+    pub tree_depth_sum: usize,
+    pub tree_max_depth: usize,
+    pub tree_later_ply: usize,
 }
 
 impl Comparison {
@@ -72,7 +81,10 @@ impl Comparison {
     pub(super) fn record_reply(&mut self, i: usize, value: f64) {
         self.response.as_mut().unwrap().values[i] = Some(value);
     }
-    pub(super) fn observe(&mut self, action: usize, value: f64) {
+    pub(super) fn observe(&mut self, action: usize, value: f64, depth: usize, later_ply: bool) {
+        self.depth_sum += depth;
+        self.max_depth = self.max_depth.max(depth);
+        self.later_ply += usize::from(later_ply);
         if self.returns.len() <= action {
             self.returns.resize_with(action + 1, Vec::new);
         }
@@ -125,7 +137,12 @@ impl Comparison {
         }
     }
 
-    pub(super) fn evidence(&self, root: &Node) -> Evidence {
+    pub(super) fn needs_confirmation(&self, root: &Node) -> bool {
+        !self.saw_root_terminal
+            && (self.response.is_some() || self.evidence(root, false).tree_reversal)
+    }
+
+    pub(super) fn evidence(&self, root: &Node, confirm_reversals: bool) -> Evidence {
         let a = self.incumbent.unwrap_or(0);
         let mut note = Evidence {
             reference: "candidate_joint_prior",
@@ -145,6 +162,12 @@ impl Comparison {
             reply_veto: false,
             reply_advantage: 0.,
             tree_advantage: 0.,
+            tree_reversal: false,
+            reply_confirms: false,
+            tree_visits: self.returns.iter().map(Vec::len).sum(),
+            tree_depth_sum: self.depth_sum,
+            tree_max_depth: self.max_depth,
+            tree_later_ply: self.later_ply,
         };
         if let Some(win) = self.proven {
             note.challenger = win;
@@ -176,6 +199,7 @@ impl Comparison {
         note.tree_advantage = note.advantage;
         // 两个半段同向是低成本筛选，不把相关树访问当作独立置信样本。
         note.taught = first * second > 0. && note.advantage.abs() >= 0.05;
+        note.tree_reversal = note.taught && note.advantage > 0.;
         if let Some(check) = &self.response {
             let deltas: Vec<_> = check
                 .values
@@ -190,6 +214,7 @@ impl Comparison {
             }
             if deltas.len() == 2 && deltas[0] * deltas[1] > 0. && note.reply_advantage.abs() >= 0.05
             {
+                note.reply_confirms = note.reply_advantage > 0.;
                 if note.taught && note.advantage * note.reply_advantage < 0. {
                     note.taught = false;
                     note.reply_veto = true;
@@ -202,6 +227,14 @@ impl Comparison {
                     note.taught = true;
                 }
             }
+        }
+        // 新训练线的普通改招同时要求树和两个完整回应支持 B，未确认的走法仍可探索。
+        if confirm_reversals
+            && !self.saw_root_terminal
+            && note.advantage > 0.
+            && !(note.tree_reversal && note.reply_confirms)
+        {
+            note.taught = false;
         }
         if note.taught {
             // 在被比较的两招内，按优势向较好的一方挪一小步。极低先验也能得到可学习的目标。

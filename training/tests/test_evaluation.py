@@ -68,7 +68,8 @@ class EvaluationTests(unittest.TestCase):
         torch.set_num_threads(1)
         net = Network(ModelConfig(width=32), relative_policy=True).eval()
         rows = [
-            dict(**r, left=0, right=1) for r in paired_games(723, 2, ("reference",))
+            dict(**r, left=0, right=1, search_seed=701)
+            for r in paired_games(723, 2, ("reference",))
         ]
         observed = []
 
@@ -77,7 +78,15 @@ class EvaluationTests(unittest.TestCase):
 
         results = list(
             play_frozen_pairs(
-                [net, net], rows, "cpu", 8, 4, 4, 30, observe_position=observe
+                [net, net],
+                rows,
+                "cpu",
+                8,
+                4,
+                4,
+                30,
+                observe_position=observe,
+                parallel_games=1,
             )
         )
         self.assertEqual(
@@ -99,6 +108,41 @@ class EvaluationTests(unittest.TestCase):
                 for _, r in stopped
             )
         )
+
+    def test_frozen_continuation_replays_from_the_forced_first_command(self):
+        torch.set_num_threads(1)
+        net = Network(ModelConfig(width=32), relative_policy=True).eval()
+        row = dict(
+            difficulty="self",
+            pair=0,
+            learner=1,
+            left=0,
+            right=0,
+            seed=137,
+            search_seed=19,
+        )
+        with Environment(row["seed"]) as env:
+            self.assertFalse(
+                env.call("apply", command={"type": "summon", "ultimate": False}).get(
+                    "rejected"
+                )
+            )
+            start = env.call("snapshot")
+            matches = list(
+                play_frozen_pairs(
+                    [net], [row], "cpu", 8, 4, 2, 30, start_position=lambda _: start
+                )
+            )
+            suffix = matches[0][1]
+            self.assertEqual(
+                (len(suffix["commands"]), suffix["truncation"]), (2, "command_limit")
+            )
+            for move in suffix["commands"]:
+                info = env.call("apply", command=move)
+                self.assertFalse(info.get("rejected"))
+            self.assertEqual(
+                (info["ply"], info["winner"]), (suffix["ply"], suffix["winner"])
+            )
 
     def test_paired_forecasts_use_identical_positions_and_equal_game_weights(self):
         def p(prob, base=None):

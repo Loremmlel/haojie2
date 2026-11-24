@@ -6,6 +6,7 @@ import os
 import pickle
 import shutil
 import tempfile
+import time
 from collections import OrderedDict
 from pathlib import Path
 import numpy as np
@@ -23,19 +24,38 @@ class CheckpointPickle:
         dispatch_table = {**copyreg.dispatch_table, np.ndarray: _array_storage}
 
 
+def replace_saved_file(temporary, path):
+    # Windows 读者短暂持有不共享删除的句柄时，原子替换须等读者关闭文件。
+    deadline = time.monotonic() + 3
+    while True:
+        try:
+            os.replace(temporary, path)
+            return
+        except PermissionError as error:
+            if (
+                getattr(error, "winerror", None) not in (5, 32, 33)
+                or time.monotonic() >= deadline
+            ):
+                raise
+            time.sleep(0.05)
+
+
 def atomic_json(path, value):
     path = Path(path)
     temporary = path.with_suffix(path.suffix + ".tmp")
     temporary.write_text(
         json.dumps(value, ensure_ascii=False, separators=(",", ":")), encoding="utf-8"
     )
-    os.replace(temporary, path)
+    replace_saved_file(temporary, path)
 
 
 AUDIT_FILES = (
     "comparison-examples.jsonl",
     "comparison-trials.jsonl",
     "value-forecasts.jsonl",
+    "comparison-audit.jsonl",
+    "opening-predictions.jsonl",
+    "opening-games.jsonl",
 )
 
 
@@ -365,7 +385,7 @@ class Weights:
         if version not in self.history:
             path = self.directory / f"model-{version:08d}.pt"
             torch.save(self.get(version), path.with_suffix(".tmp"))
-            os.replace(path.with_suffix(".tmp"), path)
+            replace_saved_file(path.with_suffix(".tmp"), path)
             self.history.add(version)
 
     def prune(self, live):

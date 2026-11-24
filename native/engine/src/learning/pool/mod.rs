@@ -65,6 +65,7 @@ struct Config {
     audit: bool,
     comparison: bool,
     reply_interval: u64,
+    confirm_reversals: bool,
     profile: bool,
 }
 impl Config {
@@ -82,6 +83,7 @@ impl Config {
             audit: v["audit"].as_bool().unwrap_or(false),
             comparison: v["recipe"] == "comparison",
             reply_interval: v["reply_interval"].as_u64().unwrap_or(256),
+            confirm_reversals: v["confirm_reversals"] == 1,
             profile: std::env::var("HAOJIE_PROFILE").is_ok_and(|v| v == "1"),
         };
         if result.workers == 0

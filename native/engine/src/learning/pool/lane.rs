@@ -156,6 +156,12 @@ impl Lane {
                     !evaluation && self.game["opponent"] != "evaluation",
                 )
                 .compare_root(self.config.comparison && self.deep)
+                .confirm_reversals(
+                    self.config.confirm_reversals
+                        && self.deep
+                        && !evaluation
+                        && self.host.board_turn(),
+                )
                 .check_reply(
                     self.config.comparison
                         && self.deep
