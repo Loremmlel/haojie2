@@ -5,6 +5,7 @@ import {
   cells,
   distance,
   createAttackQuery,
+  createPointAttackQuery,
   attackPath,
 } from '../../engine/core/geometry';
 import { getStats, piercing } from '../../engine/core/state';
@@ -42,7 +43,22 @@ export function classicRelations(observation: Observation) {
     inspect = createClassicCommandInspector(observation, viewer),
     open = { ...s, units: [] };
   const relations: number[] = [];
-  for (let i = 0; i < entries.length; i++)
+  const live = new Map(s.units.map((u) => [u.id, u]));
+  const ids = new Set<string>();
+  const duplicated = new Set(
+    s.units
+      .filter((u) => {
+        if (ids.has(u.id)) return true;
+        ids.add(u.id);
+        return false;
+      })
+      .map((u) => u.id),
+  );
+  for (let i = 0; i < entries.length; i++) {
+    const source = entries[i].target?.unit;
+    const range = source ? getStats(s, source).range : 0;
+    let occupied: ReturnType<typeof createPointAttackQuery> | undefined;
+    let empty: ReturnType<typeof createPointAttackQuery> | undefined;
     for (let j = 0; j < entries.length; j++) {
       const a = entries[i],
         b = entries[j],
@@ -59,22 +75,40 @@ export function classicRelations(observation: Observation) {
         );
         row[2] = d / 22;
         if (from.unit) {
-          const u = from.unit,
-            range = getStats(s, u).range;
+          const u = from.unit;
           row[3] = range / 100;
           if (i !== j && d <= range) {
-            const reachable = attacks.path(u, to, range, undefined, piercing(u)) !== null;
+            const original = live.get(to.id);
+            const ordinary =
+              to.unit &&
+              !duplicated.has(to.id) &&
+              !to.id.startsWith('base-') &&
+              (!original ||
+                (original.x === to.x && original.y === to.y && original.size === to.unit.size));
+            const field = () =>
+              (occupied ??= createPointAttackQuery(piercing(u) ? open : s, u, range));
+            const openField = () => (empty ??= createPointAttackQuery(open, u, range));
+            const reachable = ordinary
+              ? cells(to.unit!).some((p) => field().has(p))
+              : attacks.path(u, to, range, undefined, piercing(u)) !== null;
             row[4] = Number(reachable);
             row[5] = Number(
-              !reachable && attackPath(open, u, to, range, undefined, piercing(u)) !== null,
+              !reachable &&
+                (ordinary
+                  ? cells(to.unit!).some((p) => openField().has(p))
+                  : attackPath(open, u, to, range, undefined, piercing(u)) !== null),
             );
             row[7] = Number(
-              inspect({ type: 'attack', unitId: u.id, targetId: to.id }).status !== 'invalid',
+              !s.pending.length &&
+                s.phase === 'play' &&
+                live.get(u.id)?.owner === viewer &&
+                inspect({ type: 'attack', unitId: u.id, targetId: to.id }).status !== 'invalid',
             );
           }
         }
       }
       relations.push(...row.map(Math.fround));
     }
+  }
   return { entities: entries.length, relations };
 }

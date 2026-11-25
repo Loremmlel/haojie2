@@ -8,11 +8,49 @@ use crate::{
     runtime,
 };
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::{
+    cell::OnceCell,
     collections::BTreeMap,
     panic::{AssertUnwindSafe, catch_unwind},
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
+
+/// 搜索按 128 位键查表，相同键再比较公开字节。历史 SHA 只在导出记录或读取诊断时计算。
+pub struct StateKey {
+    pub(crate) short: u128,
+    bytes: Box<[u8]>,
+    sha: OnceLock<String>,
+}
+impl StateKey {
+    pub fn new(bytes: Vec<u8>) -> Arc<Self> {
+        let mut fast = rustc_hash::FxHasher::default();
+        let mut sip = DefaultHasher::new();
+        fast.write(&bytes);
+        sip.write(&bytes);
+        Arc::new(Self {
+            short: u128::from(fast.finish()) << 64 | u128::from(sip.finish()),
+            bytes: bytes.into(),
+            sha: OnceLock::new(),
+        })
+    }
+    pub fn legacy(&self) -> &str {
+        self.sha
+            .get_or_init(|| format!("{:x}", Sha256::digest(&self.bytes)))
+    }
+}
+impl Hash for StateKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        state.write_u128(self.short);
+    }
+}
+impl PartialEq for StateKey {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self, other) || self.short == other.short && self.bytes == other.bytes
+    }
+}
+impl Eq for StateKey {}
 
 #[derive(Clone)]
 pub struct Info {
@@ -20,13 +58,13 @@ pub struct Info {
     pub actor: usize,
     pub ply: f64,
     pub winner: Option<Value>,
-    pub key: String,
+    pub key: Arc<StateKey>,
     pub metrics: [f64; 4],
 }
 impl Info {
     pub fn value(&self) -> Value {
         json!({"id":self.id,"actor":self.actor,"ply":self.ply,"winner":self.winner,
-               "key":self.key,"metrics":self.metrics})
+               "key":self.key.legacy(),"metrics":self.metrics})
     }
 }
 
@@ -41,23 +79,32 @@ pub struct Front {
 
 struct Position {
     state: State,
+    public: runtime::PublicPosition,
+    info: OnceCell<Info>,
     encoding: Option<encoding::Compact>,
     bundle: Option<Arc<Bundle>>,
     decoder: Option<super::decoder::Decoder>,
+    children: Vec<(Option<String>, u64)>,
 }
 impl Position {
-    fn new(state: State) -> Self {
-        Self {
+    fn new(state: State) -> Result<Self, String> {
+        let public = timing::measure(Phase::PublicView, || {
+            runtime::public_view(&state, runtime::viewer(&state))
+        })?;
+        Ok(Self {
             state,
+            public,
+            info: OnceCell::new(),
             encoding: None,
             bundle: None,
             decoder: None,
-        }
+            children: vec![],
+        })
     }
 
     fn encoding(&mut self, catalog: &Catalog) -> Result<&encoding::Compact, String> {
         if self.encoding.is_none() {
-            let (encoding, bundle) = encoding::Compact::new(&self.state, catalog)?;
+            let (encoding, bundle) = encoding::Compact::new(&self.public, catalog)?;
             self.encoding = Some(encoding);
             self.bundle = Some(Arc::new(bundle));
         }
@@ -92,7 +139,7 @@ impl Host {
         let state = runtime::create(seed, false, &catalog)?;
         Ok(Self {
             catalog,
-            positions: BTreeMap::from([(0, Position::new(state))]),
+            positions: BTreeMap::from([(0, Position::new(state)?)]),
             next: 1,
             tensor: vec![],
             response: vec![],
@@ -100,53 +147,62 @@ impl Host {
         })
     }
 
+    pub fn retained_keys(&self) -> Vec<[u64; 2]> {
+        self.positions
+            .values()
+            .filter_map(|p| {
+                let key = p.info.get()?.key.short;
+                Some([key as u64, (key >> 64) as u64])
+            })
+            .collect()
+    }
+
     pub fn info_typed(&self, id: u64) -> Result<Info, String> {
         let _scope = timing::scope(Phase::InfoMetrics);
-        let s = &self.positions.get(&id).ok_or("unknown position")?.state;
-        let public = timing::measure(Phase::PublicView, || {
-            runtime::public_view(s, runtime::viewer(s))
-        })?;
-        let winner = s.extra.get("winner").filter(|v| !v.is_null()).cloned();
-        let mut hp = [0., 0.];
-        let mut count = [0., 0.];
-        for u in &s.units {
-            if u.owner == 1 || u.owner == 2 {
-                hp[u.owner - 1] += u.hp;
-                count[u.owner - 1] += 1.;
-            }
-        }
-        let h = s.extra.get("heads").unwrap_or(&Value::Null);
-        Ok(Info {
-            id,
-            actor: runtime::viewer(s),
-            ply: s.ply,
-            winner,
-            key: timing::measure(Phase::StateKey, || {
-                crate::canonical::hash(public.position())
-            }),
-            metrics: [
-                (s.bases["1"].as_f64().unwrap_or(0.) - s.bases["2"].as_f64().unwrap_or(0.)) / 300.,
-                (count[0] - count[1]) / 32.,
-                (hp[0] - hp[1]) / 512.,
-                (h["1"].as_f64().unwrap_or(0.) - h["2"].as_f64().unwrap_or(0.)) / 20.,
-            ],
-        })
+        let position = self.positions.get(&id).ok_or("unknown position")?;
+        Ok(position
+            .info
+            .get_or_init(|| {
+                let s = position.public.position();
+                let winner = s.extra.get("winner").filter(|v| !v.is_null()).cloned();
+                let mut hp = [0., 0.];
+                let mut count = [0., 0.];
+                for u in &s.units {
+                    if u.owner == 1 || u.owner == 2 {
+                        hp[u.owner - 1] += u.hp;
+                        count[u.owner - 1] += 1.;
+                    }
+                }
+                let h = s.extra.get("heads").unwrap_or(&Value::Null);
+                Info {
+                    id,
+                    actor: runtime::viewer(s),
+                    ply: s.ply,
+                    winner,
+                    key: timing::measure(Phase::StateKey, || {
+                        StateKey::new(crate::canonical::bytes(s))
+                    }),
+                    metrics: [
+                        (s.bases["1"].as_f64().unwrap_or(0.) - s.bases["2"].as_f64().unwrap_or(0.))
+                            / 300.,
+                        (count[0] - count[1]) / 32.,
+                        (hp[0] - hp[1]) / 512.,
+                        (h["1"].as_f64().unwrap_or(0.) - h["2"].as_f64().unwrap_or(0.)) / 20.,
+                    ],
+                }
+            })
+            .clone())
     }
 
     pub fn encode_typed(
         &mut self,
         id: u64,
-        keep_bundle: bool,
+        _keep_bundle: bool,
     ) -> Result<(Info, Arc<Bundle>), String> {
         let _scope = timing::scope(Phase::HostEncode);
         let p = self.positions.get_mut(&id).ok_or("unknown position")?;
         p.encoding(&self.catalog)?;
-        let bundle = if keep_bundle {
-            p.bundle.clone()
-        } else {
-            p.bundle.take()
-        }
-        .ok_or("局面张量已交给神经请求")?;
+        let bundle = Arc::clone(p.bundle.as_ref().unwrap());
         Ok((self.info_typed(id)?, bundle))
     }
 
@@ -157,15 +213,13 @@ impl Host {
 
     pub fn board_bundle(&self, id: u64) -> Result<Arc<Bundle>, String> {
         let p = self.positions.get(&id).ok_or("unknown position")?;
-        encoding::Compact::board_bundle(&p.state, &self.catalog).map(Arc::new)
+        encoding::Compact::board_bundle(&p.public, &self.catalog).map(Arc::new)
     }
 
     pub fn decode_typed(&mut self, id: u64, prefix: usize) -> Result<Front, String> {
         let _scope = timing::scope(Phase::HostDecode);
         let p = self.positions.get_mut(&id).ok_or("unknown position")?;
-        let view = timing::measure(Phase::PublicView, || {
-            runtime::public_view(&p.state, runtime::viewer(&p.state))
-        })?;
+        let view = &p.public;
         let front = timing::measure(Phase::Decoder, || {
             if p.decoder.is_none() {
                 p.decoder = Some(super::decoder::Decoder::new(
@@ -209,9 +263,7 @@ impl Host {
     ) -> Result<Vec<(usize, usize)>, String> {
         let _scope = timing::scope(Phase::HostDecode);
         let p = self.positions.get_mut(&id).ok_or("unknown position")?;
-        let view = timing::measure(Phase::PublicView, || {
-            runtime::public_view(&p.state, runtime::viewer(&p.state))
-        })?;
+        let view = &p.public;
         timing::measure(Phase::Decoder, || {
             if p.decoder.is_none() {
                 p.decoder = Some(super::decoder::Decoder::new(
@@ -296,7 +348,7 @@ impl Host {
         }
         let id = self.next;
         self.next += 1;
-        self.positions.insert(id, Position::new(state));
+        self.positions.insert(id, Position::new(state)?);
         let result = if board_only {
             self.info_typed(id)
                 .and_then(|info| self.board_bundle(id).map(|bundle| (info, bundle)))
@@ -320,7 +372,7 @@ impl Host {
             return Err("only classic is supported".into());
         }
         self.positions.clear();
-        self.positions.insert(0, Position::new(state));
+        self.positions.insert(0, Position::new(state)?);
         self.next = 1;
         self.info_typed(0)
     }
@@ -368,11 +420,7 @@ impl Host {
             return Err(TransitionError::Rule("only root can commit".into()));
         }
         let source = if let Some(seed) = seed {
-            let mut public = timing::measure(Phase::PublicView, || {
-                runtime::public_view(&position.state, runtime::viewer(&position.state))
-                    .map(|view| view.into_position())
-                    .map_err(TransitionError::Rule)
-            })?;
+            let mut public = position.public.position().fork();
             public.extra.insert("rng".into(), json!(seed));
             public.extra.insert("seed".into(), json!(seed));
             public
@@ -401,12 +449,67 @@ impl Host {
             self.next += 1;
             value
         } else {
-            self.positions.clear();
-            self.next = 1;
             0
         };
-        self.positions.insert(next_id, Position::new(next));
-        self.info_typed(next_id).map_err(TransitionError::Rule)
+        self.positions
+            .insert(next_id, Position::new(next).map_err(TransitionError::Rule)?);
+        let info = self.info_typed(next_id).map_err(TransitionError::Rule)?;
+        if next_id == 0 {
+            let matched = self.positions.iter().find_map(|(&id, p)| {
+                (id != 0 && p.info.get().is_some_and(|i| i.key == info.key)).then_some(id)
+            });
+            if let Some(mut cached) = matched.and_then(|id| self.positions.remove(&id)) {
+                let root = self.positions.get_mut(&0).unwrap();
+                // 权威状态及正式随机数来自真实提交，只接回同一公开局面的查询与后继。
+                std::mem::swap(&mut root.encoding, &mut cached.encoding);
+                std::mem::swap(&mut root.bundle, &mut cached.bundle);
+                std::mem::swap(&mut root.public, &mut cached.public);
+                std::mem::swap(&mut root.decoder, &mut cached.decoder);
+                root.children = cached.children;
+            }
+            let mut keep = std::collections::HashSet::new();
+            let mut work = vec![0];
+            while let Some(id) = work.pop() {
+                if keep.insert(id)
+                    && let Some(p) = self.positions.get(&id)
+                {
+                    work.extend(p.children.iter().map(|(_, id)| *id));
+                }
+            }
+            self.positions.retain(|id, _| keep.contains(id));
+            if self.positions.len() == 1 {
+                self.positions.get_mut(&0).unwrap().children.clear();
+                self.next = 1;
+            }
+        }
+        Ok(info)
+    }
+
+    pub fn search_transition(
+        &mut self,
+        id: u64,
+        command: &Command,
+        seed: u32,
+    ) -> Result<(Info, bool), String> {
+        let key = serde_json::to_string(command).map_err(|e| e.to_string())?;
+        let children = &self.positions.get(&id).ok_or("unknown position")?.children;
+        if let Some(info) = children.iter().find_map(|(k, child)| {
+            (k.as_deref() == Some(&key))
+                .then(|| self.positions.get(child)?.info.get())
+                .flatten()
+        }) {
+            return Ok((info.clone(), true));
+        }
+        let (result, random) = crate::chance::track_draws(|| self.sample(id, command, seed));
+        let next = result?;
+        if next.winner.is_none() {
+            self.positions
+                .get_mut(&id)
+                .unwrap()
+                .children
+                .push(((!random).then_some(key), next.id));
+        }
+        Ok((next, !random))
     }
     pub fn sample(&mut self, id: u64, command: &Command, seed: u32) -> Result<Info, String> {
         self.transition(id, command, Some(seed))
@@ -420,6 +523,25 @@ impl Host {
     fn handle(&mut self, request: Value) -> Result<Value, String> {
         let id = request["id"].as_u64().unwrap_or(0);
         match request["op"].as_str().unwrap_or("") {
+            "replay" => {
+                let commands = request["commands"].as_array().ok_or("缺少正式命令序列")?;
+                let mut state = self.positions[&0].state.fork();
+                for (i, value) in commands.iter().enumerate() {
+                    let command = serde_json::from_value(value.clone())
+                        .map_err(|e| format!("命令 {i}: {e}"))?;
+                    state = crate::resolution::without_presentation(|| {
+                        crate::command::apply_runtime(&state, &command, &self.catalog)
+                    })
+                    .map_err(|e| format!("复算命令 {i} 被拒绝: {e:?}"))?;
+                    state.events.clear();
+                    state.extra.insert("log".into(), json!([]));
+                }
+                let next = Position::new(state)?;
+                self.positions.clear();
+                self.positions.insert(0, next);
+                self.next = 1;
+                Ok(self.info_typed(0)?.value())
+            }
             "encode" => {
                 let (info, bundle) = self.encode_typed(id, true)?;
                 self.tensor.clear();
@@ -560,6 +682,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn actual_move_reuses_only_matching_public_subtree_and_keeps_authoritative_rng() {
+        let mut host = Host::new(739).unwrap();
+        let summon = Command::new("summon");
+        let (_, deterministic) = host.search_transition(0, &summon, 91).unwrap();
+        assert!(!deterministic);
+        let mut state = host.positions[&0].state.fork();
+        state.phase = "play".into();
+        state.summon_slots = 0.;
+        host.positions.insert(0, Position::new(state).unwrap());
+        let end = Command::new("end");
+        let (sample, deterministic) = host.search_transition(0, &end, 91).unwrap();
+        assert!(deterministic);
+        let cached = host.encode_typed(sample.id, true).unwrap().1;
+        let original = host.snapshot();
+        let result = host.apply(&end).unwrap();
+        assert!(result.key == sample.key);
+        assert!(Arc::ptr_eq(&cached, &host.encode_typed(0, true).unwrap().1));
+        assert_eq!(host.snapshot()["state"]["rng"], original["state"]["rng"]);
+        host.restore(&original).unwrap();
+        assert!(host.positions[&0].encoding.is_none());
+    }
+
+    #[test]
     fn compact_leaf_matches_the_public_encoder_geometry() {
         let mut host = Host::new(739).unwrap();
         let mut state = host.positions[&0].state.fork();
@@ -580,7 +725,7 @@ mod tests {
         unit.born = 0.;
         unit.shots = 1.;
         state.units = vec![unit];
-        host.positions.insert(0, Position::new(state));
+        host.positions.insert(0, Position::new(state).unwrap());
         host.decode_typed(0, 0).unwrap();
         let full = host.encode_typed(0, true).unwrap().1;
         let leaf = host.board_bundle(0).unwrap();

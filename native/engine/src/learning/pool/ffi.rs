@@ -61,7 +61,11 @@ pub struct ReplyView {
     version: i64,
 }
 
-fn checked<T>(pool: &Pool, fallback: T, action: impl FnOnce() -> Result<T, String>) -> T {
+pub(super) fn checked<T>(
+    pool: &Pool,
+    fallback: T,
+    action: impl FnOnce() -> Result<T, String>,
+) -> T {
     match catch_unwind(AssertUnwindSafe(action)) {
         Ok(Ok(value)) => value,
         Ok(Err(error)) => {
@@ -76,7 +80,7 @@ fn checked<T>(pool: &Pool, fallback: T, action: impl FnOnce() -> Result<T, Strin
 }
 
 /// # Safety
-/// 输入是 UTF-8 JSON，随机函数地址指向池存活期间保持加载的 NumPy 动态库。
+/// 输入必须是存活的 UTF-8 配置字节。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hc_pool_new(data: *const u8, length: usize) -> *mut Pool {
     match catch_unwind(AssertUnwindSafe(|| -> Result<Pool, String> {
@@ -133,7 +137,7 @@ pub unsafe extern "C" fn hc_pool_take_requests(
 ) -> usize {
     let pool = unsafe { &*pool };
     checked(pool, usize::MAX, || {
-        pool.take_requests(maximum, wait_ms, None)
+        pool.take_requests(maximum, wait_ms, None, false)
     })
 }
 
@@ -148,7 +152,21 @@ pub unsafe extern "C" fn hc_pool_take_wave(
 ) -> usize {
     let pool = unsafe { &*pool };
     checked(pool, usize::MAX, || {
-        pool.take_requests(maximum, wait_ms, Some(published))
+        pool.take_requests(maximum, wait_ms, Some(published), false)
+    })
+}
+
+/// # Safety
+/// 推理所有者在另一个请求槽工作时探测第二波；槽内数组仍须成批回应和释放。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hc_pool_prefetch_wave(
+    pool: *const Pool,
+    maximum: usize,
+    published: i64,
+) -> usize {
+    let pool = unsafe { &*pool };
+    checked(pool, usize::MAX, || {
+        pool.take_requests(maximum, 0, Some(published), true)
     })
 }
 
@@ -157,14 +175,54 @@ pub unsafe extern "C" fn hc_pool_take_wave(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hc_pool_request_count(pool: *const Pool) -> usize {
     unsafe { &*pool }
-        .requests
+        .request_batch()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .len()
 }
 
 /// # Safety
-/// out 可写；所有返回指针只在当前请求批次 release 前有效。
+/// 同一池只允许一个推理所有者切换借用槽。两个槽的数组独立保活至各自 release。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hc_pool_select_requests(pool: *const Pool, slot: usize) -> i32 {
+    let pool = unsafe { &*pool };
+    checked(pool, 0, || {
+        if slot >= pool.requests.len() {
+            return Err("神经批次槽号越界".into());
+        }
+        pool.request_slot
+            .store(slot, std::sync::atomic::Ordering::Relaxed);
+        Ok(1)
+    })
+}
+
+fn request_view(item: &super::RequestEnvelope, include_key: bool) -> RequestView {
+    let values = item.arrays();
+    let mut arrays = [CArray::default(); 4];
+    for (view, value) in arrays.iter_mut().zip(&values) {
+        *view = CArray::from_array(value);
+    }
+    let key = if include_key {
+        item.request.key.legacy()
+    } else {
+        ""
+    };
+    RequestView {
+        id: item.id,
+        lane: item.lane as u64,
+        game_id: item.game_id,
+        step: item.step,
+        context: item.request.context,
+        model: item.model,
+        kind: item.request.kind,
+        array_count: values.len() as u32,
+        key: key.as_ptr(),
+        key_len: key.len(),
+        arrays,
+    }
+}
+/// # Safety
+/// out 可写，所有借用数组在当前批次释放前有效。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hc_pool_request_view(
     pool: *const Pool,
@@ -173,32 +231,49 @@ pub unsafe extern "C" fn hc_pool_request_view(
 ) -> i32 {
     let pool = unsafe { &*pool };
     checked(pool, 0, || {
-        let held = pool.requests.lock().unwrap();
+        let held = pool.request_batch().lock().unwrap();
         let item = held.get(index).ok_or("请求批次索引越界")?;
-        let values = item.arrays();
-        let mut arrays = [CArray::default(); 4];
-        for (view, value) in arrays.iter_mut().zip(&values) {
-            *view = CArray::from_array(value);
-        }
-        unsafe {
-            out.write(RequestView {
-                id: item.id,
-                lane: item.lane as u64,
-                game_id: item.game_id,
-                step: item.step,
-                context: item.request.context,
-                model: item.model,
-                kind: item.request.kind,
-                array_count: values.len() as u32,
-                key: item.request.key.as_ptr(),
-                key_len: item.request.key.len(),
-                arrays,
-            })
-        };
+        unsafe { out.write(request_view(item, true)) };
         Ok(1)
     })
 }
-
+/// # Safety
+/// out 必须容纳 count 个视图，批量读取省去逐条加锁、FFI 和诊断用 SHA。
+#[repr(C)]
+pub struct BatchView {
+    request: RequestView,
+    token: [u64; 2],
+    retained: *const [u64; 2],
+    retained_len: usize,
+}
+/// # Safety
+/// out 必须可写入 count 个 BatchView，借用数组的生命周期由当前批次控制。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hc_pool_request_views(
+    pool: *const Pool,
+    out: *mut BatchView,
+    count: usize,
+) -> i32 {
+    let pool = unsafe { &*pool };
+    checked(pool, 0, || {
+        let held = pool.request_batch().lock().unwrap();
+        if held.len() != count {
+            return Err("请求批量长度不符".into());
+        }
+        for (i, item) in held.iter().enumerate() {
+            let key = item.request.key.short;
+            unsafe {
+                out.add(i).write(BatchView {
+                    request: request_view(item, false),
+                    token: [key as u64, (key >> 64) as u64],
+                    retained: item.retained.as_ptr(),
+                    retained_len: item.retained.len(),
+                })
+            };
+        }
+        Ok(1)
+    })
+}
 /// # Safety
 /// 输入 BF16 数组在调用期间有效；每个 id 必须来自尚未回应的当前批次。
 #[unsafe(no_mangle)]
@@ -210,15 +285,30 @@ pub unsafe extern "C" fn hc_pool_reply(
     let pool = unsafe { &*pool };
     checked(pool, 0, || {
         let replies = unsafe { std::slice::from_raw_parts(data, count) };
-        let mut held = pool.requests.lock().unwrap();
-        for response in replies {
-            let item = held
-                .iter_mut()
-                .find(|r| r.id == response.id && !r.replied)
-                .ok_or("重复或未知神经回应")?;
+        let mut held = pool.request_batch().lock().unwrap();
+        let ordered = replies.len() == held.len()
+            && replies.iter().zip(held.iter()).all(|(r, h)| r.id == h.id);
+        let indices = (!ordered).then(|| {
+            held.iter()
+                .enumerate()
+                .map(|(i, h)| (h.id, i))
+                .collect::<std::collections::HashMap<_, _>>()
+        });
+        let mut seen = vec![false; held.len()];
+        let mut work: Vec<Vec<(usize, u64, Reply)>> =
+            (0..pool.senders.len()).map(|_| Vec::new()).collect();
+        for (i, response) in replies.iter().enumerate() {
+            let index = match &indices {
+                None => i,
+                Some(map) => *map.get(&response.id).ok_or("未知神经回应")?,
+            };
+            let item = &held[index];
+            if item.replied || std::mem::replace(&mut seen[index], true) {
+                return Err("重复神经回应".into());
+            }
             let expected = match item.request.kind {
                 0 => 5,
-                1 => item.request.options.len() / 704,
+                1 => item.request.option_count,
                 2 => 1,
                 _ => return Err("未知神经操作".into()),
             };
@@ -230,17 +320,24 @@ pub unsafe extern "C" fn hc_pool_reply(
                 .map(|v| f32::from_bits((*v as u32) << 16))
                 .collect();
             let (worker, local) = pool.destination(item.lane)?;
-            pool.senders[worker]
-                .send(Control::Reply(
-                    local,
-                    item.id,
-                    Reply {
-                        values,
-                        version: response.version,
-                    },
-                ))
-                .map_err(|_| "原生线程已经退出")?;
-            item.replied = true;
+            work[worker].push((
+                local,
+                item.id,
+                Reply {
+                    values,
+                    version: response.version,
+                },
+            ));
+        }
+        for (sender, replies) in pool.senders.iter().zip(work) {
+            if !replies.is_empty() {
+                sender
+                    .send(Control::Replies(replies))
+                    .map_err(|_| "原生线程已经退出")?;
+            }
+        }
+        for (item, applied) in held.iter_mut().zip(seen) {
+            item.replied |= applied;
         }
         Ok(1)
     })
@@ -252,7 +349,7 @@ pub unsafe extern "C" fn hc_pool_reply(
 pub unsafe extern "C" fn hc_pool_release_requests(pool: *const Pool) -> i32 {
     let pool = unsafe { &*pool };
     checked(pool, 0, || {
-        let mut held = pool.requests.lock().unwrap();
+        let mut held = pool.request_batch().lock().unwrap();
         if held.iter().any(|r| !r.replied) {
             return Err("未回应的神经请求不可释放".into());
         }
@@ -363,22 +460,7 @@ pub unsafe extern "C" fn hc_pool_close(pool: *mut Pool) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::learning::random::BitGenerator;
     use std::time::{Duration, Instant};
-
-    unsafe extern "C" fn gamma(_: *mut BitGenerator, _: f64) -> f64 {
-        1.
-    }
-    unsafe extern "C" fn bounded(
-        _: *mut BitGenerator,
-        offset: u64,
-        _: u64,
-        _: u64,
-        _: bool,
-    ) -> u64 {
-        offset
-    }
-
     fn respond(pool: &Pool, version: i64) {
         let count = unsafe { hc_pool_request_count(pool) };
         let mut views = vec![];
@@ -437,10 +519,8 @@ mod tests {
     #[test]
     fn independent_lane_pause_reply_barrier_and_wake() {
         let pool = Pool::new(json!({"workers":2,"games_per_worker":1,"simulations":0,
-            "fast_simulations":0,"full_fraction":1.,"temperature":0.,"audit":true,
-            "gamma_address":gamma as *const () as usize,"bounded_address":bounded as *const () as usize,
-            "exp_address":crate::learning::random::testing_exp as *const () as usize,
-            "exp_context":0,"exp_auxdata":0})).unwrap();
+            "fast_simulations":0,"full_fraction":1.,"temperature":0.,"audit":true}))
+        .unwrap();
         pool.control(json!({"op":"assign","lane":0,"game":{"id":0,"seed":713,"learner":1,"opponent":"self","ply_limit":0},
             "rng":{"bit_generator":"PCG64","state":{"state":"17","inc":"31"},"has_uint32":0,"uinteger":0},"restored":null})).unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -489,7 +569,13 @@ mod tests {
             let records = acknowledge(&pool);
             if !records.is_empty() {
                 assert_eq!(records[0]["sample"]["version"], 7);
-                assert!(records[0]["audit"]["rng_after"]["state"]["state"].is_string());
+                assert_eq!(
+                    records[0]["audit"]["rng_after"]["state"]["state"]
+                        .as_array()
+                        .unwrap()
+                        .len(),
+                    2
+                );
                 break;
             }
         }

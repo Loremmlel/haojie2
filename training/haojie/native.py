@@ -75,8 +75,13 @@ class Environment:
 
     def decode(self, position, prefix=0):
         front = self.call("decode", id=position, prefix=prefix)
-        return front, None if front["leaf"] else self.tensor(front["floats"]).reshape(
-            front["count"], OPTION_WIDTH
+        return front, (
+            None
+            if front["leaf"]
+            else self.tensor(front["floats"]).reshape(
+                front["count"],
+                front["floats"] // front["count"] if front["count"] else 48,
+            )
         )
 
     def close(self):

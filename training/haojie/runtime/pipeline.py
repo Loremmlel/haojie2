@@ -13,8 +13,8 @@ import torch
 
 from ..native_pool import NativePool
 from ..profiling import Profile, TraceWindow
-from .gpu import Executor, Local, infer_batch
-from .evaluation import EvaluationSchedule, HistoryEvaluationSchedule
+from .gpu import Executor, Local, InferenceWaves
+from .evaluation import EvaluationSchedule, HistoryEvaluationSchedule, SharedRounds
 from .storage import GameBuffer, atomic_json, clean_storage
 from .targets import finish_trajectory
 
@@ -49,9 +49,16 @@ class Coordinator:
             max_workers=1, thread_name_prefix="haojie-checkpoint"
         )
         self.checkpoint_future = None
-        self.evaluation = EvaluationSchedule(trainer.directory, trainer.config)
+        self.trajectory_worker = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="haojie-terminal"
+        )
+        self.terminals = deque()
+        self.rounds = SharedRounds(self.local)
+        self.evaluation = EvaluationSchedule(
+            trainer.directory, trainer.config, self.rounds
+        )
         self.history_evaluation = HistoryEvaluationSchedule(
-            trainer.directory, trainer.config
+            trainer.directory, trainer.config, self.rounds
         )
         self.archived_versions = {e["version"] for e in trainer.pool.entries}
 
@@ -98,7 +105,8 @@ class Coordinator:
 
     def consume(self, records):
         trainer, config = self.trainer, self.trainer.config
-        ended, acknowledged = [], []
+        # take_records 已复制所有数组，工作线程可以继续，终局 lane 仍由协调器负责再分配。
+        self.pool.ack_records([r["lane"] for r in records])
         for record in records:
             lane = record["lane"]
             writer = self.writers[lane]
@@ -217,36 +225,76 @@ class Coordinator:
                     trainer.stats.get("trajectory_choices", 0) + 1
                 )
             done = record["done"]
-            if done and writer.data.get("trajectory_steps"):
-                count = finish_trajectory(writer, info["winner"])
-                trainer.stats["terminal_policy_positions"] = (
-                    trainer.stats.get("terminal_policy_positions", 0) + count
-                )
             if done and info["winner"] is None:
                 writer.metadata["status"] = "truncated"
                 writer.metadata["truncation"] = record["truncation"]
-            if done or writer.metadata["steps"] % config.chunk_commands == 0:
-                trainer.event({"type": "data", "data": writer.flush()})
             if done:
-                trainer.event(
-                    {
-                        "type": "done",
-                        "game": record["game"],
-                        "winner": info["winner"],
-                        "steps": writer.metadata["steps"],
-                        "ply": info["ply"],
-                        "data": writer.data,
-                        "environment": record.get("environment"),
-                        "actor": info["actor"],
-                        "metrics": info["metrics"],
-                        "truncation": record.get("truncation"),
-                    }
+                marks = writer.data.pop("trajectory_steps", [])
+                future = None
+                if marks and info["winner"] is not None:
+                    # 回放池可能正引用已有片段。工作线程只拥有本次待提交样本和独立的输出片段。
+                    partial = GameBuffer(writer.game, comparison=writer.comparison)
+                    partial.samples, writer.samples = writer.samples, []
+                    partial.data.update(
+                        commands=writer.data["commands"], trajectory_steps=marks
+                    )
+                    partial.metadata["steps"] = writer.metadata["steps"]
+                    future = self.trajectory_worker.submit(
+                        self.settle, partial, info["winner"]
+                    )
+                self.terminals.append(
+                    (
+                        lane,
+                        future,
+                        {
+                            "type": "done",
+                            "game": record["game"],
+                            "winner": info["winner"],
+                            "steps": writer.metadata["steps"],
+                            "ply": info["ply"],
+                            "data": writer.data,
+                            "environment": record.get("environment"),
+                            "actor": info["actor"],
+                            "metrics": info["metrics"],
+                            "truncation": record.get("truncation"),
+                        },
+                    )
                 )
-                ended.append(lane)
-                del self.active[lane]
-                del self.writers[lane]
-            acknowledged.append(lane)
-        self.pool.ack_records(acknowledged)
+            elif writer.metadata["steps"] % config.chunk_commands == 0:
+                trainer.event({"type": "data", "data": writer.flush()})
+        self.finish_terminals()
+
+    @staticmethod
+    def settle(partial, winner):
+        count = finish_trajectory(partial, winner)
+        return count, partial.flush()
+
+    def finish_terminals(self, block=False):
+        ended = []
+        while self.terminals:
+            lane, future, event = self.terminals[0]
+            if future is not None and not block and not future.done():
+                break
+            writer = self.writers[lane]
+            if future is not None:
+                count, extra = future.result()
+                writer.data["chunks"].extend(extra["chunks"])
+                writer.data["bytes"] += extra["bytes"]
+                writer.data["terminal_policy"] = extra["terminal_policy"]
+                for field in ("samples", "policy_samples"):
+                    if field in extra["metadata"]:
+                        writer.metadata[field] = (
+                            writer.metadata.get(field, 0) + extra["metadata"][field]
+                        )
+                self.trainer.stats["terminal_policy_positions"] = (
+                    self.trainer.stats.get("terminal_policy_positions", 0) + count
+                )
+            self.trainer.event({"type": "data", "data": writer.flush()})
+            self.trainer.event(event)
+            self.terminals.popleft()
+            ended.append(lane)
+            del self.active[lane]
+            del self.writers[lane]
         if ended:
             with self.profile.stage("coordinator.gpu_control_wait"):
                 self.local.call("release", lanes=ended)
@@ -295,6 +343,7 @@ class Coordinator:
                 self.consume(records)
             if self.pool.barrier()["ready"]:
                 break
+        self.finish_terminals(block=True)
         snapshots = {i: [] for i in range(self.trainer.config.workers)}
         for value in self.pool.snapshot():
             lane = value["lane"]
@@ -306,18 +355,18 @@ class Coordinator:
             snapshots[-1] = list(self.pending)
         state = self.local.call("snapshot")
         trainer = self.trainer
+        trainer.stats.update(state["stats"])
+        self.native_stats()
+        if background:
+            self.pool.resume()
+        pause_seconds = time.perf_counter() - started
         trainer.model.load_state_dict(state["model"])
         trainer.restore_optimizer(state["optimizer"])
         trainer.remote_torch_rng = state["torch_rng"]
         trainer.remote_cuda_rng = state["cuda_rng"]
-        trainer.stats.update(state["stats"])
-        self.native_stats()
-        payload = trainer.checkpoint_snapshot(snapshots, state["weights"])
-        pause_seconds = time.perf_counter() - started
+        payload = trainer.checkpoint_snapshot(snapshots, state["weights"], frozen=state)
         trainer.stats["checkpoint_pause_seconds"] = pause_seconds
         payload["stats"]["checkpoint_pause_seconds"] = pause_seconds
-        if background:
-            self.pool.resume()
         self.checkpoint_future = self.checkpoint_writer.submit(
             trainer.write_checkpoint, payload
         )
@@ -346,6 +395,7 @@ class Coordinator:
                 flush=True,
             )
             while True:
+                self.finish_terminals()
                 self.finish_checkpoint()
                 self.complete_learning()
                 self.evaluate_archives()
@@ -411,12 +461,19 @@ class Coordinator:
                 trainer.directory / "failed-native.json", {"error": repr(error)}
             )
         finally:
-            self.evaluate_archives()
-            self.history_evaluation.close()
-            self.evaluation.close()
-            self.checkpoint_writer.shutdown(wait=True)
-            self.finished.set()
-            self.pool.wake()
+            try:
+                self.evaluate_archives()
+                self.history_evaluation.close()
+                self.evaluation.close()
+                self.rounds.close()
+            except Exception as error:
+                if self.error is None:
+                    self.error = error
+            finally:
+                self.trajectory_worker.shutdown(wait=True)
+                self.checkpoint_writer.shutdown(wait=True)
+                self.finished.set()
+                self.pool.wake()
 
 
 def run(trainer):
@@ -442,6 +499,7 @@ def run(trainer):
     trace = TraceWindow(executor.profile, executor.device)
     pool = NativePool(
         trainer.config,
+        record_window=2,
         lazy_value=bool(
             trainer.config.turn_pairs and hasattr(trainer.model, "board_value")
         ),
@@ -450,6 +508,7 @@ def run(trainer):
         signal.SIGINT, lambda *_: setattr(trainer, "stop_requested", True)
     )
     coordinator = Coordinator(trainer, pool, started)
+    waves = InferenceWaves(executor, pool)
     coordinator.gpu_thread_id = threading.get_native_id()
     trainer.remote = coordinator.local
     thread = threading.Thread(target=coordinator.run, name="haojie-io")
@@ -458,18 +517,9 @@ def run(trainer):
         while not coordinator.finished.is_set():
             trace.step(executor.stats)
             with executor.profile.stage("runtime.loop"):
-                batch = pool.take_requests(
-                    trainer.config.inference_batch,
-                    wait_ms=1000,
-                    profile=executor.profile,
-                    published=executor.published,
-                )
-                if batch is not None:
-                    with executor.profile.stage("runtime.inference"):
-                        with batch:
-                            infer_batch(executor, batch)
+                waves.step(1 if coordinator.local.updating is not None else 1000)
                 with executor.profile.stage("runtime.control"):
-                    coordinator.local.execute_one(executor)
+                    coordinator.local.execute_one(executor, waves)
             trace.complete(executor.stats)
         if coordinator.error is not None:
             raise coordinator.error

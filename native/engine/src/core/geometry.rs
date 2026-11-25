@@ -128,7 +128,7 @@ impl Target {
     pub fn footprint(&self) -> Vec<Point> {
         self.footprint_iter().collect()
     }
-    fn footprint_iter(&self) -> impl Iterator<Item = Point> + Clone + use<> {
+    pub(crate) fn footprint_iter(&self) -> impl Iterator<Item = Point> + Clone + use<> {
         self.unit
             .as_ref()
             .map(|u| square_cells(u.size as usize, u.at()))
@@ -218,11 +218,14 @@ pub struct PointAttackQuery {
 }
 impl PointAttackQuery {
     pub fn new(s: &State, u: &Unit, limit: f64) -> Self {
+        Self::for_source(s, u, limit, false)
+    }
+    pub fn for_source(s: &State, u: &Unit, limit: f64, pierce: bool) -> Self {
         let mut blocked = [false; 117];
         let mut reached = [false; 117];
         let mut depth = [-1_i16; 117];
         let mut queue = [0_usize; 117];
-        for v in s.pieces() {
+        for v in s.pieces().filter(|_| !pierce) {
             if v.id != u.id && v.side() != u.owner {
                 for p in cell_iter(v, v.at()) {
                     if inside(p) {

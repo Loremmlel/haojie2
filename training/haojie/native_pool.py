@@ -1,15 +1,15 @@
 """单进程原生线程池桥；神经请求借用 Rust 连续数组，记录转为 Python 所有。"""
 
-import copy
 import ctypes as C
 from contextlib import nullcontext
 from dataclasses import asdict, dataclass
 from functools import cached_property
 import json
 import threading
+import math
+import weakref
 
 import numpy as np
-import numpy.random._generator as generator_module
 
 from .native import library
 
@@ -26,10 +26,12 @@ def search_values(bits):
 
 
 def rng_transport(state, to_native):
-    state = copy.deepcopy(state)
-    for key in ("state", "inc"):
-        state["state"][key] = (str if to_native else int)(state["state"][key])
-    return state
+    def convert(v):
+        if to_native:
+            return [v & ((1 << 64) - 1), v >> 64]
+        return (v[1] << 64) | v[0] if isinstance(v, list) else int(v)
+
+    return {**state, "state": {k: convert(v) for k, v in state["state"].items()}}
 
 
 class ArrayView(C.Structure):
@@ -82,14 +84,111 @@ class ReplyView(C.Structure):
     ]
 
 
-class UFuncInfo(C.Structure):
+class BatchView(C.Structure):
     _fields_ = [
-        ("function", C.c_void_p),
-        ("context", C.c_void_p),
-        ("auxdata", C.c_void_p),
-        ("requires_pyapi", C.c_ubyte),
-        ("no_fp", C.c_ubyte),
+        ("request", RequestView),
+        ("token", C.c_uint64 * 2),
+        ("retained", C.POINTER(C.c_uint64 * 2)),
+        ("retained_len", C.c_size_t),
     ]
+
+
+class Buffer(C.Structure):
+    _fields_ = [("data", C.c_void_p), ("len", C.c_size_t)]
+
+
+class PackedInputs:
+    """双锁页缓冲交替拼批，复制流完成后才允许复用主机内存。"""
+
+    def __init__(self, device):
+        import torch
+
+        self.device = device
+        self.stream = (
+            torch.cuda.Stream(device=device) if device.type == "cuda" else None
+        )
+        self.host = [None, None]
+        self.events = [None, None]
+        self.slot = 0
+
+    def pack(self, requests):
+        import torch
+
+        b = len(requests)
+        op = requests[0].op
+        n = max(len(r.arrays[0]) for r in requests)
+        if self.stream is not None:
+            n = (n + 7) // 8 * 8
+        m = w = 0
+        bf, mask, ids = torch.bfloat16, torch.bool, torch.int64
+        if op == "decode":
+            w = max(r.arrays[0].shape[1] for r in requests)
+            layout = [(bf, (b, n, w)), (mask, (b, n)), (ids, (b, n, 3))]
+        elif op == "value":
+            w = 49
+            layout = [
+                (bf, (b, n, w)),
+                (mask, (b, n)),
+                (ids, (b, n, 2)),
+                (bf, (b, n, 3, 4)),
+            ]
+        else:
+            m = max(len(r.arrays[1]) for r in requests)
+            layout = [
+                (bf, (b, n, 128)),
+                (mask, (b, n)),
+                (bf, (b, m, 128)),
+                (mask, (b, m)),
+                (ids, (b, m)),
+                (ids, (b, n, 2)),
+                (ids, (b, m, 2)),
+                (bf, (b, n, n, 8)),
+            ]
+        spans = []
+        size = 0
+        for dtype, shape in layout:
+            offset = (size + 7) // 8 * 8
+            size = offset + math.prod(shape) * dtype.itemsize
+            spans.append((offset, size, dtype, shape))
+        slot = self.slot
+        self.slot ^= 1
+        if self.events[slot] is not None:
+            self.events[slot].synchronize()
+        host = self.host[slot]
+        if host is None or host.numel() < size:
+            host = self.host[slot] = torch.empty(
+                size, dtype=torch.uint8, pin_memory=self.stream is not None
+            )
+        host = host[:size].zero_()
+        buffers = (Buffer * len(spans))(
+            *[
+                Buffer(host.data_ptr() + lo, math.prod(shape))
+                for lo, _, _, shape in spans
+            ]
+        )
+        indices = (C.c_size_t * b)(*[r._index for r in requests])
+        batch = requests[0]._batch()
+        pool = batch.pool
+        pool.select_requests(batch.slot)
+        pool.check(
+            pool.lib.hc_pool_pack(
+                pool.handle, indices, b, n, m, w, buffers, len(buffers)
+            )
+        )
+        if self.stream is None:
+            device = host.clone()
+        else:
+            compute = torch.cuda.current_stream(self.device)
+            with torch.cuda.stream(self.stream):
+                device = host.to(self.device, non_blocking=True)
+                event = self.events[slot] or torch.cuda.Event()
+                event.record(self.stream)
+                self.events[slot] = event
+            compute.wait_event(event)
+            device.record_stream(compute)
+        return tuple(
+            device[lo:hi].view(dtype).reshape(shape) for lo, hi, dtype, shape in spans
+        )
 
 
 @dataclass
@@ -99,25 +198,34 @@ class PoolRequest(Request):
     game_id: int
     step: int
     model: int
-    _key_pointer: int
-    _key_length: int
+    _batch: object
+    _index: int
+    token: tuple
+    retained: tuple
 
     @cached_property
     def key(self):
-        return (
-            C.string_at(self._key_pointer, self._key_length).decode()
-            if self._key_length
-            else ""
+        batch = self._batch()
+        if batch is None or batch.pool is None:
+            raise RuntimeError("请求批次已释放")
+        pool = batch.pool
+        view = RequestView()
+        pool.select_requests(batch.slot)
+        pool.check(
+            pool.lib.hc_pool_request_view(pool.handle, self._index, C.byref(view))
         )
+        return C.string_at(view.key, view.key_len).decode()
 
 
 class RequestBatch:
     def __init__(self, pool, count):
         self.pool = pool
+        self.slot = pool.request_slot
         self.requests = []
-        for index in range(count):
-            view = RequestView()
-            pool.check(pool.lib.hc_pool_request_view(pool.handle, index, C.byref(view)))
+        views = (BatchView * count)()
+        pool.check(pool.lib.hc_pool_request_views(pool.handle, views, count))
+        for index, item in enumerate(views):
+            view = item.request
             self.requests.append(
                 PoolRequest(
                     ("encode", "decode", "value")[view.kind],
@@ -128,12 +236,15 @@ class RequestBatch:
                     view.game_id,
                     view.step,
                     view.model,
-                    view.key,
-                    view.key_len,
+                    weakref.ref(self),
+                    index,
+                    tuple(item.token),
+                    tuple(tuple(item.retained[i]) for i in range(item.retained_len)),
                 )
             )
 
     def reply(self, outputs, versions):
+        self.pool.select_requests(self.slot)
         if len(outputs) != len(self.requests) or len(versions) != len(outputs):
             raise ValueError("神经回复数量与请求不一致")
         buffers = [
@@ -157,6 +268,7 @@ class RequestBatch:
 
     def close(self):
         if self.pool is not None:
+            self.pool.select_requests(self.slot)
             self.pool.check(self.pool.lib.hc_pool_release_requests(self.pool.handle))
             self.pool = None
 
@@ -174,28 +286,9 @@ class RequestBatch:
 
 
 class NativePool:
-    def __init__(self, config, audit=False, *, lazy_value=False):
-        # ufunc capsule 是版本相关 ABI，升级 NumPy 时须重新完成搜索差分。
-        if np.__version__ != "2.5.3":
-            raise RuntimeError(
-                "原生搜索需要 NumPy 2.5.3，请按 training/requirements.txt 安装"
-            )
+    def __init__(self, config, audit=False, *, lazy_value=False, record_window=1):
         self.lib = library()
         self.lock = threading.Lock()
-        self.distributions = C.CDLL(generator_module.__file__)
-        # 复用原 NumPy exp 内核，保留 f32 舍入；capsule 活到全部 Rust 线程退出。
-        _, self.exp_capsule = np.exp._resolve_dtypes_and_context(
-            (np.dtype("float32"), np.dtype("float32"))
-        )
-        np.exp._get_strided_loop(self.exp_capsule, fixed_strides=(4, 4))
-        capsule_pointer = C.pythonapi.PyCapsule_GetPointer
-        capsule_pointer.argtypes = [C.py_object, C.c_char_p]
-        capsule_pointer.restype = C.c_void_p
-        exp = UFuncInfo.from_address(
-            capsule_pointer(self.exp_capsule, b"numpy_1.24_ufunc_call_info")
-        )
-        if exp.requires_pyapi:
-            raise RuntimeError("NumPy f32 exp 内核需要 GIL，无法用于原生工作线程")
         signatures = {
             "new": ([C.c_char_p, C.c_size_t], C.c_void_p),
             "control": ([C.c_void_p, C.c_char_p, C.c_size_t], C.c_void_p),
@@ -203,8 +296,27 @@ class NativePool:
             "take_requests": ([C.c_void_p, C.c_size_t, C.c_uint64], C.c_size_t),
             "take_wave": ([C.c_void_p, C.c_size_t, C.c_uint64, C.c_int64], C.c_size_t),
             "request_count": ([C.c_void_p], C.c_size_t),
+            "prefetch_wave": ([C.c_void_p, C.c_size_t, C.c_int64], C.c_size_t),
+            "select_requests": ([C.c_void_p, C.c_size_t], C.c_int32),
             "request_view": (
                 [C.c_void_p, C.c_size_t, C.POINTER(RequestView)],
+                C.c_int32,
+            ),
+            "request_views": (
+                [C.c_void_p, C.POINTER(BatchView), C.c_size_t],
+                C.c_int32,
+            ),
+            "pack": (
+                [
+                    C.c_void_p,
+                    C.POINTER(C.c_size_t),
+                    C.c_size_t,
+                    C.c_size_t,
+                    C.c_size_t,
+                    C.c_size_t,
+                    C.POINTER(Buffer),
+                    C.c_size_t,
+                ],
                 C.c_int32,
             ),
             "reply": ([C.c_void_p, C.POINTER(ReplyView), C.c_size_t], C.c_int32),
@@ -222,21 +334,10 @@ class NativePool:
             function = getattr(self.lib, "hc_pool_" + name)
             function.argtypes, function.restype = args, result
         values = asdict(config) if not isinstance(config, dict) else dict(config)
-        values.update(
-            audit=audit,
-            lazy_value=lazy_value,
-            exp_address=exp.function,
-            exp_context=exp.context,
-            exp_auxdata=exp.auxdata or 0,
-            gamma_address=C.cast(
-                self.distributions.random_standard_gamma, C.c_void_p
-            ).value,
-            bounded_address=C.cast(
-                self.distributions.random_bounded_uint64, C.c_void_p
-            ).value,
-        )
+        values.update(audit=audit, lazy_value=lazy_value, record_window=record_window)
         data = json.dumps(values, separators=(",", ":")).encode()
         self.handle = self.lib.hc_pool_new(data, len(data))
+        self.request_slot = 0
         if not self.handle:
             raise RuntimeError("原生线程池初始化失败")
         if values.get("turn_pairs") or values.get("trajectory_fraction"):
@@ -279,9 +380,7 @@ class NativePool:
     def assign(self, lane, game, restored=None, rng=None):
         # 回放缓冲只属于 Python；不得复制数组或将其送入原生 JSON 控制协议。
         previous = (
-            copy.deepcopy({k: v for k, v in restored.items() if k != "buffer"})
-            if restored
-            else None
+            {k: v for k, v in restored.items() if k != "buffer"} if restored else None
         )
         rng = (
             rng
@@ -298,15 +397,33 @@ class NativePool:
             previous["rng"] = rng
         return self.control("assign", lane=lane, game=game, rng=rng, restored=previous)
 
-    def take_requests(self, max_batch=32, wait_ms=2, profile=None, *, published=None):
+    def select_requests(self, slot):
+        if self.request_slot != slot:
+            self.check(self.lib.hc_pool_select_requests(self.handle, slot))
+            self.request_slot = slot
+
+    def take_requests(
+        self,
+        max_batch=32,
+        wait_ms=2,
+        profile=None,
+        *,
+        published=None,
+        slot=0,
+        prefetch=False,
+    ):
+        self.select_requests(slot)
         with profile.stage("bridge.request_wait") if profile else nullcontext():
-            count = (
-                self.lib.hc_pool_take_requests(self.handle, max_batch, wait_ms)
-                if published is None
-                else self.lib.hc_pool_take_wave(
+            if prefetch:
+                count = self.lib.hc_pool_prefetch_wave(
+                    self.handle, max_batch, published
+                )
+            elif published is None:
+                count = self.lib.hc_pool_take_requests(self.handle, max_batch, wait_ms)
+            else:
+                count = self.lib.hc_pool_take_wave(
                     self.handle, max_batch, wait_ms, published
                 )
-            )
         if count == C.c_size_t(-1).value:
             self.check(0)
         if not count:

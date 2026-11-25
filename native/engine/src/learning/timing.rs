@@ -23,9 +23,8 @@ pub enum Phase {
     OptionEncoding,
     Teacher,
     CommitRecord,
-    PublicSerialization,
 }
-const NAMES: [&str; 20] = [
+const NAMES: [&str; 19] = [
     "worker_active",
     "worker_control",
     "worker_wait",
@@ -45,7 +44,6 @@ const NAMES: [&str; 20] = [
     "option_encoding",
     "teacher",
     "commit_record",
-    "public_serialization",
 ];
 
 #[derive(Clone, Copy, Default)]

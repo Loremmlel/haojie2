@@ -5,12 +5,45 @@ use crate::{
     options::{self, Action, Step},
 };
 use serde_json::{Value, json};
+use std::rc::Rc;
+
+#[derive(Clone, Copy)]
+struct Parameter {
+    action: usize,
+    offset: usize,
+    depth: usize,
+    memo: usize,
+}
+impl Parameter {
+    fn root(action: usize) -> Self {
+        Self {
+            action,
+            offset: 0,
+            depth: 0,
+            memo: action,
+        }
+    }
+    fn child(self, memo: usize, repeat: bool) -> Self {
+        Self {
+            offset: self.offset + usize::from(!repeat),
+            depth: self.depth + 1,
+            memo,
+            ..self
+        }
+    }
+}
+type Branches = (usize, Rc<[(Command, bool)]>);
+#[derive(Default)]
+struct Completion {
+    legal: Option<bool>,
+    branches: Option<Branches>,
+}
 
 #[derive(Clone)]
 enum Stage {
     Root,
     Source(Vec<usize>),
-    Parameters(usize, usize, usize),
+    Parameters(Parameter),
     Leaf,
 }
 
@@ -33,6 +66,7 @@ pub struct Decoder {
     steps: Vec<Vec<Step>>,
     nodes: Vec<Node>,
     queries: Queries,
+    completions: Vec<Completion>,
 }
 
 impl Decoder {
@@ -60,6 +94,7 @@ impl Decoder {
             })
             .collect();
         Ok(Self {
+            completions: (0..actions.len()).map(|_| Completion::default()).collect(),
             actions,
             steps,
             queries,
@@ -70,57 +105,75 @@ impl Decoder {
             }],
         })
     }
-    fn completion(
+    fn branches(
         &mut self,
         s: &State,
         catalog: &Catalog,
-        a: usize,
-        c: Command,
-        offset: usize,
-        depth: usize,
-    ) -> Result<Option<Command>, String> {
-        if depth > 256 {
+        p: Parameter,
+        c: &Command,
+    ) -> Result<Branches, String> {
+        if let Some(branches) = &self.completions[p.memo].branches {
+            return Ok(branches.clone());
+        }
+        let choices = super::parameters::expand(
+            s,
+            c,
+            &self.actions[p.action],
+            self.steps[p.action][p.offset],
+            p.offset + 1 == self.steps[p.action].len(),
+            catalog,
+            &mut self.queries,
+        )?;
+        let first = self.completions.len();
+        self.completions
+            .resize_with(first + choices.len(), Completion::default);
+        let branches: Branches = (first, choices.into());
+        self.completions[p.memo].branches = Some(branches.clone());
+        Ok(branches)
+    }
+    fn completable(
+        &mut self,
+        s: &State,
+        catalog: &Catalog,
+        p: Parameter,
+        c: &Command,
+    ) -> Result<bool, String> {
+        if let Some(legal) = self.completions[p.memo].legal {
+            return Ok(legal);
+        }
+        if p.depth > 256 {
             return Err("command parameter depth exceeds rule representation".into());
         }
-        if offset == self.steps[a].len() {
+        let legal = if p.offset == self.steps[p.action].len() {
             let status =
-                options::inspect(s, crate::runtime::viewer(s), &c, catalog, &mut self.queries)?;
+                options::inspect(s, crate::runtime::viewer(s), c, catalog, &mut self.queries)?;
             if status == "uncertain" && c.kind == "move" {
-                // 冲撞的落脚检查在随机伤害之后；所有分支都须合法，不以抽样代替保证。
+                // 冲撞落脚取决于随机伤害。从根查合法性和实际展开时共用同一次完整枚举。
                 let result = crate::ai::distribution::distribution(
                     s,
-                    &c,
+                    c,
                     64,
                     None,
                     &crate::ai::keys::Keys::new(&Value::Null),
                     catalog,
                 )?;
-                return Ok((!result.sampled && !result.outcomes.is_empty()).then_some(c));
+                !result.sampled && !result.outcomes.is_empty()
+            } else {
+                status != "invalid"
             }
-            return Ok((status != "invalid").then_some(c));
-        }
-        let choices = super::parameters::expand(
-            s,
-            &c,
-            &self.actions[a],
-            self.steps[a][offset],
-            offset + 1 == self.steps[a].len(),
-            catalog,
-            &mut self.queries,
-        )?;
-        for (next, repeat) in choices {
-            if let Some(found) = self.completion(
-                s,
-                catalog,
-                a,
-                next,
-                offset + usize::from(!repeat),
-                depth + 1,
-            )? {
-                return Ok(Some(found));
+        } else {
+            let (first, choices) = self.branches(s, catalog, p, c)?;
+            let mut found = false;
+            for (i, (next, repeat)) in choices.iter().enumerate() {
+                if self.completable(s, catalog, p.child(first + i, *repeat), next)? {
+                    found = true;
+                    break;
+                }
             }
-        }
-        Ok(None)
+            found
+        };
+        self.completions[p.memo].legal = Some(legal);
+        Ok(legal)
     }
     fn push(&mut self, command: Command, stage: Stage) -> usize {
         let id = self.nodes.len();
@@ -149,8 +202,8 @@ impl Decoder {
         };
         let focus = match &node.stage {
             Stage::Root => "source",
-            Stage::Parameters(a, offset, _) => {
-                let step = self.steps[*a][*offset];
+            Stage::Parameters(p) => {
+                let step = self.steps[p.action][p.offset];
                 if step.kind == "target" {
                     step.field
                 } else {
@@ -175,7 +228,7 @@ impl Decoder {
                     let mut groups: Vec<(String, Command, Vec<usize>)> = vec![];
                     for a in 0..self.actions.len() {
                         let c = self.actions[a].command.clone();
-                        if self.completion(s, catalog, a, c.clone(), 0, 0)?.is_none() {
+                        if !self.completable(s, catalog, Parameter::root(a), &c)? {
                             continue;
                         }
                         let key = if let Some(id) = c.unit_id.as_deref() {
@@ -206,33 +259,22 @@ impl Decoder {
                         let stage = if self.steps[a].is_empty() {
                             Stage::Leaf
                         } else {
-                            Stage::Parameters(a, 0, 0)
+                            Stage::Parameters(Parameter::root(a))
                         };
                         children.push(self.push(self.actions[a].command.clone(), stage));
                     }
                 }
-                Stage::Parameters(a, offset, depth) => {
-                    let choices = super::parameters::expand(
-                        s,
-                        &node.command,
-                        &self.actions[a],
-                        self.steps[a][offset],
-                        offset + 1 == self.steps[a].len(),
-                        catalog,
-                        &mut self.queries,
-                    )?;
-                    for (next, repeat) in choices {
-                        let offset = offset + usize::from(!repeat);
-                        if self
-                            .completion(s, catalog, a, next.clone(), offset, depth + 1)?
-                            .is_some()
-                        {
-                            let stage = if offset == self.steps[a].len() {
+                Stage::Parameters(p) => {
+                    let (first, choices) = self.branches(s, catalog, p, &node.command)?;
+                    for (i, (next, repeat)) in choices.iter().enumerate() {
+                        let child = p.child(first + i, *repeat);
+                        if self.completable(s, catalog, child, next)? {
+                            let stage = if child.offset == self.steps[p.action].len() {
                                 Stage::Leaf
                             } else {
-                                Stage::Parameters(a, offset, depth + 1)
+                                Stage::Parameters(child)
                             };
-                            children.push(self.push(next, stage));
+                            children.push(self.push(next.clone(), stage));
                         }
                     }
                 }

@@ -2,7 +2,7 @@
 mod comparison;
 mod repetition;
 use super::{
-    ffi::{Bundle, Front, Host, Info},
+    ffi::{Bundle, Front, Host, Info, StateKey},
     random::Random,
     timing::{self, Phase},
 };
@@ -30,6 +30,14 @@ pub trait Environment {
     }
     fn decode(&mut self, id: u64, prefix: usize) -> Result<Front, String>;
     fn sample(&mut self, id: u64, command: &Command, seed: u32) -> Result<Info, String>;
+    fn sample_edge(
+        &mut self,
+        id: u64,
+        command: &Command,
+        seed: u32,
+    ) -> Result<(Info, bool), String> {
+        Ok((self.sample(id, command, seed)?, false))
+    }
     fn discard_sample(&mut self, id: u64);
     fn proven_root_win(&self, _command: &Command, _actor: usize) -> Result<bool, String> {
         Ok(false)
@@ -56,6 +64,7 @@ mod tests {
         cycle: bool,
         chain: bool,
         conditional: bool,
+        deterministic: bool,
         encoded: HashMap<u64, usize>,
         maximum_position: u64,
         discarded: usize,
@@ -68,6 +77,7 @@ mod tests {
                 cycle: false,
                 chain: false,
                 conditional: false,
+                deterministic: false,
                 encoded: HashMap::new(),
                 maximum_position: 0,
                 discarded: 0,
@@ -84,13 +94,16 @@ mod tests {
         }
     }
     impl Environment for Graph {
+        fn sample_edge(&mut self, id: u64, c: &Command, seed: u32) -> Result<(Info, bool), String> {
+            Ok((self.sample(id, c, seed)?, self.deterministic))
+        }
         fn info(&self, id: u64) -> Result<Info, String> {
             Ok(Info {
                 id,
                 actor: 1,
                 ply: 1.0,
                 winner: None,
-                key: id.to_string(),
+                key: StateKey::new(id.to_le_bytes().to_vec()),
                 metrics: [0.0; 4],
             })
         }
@@ -171,7 +184,7 @@ mod tests {
                         values: if request.kind == 0 {
                             vec![0.25, 0.0, 0.0, 0.0, 0.0]
                         } else {
-                            vec![0.0; request.options.len() / 704]
+                            vec![0.0; request.option_count]
                         },
                         version: 17,
                     });
@@ -312,7 +325,7 @@ mod tests {
         let mut rng = super::super::random::testing();
         let mut seen = HashSet::new();
         let logits = [2., 0., -2.];
-        let prior = probabilities(&logits, &rng).unwrap();
+        let prior = probabilities(&logits).unwrap();
         for _ in 0..128 {
             let mut search = Search::new(8, 16, true).sample_policy(true);
             let mut reply = None;
@@ -456,6 +469,17 @@ mod tests {
         assert_eq!(result.edges.len(), 64);
         assert_eq!(graph.encoded, HashMap::from([(0, 1)]));
         assert_eq!(graph.discarded, 1100);
+        let mut cached = Graph::new(64);
+        cached.deterministic = true;
+        let same = run(&mut cached, 1100, 8);
+        assert_eq!(cached.discarded, 64);
+        assert_eq!(same.policy, result.policy);
+        assert!(
+            same.edges
+                .iter()
+                .zip(&result.edges)
+                .all(|(a, b)| a.visits == b.visits && a.total == b.total)
+        );
         assert!((result.edges.iter().map(|e| e.prior).sum::<f64>() - 1.0).abs() < 1e-7);
         assert_eq!(result.supervision.len(), 1);
         assert_eq!(result.supervision[0].target.len(), 64);
@@ -534,7 +558,7 @@ mod tests {
         graph.cycle = true;
         let result = run(&mut graph, 20, 8);
         assert_eq!(result.transpositions, 20);
-        assert_eq!(graph.discarded, 20);
+        assert_eq!(graph.discarded, 0);
         assert_eq!(result.graph_nodes, 1);
         assert_eq!(result.edges.iter().map(|e| e.visits).sum::<u64>(), 20);
         assert!((result.edges.iter().map(|e| e.total).sum::<f64>() - 5.0).abs() < 1e-8);
@@ -546,6 +570,14 @@ mod tests {
     }
 }
 impl Environment for Host {
+    fn sample_edge(
+        &mut self,
+        id: u64,
+        command: &Command,
+        seed: u32,
+    ) -> Result<(Info, bool), String> {
+        self.search_transition(id, command, seed)
+    }
     fn response_boundary(
         &mut self,
         command: &Command,
@@ -584,9 +616,10 @@ impl Environment for Host {
 
 #[derive(Clone)]
 pub struct Request {
+    pub option_count: usize,
     pub kind: u32,
     pub context: u64,
-    pub key: String,
+    pub key: Arc<StateKey>,
     pub bundle: Option<Arc<Bundle>>,
     pub options: Arc<[f32]>,
 }
@@ -632,11 +665,16 @@ struct Prefix {
     remaining: Vec<f64>,
 }
 struct Edge {
+    child: Option<Child>,
     command: Command,
     prior: f64,
     visits: u64,
     total: f64,
     paths: Vec<(f64, Vec<(usize, usize)>)>,
+}
+enum Child {
+    Node(usize),
+    Terminal(Info),
 }
 struct Node {
     info: Info,
@@ -663,8 +701,15 @@ impl Node {
             context_ready: false,
         }
     }
-    fn request(&self, kind: u32, bundle: Option<Arc<Bundle>>, options: Arc<[f32]>) -> Request {
+    fn request(
+        &self,
+        kind: u32,
+        bundle: Option<Arc<Bundle>>,
+        options: Arc<[f32]>,
+        option_count: usize,
+    ) -> Request {
         Request {
+            option_count,
             kind,
             context: self.info.id,
             key: self.info.key.clone(),
@@ -721,12 +766,12 @@ pub struct Search {
     started: bool,
     nodes: Vec<Node>,
     root_bundle: Option<Arc<Bundle>>,
-    graph: HashMap<String, usize>,
+    graph: HashMap<Arc<StateKey>, usize>,
     completed: usize,
     current: Option<usize>,
     level: usize,
     path: Vec<(usize, usize)>,
-    seen: HashSet<String>,
+    seen: HashSet<usize>,
     expansion: Option<Expansion>,
     pending: Option<Pending>,
     transpositions: usize,
@@ -773,14 +818,16 @@ macro_rules! numpy_sum {
 numpy_sum!(sum_f32, f32);
 numpy_sum!(sum_f64, f64);
 
-fn probabilities(logits: &[f32], rng: &Random) -> Result<Vec<f64>, String> {
+fn probabilities(logits: &[f32]) -> Result<Vec<f64>, String> {
     if logits.is_empty() || logits.iter().any(|v| !v.is_finite()) {
         return Err("条件策略的神经输出无效".into());
     }
     let maximum = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     // NumPy 的 SIMD exp 与系统 expf 可差一个最低位，足以改变 PUCT 近平手顺序。
-    let centered: Vec<f32> = logits.iter().map(|value| *value - maximum).collect();
-    let values = rng.exp(&centered)?;
+    let values: Vec<f32> = logits
+        .iter()
+        .map(|v| super::random::exp_shifted(v - maximum))
+        .collect();
     let total = sum_f32(&values);
     Ok(values.into_iter().map(|v| (v / total) as f64).collect())
 }
@@ -914,7 +961,7 @@ impl Search {
             if logits.len() != next.len() {
                 return Err("条件策略输出数量不符".into());
             }
-            probabilities(logits, rng)?
+            probabilities(logits)?
         } else {
             vec![1.0]
         };
@@ -1144,6 +1191,7 @@ impl Search {
                 0,
                 Some(bundle),
                 Arc::from([]),
+                0,
             )));
         }
 
@@ -1181,6 +1229,7 @@ impl Search {
                                 sign: if info.actor == actor { 1. } else { -1. },
                             });
                             return Ok(Progress::Request(Request {
+                                option_count: 0,
                                 kind: if self.lazy_value { 2 } else { 0 },
                                 context: info.id,
                                 key: info.key,
@@ -1198,7 +1247,7 @@ impl Search {
                 self.level = 0;
                 self.path.clear();
                 self.seen.clear();
-                self.seen.insert(self.nodes[0].info.key.clone());
+                self.seen.insert(0);
             }
             let node = self.current.unwrap();
             let after_reply = self.nodes[node].info.ply >= self.nodes[0].info.ply + 2.;
@@ -1212,6 +1261,7 @@ impl Search {
                         2,
                         Some(bundle),
                         Arc::from([]),
+                        0,
                     )));
                 }
                 self.backup(
@@ -1285,6 +1335,7 @@ impl Search {
                             let index = parent.edges.len();
                             parent.by_command.insert(key, index);
                             parent.edges.push(Edge {
+                                child: None,
                                 command,
                                 prior,
                                 visits: 0,
@@ -1312,11 +1363,13 @@ impl Search {
                                 0,
                                 Some(bundle),
                                 Arc::from([]),
+                                0,
                             )));
                         }
                         // 只有根节点的多选特征会写入监督样本。
                         let options = (node == 0).then(|| front.options.clone());
-                        let request = self.nodes[node].request(1, None, front.options);
+                        let request =
+                            self.nodes[node].request(1, None, front.options, front.next.len());
                         self.pending = Some(Pending::Decode {
                             node,
                             prefix,
@@ -1431,6 +1484,7 @@ impl Search {
                             sign: if actor == result.actor { 1. } else { -1. },
                         });
                         return Ok(Progress::Request(Request {
+                            option_count: 0,
                             kind: 2,
                             context: result.id,
                             key: result.key,
@@ -1480,14 +1534,38 @@ impl Search {
             } else {
                 rng.simulation_seed()
             };
-            let result = environment.sample(
-                self.nodes[node].info.id,
-                &self.nodes[node].edges[edge].command,
-                seed,
-            )?;
             self.path.push((node, edge));
+            // 即使命中缓存也先消耗本次模拟种子，保证旧搜索和恢复后的随机流逐步对应。
+            let result = match &self.nodes[node].edges[edge].child {
+                Some(Child::Node(child)) => {
+                    self.follow(*child);
+                    continue;
+                }
+                Some(Child::Terminal(info)) => info.clone(),
+                None => {
+                    let (result, deterministic) = environment.sample_edge(
+                        self.nodes[node].info.id,
+                        &self.nodes[node].edges[edge].command,
+                        seed,
+                    )?;
+                    if result.winner.is_some() {
+                        environment.discard_sample(result.id);
+                        if deterministic {
+                            self.nodes[node].edges[edge].child =
+                                Some(Child::Terminal(result.clone()));
+                        }
+                    } else if deterministic {
+                        let child = self
+                            .graph
+                            .get(&result.key)
+                            .copied()
+                            .unwrap_or(self.nodes.len());
+                        self.nodes[node].edges[edge].child = Some(Child::Node(child));
+                    }
+                    result
+                }
+            };
             if let Some(winner) = &result.winner {
-                environment.discard_sample(result.id);
                 if node == 0
                     && let Some(c) = &mut self.comparison
                 {
@@ -1518,23 +1596,13 @@ impl Search {
             }
             if let Some(&child) = self.graph.get(&result.key) {
                 // 转置沿用图里已有的局面；本次样本从未进入图。
-                environment.discard_sample(result.id);
-                self.transpositions += 1;
-                if self.seen.contains(&result.key) {
-                    self.backup(
-                        self.nodes[child].info.actor,
-                        self.nodes[child].value,
-                        self.nodes[child].info.ply,
-                        false,
-                    );
-                } else {
-                    self.seen.insert(result.key);
-                    self.current = Some(child);
-                    self.level += 1;
+                if result.id != self.nodes[child].info.id {
+                    environment.discard_sample(result.id);
                 }
+                self.follow(child);
             } else if self.turn_search {
                 let child = self.nodes.len();
-                self.seen.insert(result.key.clone());
+                self.seen.insert(child);
                 self.graph.insert(result.key.clone(), child);
                 self.nodes.push(Node::new(result));
                 self.current = Some(child);
@@ -1558,8 +1626,20 @@ impl Search {
                     if self.lazy_value { 2 } else { 0 },
                     Some(bundle),
                     Arc::from([]),
+                    0,
                 )));
             }
+        }
+    }
+
+    fn follow(&mut self, child: usize) {
+        self.transpositions += 1;
+        let next = &self.nodes[child];
+        if !self.seen.insert(child) {
+            self.backup(next.info.actor, next.value, next.info.ply, false);
+        } else {
+            self.current = Some(child);
+            self.level += 1;
         }
     }
 }

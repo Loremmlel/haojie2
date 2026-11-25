@@ -4,12 +4,9 @@ import copy
 import ctypes
 import io
 import os
-import subprocess
-import sys
 import tempfile
 import threading
 import time
-import types
 import unittest
 from unittest.mock import patch
 from pathlib import Path
@@ -18,29 +15,13 @@ import numpy as np
 import torch
 
 from training.haojie.native import Environment
-from training.haojie.native_pool import NativePool
+from training.haojie.native_pool import NativePool, PackedInputs
+from training.haojie.model import collate_states, collate_options
 from training.haojie.runtime.config import Config
 from training.haojie.runtime.trainer import Trainer
 from training.haojie.runtime.storage import GameBuffer
 from training.tests.test_training import bundle
-
-
-def reference_search():
-    """参考只从已提交版本读取，不保留另一条生产搜索路径。"""
-    name = "haojie_search_reference_7cc4ba9"
-    if name not in sys.modules:
-        root = Path(__file__).resolve().parents[2]
-        source = subprocess.check_output(
-            ["git", "show", "7cc4ba9:training/haojie/search.py"],
-            cwd=root,
-            text=True,
-            encoding="utf-8",
-        )
-        module = types.ModuleType(name)
-        module.__file__ = "git:7cc4ba9:training/haojie/search.py"
-        sys.modules[name] = module
-        exec(compile(source, module.__file__, "exec"), module.__dict__)
-    return sys.modules[name]
+from training.tests import reference_search
 
 
 def feedback(op, count):
@@ -61,7 +42,7 @@ def decoded(bits):
 
 def oracle_command(environment, rng, config, game, step):
     deep = rng.random() < config.full_fraction
-    generator = reference_search().search(
+    generator = reference_search.search(
         environment,
         rng,
         simulations=config.simulations if deep else config.fast_simulations,
@@ -163,6 +144,84 @@ def paused_snapshot(pool):
 
 
 class PipelineTests(unittest.TestCase):
+    def test_two_waves_hold_independent_request_arrays(self):
+        cfg = Config(
+            device="cpu",
+            workers=1,
+            games_per_worker=2,
+            simulations=2,
+            fast_simulations=2,
+        )
+        with NativePool(cfg) as pool, Environment(91) as env:
+            for cmd in (
+                {"type": "summon", "ultimate": False},
+                {"type": "summon", "ultimate": False},
+                {"type": "begin"},
+            ):
+                env.call("apply", command=cmd)
+            state = env.call("snapshot")
+            batches = []
+            for lane in range(2):
+                pool.assign(
+                    lane,
+                    dict(id=lane, seed=91, opponent="self"),
+                    {"environment": state},
+                )
+                batch = pool.take_requests(1, 1000, slot=lane)
+                self.assertIsNotNone(batch)
+                batches.append(batch)
+            for batch in reversed(batches):
+                with batch:
+                    req = batch.requests[0]
+                    self.assertEqual(req.lane, batch.slot)
+                    self.assertEqual(len(req.key), 64)
+                    batch.reply([feedback(req.op, len(req.arrays[0]))], [7])
+
+    def test_native_packing_matches_tensor_inputs(self):
+        device = torch.device("cpu")
+        packer = PackedInputs(device)
+        checked = set()
+
+        def verify(request):
+            tensors = packer.pack([request])
+            expected = (
+                collate_states([request.arrays], device)
+                if request.op == "encode"
+                else collate_options([request.arrays[0]], device)
+            )
+            self.assertEqual(len(tensors), len(expected))
+            for actual, original in zip(tensors, expected):
+                torch.testing.assert_close(actual, original, rtol=0, atol=0)
+            checked.add(request.op)
+            return feedback(request.op, len(request.arrays[0]))
+
+        config = Config(
+            device="cpu",
+            workers=1,
+            games_per_worker=1,
+            simulations=2,
+            fast_simulations=2,
+            depth=2,
+        )
+        with Environment(91) as env, NativePool(config) as pool:
+            for cmd in (
+                {"type": "summon", "ultimate": False},
+                {"type": "summon", "ultimate": False},
+                {"type": "begin"},
+            ):
+                env.call("apply", command=cmd)
+            pool.assign(
+                0,
+                dict(id=0, seed=91, opponent="self"),
+                {"environment": env.call("snapshot")},
+            )
+            for _ in range(6):
+                record = next_record(pool, verify)
+                pool.ack_records([0])
+                if checked == {"encode", "decode"} or record.get("done"):
+                    break
+        self.assertEqual(checked, {"encode", "decode"})
+
     def test_comparison_public_search_ignores_private_environment_random_state(self):
         with Environment(91) as env:
             for command in (

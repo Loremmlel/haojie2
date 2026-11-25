@@ -18,7 +18,7 @@ from training.haojie.model import ModelConfig, Network
 from training.haojie.transfer import export_run
 from training.haojie.runtime.storage import GameBuffer, Replay, atomic_json
 from training.haojie.runtime.trainer import Trainer
-from training.tests.bench_pipeline import equal_tree
+from training.tests.helpers import equal_tree
 from training.tests.test_training import bundle
 
 
@@ -37,6 +37,47 @@ def sample(writer, step=1, winner=None):
 
 
 class StorageTests(unittest.TestCase):
+    def test_mixed_action_widths_and_legacy_replay_keep_integer_references(self):
+        writer = GameBuffer(dict(id=1, seed=19, opponent="self"))
+        states = bundle()
+        states[0][0, 6] = 0.123456
+        choices = [np.zeros((2, w), np.float32) for w in (48, 704)]
+        for options in choices:
+            options[1, 42] = 513
+        choices[1][1, -1] = 7
+        writer.sample(
+            states,
+            [(options, np.array([0, 1], np.float32), 1.0) for options in choices],
+            1,
+            1,
+            0,
+        )
+        writer.transition(
+            {"ply": 1, "winner": None, "metrics": [0] * 4}, {"type": "end"}
+        )
+        game = writer.flush()
+        saved = game["chunks"][0]
+        self.assertEqual(saved["states"].dtype, np.uint16)
+        dense = dict(saved)
+        dense.pop("option_widths")
+        dense.pop("option_values")
+        dense["states"] = states[0]
+        dense["records"] = states[1]
+        dense["relations"] = states[3].reshape(-1, 8)
+        dense["options"] = np.concatenate(
+            [np.pad(choices[0], ((0, 0), (0, 656))), choices[1]]
+        )
+        for chunk in (saved, dense):
+            row = Replay(games=[{**game, "chunks": [chunk]}]).batch(
+                1, np.random.default_rng(7)
+            )[0]
+            expected = torch.from_numpy(states[0]).bfloat16()
+            torch.testing.assert_close(
+                torch.from_numpy(row[0][0]).bfloat16(), expected, rtol=0, atol=0
+            )
+            self.assertEqual([options[1, 42] for options, _, _ in row[1]], [513, 513])
+            self.assertEqual(row[1][1][0][1, -1], 7)
+
     def test_atomic_status_retries_windows_reader_lock(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "status.json"

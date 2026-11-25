@@ -203,7 +203,8 @@ fn handle(
         "classic-relations" => {
             let catalog = catalog.as_ref().ok_or("initialize first")?;
             let state = crate::options::position(&request["observation"])?;
-            let (_, bundle) = crate::learning::encoding::Compact::new(&state, catalog)?;
+            let public = runtime::public_view(&state, runtime::viewer(&state))?;
+            let (_, bundle) = crate::learning::encoding::Compact::new(&public, catalog)?;
             Ok(
                 json!({"entities":bundle.states.len()/crate::learning::encoding::STATE_WIDTH,
                       "records":bundle.owners.len(),"relations":bundle.relations}),

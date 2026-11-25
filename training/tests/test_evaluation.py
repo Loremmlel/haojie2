@@ -27,12 +27,70 @@ from training.haojie.runtime.gpu import Local
 from training.haojie.runtime.evaluation import (
     EvaluationSchedule,
     HistoryEvaluationSchedule,
+    SharedRounds,
     read_evaluation,
 )
 from training.haojie.runtime.storage import atomic_json
 
 
 class EvaluationTests(unittest.TestCase):
+    def test_shared_round_hands_off_unfinished_pairs_and_resumes(self):
+        torch.set_num_threads(1)
+        net = Network(ModelConfig(width=32)).eval()
+        calls = []
+
+        def serve(op, **data):
+            calls.append(op)
+            if op == "round_models":
+                return [net for _ in data["paths"]]
+            return data["runner"].infer(data["jobs"])
+
+        local = Mock()
+        local.call.side_effect = serve
+        with tempfile.TemporaryDirectory() as directory:
+            job = Path(directory) / "history-evaluations" / "round-shared"
+            job.mkdir(parents=True)
+            manifest = dict(
+                kind="history",
+                version=2,
+                opponents=[1],
+                started_at=time.time(),
+                seed=71,
+                games=2,
+                simulations=1,
+                depth=2,
+                max_commands=4,
+                device="cpu",
+            )
+            atomic_json(job / "round.json", manifest)
+            rounds = SharedRounds(local)
+
+            def interrupt_after_one(*args, **kwargs):
+                for row in play_frozen_pairs(*args, **kwargs):
+                    yield row
+                    rounds.stopping.set()
+                    break
+
+            with patch(
+                "training.haojie.evaluation.play_frozen_pairs",
+                side_effect=interrupt_after_one,
+            ), patch("training.haojie.runtime.evaluation.launch_round") as handoff:
+                self.assertFalse(rounds.launch(job, manifest).future.result(timeout=30))
+                rounds.close()
+                handoff.assert_called_once_with(job, manifest, following=[])
+            self.assertEqual(
+                read_evaluation(directory, "history-evaluations")["completed"], 1
+            )
+            resumed = SharedRounds(local)
+            try:
+                self.assertTrue(resumed.launch(job, manifest).future.result(timeout=30))
+            finally:
+                resumed.close()
+            status = read_evaluation(directory, "history-evaluations")
+            self.assertEqual((status["state"], status["completed"]), ("completed", 2))
+            self.assertEqual({r["learner"] for r in status["results"]}, {1, 2})
+            self.assertIn("round_infer", calls)
+
     def test_average_uses_three_distinct_earlier_versions_and_keeps_markers(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
@@ -226,9 +284,15 @@ class EvaluationTests(unittest.TestCase):
             config = Config(device="cpu", depth=7, simulations=3)
             schedule = HistoryEvaluationSchedule(directory, config)
             entries = [{"version": v} for v in (0, 16, 32, 48)]
-            schedule.enqueue(entries[:2])
-            schedule.enqueue(entries[:3])
-            schedule.enqueue(entries)
+            with patch(
+                "training.haojie.runtime.evaluation.time.time_ns",
+                return_value=1700000000000000000,
+            ):
+                schedule.enqueue(entries[:2])
+                schedule.enqueue(entries[:3])
+                schedule.enqueue(entries)
+                for queued in schedule.preparing:
+                    queued.result()
             process = Mock(pid=os.getpid())
             process.poll.return_value = None
             with patch(

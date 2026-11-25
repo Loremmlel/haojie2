@@ -117,48 +117,51 @@ def finish_trajectory(writer, winner, limit=128):
         raise ValueError("同一正式命令重复记录了探索路径")
     written = 0
     with Environment(game["seed"]) as judge:
-        for step, command in enumerate(writer.data["commands"]):
-            if step in selected:
-                note = selected[step]
-                info, bundle = judge.encode()
-                assert info["winner"] is None and info["actor"] == note["actor"]
-                prefix = 0
-                decisions = []
-                for choice in note["choices"]:
-                    front, options = judge.decode(0, prefix)
-                    if front["leaf"] or not 0 <= choice < front["count"]:
-                        raise ValueError("正式采样路径与合法前缀不符")
-                    if front["count"] > 1:
-                        target = np.zeros(front["count"], np.float32)
-                        target[choice] = 1
-                        decisions.append((options, target, 1.0))
-                    prefix = front["next"][choice]
-                leaf, _ = judge.decode(0, prefix)
-                if leaf.get("command") != command or not decisions:
-                    raise ValueError("终局策略标签必须对应实际执行的非强制命令")
-                score = 0 if winner == "draw" else 1 if winner == info["actor"] else -1
-                writer.data.setdefault("terminal_policy", []).append(
-                    dict(note, step=step, score=score)
-                )
-                writer.sample(
-                    bundle,
-                    decisions,
-                    info["actor"],
-                    info["ply"],
-                    note["version"],
-                    step=step,
-                    feedback=(
-                        note["log_probability"],
-                        score - note["value"],
-                        note["mix"],
-                    ),
-                )
-                written += 1
-                if written % 16 == 0:
-                    writer.flush()
-            info = judge.call("apply", command=command)
-            if info.get("rejected"):
-                raise ValueError("复算终局策略样本时裁判拒绝命令")
+        commands = writer.data["commands"]
+        cursor = 0
+        for step in sorted(selected):
+            if step > cursor:
+                judge.call("replay", commands=commands[cursor:step])
+            cursor = step
+            command = commands[step]
+            note = selected[step]
+            info, bundle = judge.encode()
+            assert info["winner"] is None and info["actor"] == note["actor"]
+            prefix = 0
+            decisions = []
+            for choice in note["choices"]:
+                front, options = judge.decode(0, prefix)
+                if front["leaf"] or not 0 <= choice < front["count"]:
+                    raise ValueError("正式采样路径与合法前缀不符")
+                if front["count"] > 1:
+                    target = np.zeros(front["count"], np.float32)
+                    target[choice] = 1
+                    decisions.append((options, target, 1.0))
+                prefix = front["next"][choice]
+            leaf, _ = judge.decode(0, prefix)
+            if leaf.get("command") != command or not decisions:
+                raise ValueError("终局策略标签必须对应实际执行的非强制命令")
+            score = 0 if winner == "draw" else 1 if winner == info["actor"] else -1
+            writer.data.setdefault("terminal_policy", []).append(
+                dict(note, step=step, score=score)
+            )
+            writer.sample(
+                bundle,
+                decisions,
+                info["actor"],
+                info["ply"],
+                note["version"],
+                step=step,
+                feedback=(
+                    note["log_probability"],
+                    score - note["value"],
+                    note["mix"],
+                ),
+            )
+            written += 1
+            if written % 16 == 0:
+                writer.flush()
+        info = judge.call("replay", commands=commands[cursor:])
         if info["winner"] != winner or written != len(selected):
             raise ValueError("终局或轨迹样本位置与正式对局不符")
     return written

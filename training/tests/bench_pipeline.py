@@ -2,6 +2,7 @@
 
 import argparse
 import copy
+from contextlib import ExitStack
 from dataclasses import asdict
 import json
 import os
@@ -14,23 +15,78 @@ import sys
 import tempfile
 import threading
 import time
+from unittest.mock import patch
 
 import numpy as np
+from training.tests.helpers import equal_tree
 
 
-def starting_positions(directory):
-    import torch
+def policy_fixture(env, number, seed):
+    from training.haojie.runtime.storage import GameBuffer
+
+    info, bundle = env.encode()
+    command = env.call("teacher-next", difficulty="easy")["command"]
+    decisions = []
+    for prefix, choice in env.call("trace", command=command):
+        front, options = env.decode(0, prefix)
+        if front["count"] > 1:
+            target = np.zeros(front["count"], np.float32)
+            target[choice] = 1
+            decisions.append((options, target, 1.0))
+    writer = GameBuffer(dict(id=number, seed=seed, opponent="self"), comparison=True)
+    writer.sample(bundle, decisions, info["actor"], info["ply"], 0, keep_value=True)
+    writer.transition(env.call("apply", command=command), command)
+    return writer.flush()
+
+
+def starting_positions(saved):
+    from training.haojie.native import Environment
 
     positions = []
-    saved = torch.load(
-        directory / "checkpoint.pt", map_location="cpu", weights_only=False
-    )
-    if saved["format"] != "haojie-classic-training-v3":
-        raise ValueError("基准只接受 v3 检查点")
-    if not saved["replay"]:
-        raise ValueError(
-            "此轻量检查点不含回放；固定工作量基准需要已有的含回放 v3 检查点"
+    if not saved.get("replay"):
+        # 轻量恢复点保留真实在途局面。缺少的起点从固定种子实走，准备时间不计入吞吐。
+        lanes = sorted(
+            (
+                lane
+                for group in saved.get("workers", {}).values()
+                for lane in group
+                if not lane["environment"]["state"].get("winner")
+            ),
+            key=lambda lane: lane["game"]["id"],
         )
+        games = []
+        for i in range(16):
+            seed = 910001 + i
+            with Environment(seed) as env:
+                step = 0
+                if i < len(lanes):
+                    lane = lanes[i]
+                    env.call("restore", snapshot=lane["environment"])
+                    seed, step = lane["game"]["seed"], lane["steps"]
+                else:
+                    for _ in range(8 + 2 * i):
+                        command = env.call("teacher-next", difficulty="easy")["command"]
+                        env.call("apply", command=command)
+                        step += 1
+                positions.append(
+                    dict(
+                        source_game=seed,
+                        source_step=step,
+                        environment=env.call("snapshot"),
+                    )
+                )
+                games.append(policy_fixture(env, i, seed))
+        if not any(len(c["policy_rows"]) for game in games for c in game["chunks"]):
+            # 恰好全为强制命令时，给固定学习工作量补一个真实可选择的起手。
+            with Environment(910001) as env:
+                for _ in range(64):
+                    game = policy_fixture(env, len(games), 910001)
+                    if len(game["chunks"][0]["policy_rows"]):
+                        games.append(game)
+                        break
+                else:
+                    raise ValueError("基准起点未产生可学习的策略决策")
+        return positions, games
     games = saved["replay"][:4]
     for game in games:
         meta = game["metadata"]
@@ -55,8 +111,11 @@ def starting_positions(directory):
                             "environment": env.call("snapshot"),
                         }
                     )
-    if len(positions) != 16:
-        raise ValueError("基准需要四局已有轨迹，每局可提取四个非终局起点")
+    if len(positions) < 16 or not any(g["chunks"] for g in games):
+        extra_positions, extra_games = starting_positions({**saved, "replay": []})
+        positions.extend(extra_positions[: 16 - len(positions)])
+        if not any(g["chunks"] for g in games):
+            games = extra_games
     return positions, games
 
 
@@ -116,57 +175,48 @@ class Feedback:
         self.path = Path(os.environ["HAOJIE_BENCH_FEEDBACK"])
         self.values = {} if record else pickle.loads(self.path.read_bytes())
         self.positions = {}
+        self.contexts = {}
         original = executor_class.infer
 
-        def controlled(executor, jobs):
-            outputs = original(executor, jobs)
-            for i, (_, request, owner) in enumerate(jobs):
-                game, step = executor.bindings[owner][0]
-                cursor = self.positions.get((game, step), 0)
-                self.positions[game, step] = cursor + 1
-                key = game % 16, step, cursor
-                descriptor = (
-                    request.op,
-                    request.context,
-                    tuple((v.shape, v.dtype.str) for v in request.arrays),
-                )
-                if record and key not in self.values:
-                    self.values[key] = (*descriptor, outputs[i].copy())
-                else:
-                    if descriptor != self.values[key][:3]:
-                        raise AssertionError(
-                            f"冻结请求分岔: {key}: {descriptor[:2]} != {self.values[key][:2]}"
-                        )
-                    outputs[i] = self.values[key][3]
-            return outputs
+        def controlled(executor, jobs, *, slot=None, models=None):
+            def apply_feedback(outputs):
+                for i, (_, request, owner) in enumerate(jobs):
+                    game, step = executor.bindings[owner][0]
+                    cursor = self.positions.get((game, step), 0)
+                    self.positions[game, step] = cursor + 1
+                    key = game % 16, step, cursor
+                    contexts = self.contexts.setdefault((game, step), {})
+                    descriptor = (
+                        request.op,
+                        contexts.setdefault(request.context, len(contexts)),
+                        tuple(
+                            (
+                                v.shape[:1] if request.op == "decode" else v.shape,
+                                v.dtype.str,
+                            )
+                            for v in request.arrays
+                        ),
+                    )
+                    if record and key not in self.values:
+                        self.values[key] = (*descriptor, outputs[i].copy())
+                    else:
+                        if descriptor != self.values[key][:3]:
+                            raise AssertionError(
+                                f"冻结请求分岔: {key}: {descriptor[:2]} != {self.values[key][:2]}"
+                            )
+                        outputs[i] = self.values[key][3]
+                return outputs
 
-        executor_class.infer = controlled
+            if slot is None:
+                return apply_feedback(original(executor, jobs))
+            ready, finish = original(executor, jobs, slot=slot, models=models)
+            return ready, lambda: apply_feedback(finish())
+
+        self.infer = controlled
 
     def finish(self):
         if self.record:
             self.path.write_bytes(pickle.dumps(self.values))
-
-
-def equal_tree(actual, expected, path="root"):
-    if isinstance(expected, np.ndarray):
-        if path.endswith((".targets", ".weights")):
-            np.testing.assert_allclose(
-                actual, expected, rtol=1e-6, atol=1e-7, err_msg=path
-            )
-        else:
-            np.testing.assert_array_equal(actual, expected, err_msg=path)
-    elif isinstance(expected, dict):
-        if actual.keys() != expected.keys():
-            raise AssertionError(f"{path}: 字段不同")
-        for key in expected:
-            equal_tree(actual[key], expected[key], f"{path}.{key}")
-    elif isinstance(expected, (tuple, list)):
-        if len(actual) != len(expected):
-            raise AssertionError(f"{path}: 长度不同")
-        for index, (left, right) in enumerate(zip(actual, expected)):
-            equal_tree(left, right, f"{path}.{index}")
-    elif actual != expected:
-        raise AssertionError(f"{path}: {actual!r} != {expected!r}")
 
 
 def records(count, buffered):
@@ -189,12 +239,41 @@ def records(count, buffered):
     return {"cases": cases, "traces": traces}
 
 
+def comparable_signature(signature):
+    """按实际送进网络的 BF16 数值以及无损候选索引比较新旧回放布局。"""
+    import torch
+    from training.haojie.model import ACTION_WIDTH
+
+    def comparable_chunk(original):
+        chunk = dict(original)
+        for name in ("states", "records", "relations"):
+            values = chunk[name]
+            if values.dtype != np.uint16:
+                chunk[name] = (
+                    torch.from_numpy(values).bfloat16().view(torch.uint16).numpy()
+                )
+        if "option_values" in chunk:
+            rows, spans = chunk["option_offsets"], chunk.pop("option_values")
+            dense = np.zeros((rows[-1], ACTION_WIDTH), np.float32)
+            for i, width in enumerate(chunk.pop("option_widths")):
+                dense[rows[i] : rows[i + 1], :width] = chunk["options"][
+                    spans[i] : spans[i + 1]
+                ].reshape(-1, width)
+            chunk["options"] = dense
+        return chunk
+
+    return {
+        **signature,
+        "cases": {
+            i: {**case, "chunks": [comparable_chunk(c) for c in case["chunks"]]}
+            for i, case in signature["cases"].items()
+        },
+    }
+
+
 def execute(args):
     import torch
     from training.haojie.runtime.config import Config
-
-    global Environment
-    from training.haojie.native import Environment
 
     output = Path(args.output).resolve()
     output.mkdir(parents=True, exist_ok=False)
@@ -202,26 +281,35 @@ def execute(args):
         HAOJIE_BENCH_OUTPUT=str(output),
         HAOJIE_BENCH_FEEDBACK=str(Path(args.feedback).resolve()),
     )
-    starts, replay = starting_positions(Path(args.checkpoint).resolve().parent)
     saved = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
+    original_config = Config.from_checkpoint(saved)
+    starts, replay = starting_positions(saved)
     updates = args.tasks * args.commands // args.batch
     config = Config(
+        recipe=original_config.recipe,
+        value_game_budget=original_config.value_game_budget,
+        freeze_board_value=original_config.freeze_board_value,
         workers=args.workers,
         games_per_worker=64 // args.workers,
         batch=args.batch,
         warmup_games=0,
         teacher_fraction=0,
-        teacher_label_interval=0,
+        teacher_label_interval=16 if original_config.comparison else 0,
+        reply_interval=0,
         history_fraction=0,
         max_commands=args.commands,
         sample_reuse=0,
         save_seconds=0,
+        evaluation_seconds=0,
+        history_evaluation_games=0,
         publish_updates=updates + 1,
     )
     state = {"assigned": 0, "completed": 0, "full_at": None, "last_write": 0.0}
     sampler = None
     feedback = None
-    with tempfile.TemporaryDirectory(prefix="haojie-steady-workload-") as directory:
+    with tempfile.TemporaryDirectory(
+        prefix="haojie-steady-workload-"
+    ) as directory, ExitStack() as patches:
         from training.haojie.runtime.trainer import Trainer
         from training.haojie.runtime.storage import Replay
         from training.haojie.runtime import pipeline, gpu
@@ -246,9 +334,11 @@ def execute(args):
             role("coordinator")
             return run_coordinator(self)
 
-        NativePool.assign, NativePool.status = seeded, tracked_status
-        pipeline.Coordinator.run = coordinated
+        patches.enter_context(patch.object(NativePool, "assign", seeded))
+        patches.enter_context(patch.object(NativePool, "status", tracked_status))
+        patches.enter_context(patch.object(pipeline.Coordinator, "run", coordinated))
         feedback = Feedback(gpu.Executor, args.capture)
+        patches.enter_context(patch.object(gpu.Executor, "infer", feedback.infer))
         trainer = Trainer(directory, config, initial_weights=saved["model"])
         role("gpu")
         trainer.restore_optimizer(copy.deepcopy(saved["optimizer"]))
@@ -373,6 +463,10 @@ def execute(args):
                 "seconds": elapsed,
                 **trainer.stats,
                 "commands_per_second": trainer.stats["commands"] / elapsed,
+                "new_positions_per_second": trainer.stats["samples"] / elapsed,
+                "collected_replay_bytes": sum(
+                    game["bytes"] for game in buffered.values()
+                ),
                 "trained_samples_per_second": trainer.stats["trained_samples"]
                 / elapsed,
             }
@@ -713,7 +807,9 @@ def main():
         for label, workers, profile in ordered:
             target = root / f"{trial}-{label}"
             result = invoke(workers, target, profile)
-            signature = pickle.loads((target / "signature.pkl").read_bytes())
+            signature = comparable_signature(
+                pickle.loads((target / "signature.pkl").read_bytes())
+            )
             if reference is None:
                 reference = signature
             else:

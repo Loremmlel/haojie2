@@ -655,9 +655,7 @@ class Trainer(Compute):
         else:
             # 整局留出不向学习器提供样本。只在登记参照时从相同开局重放到当前决策。
             with Environment(writer.game["seed"]) as env:
-                for command in writer.data["commands"]:
-                    if env.call("apply", command=command).get("rejected"):
-                        raise ValueError("事前参照棋谱不能重放")
+                env.call("replay", commands=writer.data["commands"])
                 info, bundle = env.encode()
                 if (info["actor"], info["ply"]) != (
                     record["comparison"]["actor"],
@@ -931,8 +929,8 @@ class Trainer(Compute):
         event["soft_target"] = target
         self.credit += self.config.batch
 
-    def checkpoint_snapshot(self, workers, weights=None):
-        # 学习与原生线程均已暂停；未完成搜索在恢复时用原命令 RNG 重算。
+    def checkpoint_snapshot(self, workers, weights=None, *, frozen=None):
+        # workers 与 GPU 状态取自同一保存屏障。未完成搜索从原命令 RNG 重算。
         for lanes in workers.values():
             for lane in lanes:
                 self.event(
@@ -1010,7 +1008,17 @@ class Trainer(Compute):
                     if g.get("terminal_policy") and g["metadata"]["winner"] is not None
                 ][-16:]
         # 固定模型、优化器和小型状态；周期保存不清空正在使用的内存题库。
-        return copy.deepcopy(payload)
+        if frozen is None:
+            return copy.deepcopy(payload)
+        # GPU 所有者已复制可训练张量，发布版本在替换或淘汰前只读。
+        for name in ("model", "optimizer", "weights"):
+            payload.pop(name)
+        return dict(
+            copy.deepcopy(payload),
+            model=frozen["model"],
+            optimizer=frozen["optimizer"],
+            weights=weights,
+        )
 
     def write_checkpoint(self, payload):
         started = time.perf_counter()

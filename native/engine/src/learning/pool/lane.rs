@@ -3,7 +3,7 @@ use super::{Array, Config, Record};
 use crate::{
     learning::{
         ffi::{Bundle, Host, Info},
-        random::{Functions, Random},
+        random::Random,
         search::{Progress, Repetitions, Reply, Request, Search, SearchResult, Supervision},
         timing::{self, Phase},
     },
@@ -25,7 +25,7 @@ pub struct Lane {
     pub info: Info,
     pub root_version: Option<i64>,
     pub done: bool,
-    host: Host,
+    pub(super) host: Host,
     rng: Random,
     root_rng: Option<Random>,
     root_teacher: Option<Value>,
@@ -38,7 +38,7 @@ pub struct Lane {
 }
 
 impl Lane {
-    pub fn new(input: &Value, config: Arc<Config>, functions: Functions) -> Result<Self, String> {
+    pub fn new(input: &Value, config: Arc<Config>) -> Result<Self, String> {
         let game = input["game"].clone();
         let mut host = Host::new(game["seed"].as_u64().ok_or("缺少对局seed")? as u32)?;
         let restored = &input["restored"];
@@ -48,14 +48,11 @@ impl Lane {
                 host.teacher_restore(&restored["teacher"]);
             }
         }
-        let rng = Random::from_value(
-            if restored.is_null() {
-                &input["rng"]
-            } else {
-                &restored["rng"]
-            },
-            functions,
-        )?;
+        let rng = Random::from_value(if restored.is_null() {
+            &input["rng"]
+        } else {
+            &restored["rng"]
+        })?;
         Ok(Self {
             game,
             steps: restored["steps"].as_u64().unwrap_or(0),
@@ -369,7 +366,8 @@ impl Lane {
             for decision in decisions {
                 let index = arrays.len();
                 let count = decision.target.len();
-                arrays.push(Array { values: decision.options, shape: vec![count, 704] });
+                let width = decision.options.len()/count;
+                arrays.push(Array { values: decision.options, shape: vec![count, width] });
                 arrays.push(Array { values: decision.target, shape: vec![count] });
                 metadata.push(json!({"options":index,"target":index+1,"weight":decision.weight}));
             }

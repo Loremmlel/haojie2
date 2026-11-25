@@ -1,6 +1,7 @@
 """GPU 计算所有者；共用推理与学习数学，协调端仅持有 CPU 恢复状态。"""
 
 import time
+import math
 
 import numpy as np
 import torch
@@ -8,6 +9,7 @@ from torch.nn import functional as F
 
 from ..model import Network, collate_states, collate_options, device_for_bf16
 from ..profiling import Profile
+from ..native_pool import PackedInputs
 from .optimizer import CompensatedAdamW
 
 
@@ -99,7 +101,7 @@ class Compute:
             if version not in live and version not in self.weights.history:
                 del self.inference_models[version]
 
-    def infer(self, jobs):
+    def infer(self, jobs, *, slot=None, models=None):
         with self.profile.stage("inference.activate"):
             self.activate()
         with self.profile.stage("inference.group"):
@@ -109,6 +111,27 @@ class Compute:
             layouts = []
             grouped = {}
             for i, (version, request, owner) in enumerate(jobs):
+                if (
+                    request.op == "encode"
+                    and hasattr(self, "previous_encodings")
+                    and hasattr(request, "token")
+                ):
+                    item = self.previous_encodings.get(owner, {}).get(
+                        (request.token, version)
+                    )
+                    if item is not None:
+                        context, output[i] = item
+                        self.contexts.setdefault(owner, {})[
+                            request.context, version
+                        ] = context
+                        self.current_encodings.setdefault(owner, {})[
+                            request.token, version
+                        ] = item
+                        self.stats["inference_roots"] += 1
+                        self.stats["reused_encodes"] = (
+                            self.stats.get("reused_encodes", 0) + 1
+                        )
+                        continue
                 grouped.setdefault((version, request.op), []).append(i)
             self.profile.observe("inference.input_batch", len(jobs))
             self.profile.observe("inference.groups", len(grouped))
@@ -118,7 +141,11 @@ class Compute:
                 with self.profile.stage("inference.group_sort"):
                     indices.sort(key=lambda i: len(jobs[i][1].arrays[0]))
                 with self.profile.stage("inference.model_lookup"):
-                    model = self.inference_model(version)
+                    model = (
+                        models[version]
+                        if models is not None
+                        else self.inference_model(version)
+                    )
                 for offset in range(0, len(indices), self.config.inference_batch):
                     selection = indices[offset : offset + self.config.inference_batch]
                     if self.profile.enabled:
@@ -144,8 +171,20 @@ class Compute:
                             )
                     sampled = self.profile.select(op, 32, len(selection))
                     cuda = sampled and self.device.type == "cuda"
+                    native = self.device.type == "cuda" and hasattr(
+                        jobs[selection[0]][1], "_batch"
+                    )
+                    if native and (op != "value" or hasattr(model, "board_value")):
+                        if not hasattr(self, "packed_inputs"):
+                            self.packed_inputs = PackedInputs(self.device)
+                        with self.profile.stage("inference." + op + ".native_pack"):
+                            native_tensors = self.packed_inputs.pack(
+                                [jobs[i][1] for i in selection]
+                            )
+                    else:
+                        native_tensors = None
                     if op == "encode":
-                        tensors = collate_states(
+                        tensors = native_tensors or collate_states(
                             [jobs[i][1].arrays for i in selection],
                             self.device,
                             pinned=self.device.type == "cuda",
@@ -174,10 +213,14 @@ class Compute:
                                 ].clone()
                         self.stats["inference_roots"] += len(selection)
                     elif op == "value":
-                        values = model.leaf_value(
-                            [jobs[i][1].arrays for i in selection],
-                            self.device,
-                            pinned=self.device.type == "cuda",
+                        values = (
+                            model.board_score(*native_tensors)
+                            if native_tensors is not None
+                            else model.leaf_value(
+                                [jobs[i][1].arrays for i in selection],
+                                self.device,
+                                pinned=self.device.type == "cuda",
+                            )
                         )
                         packed_tensor = values[:, None].view(torch.uint16)
                         self.stats["inference_values"] += len(selection)
@@ -192,7 +235,7 @@ class Compute:
                             context = torch.nn.utils.rnn.pad_sequence(
                                 contexts, batch_first=True
                             )
-                        tensors = collate_options(
+                        tensors = native_tensors or collate_options(
                             [jobs[i][1].arrays[0] for i in selection],
                             self.device,
                             pinned=self.device.type == "cuda",
@@ -210,13 +253,28 @@ class Compute:
                     parts.append(packed_tensor.reshape(-1))
                     layouts.append((selection, packed_tensor.shape[1], op))
                     self.stats["inference_batches"] += 1
+            ready = None
             if parts:
-                with self.profile.stage("inference.wave.d2h_wait"):
-                    flat = (
-                        (parts[0] if len(parts) == 1 else torch.cat(parts))
-                        .cpu()
-                        .numpy()
-                    )
+                values = parts[0] if len(parts) == 1 else torch.cat(parts)
+                if slot is None:
+                    with self.profile.stage("inference.wave.d2h_wait"):
+                        flat = values.cpu().numpy()
+                else:
+                    with self.profile.stage("inference.wave.d2h_submit"):
+                        if not hasattr(self, "outputs"):
+                            self.outputs = [None, None]
+                        host = self.outputs[slot]
+                        if host is None or host.numel() < values.numel():
+                            host = self.outputs[slot] = torch.empty(
+                                values.numel(), dtype=torch.uint16, pin_memory=True
+                            )
+                        host = host[: values.numel()]
+                        host.copy_(values, non_blocking=True)
+                        flat = host.numpy()
+                        ready = torch.cuda.current_stream(self.device).record_event()
+
+        def finish():
+            if parts:
                 self.stats["inference_waves"] += 1
                 self.profile.collect()
                 offset = 0
@@ -224,11 +282,26 @@ class Compute:
                     for i in selection:
                         size = len(jobs[i][1].arrays[0]) if op == "decode" else stride
                         output[i] = flat[offset : offset + size].copy()
+                        version, req, owner = jobs[i]
+                        if (
+                            op == "encode"
+                            and hasattr(self, "current_encodings")
+                            and hasattr(req, "token")
+                        ):
+                            self.current_encodings.setdefault(owner, {})[
+                                req.token, version
+                            ] = (self.contexts[owner][req.context, version], output[i])
                         offset += stride
-        self.stats["inference_seconds"] += time.perf_counter() - start
-        return output
+            self.stats["inference_seconds"] += time.perf_counter() - start
+            return output
+
+        return finish() if slot is None else (ready, finish)
 
     def update(self, batch):
+        for ready in self.update_steps(batch):
+            ready.synchronize()
+
+    def update_steps(self, batch):
         with self.profile.stage("training.activate"):
             self.activate()
         started = time.perf_counter()
@@ -363,9 +436,6 @@ class Compute:
                     len(batch) * (1 + support / 32)
                 )
                 loss = loss + prior_loss
-        with self.profile.stage("training.finite_check"):
-            if not torch.isfinite(loss):
-                raise FloatingPointError("非有限损失")
         self.profile.collect()
         with self.profile.stage("training.backward", cuda=cuda):
             loss.backward()
@@ -374,10 +444,30 @@ class Compute:
                 self.model.board_value.weight.grad = None
         with self.profile.stage("training.clip_grad", cuda=cuda):
             norm = torch.nn.utils.clip_grad_norm_(
-                self.model.parameters(), 1.0, error_if_nonfinite=True
+                self.model.parameters(), 1.0, error_if_nonfinite=False
             )
+        scalars = torch.stack(
+            (
+                loss.detach(),
+                norm.detach(),
+                policy_loss.detach(),
+                value_loss.detach(),
+                aux_loss.detach(),
+            )
+        )
+        if self.device.type == "cuda":
+            host = torch.empty_like(scalars, device="cpu", pin_memory=True)
+            host.copy_(scalars, non_blocking=True)
+            yield torch.cuda.current_stream(self.device).record_event()
+        else:
+            host = scalars
+        total, gradient, policy_value, value_value, aux_value = host.tolist()
+        if not math.isfinite(total) or not math.isfinite(gradient):
+            raise FloatingPointError("非有限损失或梯度")
         with self.profile.stage("training.optimizer", cuda=cuda):
             self.optimizer.step()
+        if self.device.type == "cuda":
+            yield torch.cuda.current_stream(self.device).record_event()
         with self.profile.stage("training.report_sync"):
             self.stats["updates"] += 1
             self.stats["trained_samples"] += len(batch)
@@ -397,10 +487,10 @@ class Compute:
                 "demo_value_samples", 0
             ) + sum(len(b) > 9 and b[9] for b in batch)
             self.stats["loss"] = {
-                "policy": float(policy_loss.detach()),
-                "value": float(value_loss.detach()),
-                "auxiliary": float(aux_loss.detach()),
-                "gradient_norm": float(norm),
+                "policy": policy_value,
+                "value": value_value,
+                "auxiliary": aux_value,
+                "gradient_norm": gradient,
             }
         self.profile.collect()
         self.stats["learning_seconds"] += time.perf_counter() - started

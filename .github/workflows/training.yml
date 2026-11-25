@@ -28,9 +28,6 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-        with:
-          # 搜索差分读取固定 Git 版本中的参考算法。
-          fetch-depth: 0
       - uses: dtolnay/rust-toolchain@1.98.1
       - uses: actions/setup-python@v5
         with:

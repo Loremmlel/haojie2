@@ -39,6 +39,6 @@ Rust 工作线程数和每线程管理的局数由训练入口传入；新建与
 
 `hc_pool_*` 接口以 C 结构批量提供请求和连续数组视图，BF16 回复按原始 `uint16` 回填。请求视图有效到显式释放批次；正式命令记录由 Python 复制后确认，随后 lane 才推进下一条命令。低频分配、暂停和快照使用控制 JSON；原 `hc_call` 保留为可信开发与恢复接口。暂停时排空响应和记录，通过屏障后保存命令起点环境、RNG、模型版本及手工 AI 计划。
 
-Python 桥固定 NumPy **2.5.3**：Rust 直接调用 `_generator` 导出的分布函数，并复用 `numpy_1.24_ufunc_call_info` capsule 提供的无 GIL f32 exp 内核，保持原搜索随机流和舍入。桥负责保活 NumPy 模块与 capsule，直至全部 Rust 线程退出；私有 ABI 版本不匹配时启动报错，不切换实现。此次功能验收使用 NumPy 2.5.3、PyTorch 2.14.0+cu130。
+Rust 搜索从标准 PCG64 状态恢复，在本地执行 gamma、有界整数和 f32 指数。指数和采样的数值向量由 NumPy 公共接口核对。Ziggurat 表的上游来源和许可随源码分发。[NumPy 许可](NUMPY-LICENSE.txt)
 
 训练运行方式见[训练入口](../../training/README.md)，完整线程、数组和恢复契约见[运行时架构](../../docs/ai/TRAINING-RUNTIME.md)。

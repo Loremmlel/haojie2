@@ -43,6 +43,7 @@ class Executor(Compute):
             torch.cuda.set_rng_state_all(initial["cuda_rng"])
         self.stats = {k: initial["stats"].get(k, 0) for k in GPU_KEYS if k != "loss"}
         self.contexts, self.inference_models, self.bindings = {}, {}, {}
+        self.previous_encodings, self.current_encodings = {}, {}
         self.published = initial["published"]
         self.pending_versions = initial.get("pending_versions", {})
         self.weights = Weights(self.models, initial["weights"], initial["history"])
@@ -53,6 +54,12 @@ class Executor(Compute):
         previous = self.bindings.get(owner)
         if previous is not None and previous[0] != message["root"]:
             self.contexts.pop(owner, None)
+            last = self.current_encodings.pop(owner, {})
+            self.previous_encodings[owner] = {
+                (key, previous[1]): last[key, previous[1]]
+                for key in message.get("retained", ())
+                if previous[0][0] == message["root"][0] and (key, previous[1]) in last
+            }
         if message["model"] != "current":
             version = int(message["model"])
         elif previous is not None and previous[0] == message["root"]:
@@ -68,6 +75,8 @@ class Executor(Compute):
     def release(self, owner):
         self.bindings.pop(owner, None)
         self.contexts.pop(owner, None)
+        self.previous_encodings.pop(owner, None)
+        self.current_encodings.pop(owner, None)
         self.prune_models()
 
     def publish(self, version):
@@ -106,7 +115,7 @@ class Executor(Compute):
     def snapshot(self):
         def cpu(value):
             if isinstance(value, torch.Tensor):
-                return value.detach().cpu().clone()
+                return value.detach().to(device="cpu", copy=True)
             if isinstance(value, dict):
                 return {k: cpu(v) for k, v in value.items()}
             if isinstance(value, list):
@@ -125,7 +134,7 @@ class Executor(Compute):
         }
 
 
-def infer_batch(executor, batch):
+def resolve_batch(executor, batch):
     with executor.profile.stage("inference.resolve"):
         jobs, versions = [], []
         for request in batch.requests:
@@ -134,15 +143,90 @@ def infer_batch(executor, batch):
                 owner,
                 {
                     "root": (request.game_id, request.step),
+                    "retained": request.retained,
                     "model": "current" if request.model == -1 else request.model,
                 },
             )
             jobs.append((version, request, owner))
             versions.append(version)
+    return jobs, versions
+
+
+def infer_batch(executor, batch):
+    jobs, versions = resolve_batch(executor, batch)
     outputs = executor.infer(jobs)
     with executor.profile.stage("inference.reply"):
         batch.reply(outputs, versions)
     executor.queued_requests += len(jobs)
+
+
+class InferenceWaves:
+    """两个独立请求槽各占一个 CUDA 流，事件完成才归还该槽的数组和模型引用。"""
+
+    def __init__(self, executor, pool):
+        self.executor, self.pool = executor, pool
+        self.streams = (
+            (
+                torch.cuda.current_stream(executor.device),
+                torch.cuda.Stream(device=executor.device),
+            )
+            if executor.device.type == "cuda"
+            else ()
+        )
+        self.pending = {}
+
+    def finish(self, slot):
+        event, complete, batch, versions, _models = self.pending.pop(slot)
+        with batch:
+            if event is not None and not event.query():
+                event.synchronize()
+            with self.executor.profile.stage("inference.reply"):
+                batch.reply(complete(), versions)
+        self.executor.queued_requests += len(versions)
+
+    def drain(self):
+        for slot in list(self.pending):
+            self.finish(slot)
+
+    def step(self, wait_ms):
+        for slot, (event, *_) in list(self.pending.items()):
+            if event is None or event.query():
+                self.finish(slot)
+        if len(self.pending) == 2:
+            self.finish(next(iter(self.pending)))
+        slot = int(0 in self.pending)
+        ex = self.executor
+        batch = self.pool.take_requests(
+            ex.config.inference_batch,
+            0 if self.pending else wait_ms,
+            profile=ex.profile,
+            published=ex.published,
+            slot=slot,
+            prefetch=bool(self.pending),
+        )
+        if batch is None:
+            if self.pending:
+                self.finish(next(iter(self.pending)))
+            return
+        with ex.profile.stage("runtime.inference"):
+            if not self.streams:
+                with batch:
+                    infer_batch(ex, batch)
+                return
+            jobs, versions = resolve_batch(ex, batch)
+            # 权重在主流上加载和发布。两波可同时借用同一冻结版本。
+            models = {v: ex.inference_model(v) for v in dict.fromkeys(versions)}
+            stream = self.streams[slot]
+            if self.pending:
+                ex.stats["overlapped_waves"] = ex.stats.get("overlapped_waves", 0) + 1
+            for model in models.values():
+                if not hasattr(model, "_weights_ready"):
+                    model._weights_ready = self.streams[0].record_event()
+                if slot:
+                    stream.wait_event(model._weights_ready)
+            with torch.cuda.stream(stream):
+                event, complete = ex.infer(jobs, slot=slot, models=models)
+            self.pending[slot] = (event, complete, batch, versions, models)
 
 
 class Local:
@@ -154,6 +238,8 @@ class Local:
         self.pending = None
         self.completed = deque()
         self.error = None
+        self.updating = None
+        self.learn_stream = None
 
     @property
     def learning(self):
@@ -188,6 +274,11 @@ class Local:
 
     def fail(self, error):
         self.error = error
+        if self.updating is not None:
+            steps, _, future, _ = self.updating
+            self.updating = None
+            steps.close()
+            future.set_exception(error)
         while True:
             try:
                 _, _, future = self.commands.get_nowait()
@@ -195,14 +286,47 @@ class Local:
                 break
             future.set_exception(error)
 
-    def execute_one(self, executor):
+    def execute_one(self, executor, waves=None):
+        if self.updating is not None:
+            steps, ready, future, size = self.updating
+            if not ready.query():
+                return
+            try:
+                with torch.cuda.stream(self.learn_stream):
+                    ready = next(steps, None)
+                if ready is None:
+                    self.updating = None
+                    future.set_result({"stats": executor.report(), "samples": size})
+                    self.pool.wake()
+                else:
+                    self.updating = steps, ready, future, size
+            except BaseException as error:
+                self.updating = None
+                future.set_exception(error)
+                raise
+            return
         try:
             op, payload, future = self.commands.get_nowait()
         except Empty:
             return
         try:
+            if waves is not None and op != "learn":
+                waves.drain()
             if op == "learn":
-                executor.update(payload["batch"])
+                if executor.device.type == "cuda":
+                    if self.learn_stream is None:
+                        self.learn_stream = torch.cuda.Stream(device=executor.device)
+                    self.learn_stream.wait_stream(
+                        torch.cuda.current_stream(executor.device)
+                    )
+                    steps = executor.update_steps(payload["batch"])
+                    with torch.cuda.stream(self.learn_stream):
+                        ready = next(steps, None)
+                    if ready is not None:
+                        self.updating = steps, ready, future, len(payload["batch"])
+                        return
+                else:
+                    executor.update(payload["batch"])
                 result = {"stats": executor.report(), "samples": len(payload["batch"])}
             elif op == "publish":
                 executor.publish(payload["version"])
@@ -238,6 +362,20 @@ class Local:
                     "version": executor.published,
                     "model": executor.weights.get(executor.published),
                 }
+            elif op == "round_models":
+                from ..evaluation import load
+
+                with torch.random.fork_rng(devices=[]):
+                    result = [
+                        (
+                            executor.inference_models[v]
+                            if v in executor.inference_models
+                            else load(path, executor.device)
+                        )
+                        for v, path in payload["paths"]
+                    ]
+            elif op == "round_infer":
+                result = payload["runner"].infer(payload["jobs"])
             elif op == "stats":
                 result = executor.report()
             else:
@@ -246,7 +384,11 @@ class Local:
         except BaseException as error:
             future.set_exception(error)
             # 评测取权重失败由调度器报告，不终止训练执行循环。
-            if op != "evaluation" or not isinstance(error, Exception):
+            if op not in (
+                "evaluation",
+                "round_models",
+                "round_infer",
+            ) or not isinstance(error, Exception):
                 raise
         finally:
             self.pool.wake()

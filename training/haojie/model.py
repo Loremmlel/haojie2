@@ -262,7 +262,13 @@ class Network(nn.Module):
         focus = context.gather(
             1, indices[..., 2, None].expand(-1, -1, context.shape[-1])
         )
-        a = self.action(scaled) + focus + self.kinds(actions[..., 12].long())
+        first = self.action[0]
+        projected = F.linear(scaled, first.weight[:, : scaled.shape[-1]], first.bias)
+        a = (
+            self.action[2](self.action[1](projected))
+            + focus
+            + self.kinds(actions[..., 12].long())
+        )
         source = context.gather(
             1, indices[..., 0, None].expand(-1, -1, context.shape[-1])
         )
@@ -360,24 +366,14 @@ def collate_options(
     with profile.stage(scope + ".collate_cpu") if profile else nullcontext():
         sizes = np.array([len(a) for a in items])
         k = sizes.max()
-        actions = torch.zeros(
-            (len(items), k, ACTION_WIDTH), dtype=torch.bfloat16, pin_memory=pinned
-        )
-        # 动作数相差很大；只转换有效行，用原始 BF16 位填入已经补零的目标。
-        packed = (
-            torch.from_numpy(np.concatenate(items))
-            .bfloat16()
-            .view(torch.uint16)
-            .numpy()
-        )
-        output = actions.view(torch.uint16).numpy()
+        width = max(a.shape[1] for a in items)
+        packed = np.zeros((len(items), k, width), np.float32)
         raw_ids = np.zeros((len(items), k, 3), np.int64)
-        offset = 0
         for i, a in enumerate(items):
-            output[i, : len(a)] = packed[offset : offset + len(a)]
+            packed[i, : len(a), : a.shape[1]] = a
             raw_ids[i, : len(a), :2] = a[:, 1:3]
             raw_ids[i, : len(a), 2] = a[:, 42]
-            offset += len(a)
+        actions = _host_tensor(packed, torch.bfloat16, pinned)
         mask = _host_tensor(np.arange(k) < sizes[:, None], torch.bool, pinned)
         ids = _host_tensor(raw_ids, torch.int64, pinned)
     with profile.stage(scope + ".h2d_submit", cuda=cuda) if profile else nullcontext():

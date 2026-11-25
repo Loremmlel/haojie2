@@ -1,46 +1,15 @@
-//! 与 NumPy 对应的随机状态和数学函数；复用无需 GIL 的原生分布与指数循环。
+//! 与已保存 PCG64、NumPy 的有界抽样和 Dirichlet(0.3) 对应，全程由所属 Rust 线程执行。
+mod ziggurat;
 use serde_json::{Value, json};
-use std::ffi::c_void;
-
-#[repr(C)]
-pub struct BitGenerator {
-    state: *mut c_void,
-    next_uint64: unsafe extern "C" fn(*mut c_void) -> u64,
-    next_uint32: unsafe extern "C" fn(*mut c_void) -> u32,
-    next_double: unsafe extern "C" fn(*mut c_void) -> f64,
-    next_raw: unsafe extern "C" fn(*mut c_void) -> u64,
-}
 
 #[cfg(test)]
 pub(crate) fn testing() -> Random {
-    unsafe extern "C" fn gamma(generator: *mut BitGenerator, _: f64) -> f64 {
-        unsafe { ((*generator).next_double)((*generator).state) }
-    }
-    unsafe extern "C" fn bounded(
-        generator: *mut BitGenerator,
-        offset: u64,
-        range: u64,
-        _: u64,
-        _: bool,
-    ) -> u64 {
-        offset + unsafe { ((*generator).next_uint64)((*generator).state) } % (range + 1)
-    }
-    Random::from_value(
-        &json!({"bit_generator":"PCG64", "state": {
+    Random::from_value(&json!({"bit_generator":"PCG64", "state": {
         "state":"160078363690744033601390112987726904141",
         "inc":"17686443629577124697969402389330893883"
-    }, "has_uint32":0, "uinteger":0}),
-        Functions {
-            gamma,
-            bounded,
-            exp: testing_exp,
-            exp_context: 0,
-            exp_auxdata: 0,
-        },
-    )
+    }, "has_uint32":0, "uinteger":0}))
     .unwrap()
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -66,11 +35,39 @@ mod tests {
     }
 
     #[test]
+    fn numpy_bounded_gamma_and_shifted_exp_vectors() {
+        let mut r = testing();
+        assert_eq!(
+            std::array::from_fn::<_, 5, _>(|_| r.simulation_seed()),
+            [66316749, 2930678937, 2546691363, 231159515, 3904498326]
+        );
+        let expected = [
+            0.001971830335662823,
+            0.3095710380623145,
+            0.0076195219705048325,
+            0.5540701505280655,
+            0.005084312580269966,
+            0.0032284644772420826,
+            0.11845468204594009,
+        ];
+        for (v, w) in r.dirichlet(7).into_iter().zip(expected) {
+            assert!((v - w).abs() < 1e-14);
+        }
+        assert_eq!(r.state, 7319938573329922607306772083434381644);
+        assert_eq!(
+            [0., -0.0625, -0.5, -1., -2., -7., -88., -100.].map(|x| exp_shifted(x).to_bits()),
+            [
+                1065353216, 1064336736, 1058751896, 1052531377, 1040880981, 980355932, 4320708, 27
+            ]
+        );
+    }
+
+    #[test]
     fn pcg64_snapshot_restores_full_state_and_choice_consumption() {
         let mut rng = testing();
         rng.next_u32();
         let snapshot = rng.snapshot();
-        let mut restored = Random::from_value(&snapshot, rng.functions).unwrap();
+        let mut restored = Random::from_value(&snapshot).unwrap();
         assert_eq!(restored.next_u32(), rng.next_u32());
         assert_eq!(restored.random(), rng.random());
         let mut single = rng.clone();
@@ -80,78 +77,46 @@ mod tests {
     }
 }
 
-pub type Gamma = unsafe extern "C" fn(*mut BitGenerator, f64) -> f64;
-pub type Bounded = unsafe extern "C" fn(*mut BitGenerator, u64, u64, u64, bool) -> u64;
-pub type Exp = unsafe extern "C" fn(
-    *mut c_void,
-    *const *mut u8,
-    *const isize,
-    *const isize,
-    *mut c_void,
-) -> i32;
-
-#[cfg(test)]
-pub(crate) unsafe extern "C" fn testing_exp(
-    _: *mut c_void,
-    data: *const *mut u8,
-    dimensions: *const isize,
-    _: *const isize,
-    _: *mut c_void,
-) -> i32 {
-    let length = unsafe { *dimensions } as usize;
-    let input = unsafe { std::slice::from_raw_parts((*data).cast::<f32>(), length) };
-    let output = unsafe { std::slice::from_raw_parts_mut((*data.add(1)).cast::<f32>(), length) };
-    for (output, input) in output.iter_mut().zip(input) {
-        *output = input.exp();
+// 负 logits 的指数按 NumPy AVX2/FMA 的 Cody–Waite 约化与有理多项式舍入。
+pub fn exp_shifted(x: f32) -> f32 {
+    if x <= -103.97208 {
+        return 0.;
     }
-    0
-}
-
-#[derive(Clone, Copy)]
-pub struct Functions {
-    pub gamma: Gamma,
-    pub bounded: Bounded,
-    pub exp: Exp,
-    pub exp_context: usize,
-    pub exp_auxdata: usize,
-}
-
-impl Functions {
-    /// # Safety
-    /// 地址必须来自存活的 NumPy 动态库及 f32 exp capsule；循环无需 GIL 且只读上下文。
-    pub unsafe fn from_addresses(
-        gamma: usize,
-        bounded: usize,
-        exp: usize,
-        exp_context: usize,
-        exp_auxdata: usize,
-    ) -> Result<Self, String> {
-        if gamma == 0 || bounded == 0 || exp == 0 {
-            return Err("NumPy 原生函数地址为空".into());
-        }
-        Ok(Self {
-            gamma: unsafe { std::mem::transmute::<usize, Gamma>(gamma) },
-            bounded: unsafe { std::mem::transmute::<usize, Bounded>(bounded) },
-            exp: unsafe { std::mem::transmute::<usize, Exp>(exp) },
-            exp_context,
-            exp_auxdata,
-        })
+    let k = (x * std::f32::consts::LOG2_E).round_ties_even();
+    let reduced = k.mul_add(-0.0000014286068, k.mul_add(-0.69314575, x));
+    let numerator = [0.006757897, 0.05114512, 0.24736154, 0.7257665, 1.0]
+        .into_iter()
+        .fold(0.0005082763_f32, |p, c| p.mul_add(reduced, c));
+    let denominator = 0.021595094_f32
+        .mul_add(reduced, -0.27423355)
+        .mul_add(reduced, 1.);
+    let poly = numerator / denominator;
+    let exponent = k as i32;
+    let normal = f32::from_bits(
+        poly.to_bits()
+            .wrapping_add((exponent.max(-125) as u32) << 23),
+    );
+    if exponent < -125 {
+        normal / (1_u32 << (-125 - exponent)) as f32
+    } else {
+        normal
     }
 }
-
 #[derive(Clone)]
 pub struct Random {
     state: u128,
     increment: u128,
     has_uint32: bool,
     uinteger: u32,
-    functions: Functions,
 }
 
 impl Random {
-    pub fn from_value(value: &Value, functions: Functions) -> Result<Self, String> {
+    pub fn from_value(value: &Value) -> Result<Self, String> {
         fn integer(value: &Value) -> Result<u128, String> {
-            if let Some(text) = value.as_str() {
+            if let Some([low, high]) = value.as_array().map(Vec::as_slice) {
+                Ok(u128::from(high.as_u64().ok_or("PCG64 高位无效")?) << 64
+                    | u128::from(low.as_u64().ok_or("PCG64 低位无效")?))
+            } else if let Some(text) = value.as_str() {
                 text.parse().map_err(|_| "PCG64 十进制状态无效".into())
             } else if let Some(number) = value.as_u64() {
                 Ok(number.into())
@@ -167,13 +132,12 @@ impl Random {
             increment: integer(&value["state"]["inc"])?,
             has_uint32: value["has_uint32"].as_u64().unwrap_or(0) != 0,
             uinteger: value["uinteger"].as_u64().unwrap_or(0) as u32,
-            functions,
         })
     }
 
     pub fn snapshot(&self) -> Value {
         json!({"bit_generator":"PCG64", "state": {
-            "state":self.state.to_string(), "inc":self.increment.to_string()
+            "state":[self.state as u64,(self.state >> 64) as u64], "inc":[self.increment as u64,(self.increment >> 64) as u64]
         }, "has_uint32":u8::from(self.has_uint32), "uinteger":self.uinteger})
     }
 
@@ -202,68 +166,55 @@ impl Random {
         (self.next_u64() >> 11) as f64 * (1.0 / 9007199254740992.0)
     }
 
-    pub fn exp(&self, input: &[f32]) -> Result<Vec<f32>, String> {
-        let mut output = vec![0.0; input.len()];
-        let arrays = [input.as_ptr() as *mut u8, output.as_mut_ptr().cast()];
-        let length = input.len() as isize;
-        let strides = [4_isize, 4];
-        let status = unsafe {
-            (self.functions.exp)(
-                self.functions.exp_context as *mut c_void,
-                arrays.as_ptr(),
-                &length,
-                strides.as_ptr(),
-                self.functions.exp_auxdata as *mut c_void,
-            )
-        };
-        if status != 0 {
-            return Err("NumPy f32 exp 循环失败".into());
-        }
-        Ok(output)
-    }
-
-    fn bit_generator(&mut self) -> BitGenerator {
-        unsafe extern "C" fn next64(state: *mut c_void) -> u64 {
-            unsafe { (&mut *state.cast::<Random>()).next_u64() }
-        }
-        unsafe extern "C" fn next32(state: *mut c_void) -> u32 {
-            unsafe { (&mut *state.cast::<Random>()).next_u32() }
-        }
-        unsafe extern "C" fn double(state: *mut c_void) -> f64 {
-            unsafe { (&mut *state.cast::<Random>()).random() }
-        }
-        BitGenerator {
-            state: (self as *mut Self).cast(),
-            next_uint64: next64,
-            next_uint32: next32,
-            next_double: double,
-            next_raw: next64,
-        }
-    }
-
     pub fn simulation_seed(&mut self) -> u32 {
-        let function = self.functions.bounded;
-        let mut generator = self.bit_generator();
-        unsafe {
-            function(
-                &mut generator,
-                1,
-                u32::MAX as u64 - 1,
-                u32::MAX as u64,
-                false,
-            ) as u32
+        // Lemire 的 32 位乘高算法，对应 integers(1, 2**32)，保留半字缓存。
+        loop {
+            let product = u64::from(self.next_u32()) * u64::from(u32::MAX);
+            if product as u32 != 0 {
+                return (product >> 32) as u32 + 1;
+            }
         }
     }
 
+    fn exponential(&mut self) -> f64 {
+        loop {
+            let bits = self.next_u64() >> 3;
+            let layer = bits as u8 as usize;
+            let mantissa = bits >> 8;
+            let x = mantissa as f64 * ziggurat::WIDTH[layer];
+            if mantissa < ziggurat::LIMIT[layer] {
+                return x;
+            }
+            if layer == 0 {
+                return 7.69711747013105 - (-self.random()).ln_1p();
+            }
+            let low = ziggurat::DENSITY[layer];
+            if (ziggurat::DENSITY[layer - 1] - low) * self.random() + low < (-x).exp() {
+                return x;
+            }
+        }
+    }
+    fn gamma_noise(&mut self) -> f64 {
+        loop {
+            let u = self.random();
+            let v = self.exponential();
+            let (base, limit) = if u <= 0.7 {
+                (u, v)
+            } else {
+                let y = -((1. - u) / 0.3).ln();
+                (0.7 + 0.3 * y, v + y)
+            };
+            let x = base.powf(1. / 0.3);
+            if x <= limit {
+                return x;
+            }
+        }
+    }
     pub fn dirichlet(&mut self, length: usize) -> Vec<f64> {
-        let function = self.functions.gamma;
-        let mut generator = self.bit_generator();
-        let mut result: Vec<_> = (0..length)
-            .map(|_| unsafe { function(&mut generator, 0.3) })
-            .collect();
-        let inverse = 1.0 / result.iter().copied().fold(0.0, |a, b| a + b);
-        for value in &mut result {
-            *value *= inverse;
+        let mut result: Vec<_> = (0..length).map(|_| self.gamma_noise()).collect();
+        let inverse = 1. / result.iter().sum::<f64>();
+        for v in &mut result {
+            *v *= inverse;
         }
         result
     }

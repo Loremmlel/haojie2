@@ -21,7 +21,10 @@ def export_run(directory, output):
         raise FileExistsError("交接包需要新的文件名")
     output.parent.mkdir(parents=True, exist_ok=True)
     native = root / "native/engine"
-    source = [native / n for n in ("Cargo.toml", "Cargo.lock", "build.rs")]
+    source = [
+        native / n
+        for n in ("Cargo.toml", "Cargo.lock", "build.rs", "NUMPY-LICENSE.txt")
+    ]
     source += sorted((native / "src").rglob("*.rs"))
     source += sorted(p for p in (native / "data").rglob("*") if p.is_file())
     source += sorted((root / "training/haojie").rglob("*.py"))

@@ -87,6 +87,19 @@ def restore_audits(directory, offsets):
                 stream.truncate(offsets[name])
 
 
+def bf16_bits(array):
+    return torch.from_numpy(array).to(torch.bfloat16).view(torch.uint16).numpy()
+
+
+def replay_float(array):
+    # 旧回放的 FP32 数组仍可直接读取。角色与棋种编号都能由 BF16 精确表示。
+    return (
+        (array.astype(np.uint32) << 16).view(np.float32)
+        if array.dtype == np.uint16
+        else array
+    )
+
+
 class GameBuffer:
     def __init__(self, game, previous=None, *, comparison=False):
         self.game = game
@@ -171,19 +184,23 @@ class GameBuffer:
                 zip(*all_decisions) if all_decisions else ((), (), ())
             )
             chunk = dict(
-                states=np.concatenate(states),
-                records=np.concatenate(records),
-                owners=np.concatenate(owners),
-                relations=np.concatenate([r.reshape(-1, 8) for r in relations]),
+                states=bf16_bits(np.concatenate(states)),
+                records=bf16_bits(np.concatenate(records)),
+                owners=np.concatenate(owners).astype(np.int32),
+                relations=bf16_bits(
+                    np.concatenate([r.reshape(-1, 8) for r in relations])
+                ),
                 state_offsets=offsets(states),
                 record_offsets=offsets(records),
                 relation_offsets=np.cumsum([0] + [len(s) ** 2 for s in states]),
                 decision_offsets=offsets(decisions),
                 option_offsets=offsets(options),
+                option_widths=np.asarray([a.shape[1] for a in options], np.int16),
+                option_values=np.cumsum([0] + [a.size for a in options]),
                 options=(
-                    np.concatenate(options)
+                    np.concatenate([a.ravel() for a in options])
                     if options
-                    else np.empty((0, 704), np.float32)
+                    else np.empty(0, np.float32)
                 ),
                 targets=np.concatenate(targets) if targets else np.empty(0, np.float32),
                 weights=np.asarray(weights),
@@ -314,18 +331,24 @@ class Replay:
             def segment(key, offsets, index=i):
                 return data[key][data[offsets][index] : data[offsets][index + 1]]
 
-            states = segment("states", "state_offsets")
+            states = replay_float(segment("states", "state_offsets"))
             bundle = (
                 states,
-                segment("records", "record_offsets"),
+                replay_float(segment("records", "record_offsets")),
                 segment("owners", "record_offsets"),
-                segment("relations", "relation_offsets").reshape(
+                replay_float(segment("relations", "relation_offsets")).reshape(
                     len(states), len(states), 8
                 ),
             )
             decisions = [
                 (
-                    segment("options", "option_offsets", d),
+                    (
+                        segment("options", "option_values", d).reshape(
+                            -1, data["option_widths"][d]
+                        )
+                        if "option_values" in data
+                        else segment("options", "option_offsets", d)
+                    ),
                     segment("targets", "option_offsets", d),
                     float(data["weights"][d]),
                 )

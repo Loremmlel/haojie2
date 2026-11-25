@@ -1,6 +1,6 @@
 //! 对照深搜：先等量比较根命令，再用新增回报修正两个决赛命令的相对概率。
 use super::{Node, Supervision, sum_f64};
-use crate::learning::{encoding::OPTION_WIDTH, random::Random};
+use crate::learning::random::Random;
 use indexmap::IndexMap;
 use serde::Serialize;
 
@@ -422,8 +422,13 @@ pub(super) fn targets(root: &Node, note: &Evidence) -> Vec<Supervision> {
         let before = branch.prior[j] / (branch.prior[i] + branch.prior[j]).max(1e-300);
         let step = (0.25 + note.advantage.abs()).min(0.75);
         let after = (1. - step) * before + step * f64::from(note.advantage > 0.);
-        let (rows, _) = branch.options.as_ref().unwrap().as_chunks::<OPTION_WIDTH>();
-        let options = [rows[i].as_slice(), rows[j].as_slice()].concat();
+        let data = branch.options.as_ref().unwrap();
+        let width = data.len() / branch.next.len();
+        let options = [
+            &data[i * width..(i + 1) * width],
+            &data[j * width..(j + 1) * width],
+        ]
+        .concat();
         return vec![Supervision {
             options: options.into(),
             target: vec![(1. - after) as f32, after as f32].into(),
@@ -479,7 +484,7 @@ mod tests {
             actor: 1,
             ply: 1.,
             winner: None,
-            key: "root".into(),
+            key: crate::learning::ffi::StateKey::new(vec![0]),
             metrics: [0.; 4],
         });
         for (id, prior) in [(0, vec![0.01, 0.99]), (1, vec![0.2, 0.3, 0.5])] {
@@ -501,6 +506,7 @@ mod tests {
             );
         }
         let edge = |p, path| Edge {
+            child: None,
             command: crate::model::Command::new("end"),
             prior: p,
             visits: 0,

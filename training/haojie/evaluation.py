@@ -266,9 +266,11 @@ def play_game(
 
 
 class FrozenNetworks(Compute):
-    def __init__(self, config, models):
+    def __init__(self, config, models, shared=False):
         self.config = config
-        self.device = device_for_bf16(config.device)
+        self.device = (
+            torch.device(config.device) if shared else device_for_bf16(config.device)
+        )
         self.profile = Profile()
         self.contexts, self.stats, self.models = {}, Counter(), models
 
@@ -292,6 +294,7 @@ def play_frozen_pairs(
     turn_screen=0,
     turn_candidates=4,
     prefix_pair_fraction=0,
+    shared=None,
 ):
     """并行推进固定镜像局。同一公开局面的两边共用预算，截止时逐局保留棋谱与未知结果。"""
     if (
@@ -325,7 +328,7 @@ def play_frozen_pairs(
     )
     if turn_pairs or turn_screen or prefix_pair_fraction:
         config.validate()
-    inference = FrozenNetworks(config, models)
+    inference = FrozenNetworks(config, models, shared is not None)
     active, steps, done = {}, {}, 0
     start = last_progress = time.monotonic()
     deadline = start + seconds
@@ -356,6 +359,8 @@ def play_frozen_pairs(
         for lane in range(slots):
             fill(lane)
         while active and time.monotonic() < deadline:
+            if shared is not None and shared.stopping.is_set():
+                return
             batch = pool.take_requests(
                 min(config.inference_batch, len(active)), wait_ms=2
             )
@@ -367,7 +372,12 @@ def play_frozen_pairs(
                             inference.contexts.pop(req.lane, None)
                             steps[req.lane] = req.step
                         jobs.append((req.model, req, req.lane))
-                    batch.reply(inference.infer(jobs), [job[0] for job in jobs])
+                    outputs = (
+                        shared.local.call("round_infer", runner=inference, jobs=jobs)
+                        if shared is not None
+                        else inference.infer(jobs)
+                    )
+                    batch.reply(outputs, [job[0] for job in jobs])
             records = pool.take_records()
             ended = []
             for record in records:
@@ -403,10 +413,16 @@ def play_frozen_pairs(
                 if time.monotonic() < deadline:
                     fill(lane)
             if progress and time.monotonic() - last_progress >= 15:
+                current = next(iter(active.values()), None)
                 progress(
                     dict(
                         finished=done,
                         active={str(lane): len(v[1]) for lane, v in active.items()},
+                        current=(
+                            {**current[0], "steps": len(current[1])}
+                            if current
+                            else None
+                        ),
                         elapsed=round(time.monotonic() - start, 1),
                     )
                 )
@@ -431,7 +447,9 @@ def play_frozen_pairs(
         )
 
 
-def evaluate_round(directory):
+def evaluate_round(directory, shared=None):
+    from .runtime.evaluation import round_results
+
     directory = Path(directory)
     manifest = json.loads((directory / "round.json").read_text(encoding="utf-8"))
     history = manifest.get("kind") == "history"
@@ -446,6 +464,10 @@ def evaluate_round(directory):
         total=manifest["games"] * len(opponents),
         results=[],
     )
+    ledger = directory / "results.jsonl"
+    status["results"] = round_results(directory)
+    status["completed"] = len(status["results"])
+    finished = {(r["difficulty"], r["pair"], r["learner"]) for r in status["results"]}
 
     def report():
         status["summary"] = (
@@ -457,18 +479,91 @@ def evaluate_round(directory):
         atomic_json(directory.parent / "status.json", status)
 
     try:
+        atomic_json(
+            directory / "process.json",
+            {k: status[k] for k in ("pid", "process_created")},
+        )
         report()
-        torch.set_num_threads(1)
-        device = device_for_bf16(manifest["device"])
+        if shared is None:
+            torch.set_num_threads(1)
+        device = (
+            torch.device(manifest["device"])
+            if shared is not None
+            else device_for_bf16(manifest["device"])
+        )
+        if shared is not None or device.type == "cuda":
+            rows = [
+                r
+                for r in paired_games(
+                    manifest["seed"], manifest["games"], tuple(map(str, opponents))
+                )
+                if (r["difficulty"], r["pair"], r["learner"]) not in finished
+            ]
+            if rows and (shared is None or not shared.stopping.is_set()):
+                paths = [(manifest["version"], directory / "model.pt")]
+                if history:
+                    paths += [(v, directory / f"opponent-{v}.pt") for v in opponents]
+                models = (
+                    shared.local.call("round_models", paths=paths)
+                    if shared is not None
+                    else [load(path, device) for _, path in paths]
+                )
+                fixtures = [
+                    dict(
+                        r,
+                        left=0,
+                        right=(
+                            list(map(str, opponents)).index(r["difficulty"]) + 1
+                            if history
+                            else None
+                        ),
+                    )
+                    for r in rows
+                ]
+
+                def progress_batch(progress):
+                    status["current"] = progress["current"]
+                    report()
+
+                with ledger.open("a", encoding="utf-8") as output:
+                    for row, result in play_frozen_pairs(
+                        models,
+                        fixtures,
+                        device,
+                        manifest["simulations"],
+                        manifest.get("depth", 16),
+                        manifest["max_commands"],
+                        float("inf"),
+                        progress=progress_batch,
+                        shared=shared,
+                    ):
+                        result.pop("commands", None)
+                        record = {
+                            k: v for k, v in row.items() if k not in ("left", "right")
+                        }
+                        record.update(result, version=manifest["version"])
+                        output.write(json.dumps(record) + "\n")
+                        output.flush()
+                        status["results"].append(record)
+                        status["completed"] += 1
+                        report()
+            complete = status["completed"] == status["total"]
+            status.update(state="completed" if complete else "queued", current=None)
+            if complete:
+                status["finished_at"] = time.time()
+            report()
+            return complete
         model = load(directory / "model.pt", device)
         other = None
         previous_opponent = None
-        with (directory / "results.jsonl").open("x", encoding="utf-8") as output:
+        with ledger.open("a", encoding="utf-8") as output:
             for number, row in enumerate(
                 paired_games(
                     manifest["seed"], manifest["games"], tuple(map(str, opponents))
                 )
             ):
+                if (row["difficulty"], row["pair"], row["learner"]) in finished:
+                    continue
                 if history and previous_opponent != row["difficulty"]:
                     other = load(directory / f"opponent-{row['difficulty']}.pt", device)
                     previous_opponent = row["difficulty"]
@@ -500,6 +595,7 @@ def evaluate_round(directory):
                 report()
         status.update(state="completed", current=None, finished_at=time.time())
         report()
+        return True
     except Exception as error:
         status.update(state="failed", error=str(error), finished_at=time.time())
         report()
@@ -531,7 +627,8 @@ def evaluate(args):
             torch.save(other.state_dict(), stream)
     summary = {"wins": 0, "losses": 0, "draws": 0, "unknown": 0}
     rows = list(paired_games(args.seed, args.games, (args.opponent,)))
-    if getattr(args, "seconds", 0):
+    seconds = getattr(args, "seconds", 0)
+    if seconds or device.type == "cuda":
         fixtures = [dict(**row, left=0, right=None if scripted else 1) for row in rows]
         matches = play_frozen_pairs(
             [model] if scripted else [model, other],
@@ -540,7 +637,7 @@ def evaluate(args):
             args.simulations,
             args.depth,
             args.max_commands,
-            args.seconds,
+            seconds or float("inf"),
             turn_pairs=getattr(args, "turn_pairs", 0),
             turn_screen=getattr(args, "turn_screen", 0),
             turn_candidates=getattr(args, "turn_candidates", 4),

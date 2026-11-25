@@ -1,4 +1,4 @@
-"""定时冻结已发布权重并启动独立评测；错误只影响评测，不停止训练。"""
+"""冻结评测双方和种子，在训练期间共用 GPU 所有者，停止时交接剩余对局。"""
 
 from concurrent.futures import ThreadPoolExecutor
 import json
@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import time
+import threading
 
 import psutil
 
@@ -49,24 +50,46 @@ def read_evaluation(directory, folder="evaluations"):
     return status
 
 
-def launch_round(directory, manifest):
+def new_round_directory(root):
+    root.mkdir(parents=True, exist_ok=True)
+    stamp = time.time_ns()
+    while True:
+        directory = root / f"round-{stamp}"
+        try:
+            directory.mkdir()
+            return directory
+        except FileExistsError:
+            stamp += 1
+
+
+def round_results(directory):
+    path = directory / "results.jsonl"
+    return (
+        [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+        if path.exists()
+        else []
+    )
+
+
+def launch_round(directory, manifest, following=()):
     from .storage import atomic_json
 
+    results = round_results(directory)
     status = {
         **manifest,
         "state": "starting",
         "round": directory.name,
         "pid": os.getpid(),
         "process_created": psutil.Process().create_time(),
-        "results": [],
-        "completed": 0,
+        "results": results,
+        "completed": len(results),
         "total": manifest["games"]
         * len(manifest.get("opponents", ["easy", "medium", "hard"])),
     }
     atomic_json(directory / "status.json", status)
     atomic_json(directory.parent / "status.json", status)
-    # 评测拥有独立的进程、模型和 RNG；训练保存/退出不等待它结束。
-    with (directory / "process.log").open("w", encoding="utf-8") as log:
+    # 停机交接的轮次使用同一个子进程，按冻结顺序续跑。
+    with (directory / "process.log").open("a", encoding="utf-8") as log:
         process = subprocess.Popen(
             [
                 sys.executable,
@@ -77,6 +100,7 @@ def launch_round(directory, manifest):
                 "evaluate-round",
                 "--directory",
                 str(directory),
+                *[item for other in following for item in ("--next", str(other))],
             ],
             cwd=Path(__file__).resolve().parents[3],
             stdin=subprocess.DEVNULL,
@@ -95,8 +119,48 @@ def launch_round(directory, manifest):
     return process
 
 
+class SharedRounds:
+    """训练期间用同一 GPU 所有者服务两种评测，停机时交接已冻结且尚未完成的轮次。"""
+
+    def __init__(self, local):
+        self.local = local
+        self.stopping = threading.Event()
+        self.worker = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="haojie-evaluation"
+        )
+        self.jobs = []
+        self.lock = threading.Lock()
+
+    def launch(self, directory, manifest):
+        from ..evaluation import evaluate_round
+
+        with self.lock:
+            self.jobs = [job for job in self.jobs if not job[2].done()]
+            future = self.worker.submit(evaluate_round, directory, self)
+            self.jobs.append((directory, manifest, future))
+        return RoundHandle(future)
+
+    def close(self):
+        self.stopping.set()
+        self.worker.shutdown(wait=True)
+        pending = [
+            (p, m) for p, m, f in self.jobs if f.exception() is None and not f.result()
+        ]
+        if pending:
+            launch_round(*pending[0], following=[p for p, _ in pending[1:]])
+
+
+class RoundHandle:
+    def __init__(self, future):
+        self.future = future
+
+    def poll(self):
+        return 0 if self.future.done() else None
+
+
 class EvaluationSchedule:
-    def __init__(self, directory, config):
+    def __init__(self, directory, config, shared=None):
+        self.shared = shared
         self.directory = Path(directory)
         self.config = config
         previous = read_evaluation(directory)
@@ -129,6 +193,10 @@ class EvaluationSchedule:
             if now < self.next_at:
                 return
             previous = read_evaluation(self.directory)
+            other = read_evaluation(self.directory, "history-evaluations")
+            if other and other["state"] in ("starting", "running"):
+                self.next_at = now + 5
+                return
             if (self.process is not None and self.process.poll() is None) or (
                 previous and previous["state"] in ("starting", "running")
             ):
@@ -156,8 +224,7 @@ class EvaluationSchedule:
         import torch
         from .storage import atomic_json
 
-        directory = self.directory / "evaluations" / f"round-{time.time_ns()}"
-        directory.mkdir(parents=True)
+        directory = new_round_directory(self.directory / "evaluations")
         checkpoint = directory / "model.pt"
         torch.save(frozen["model"], checkpoint)
         manifest = {
@@ -171,7 +238,11 @@ class EvaluationSchedule:
             "device": self.config.device,
         }
         atomic_json(directory / "round.json", manifest)
-        return launch_round(directory, manifest)
+        return (
+            self.shared.launch(directory, manifest)
+            if self.shared
+            else launch_round(directory, manifest)
+        )
 
     def close(self):
         # 只等小型权重文件和进程启动完成，不等待对弈。
@@ -181,7 +252,8 @@ class EvaluationSchedule:
 class HistoryEvaluationSchedule:
     """归档时冻结双方，逐轮执行；尚未开始的轮次保留在磁盘，续训后接着排队。"""
 
-    def __init__(self, directory, config):
+    def __init__(self, directory, config, shared=None):
+        self.shared = shared
         self.directory = Path(directory)
         self.config = config
         self.root = self.directory / "history-evaluations"
@@ -216,8 +288,7 @@ class HistoryEvaluationSchedule:
     def prepare(self, manifest):
         from .storage import atomic_json
 
-        job = self.root / f"round-{time.time_ns()}"
-        job.mkdir(parents=True)
+        job = new_round_directory(self.root)
         for version, name in [(manifest["version"], "model.pt")] + [
             (v, f"opponent-{v}.pt") for v in manifest["opponents"]
         ]:
@@ -242,6 +313,9 @@ class HistoryEvaluationSchedule:
                 return
             self.next_at = time.time() + 5
             previous = read_evaluation(self.directory, "history-evaluations")
+            other = read_evaluation(self.directory)
+            if other and other["state"] in ("starting", "running"):
+                return
             if (self.process is not None and self.process.poll() is None) or (
                 previous and previous["state"] in ("starting", "running")
             ):
@@ -252,7 +326,11 @@ class HistoryEvaluationSchedule:
                 )
                 if status["state"] == "queued":
                     manifest = json.loads(path.read_text(encoding="utf-8"))
-                    self.process = launch_round(path.parent, manifest)
+                    self.process = (
+                        self.shared.launch(path.parent, manifest)
+                        if self.shared
+                        else launch_round(path.parent, manifest)
+                    )
                     return
         except Exception as error:
             self.root.mkdir(exist_ok=True)

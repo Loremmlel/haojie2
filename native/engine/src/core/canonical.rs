@@ -6,57 +6,60 @@ use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, rc::Rc};
 
 pub trait Canonical {
-    fn write(&self, out: &mut Sha256);
+    fn write(&self, out: &mut Vec<u8>);
+}
+pub fn bytes(value: &impl Canonical) -> Vec<u8> {
+    let mut out = Vec::new();
+    value.write(&mut out);
+    out
 }
 pub fn hash(value: &impl Canonical) -> String {
-    let mut out = Sha256::new();
-    value.write(&mut out);
-    format!("{:x}", out.finalize())
+    format!("{:x}", Sha256::digest(bytes(value)))
 }
-fn size(out: &mut Sha256, tag: u8, size: usize) {
-    out.update([tag]);
-    out.update((size as u64).to_le_bytes());
+fn size(out: &mut Vec<u8>, tag: u8, size: usize) {
+    out.extend([tag]);
+    out.extend((size as u64).to_le_bytes());
 }
 impl Canonical for str {
-    fn write(&self, out: &mut Sha256) {
+    fn write(&self, out: &mut Vec<u8>) {
         size(out, 3, self.len());
-        out.update(self.as_bytes());
+        out.extend(self.as_bytes());
     }
 }
 impl Canonical for String {
-    fn write(&self, out: &mut Sha256) {
+    fn write(&self, out: &mut Vec<u8>) {
         self.as_str().write(out);
     }
 }
 impl Canonical for bool {
-    fn write(&self, out: &mut Sha256) {
-        out.update([1, u8::from(*self)]);
+    fn write(&self, out: &mut Vec<u8>) {
+        out.extend([1, u8::from(*self)]);
     }
 }
 impl Canonical for f64 {
-    fn write(&self, out: &mut Sha256) {
+    fn write(&self, out: &mut Vec<u8>) {
         // serde_json 对非有限数值输出 null；入口规则仍负责拒绝非法状态。
         if !self.is_finite() {
-            out.update([0]);
+            out.extend([0]);
             return;
         }
-        out.update([2]);
-        out.update((if *self == 0.0 { 0.0 } else { *self }).to_le_bytes());
+        out.extend([2]);
+        out.extend((if *self == 0.0 { 0.0 } else { *self }).to_le_bytes());
     }
 }
 macro_rules! numbers {
     ($($t:ty),*) => { $(impl Canonical for $t {
-        fn write(&self, out: &mut Sha256) { (*self as f64).write(out); }
+        fn write(&self, out: &mut Vec<u8>) { (*self as f64).write(out); }
     })* };
 }
 numbers!(u8, u64, usize, i32);
 impl<T: Canonical> Canonical for Rc<T> {
-    fn write(&self, out: &mut Sha256) {
+    fn write(&self, out: &mut Vec<u8>) {
         self.as_ref().write(out);
     }
 }
 impl<T: Canonical> Canonical for Vec<T> {
-    fn write(&self, out: &mut Sha256) {
+    fn write(&self, out: &mut Vec<u8>) {
         size(out, 4, self.len());
         for v in self {
             v.write(out);
@@ -71,7 +74,7 @@ fn optional<'a, T: Canonical>(name: &'a str, value: &'a Option<T>) -> Field<'a> 
     (name, value.as_ref().map(|v| v as &dyn Canonical))
 }
 fn object<'a>(
-    out: &mut Sha256,
+    out: &mut Vec<u8>,
     fixed: &[Field<'a>],
     extra: impl Iterator<Item = (&'a str, &'a dyn Canonical)>,
 ) {
@@ -105,11 +108,11 @@ fn object<'a>(
         value.write(out);
     }
 }
-fn fields(out: &mut Sha256, values: &[Field<'_>]) {
+fn fields(out: &mut Vec<u8>, values: &[Field<'_>]) {
     object(out, values, std::iter::empty());
 }
 impl<T: Canonical> Canonical for BTreeMap<String, T> {
-    fn write(&self, out: &mut Sha256) {
+    fn write(&self, out: &mut Vec<u8>) {
         size(out, 5, self.len());
         for (key, value) in self {
             key.write(out);
@@ -118,7 +121,7 @@ impl<T: Canonical> Canonical for BTreeMap<String, T> {
     }
 }
 impl<T: Canonical> Canonical for indexmap::IndexMap<String, T> {
-    fn write(&self, out: &mut Sha256) {
+    fn write(&self, out: &mut Vec<u8>) {
         object(
             out,
             &[],
@@ -127,9 +130,9 @@ impl<T: Canonical> Canonical for indexmap::IndexMap<String, T> {
     }
 }
 impl Canonical for Value {
-    fn write(&self, out: &mut Sha256) {
+    fn write(&self, out: &mut Vec<u8>) {
         match self {
-            Value::Null => out.update([0]),
+            Value::Null => out.extend([0]),
             Value::Bool(v) => v.write(out),
             Value::Number(v) => v.as_f64().unwrap().write(out),
             Value::String(v) => v.write(out),
@@ -143,7 +146,7 @@ impl Canonical for Value {
     }
 }
 impl Canonical for Kind {
-    fn write(&self, out: &mut Sha256) {
+    fn write(&self, out: &mut Vec<u8>) {
         match self {
             Self::Number(n) => n.write(out),
             Self::Text(s) => s.write(out),
@@ -151,12 +154,12 @@ impl Canonical for Kind {
     }
 }
 impl Canonical for ChargeMode {
-    fn write(&self, out: &mut Sha256) {
+    fn write(&self, out: &mut Vec<u8>) {
         self.as_str().write(out);
     }
 }
 impl Canonical for Charge {
-    fn write(&self, out: &mut Sha256) {
+    fn write(&self, out: &mut Vec<u8>) {
         fields(
             out,
             &[
@@ -169,12 +172,12 @@ impl Canonical for Charge {
     }
 }
 impl Canonical for AbilityUsage {
-    fn write(&self, out: &mut Sha256) {
+    fn write(&self, out: &mut Vec<u8>) {
         fields(out, &[field("free", &self.free), field("once", &self.once)]);
     }
 }
 impl Canonical for Effect {
-    fn write(&self, out: &mut Sha256) {
+    fn write(&self, out: &mut Vec<u8>) {
         fields(
             out,
             &[
@@ -190,12 +193,12 @@ impl Canonical for Effect {
     }
 }
 impl Canonical for Unit {
-    fn write(&self, out: &mut Sha256) {
+    fn write(&self, out: &mut Vec<u8>) {
         (**self).write(out);
     }
 }
 impl Canonical for UnitData {
-    fn write(&self, out: &mut Sha256) {
+    fn write(&self, out: &mut Vec<u8>) {
         object(
             out,
             &[
@@ -244,7 +247,7 @@ impl Canonical for UnitData {
     }
 }
 impl Canonical for Reaction {
-    fn write(&self, out: &mut Sha256) {
+    fn write(&self, out: &mut Vec<u8>) {
         fields(
             out,
             &[
@@ -258,7 +261,7 @@ impl Canonical for Reaction {
     }
 }
 impl Canonical for ClockFrame {
-    fn write(&self, out: &mut Sha256) {
+    fn write(&self, out: &mut Vec<u8>) {
         fields(
             out,
             &[
@@ -270,7 +273,7 @@ impl Canonical for ClockFrame {
     }
 }
 impl Canonical for ClockFrames {
-    fn write(&self, out: &mut Sha256) {
+    fn write(&self, out: &mut Vec<u8>) {
         fields(
             out,
             &[
@@ -281,7 +284,7 @@ impl Canonical for ClockFrames {
     }
 }
 impl Canonical for State {
-    fn write(&self, out: &mut Sha256) {
+    fn write(&self, out: &mut Vec<u8>) {
         object(
             out,
             &[

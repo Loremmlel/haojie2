@@ -1,6 +1,6 @@
 //! 搜索专用随机源；作用域结束即移除，正式 PRNG 与预检保持原行为。
 use crate::model::Failure;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 #[derive(Default)]
 struct Source {
@@ -11,11 +11,19 @@ struct Source {
     cuts: Option<Vec<f64>>,
 }
 thread_local! {static SOURCE:RefCell<Option<Source>>=const{RefCell::new(None)};}
+thread_local! {static DRAWS: Cell<u64> = const { Cell::new(0) };}
+/// 只观察本线程实际索取的规则随机值，嵌套预演也按保守的随机边处理。
+pub fn track_draws<T>(run: impl FnOnce() -> T) -> (T, bool) {
+    let before = DRAWS.get();
+    let result = run();
+    (result, DRAWS.get() != before)
+}
 pub fn hash(text: &str) -> u32 {
     text.encode_utf16()
         .fold(2166136261, |n, v| (n ^ u32::from(v)).wrapping_mul(16777619))
 }
 pub fn supplied(boundaries: &[f64]) -> Option<Result<f64, Failure>> {
+    DRAWS.set(DRAWS.get().wrapping_add(1));
     SOURCE.with(|slot| {
         let mut slot = slot.borrow_mut();
         let source = slot.as_mut()?;

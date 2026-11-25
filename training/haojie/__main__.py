@@ -59,6 +59,9 @@ def main():
         "evaluate-round", help="运行一轮三档配对评测"
     )
     evaluation_round.add_argument("--directory", required=True)
+    evaluation_round.add_argument(
+        "--next", action="append", default=[], help="本轮结束后顺序接管的冻结评测"
+    )
     export = commands.add_parser("export-run", help="导出已保存训练和当前跨平台源码")
     export.add_argument("--directory", required=True)
     export.add_argument("--output", required=True)
@@ -158,7 +161,14 @@ def main():
     elif args.command == "evaluate-round":
         from .evaluation import evaluate_round
 
-        evaluate_round(args.directory)
+        failures = []
+        for directory in [args.directory, *args.next]:
+            try:
+                evaluate_round(directory)
+            except Exception as error:
+                failures.append(error)
+        if failures:
+            raise ExceptionGroup("冻结评测失败", failures)
     else:
         from .evaluation import evaluate
 

@@ -20,7 +20,7 @@ training/.venv/Scripts/python.exe -c "import torch; print(torch.__version__, tor
 
 Linux 对应使用 `training/.venv/bin/python`。规则库默认为 `artifacts/native-target/release/haojie_native.dll` 或 `libhaojie_native.so`，自定义路径用 `HAOJIE_ENGINE`。CPU 功能验收可显式选择 `--device cpu`。
 
-NumPy 固定为 **2.5.3**。原生搜索直接使用 `_generator` 导出的分布函数及 `numpy_1.24_ufunc_call_info` capsule 提供的无 GIL f32 exp 内核，以保持原来的随机消耗和浮点舍入。这些属于 NumPy 私有 C ABI，启动时检查精确版本，不匹配就报错。此次功能验收使用 NumPy 2.5.3、PyTorch 2.14.0+cu130。
+依赖支持 NumPy 2.x。搜索线程在 Rust 内执行兼容的 PCG64、gamma、有界整数抽样和 f32 指数，回归测试用 NumPy 公共接口生成的向量及冻结搜索核对结果。
 
 ## 运行与恢复
 
@@ -66,7 +66,7 @@ training/.venv/Scripts/python.exe -m training.haojie run --directory artifacts/c
 
 默认每 3600 秒（1 小时）自动保存，`--save-seconds` 可调整。保存先暂停原生推进，收回已发出的神经响应并排空正式记录，再通过屏障取得固定快照；周期保存随即恢复采集与学习，序列化和写盘由后台线程完成。一次只保留一个在写快照，正常停止等待最新快照落盘。`checkpoint_pause_seconds` / `checkpoint_write_seconds` 分别报告取快照暂停 / 后台写盘耗时。快照只复制模型、优化器与续训所需的小型状态，不持有回放张量；周期保存保留当前进程的内存题库。恢复模型、AdamW、随机数、预训练进度、校准器、历史池、数据进度，以及自对弈阶段的在途棋局、手工 AI 预算与缓存计划。未完成搜索按原命令起点和固定模型重新计算。改变线程或并行局数时重分配原局，多出的局保存在待恢复队列中；学习率同时更新优化器参数组。
 
-续训和评测支持 `haojie-classic-training-v3` 与 `haojie-classic-training-v4`，评测也可读取历史池权重；历史吞吐基准使用含回放 v3。续训沿用原方案；`--init-weights` 在新目录重新初始化优化器和进度。两套方案共用分层解码 v2。
+续训和评测支持 `haojie-classic-training-v3` 与 `haojie-classic-training-v4`，评测也可读取历史池权重，吞吐基准也支持这两种格式。续训沿用原方案；`--init-weights` 在新目录重新初始化优化器和进度。两套方案共用分层解码 v2。
 
 回放只在内存中保存，默认最多 **256 局、8192 MiB 张量**（`--replay-games`、`--replay-mib`），超限按最早入池整局淘汰。元数据和终局标签直接更新共享内存对象，训练抽样不读取文件。预算不含原生环境、在途待打包样本、命令和时间线元数据；单个片段超过预算会报错，需增大预算。状态输出提供 `replay_bytes`、`replay_games` 和 `replay_limit_bytes`。
 
@@ -109,9 +109,9 @@ node --import tsx scripts/native/learning/validate.ts artifacts/native-target/re
 node --import tsx scripts/native/learning/teacher-validation.ts artifacts/native-target/release/haojie-engine.exe 64
 ```
 
-正确性测试从 Git 提交 `7cc4ba9` 读取冻结的 Python 搜索，核对原生搜索的请求、命令、访问统计、监督和 RNG，并验证暂停恢复、阶段和 BF16。
+正确性测试使用随源码附带的冻结 Python 搜索（源自 `7cc4ba9`），核对原生请求、命令、访问统计、监督和 RNG，并覆盖暂停恢复、阶段和 BF16。
 
-统一基准需要已有的**含回放 v3 检查点**作为 `--checkpoint` 输入，轻量恢复点会明确报缺少回放。基准从四局回放中各抽取四个中后期起点；默认连续分配 256 个窗口，每个推进 8 条命令，保持 64 局在途，执行正式 64/16 搜索和同量 BF16 学习。使用冻结反馈核对工作量，支持当前运行时的线程数或插桩开关对照。外部 CPU/GPU 采样另需 `psutil` 和 `nvidia-smi`；利用率只统计预热后仍有待分配窗口的满供给区间。`--output` 必须是新目录，保留报告和采样；运行用临时目录自动清理，源检查点只读。线程职责、数组生命周期和验收顺序见[运行时架构](../docs/ai/TRAINING-RUNTIME.md)。
+统一基准通过 `--checkpoint` 接受轻量 v3/v4 和旧含回放 v3。旧回放从四局各取四个起点，轻量档优先取在途快照，缺少的位置用固定种子实走补齐。准备数据的时间单独处理。默认 64 局在途，256 个窗口各推进 8 条命令，执行真实 64/16 搜索、BF16 推理和同量学习。冻结反馈用于逐窗口核对命令和监督。`--output` 使用新目录，保存每秒命令、新监督、学习样本、回放字节及外部 CPU/GPU 采样。进程专用显存在 Windows GPU Process Memory 计数，整卡活跃率取自 nvidia-smi。[运行时架构](../docs/ai/TRAINING-RUNTIME.md)
 
 比较当前单进程的线程数时使用 `--compare-workers 4 8`，固定总在途为 64 局，即 4×16 与 8×8；`--batch 16` 固定学习批量。可用已有 `--feedback` 跳过重新录制。Windows 采样另需 `pwsh.exe`，记录受测 PID 的共享/专用 GPU 内存，保留各适配器实例；无有效计数时记 null。本机复现命令：
 
