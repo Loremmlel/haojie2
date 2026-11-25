@@ -2,15 +2,15 @@
 
 crate 输出 `haojie-engine` 可信开发验证程序及 `haojie_native` 动态库/rlib。`learning/` 提供普通局合法参数解码树、实体/局部记录/几何编码、神经搜索状态机及固定工作线程池；`ai/` 等价移植网页三档手工 AI 的普通局路径。训练由一个 Python 进程通过批量 C ABI 驱动 Rust 线程池和 PyTorch。
 
-| 位置                                      | 职责                                     |
-| ----------------------------------------- | ---------------------------------------- |
-| `src/main.rs`、`modules.rs`、`library.rs` | CLI、库模块与构建身份                    |
-| `src/development.rs`                      | 可信开发协议与规则差分                   |
-| `src/core/`、`commands/`、`setup/`        | 正式规则、原子提交、状态所有权与公开观察 |
-| `src/learning/search.rs`、`random.rs`     | 完整命令 PUCT 状态机与可恢复 PCG64       |
-| `src/learning/pool/`                      | 固定归属线程、对局推进与批量 C ABI       |
-| `data/`                                   | 随源码交付的规则包与规范表示向量         |
-| `../../scripts/native/engine/`            | 规则包生成、TS/Rust 差分与规则夹具       |
+| 位置                                  | 职责                                     |
+| ------------------------------------- | ---------------------------------------- |
+| `src/main.rs`、`src/library.rs`       | CLI 与库模块入口                         |
+| `src/development.rs`                  | 可信开发协议与规则差分                   |
+| `src/core/`、`commands/`、`setup/`    | 正式规则、原子提交、状态所有权与公开观察 |
+| `src/learning/search.rs`、`random.rs` | 完整命令 PUCT 状态机与可恢复 PCG64       |
+| `src/learning/pool/`                  | 固定归属线程、对局推进与批量 C ABI       |
+| `data/`                               | 随源码交付的规则包与清单                 |
+| `../../scripts/native/engine/`        | 规则包生成、TS/Rust 差分与规则夹具       |
 
 ## 构建与验证
 
@@ -21,12 +21,13 @@ npm run native:rules:check
 npm run native:test
 npm run native:check
 npm run native:build
-npm run native:validate -- --output artifacts/native-rules
+npm run native:validate
+npm run training:validate
 ```
 
 输出位于 `artifacts/native-target/release`：Windows CLI 为 `haojie-engine.exe`，Linux 为 `haojie-engine`；动态库为 `haojie_native.dll` / `libhaojie_native.so`。公开模块供仓库内部复用，不承诺稳定的外部 Rust API。
 
-PowerShell 中若 npm 包装命令吞掉 `--output`，使用 `npm.cmd`，或直接运行 `node --import tsx scripts/native/engine/validation/run.ts --output artifacts/native-rules`。
+规则差分默认把报告写入新建的系统临时目录并打印路径。指定产物位置可用 `npm.cmd run native:validate -- --output artifacts/native-rules`，目标须是新目录。普通局校验默认比较解码、评分、候选和三档搜索，也可用 `--decoder`、`--evaluation`、`--candidates`、`--search` 单独选择。
 
 `haojie-engine --version` 返回规则与构建身份；`--development` 接收受信任的规范状态和规则包，用于预检、命令执行、观察、驻留恢复和差分。它不是联网服务的输入鉴权边界。
 

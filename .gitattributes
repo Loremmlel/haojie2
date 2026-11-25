@@ -1,7 +1,11 @@
 # 发行页面与构建结果按字节核对，检出时保持生成器使用的 LF。
 /index.html text eol=lf
 /training/haojie/web/index.html text eol=lf
-# 跨平台构建入口保持 LF。
-/training/native/*.sh text eol=lf
-/training/colab/*.sh text eol=lf
-training/evaluation/assets/teacher.js text eol=lf
+# 与 Prettier 的 LF 输出一致，Windows 检出也可直接运行格式检查。
+*.ts text eol=lf
+*.tsx text eol=lf
+*.mjs text eol=lf
+*.css text eol=lf
+*.json text eol=lf
+*.md text eol=lf
+*.yml text eol=lf

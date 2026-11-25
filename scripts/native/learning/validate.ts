@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { resolve } from 'node:path';
+import { parseArgs } from 'node:util';
 import { nativeClient } from '../engine/validation/client';
 import { fixtures } from '../engine/fixtures/movement';
 import { combatFixtures } from '../engine/fixtures/combat';
@@ -15,8 +16,22 @@ import { commandError } from '../../../src/engine/commands/game';
 import { iterateCandidateGroups } from '../../../src/ai/planning/candidates';
 import { decide } from '../../../src/ai/planning/search';
 
+const { values, positionals } = parseArgs({
+  options: {
+    decoder: { type: 'boolean' },
+    search: { type: 'boolean' },
+    evaluation: { type: 'boolean' },
+    candidates: { type: 'boolean' },
+    case: { type: 'string' },
+  },
+  allowPositionals: true,
+});
+assert.ok(positionals.length <= 1, '最多指定一个原生引擎路径');
+const names = ['decoder', 'search', 'evaluation', 'candidates'] as const;
+const selected = names.filter((name) => values[name]);
+const checks = new Set(selected.length ? selected : names);
 const executable =
-  process.argv.slice(2).find((argument) => !argument.startsWith('--')) ??
+  positionals[0] ??
   resolve(
     'artifacts/native-target/release',
     process.platform === 'win32' ? 'haojie-engine.exe' : 'haojie-engine',
@@ -31,8 +46,7 @@ try {
     ...completeFixtures(),
     ...preparationFixtures(),
   ]) {
-    const selected = process.argv.find((a) => a.startsWith('--case='))?.slice(7);
-    if (selected && !name.includes(selected)) continue;
+    if (values.case && !name.includes(values.case)) continue;
     if (job.state.phase.startsWith('shrine-')) continue;
     if (job.state.summonOffer || job.state.shrineDraft) continue;
     if (
@@ -59,6 +73,7 @@ try {
       continue;
     const observation = observe(job.state, decisionOwner(job.state));
     if (job.state.summonSlots < 0) {
+      if (!checks.has('decoder')) continue;
       // 负召唤次数是故意构造的非法状态，两端都应拒绝生成完整命令。
       const expected = { leaf: false, stage: 0, focus: 'source', choices: [] };
       assert.deepEqual(decoderFrontier(observation, []), expected, name);
@@ -70,7 +85,7 @@ try {
       invalidDomains++;
       continue;
     }
-    if (process.argv.includes('--decoder')) {
+    if (checks.has('decoder')) {
       for (const last of [false, true]) {
         const path: number[] = [];
         for (let depth = 0; depth < 260; depth++) {
@@ -92,7 +107,7 @@ try {
           `${name}: geometry ${i} TS=${left.relations[i]} Rust=${right.relations[i]}`,
         );
     }
-    if (process.argv.includes('--search')) {
+    if (checks.has('search')) {
       const keys = await native.request({ op: 'classic-keys', observation });
       assert.equal(keys.position, positionKey(imagined(observation)), `${name}: position key`);
       assert.equal(keys.fingerprint, fingerprint(imagined(observation)), `${name}: fingerprint`);
@@ -116,7 +131,7 @@ try {
         }
       }
     }
-    if (process.argv.includes('--evaluation')) {
+    if (checks.has('evaluation')) {
       const left = explainEvaluation(imagined(observation), 1);
       const right = await native.request({ op: 'classic-evaluate', observation, side: 1 });
       for (const key of Object.keys(left) as (keyof typeof left)[])
@@ -125,7 +140,7 @@ try {
           `${name} ${key}: TS=${left[key]}, Rust=${right[key]}`,
         );
     }
-    if (process.argv.includes('--candidates')) {
+    if (checks.has('candidates')) {
       for (const difficulty of ['easy', 'medium', 'hard'] as const) {
         const left = [...iterateCandidateGroups(imagined(observation), difficulty)].map((g) => ({
           family: g.family,
@@ -139,7 +154,8 @@ try {
     }
     checked++;
   }
-  console.log(JSON.stringify({ classicFixtures: checked, invalidDomains }));
+  assert.ok(checked + invalidDomains > 0, '没有匹配的普通局夹具');
+  console.log(JSON.stringify({ checks: [...checks], classicFixtures: checked, invalidDomains }));
 } finally {
   native.close();
 }

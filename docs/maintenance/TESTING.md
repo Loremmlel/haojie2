@@ -34,7 +34,7 @@ training/.venv/Scripts/python.exe -B -m unittest training.tests.test_web
 
 需要原生库时可先构建 `cargo build --locked --release --lib --manifest-path native/engine/Cargo.toml --target-dir artifacts/native-target`。这是准备训练依赖，不要求额外运行引擎测试。搜索差分从 Git 读取固定参考版本，不能用浅克隆缺失为由跳过恢复和搜索保护。
 
-TS 单文件示例：`node --import tsx --test tests/session/recording.test.ts`。游戏全套用 `npm run test:game`，训练图表独立用 `npm run test:training-ui`。格式检查使用仓库的 `config/prettier.json`；Python 使用 Black，Rust 使用 cargo fmt；`modules.rs` 经 include 引入，另以 rustfmt 检查。
+TS 单文件示例为 `node --import tsx --test tests/session/recording.test.ts`。游戏全套用 `npm run test:game`，训练图表独立用 `npm run test:training-ui`。格式检查使用仓库的 `config/prettier.json`，Python 使用 Black，Rust 使用 cargo fmt。
 
 ## 浏览器与构建
 

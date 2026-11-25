@@ -91,8 +91,6 @@ impl Decoder {
                     s,
                     &c,
                     64,
-                    0,
-                    0,
                     None,
                     &crate::ai::keys::Keys::new(&Value::Null),
                     catalog,

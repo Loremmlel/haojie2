@@ -5,9 +5,8 @@ import { createGame, createSession, validState, type Command } from '../../src/e
 import { Arena } from '../../src/match/arena';
 import { observe, decisionOwner } from '../../src/ai/observation';
 import { decide } from '../../src/ai/planning/search';
-import { prepareTranscript, appendEntry } from './cli/transcript';
 import type { Difficulty } from '../../src/ai/types';
-const record = process.argv.includes('--record');
+assert.equal(process.argv.length, 2, '神龛冒烟验收不接收命令行参数');
 mkdirSync('artifacts', { recursive: true });
 const report = [];
 let seed = 1;
@@ -18,18 +17,14 @@ while (
   seed++;
 for (const difficulty of ['easy', 'medium', 'hard'] as Difficulty[]) {
   const arena = new Arena(createSession(createGame(seed, 'shrine')));
-  const path = 'docs/playtests/cli-feedback3-20260920.jsonl';
-  if (record && difficulty === 'medium') prepareTranscript(path, arena.session, true);
   let commands = 0,
     simulations = 0,
     ended = 0;
-  const act = (c: Command, ai = false) => {
-    const entry = arena.play(c);
+  const act = (c: Command) => {
+    arena.play(c);
     assert.ok(validState(arena.session.present), `${difficulty}/${commands}: ${JSON.stringify(c)}`);
     commands++;
     if (c.type === 'end') ended++;
-    if (record && difficulty === 'medium')
-      appendEntry(path, { ...entry, actor: ai ? 'ai' : 'human' });
   };
   // 双方候选均由真实抽取得到；明确使用作者更正后的举旗坐标。
   act({ type: 'choose-shrine', player: 1, shrineKind: 's8' });
@@ -43,7 +38,7 @@ for (const difficulty of ['easy', 'medium', 'hard'] as Difficulty[]) {
       d = decide(observe(s), decisionOwner(s), difficulty, { mode: 'work', simulations: 240 });
     assert.ok(d.command, `${difficulty}: no command at ${s.ply}/${s.phase}`);
     simulations += d.stats.simulations;
-    act(d.command, true);
+    act(d.command);
   }
   assert.ok(arena.session.present.ply >= 9 || arena.session.present.winner, 'match stalled');
   report.push({

@@ -12,6 +12,16 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 
 pub fn material(s: &State, u: &Unit, c: &Catalog) -> f64 {
+    let compute = || material_value(s, u, c);
+    match super::spatial::cache(s)
+        .as_ref()
+        .and_then(|data| data.unit(u))
+    {
+        Some(unit) => *unit.material.get_or_init(compute),
+        None => compute(),
+    }
+}
+fn material_value(s: &State, u: &Unit, c: &Catalog) -> f64 {
     let st = stats_for(s, u, c);
     let ratio = (u.hp / u.max_hp).min(1.);
     let attack = if passive(s, u) && u.kind.is("u2") {

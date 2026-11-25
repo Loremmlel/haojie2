@@ -4,7 +4,35 @@ use crate::{
     runtime,
 };
 use serde_json::{Map, Value};
-use std::collections::HashMap;
+use std::{cell::OnceCell, collections::HashMap, ops::Deref, rc::Rc};
+
+/// 一次手工搜索内的只读快照。分支共享它及其公开键，最后一个引用释放时一起回收。
+pub struct SearchState {
+    state: State,
+    position: OnceCell<Rc<str>>,
+    fingerprint: OnceCell<String>,
+}
+impl SearchState {
+    pub fn new(state: State) -> Rc<Self> {
+        Rc::new(Self {
+            state,
+            position: OnceCell::new(),
+            fingerprint: OnceCell::new(),
+        })
+    }
+    pub fn position(&self, keys: &Keys) -> Rc<str> {
+        Rc::clone(self.position.get_or_init(|| keys.position(self).into()))
+    }
+    pub fn fingerprint(&self, keys: &Keys) -> &str {
+        self.fingerprint.get_or_init(|| keys.fingerprint(self))
+    }
+}
+impl Deref for SearchState {
+    type Target = State;
+    fn deref(&self) -> &State {
+        &self.state
+    }
+}
 
 pub struct Keys {
     unit_order: HashMap<String, Vec<String>>,
@@ -243,6 +271,7 @@ pub fn public_fingerprint(observation: &Value) -> String {
         text.encode_utf16().count()
     )
 }
+
 fn effect_identity(parent: &str, v: &Value) -> String {
     stringify(&serde_json::json!([
         parent,
@@ -326,5 +355,24 @@ pub fn append(c: &mut Command, fields: &[&str]) {
         if !order.iter().any(|k| k == key) {
             order.push((*key).into());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_snapshot_reuses_keys_and_keeps_serial_in_plan_fingerprint() {
+        let catalog = crate::catalog::embedded().unwrap();
+        let root = SearchState::new(runtime::create(19, false, &catalog).unwrap());
+        let keys = Keys::new(&runtime::observe(&root, runtime::viewer(&root)).unwrap());
+        let mut next = root.fork();
+        next.serial += 1;
+        let next = SearchState::new(next);
+        let shared = Rc::clone(&root);
+        assert!(Rc::ptr_eq(&root.position(&keys), &shared.position(&keys)));
+        assert_eq!(root.position(&keys), next.position(&keys));
+        assert_ne!(root.fingerprint(&keys), next.fingerprint(&keys));
     }
 }

@@ -2,7 +2,6 @@ import { StrictMode, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import {
   ALL_CELLS,
-  applyPlayerCommand,
   canDeployKind,
   commandError,
   createGame,
@@ -182,9 +181,6 @@ const controls = {
         return { index: s.hands[s.active].indexOf(card), command, point: p };
     }
     throw new Error('No fixture deployment');
-  },
-  checkCommand(actor: Player, command: Command) {
-    return applyPlayerCommand(room.inspect(), actor, command);
   },
 };
 declare global {

@@ -12,6 +12,16 @@ pub fn ghost(s: &State, kind: &str, owner: usize, born: f64, p: Point, c: &Catal
     u
 }
 fn lane_release(s: &State, blocker: &Unit, c: &Catalog) -> f64 {
+    let compute = || lane_release_value(s, blocker, c);
+    match super::spatial::cache(s)
+        .as_ref()
+        .and_then(|data| data.unit(blocker))
+    {
+        Some(unit) => *unit.release.get_or_init(compute),
+        None => compute(),
+    }
+}
+fn lane_release_value(s: &State, blocker: &Unit, c: &Catalog) -> f64 {
     let owner = crate::runtime::viewer(s);
     let target = geometry::find_target(s, &format!("base-{}", 3 - owner)).unwrap();
     let mut value: f64 = 0.;
@@ -243,7 +253,6 @@ pub fn point_rank(
 ) -> f64 {
     let id = a.id.split(':').next().unwrap();
     let owner = crate::runtime::viewer(s);
-    let value_of = |v: &Unit| eval::material(s, v, c);
     if ["move", "deploy"].contains(&cmd.kind.as_str())
         || ["dash", "revive", "hut-spawn"].contains(&id)
     {
@@ -267,7 +276,7 @@ pub fn point_rank(
         moved.y = p.y;
         let mut value = eval::placement(s, actor, p, false, None, c)
             + threats::base_cover(s, &moved, c)
-            + threats::payload_cover(s, &moved, &value_of, c);
+            + threats::payload_cover(s, &moved, c);
         if cmd.kind == "move"
             && let Some(u) = u
         {
@@ -326,7 +335,7 @@ pub fn point_rank(
     }
     if id == "wall" {
         let wall = ghost(s, "wall", owner, 0., p, c);
-        return threats::base_cover(s, &wall, c) + threats::payload_cover(s, &wall, &value_of, c)
+        return threats::base_cover(s, &wall, c) + threats::payload_cover(s, &wall, c)
             - u.map_or(0., |u| geometry::distance(p, u.at()) * 0.1);
     }
     if id == "hook"

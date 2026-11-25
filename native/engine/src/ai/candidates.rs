@@ -1,4 +1,4 @@
-use super::spatial::stats_for;
+use super::spatial::{stats_for, with_queries};
 use super::{
     evaluation as eval, hp, passive,
     ranking::{self, ghost},
@@ -8,7 +8,6 @@ use super::{
 };
 use crate::{
     geometry::{self, Target},
-    inspection::Queries,
     model::{Catalog, Command, Point, State, Unit},
     options::{self, Action, Step},
 };
@@ -414,7 +413,8 @@ fn choices(
                         if u.piercing() {
                             !hit_distance(s, u, t, "", c).is_finite()
                         } else {
-                            geometry::attack_path(s, u, t, stats_for(s, u, c).range, None, false)
+                            let range = stats_for(s, u, c).range;
+                            with_queries(s, |q| q.attacks.path(s, u, t, range, None, false))
                                 .is_none()
                         }
                     })
@@ -582,13 +582,10 @@ pub fn expand(
                                 {
                                     return vec![];
                                 }
-                                geometry::AttackQuery::default().directions(
-                                    s,
-                                    u,
-                                    &t,
-                                    stats_for(s, u, c).range,
-                                    u.piercing(),
-                                )
+                                let range = stats_for(s, u, c).range;
+                                with_queries(s, |q| {
+                                    q.attacks.directions(s, u, &t, range, u.piercing())
+                                })
                             })
                     })
                     .unwrap_or_default();
@@ -619,13 +616,9 @@ fn make(
     defer: bool,
     c: &Catalog,
 ) -> Result<Option<Group>, String> {
-    if !options::allowed(
-        s,
-        crate::runtime::viewer(s),
-        &mut a,
-        c,
-        &mut Queries::default(),
-    )? {
+    if !with_queries(s, |q| {
+        options::allowed(s, crate::runtime::viewer(s), &mut a, c, q)
+    })? {
         return Ok(None);
     }
     let family = format!(
@@ -691,7 +684,7 @@ fn groups_inner(s: &State, d: Difficulty, defer: bool, c: &Catalog) -> Result<Ve
     let settings = d.settings();
     let owner = crate::runtime::viewer(s);
     if !s.pending.is_empty() {
-        let actions = options::actions(s, owner, c, &mut Queries::default())?;
+        let actions = with_queries(s, |q| options::actions(s, owner, c, q))?;
         if let Some(a) = actions.first()
             && let Some(g) = make(s, a.clone(), d, defer, c)?
         {
@@ -880,13 +873,9 @@ pub fn attack_candidates(s: &State, id: &str, target: Option<&str>, c: &Catalog)
     else {
         return vec![];
     };
-    if options::allowed(
-        s,
-        crate::runtime::viewer(s),
-        &mut a,
-        c,
-        &mut Queries::default(),
-    ) != Ok(true)
+    if with_queries(s, |q| {
+        options::allowed(s, crate::runtime::viewer(s), &mut a, c, q)
+    }) != Ok(true)
     {
         return vec![];
     }

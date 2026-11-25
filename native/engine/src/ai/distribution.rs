@@ -1,36 +1,25 @@
-use super::keys::{self, Keys};
+use super::keys::{Keys, SearchState};
 use crate::{
     chance,
     model::{Catalog, Command, Failure, State},
 };
-use std::collections::VecDeque;
+use std::{collections::VecDeque, rc::Rc};
 
+#[derive(Clone)]
 pub struct Outcome {
-    pub state: State,
+    pub state: Rc<SearchState>,
     pub weight: f64,
-}
-impl Clone for Outcome {
-    fn clone(&self) -> Self {
-        Self {
-            state: self.state.fork(),
-            weight: self.weight,
-        }
-    }
 }
 pub struct Distribution {
     pub outcomes: Vec<Outcome>,
     pub sampled: bool,
     pub attempts: usize,
 }
-// 参数与 TS distribution 一一对应，避免仅为参数数量增加包装层。
-#[allow(clippy::too_many_arguments)]
 pub fn distribution(
     s: &State,
     c: &Command,
     limit: usize,
-    samples: usize,
-    salt: usize,
-    sample_key: Option<&str>,
+    sampling: Option<(usize, &dyn Fn() -> u32)>,
     keys: &Keys,
     catalog: &Catalog,
 ) -> Result<Distribution, String> {
@@ -52,7 +41,10 @@ pub fn distribution(
             Ok(mut state) => {
                 state.events.clear();
                 state.extra.insert("log".into(), serde_json::json!([]));
-                result.outcomes.push(Outcome { state, weight });
+                result.outcomes.push(Outcome {
+                    state: SearchState::new(state),
+                    weight,
+                });
             }
             Err(Failure::Uncertain) if cuts.is_some() => {
                 let cuts = cuts.unwrap();
@@ -78,13 +70,10 @@ pub fn distribution(
     }
     if result.sampled {
         result.outcomes.clear();
-        let fallback = || format!("{}{}{salt}", keys.position(s), keys::command(c));
-        let seed = chance::hash(
-            sample_key
-                .map(str::to_owned)
-                .unwrap_or_else(fallback)
-                .as_str(),
-        );
+        let Some((samples, sample_seed)) = sampling else {
+            return Ok(result);
+        };
+        let seed = sample_seed();
         for lane in 0..samples {
             result.attempts += 1;
             let (next, _) = run(&[], Some((seed, lane, samples)));
@@ -93,7 +82,7 @@ pub fn distribution(
                     state.events.clear();
                     state.extra.insert("log".into(), serde_json::json!([]));
                     result.outcomes.push(Outcome {
-                        state,
+                        state: SearchState::new(state),
                         weight: 1. / samples as f64,
                     });
                 }
@@ -105,9 +94,9 @@ pub fn distribution(
             }
         }
     }
-    let mut grouped = indexmap::IndexMap::<String, Outcome>::new();
+    let mut grouped = indexmap::IndexMap::<Rc<str>, Outcome>::new();
     for outcome in result.outcomes {
-        let key = keys.position(&outcome.state);
+        let key = outcome.state.position(keys);
         if let Some(old) = grouped.get_mut(&key) {
             old.weight += outcome.weight;
         } else {

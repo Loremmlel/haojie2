@@ -30,7 +30,6 @@ function save(name: string, s: GameState) {
     ),
   );
 }
-save('draft', createGame(90, 'shrine'));
 let s = base();
 card(s, 's8');
 save('flag-card', s);

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { applyCommand, inspectCommand } from '../../../../src/engine/commands/game';
@@ -23,9 +24,11 @@ const { values } = parseArgs({
     match: { type: 'string' },
   },
 });
-assert.ok(values.output, '需要全新的 --output 产物目录');
-const output = resolve(values.output);
-mkdirSync(output, { recursive: false });
+const output = values.output
+  ? resolve(values.output)
+  : mkdtempSync(join(tmpdir(), 'haojie-rules-'));
+if (values.output) mkdirSync(output);
+console.log(`规则差分输出目录 ${output}`);
 const save = (name: string, data: unknown) =>
   writeFileSync(join(output, name), JSON.stringify(data, null, 2), {
     flag: 'wx',
@@ -96,6 +99,7 @@ try {
     ...preparationFixtures(),
     ...completeFixtures(),
   ].filter(({ name }) => !values.match || name.includes(values.match));
+  assert.ok(special.length, `没有匹配的规则夹具 ${values.match}`);
   for (const { name, job } of special) {
     const [result] = await compare([job], name);
     // 所有可用落点都执行并比较完整状态；非法命令也经正式入口检查原子性。

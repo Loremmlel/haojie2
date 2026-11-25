@@ -43,6 +43,8 @@ TS 外部快照与内部拥有型局面分开；工作分支按写入需要分�
 
 手工 AI 的字段顺序、种子、候选顺序、预算与概率切点对应 TS。Rust 保留原输入字段顺序，新增对象按 TS 构造顺序生成决策键；命令内部顺序仅服务算法键，不改变对外命令。只读几何缓存随局面作用域释放，预览对象不误用原实体缓存。普通局老千仍参与手工评价、召唤候选和训练编码。
 
+TS 的 `createStateKeys` 与 Rust 的 `SearchState` 都按只读搜索快照复用局面键和计划指纹。候选与评价按局面复用行动窗口、属性、攻击路径、兵力估值和让路收益。基地及技能掩护只复用移动前的威胁与路线，每个相交的候选落点仍按新占位重算。
+
 冲撞穿行时，手工 AI 和命令校验共用 TS `transitUnit` / Rust `movement::transit`，按公开的 `transitUnitId` 生成实际穿行者的续步，不受重叠棋子的排列影响；未决反应仍优先。
 
 训练运行不需要 TS/Node；TS 用于网页和双端开发验收。神经网络搜索是两端手工 AI 之外的新算法，不替换网页三档行为。训练使用条件解码与渐进扩宽，参数前缀不计入游戏树深度。普通局夹具逐前缀比较首末合法路径，并比较全部实体关系特征。
@@ -64,6 +66,6 @@ npm run native:rules:check
 npm run native:test
 npm run native:check
 npm run native:build
-npm run native:validate -- --output artifacts/native-rules
-node --import tsx scripts/native/learning/validate.ts --evaluation --candidates --search --decoder
+npm run native:validate
+npm run training:validate
 ```

@@ -2,7 +2,7 @@ use super::{
     candidates,
     distribution::{self, Distribution, Outcome},
     evaluation,
-    keys::{self, Keys},
+    keys::{self, Keys, SearchState},
     ranking::command_priority,
     settings::Difficulty,
 };
@@ -12,7 +12,10 @@ use crate::{
     runtime,
 };
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    rc::Rc,
+};
 
 #[derive(Clone)]
 struct Step {
@@ -40,15 +43,15 @@ struct Context<'a> {
     stop_at: usize,
     side: usize,
     difficulty: Difficulty,
-    cache: HashMap<String, f64>,
+    cache: HashMap<Rc<str>, f64>,
     scenario_seed: u32,
 }
 impl Context<'_> {
     fn stopped(&self) -> bool {
         self.count >= self.stop_at
     }
-    fn value(&mut self, s: &State) -> f64 {
-        let key = self.keys.position(s);
+    fn value(&mut self, s: &SearchState) -> f64 {
+        let key = s.position(&self.keys);
         if let Some(v) = self.cache.get(&key) {
             return *v;
         }
@@ -98,15 +101,29 @@ impl Context<'_> {
     }
     fn simulate(
         &mut self,
-        s: &State,
+        s: &SearchState,
         c: &Command,
         limit: usize,
         samples: usize,
         salt: usize,
         key: Option<&str>,
     ) -> Result<Distribution, String> {
-        let d =
-            distribution::distribution(s, c, limit, samples, salt, key, &self.keys, self.catalog)?;
+        let seed = || match key {
+            Some(key) => chance::hash(key),
+            None => chance::hash(&format!(
+                "{}{}{salt}",
+                s.position(&self.keys),
+                keys::command(c)
+            )),
+        };
+        let d = distribution::distribution(
+            s,
+            c,
+            limit,
+            Some((samples, &seed)),
+            &self.keys,
+            self.catalog,
+        )?;
         self.count += d.attempts;
         if d.sampled {
             self.sampled += 1;
@@ -119,7 +136,17 @@ fn terminal(s: &State) -> bool {
 }
 fn expand(
     ctx: &mut Context,
-    s: &State,
+    s: &SearchState,
+    path: &[Step],
+    level: Difficulty,
+    lean: bool,
+    salt: usize,
+) -> Result<Vec<Node>, String> {
+    super::spatial::with_cache(s, || expand_inner(ctx, s, path, level, lean, salt))
+}
+fn expand_inner(
+    ctx: &mut Context,
+    s: &SearchState,
     path: &[Step],
     level: Difficulty,
     lean: bool,
@@ -201,7 +228,7 @@ fn expand(
                 }
                 let mut next_path = path.to_vec();
                 next_path.push(Step {
-                    before: ctx.keys.fingerprint(s),
+                    before: s.fingerprint(&ctx.keys).to_owned(),
                     command,
                 });
                 let only = if d.outcomes.len() == 1 {
@@ -291,7 +318,7 @@ fn deployment_continuations(
                 && d.outcomes[0].state.active == state.active;
             let mut path = root.path.clone();
             path.push(Step {
-                before: ctx.keys.fingerprint(state),
+                before: state.fingerprint(&ctx.keys).to_owned(),
                 command,
             });
             ctx.depth = ctx.depth.max(path.len());
@@ -327,37 +354,39 @@ fn attack_continuations(
             if !state.pending.is_empty() || terminal(state) {
                 break;
             }
-            let mut followups = candidates::attack_candidates(
-                state,
-                first.unit_id.as_deref().unwrap(),
-                None,
-                ctx.catalog,
-            );
-            if first
-                .target_id
-                .as_deref()
-                .is_some_and(|id| state.unit(id).is_some() || id.starts_with("base-"))
-            {
-                for ally in &state.units {
-                    if ally.owner == state.active
-                        && Some(ally.id.as_str()) != first.unit_id.as_deref()
-                    {
-                        followups.extend(candidates::attack_candidates(
-                            state,
-                            &ally.id,
-                            first.target_id.as_deref(),
-                            ctx.catalog,
-                        ));
+            let mut ranked: Vec<_> = super::spatial::with_cache(state, || {
+                let mut followups = candidates::attack_candidates(
+                    state,
+                    first.unit_id.as_deref().unwrap(),
+                    None,
+                    ctx.catalog,
+                );
+                if first
+                    .target_id
+                    .as_deref()
+                    .is_some_and(|id| state.unit(id).is_some() || id.starts_with("base-"))
+                {
+                    for ally in &state.units {
+                        if ally.owner == state.active
+                            && Some(ally.id.as_str()) != first.unit_id.as_deref()
+                        {
+                            followups.extend(candidates::attack_candidates(
+                                state,
+                                &ally.id,
+                                first.target_id.as_deref(),
+                                ctx.catalog,
+                            ));
+                        }
                     }
                 }
-            }
-            let mut ranked: Vec<_> = followups
-                .into_iter()
-                .map(|c| {
-                    let priority = command_priority(state, &c, ctx.catalog);
-                    (c, priority)
-                })
-                .collect();
+                followups
+                    .into_iter()
+                    .map(|c| {
+                        let priority = command_priority(state, &c, ctx.catalog);
+                        (c, priority)
+                    })
+                    .collect()
+            });
             ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
             let mut best: Option<Node> = None;
             let mut focused: Option<Node> = None;
@@ -388,7 +417,7 @@ fn attack_continuations(
                 let target = command.target_id == first.target_id;
                 let mut path = current.path.clone();
                 path.push(Step {
-                    before: ctx.keys.fingerprint(state),
+                    before: state.fingerprint(&ctx.keys).to_owned(),
                     command,
                 });
                 ctx.depth = ctx.depth.max(path.len());
@@ -421,7 +450,7 @@ fn attack_continuations(
     }
     Ok(added)
 }
-fn diverse(ctx: &Context, nodes: &[Node], width: usize, seen: &mut HashSet<String>) -> Vec<Node> {
+fn diverse(ctx: &Context, nodes: &[Node], width: usize, seen: &mut HashSet<Rc<str>>) -> Vec<Node> {
     let mut sorted = nodes.to_vec();
     sorted.sort_by(|a, b| b.score.total_cmp(&a.score));
     let mut chosen = Vec::new();
@@ -430,7 +459,7 @@ fn diverse(ctx: &Context, nodes: &[Node], width: usize, seen: &mut HashSet<Strin
         if !node.expandable {
             continue;
         }
-        let key = ctx.keys.position(&node.outcomes[0].state);
+        let key = node.outcomes[0].state.position(&ctx.keys);
         if seen.contains(&key) || *roots.get(&node.root).unwrap_or(&0) >= 2.max(width.div_ceil(3)) {
             continue;
         }
@@ -445,11 +474,11 @@ fn diverse(ctx: &Context, nodes: &[Node], width: usize, seen: &mut HashSet<Strin
 }
 fn rollout(
     ctx: &mut Context,
-    initial: &State,
+    initial: &Rc<SearchState>,
     owner: usize,
     scenario: usize,
-) -> Result<State, String> {
-    let mut state = initial.fork();
+) -> Result<Rc<SearchState>, String> {
+    let mut state = Rc::clone(initial);
     for _ in 0..100 {
         if terminal(&state) || ctx.stopped() || state.active != owner && state.pending.is_empty() {
             break;
@@ -480,7 +509,7 @@ fn rollout(
                 break;
             }
         }
-        state = selected.state.fork();
+        state = Rc::clone(&selected.state);
     }
     Ok(state)
 }
@@ -541,7 +570,7 @@ fn at_turn_end(ctx: &mut Context, s: &State, node: &Node) -> Result<Option<Node>
 
 /// 训练用的稀疏反事实回应。只接收公开局面，复用困难档的回合补完器；未到共同边界就弃样。
 pub(crate) fn training_reply_boundary(
-    public: &State,
+    public: State,
     command: &Command,
     side: usize,
     scenario_seed: u32,
@@ -550,6 +579,7 @@ pub(crate) fn training_reply_boundary(
     if public.phase != "play" || public.active != side || !public.pending.is_empty() {
         return Ok(None);
     }
+    let public = SearchState::new(public);
     let limit = 480;
     let mut ctx = Context {
         keys: Keys::new(&Value::Null),
@@ -567,7 +597,7 @@ pub(crate) fn training_reply_boundary(
         scenario_seed,
     };
     let key = format!("training-reply:{scenario_seed}");
-    let d = ctx.simulate(public, command, 18, 4, 0, Some(&key))?;
+    let d = ctx.simulate(&public, command, 18, 4, 0, Some(&key))?;
     let Some(mut selected) = d.outcomes.last() else {
         return Ok(None);
     };
@@ -579,7 +609,7 @@ pub(crate) fn training_reply_boundary(
             break;
         }
     }
-    let mut state = selected.state.fork();
+    let mut state = Rc::clone(&selected.state);
     if !terminal(&state) && state.active == side {
         state = rollout(&mut ctx, &state, side, 0)?;
     }
@@ -588,7 +618,7 @@ pub(crate) fn training_reply_boundary(
     }
     Ok((terminal(&state)
         || (state.active == side && state.ply >= public.ply + 2. && state.pending.is_empty()))
-    .then_some(state))
+    .then(|| state.fork()))
 }
 fn reconsider(ctx: &mut Context, s: &State, nodes: &[Node]) -> Result<(Vec<Node>, usize), String> {
     let Some(end) = nodes
@@ -658,7 +688,7 @@ pub fn decide(
     budget: Option<usize>,
     catalog: &Catalog,
 ) -> Result<Value, String> {
-    let s = crate::options::position(observation)?;
+    let s = SearchState::new(crate::options::position(observation)?);
     if s.extra.contains_key("mode") {
         return Err("Rust AI supports classic only".into());
     }
@@ -671,7 +701,7 @@ pub fn decide(
     };
     let search_max = max - reserve;
     let keys = Keys::new(observation);
-    let scenario_seed = chance::hash(&keys.position(&s));
+    let scenario_seed = chance::hash(&s.position(&keys));
     let mut ctx = Context {
         keys,
         catalog,
@@ -773,14 +803,14 @@ pub fn decide(
                 }
                 let mut draw = (f64::from(chance::hash(&format!(
                     "{}:reply:{sample}",
-                    ctx.keys.fingerprint(&s)
+                    s.fingerprint(&ctx.keys)
                 ))) + 0.5)
                     / 4294967296.;
-                let mut state = node.outcomes.last().unwrap().state.fork();
+                let mut state = Rc::clone(&node.outcomes.last().unwrap().state);
                 for out in &node.outcomes {
                     draw -= out.weight;
                     if draw <= 0. {
-                        state = out.state.fork();
+                        state = Rc::clone(&out.state);
                         break;
                     }
                 }
@@ -832,8 +862,7 @@ pub fn decide(
             .filter(|n| selected.as_ref().unwrap().score - n.score <= cfg.noise)
             .take(3)
             .collect();
-        selected =
-            Some(near[chance::hash(&ctx.keys.fingerprint(&s)) as usize % near.len()].clone());
+        selected = Some(near[chance::hash(s.fingerprint(&ctx.keys)) as usize % near.len()].clone());
     }
     let exhausted = ctx.stopped();
     let node_limit = ctx.count >= ctx.stop_at;

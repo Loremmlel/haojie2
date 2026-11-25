@@ -419,16 +419,20 @@ fn payload_detail(
         best_id,
     )
 }
-pub fn payload_cover(
+pub(super) struct PayloadCover {
+    route: Vec<Point>,
+    carriers: Vec<(String, &'static str, f64)>,
+}
+fn payload_cover_routes(
     s: &State,
-    defender: &Unit,
+    owner: usize,
     value_of: &dyn Fn(&Unit) -> f64,
     c: &Catalog,
-) -> f64 {
+) -> PayloadCover {
     let mut route = Vec::new();
     let mut carriers = Vec::new();
     for u in &s.units {
-        if u.owner == defender.owner || u.weapon("u28") {
+        if u.owner == owner || u.weapon("u28") {
             continue;
         }
         for kind in ["execute", "convert"] {
@@ -457,38 +461,64 @@ pub fn payload_cover(
             carriers.push((u.id.clone(), kind, value));
         }
     }
-    if !geometry::cell_iter(defender, defender.at()).any(|p| route.contains(&p)) {
+    PayloadCover { route, carriers }
+}
+pub fn payload_cover(s: &State, defender: &Unit, c: &Catalog) -> f64 {
+    let value_of = |u: &Unit| super::evaluation::material(s, u, c);
+    let cache = super::spatial::cache(s).unwrap_or_default();
+    let cover = cache.payload_cover[defender.owner]
+        .get_or_init(|| payload_cover_routes(s, defender.owner, &value_of, c));
+    if !geometry::cell_iter(defender, defender.at()).any(|p| cover.route.contains(&p)) {
         return 0.;
     }
     let mut view = s.fork();
     view.units.retain(|u| u.id != defender.id);
     view.units.push(defender.fork());
-    carriers
+    cover
+        .carriers
         .iter()
         .map(|(id, kind, value)| {
-            (value - payload(&view, view.unit(id).unwrap(), kind, value_of, c)).max(0.)
+            (value - payload(&view, view.unit(id).unwrap(), kind, &value_of, c)).max(0.)
         })
         .sum()
 }
-pub fn base_cover(s: &State, defender: &Unit, c: &Catalog) -> f64 {
-    let view = action_window(s, 3 - defender.owner, false);
-    let target = geometry::find_target(&view, &format!("base-{}", defender.owner)).unwrap();
+pub(super) struct BaseCover {
+    target: Target,
+    pressure: f64,
+    route: Vec<Point>,
+}
+fn base_cover_routes(view: &State, owner: usize, c: &Catalog) -> BaseCover {
+    let target = geometry::find_target(view, &format!("base-{owner}")).unwrap();
     let mut before = 0.;
     let mut route = Vec::new();
-    for u in view.units.iter().filter(|v| v.owner != defender.owner) {
-        let amount = pressure(&view, u, &target, "", c);
+    for u in view.units.iter().filter(|v| v.owner != owner) {
+        let amount = pressure(view, u, &target, "", c);
         if amount == 0. {
             continue;
         }
         before += amount;
         if !u.weapon("u28") {
             route.extend(
-                geometry::attack_path(&view, u, &target, stats_for(&view, u, c).range, None, false)
+                geometry::attack_path(view, u, &target, stats_for(view, u, c).range, None, false)
                     .unwrap_or_default(),
             );
         }
     }
-    if before == 0. || !geometry::cell_iter(defender, defender.at()).any(|p| route.contains(&p)) {
+    BaseCover {
+        target,
+        pressure: before,
+        route,
+    }
+}
+pub fn base_cover(s: &State, defender: &Unit, c: &Catalog) -> f64 {
+    let view = action_window(s, 3 - defender.owner, false);
+    let cache = super::spatial::cache(s).unwrap_or_default();
+    let cover = cache.base_cover[defender.owner]
+        .get_or_init(|| base_cover_routes(&view, defender.owner, c));
+    let before = cover.pressure;
+    if before == 0.
+        || !geometry::cell_iter(defender, defender.at()).any(|p| cover.route.contains(&p))
+    {
         return 0.;
     }
     let mut moved = view.fork();
@@ -498,7 +528,7 @@ pub fn base_cover(s: &State, defender: &Unit, c: &Catalog) -> f64 {
         .units
         .iter()
         .filter(|u| u.owner != defender.owner)
-        .map(|u| pressure(&moved, u, &target, "", c))
+        .map(|u| pressure(&moved, u, &cover.target, "", c))
         .sum::<f64>();
     let hp = hp(s, defender.owner);
     (hp.min(before) - hp.min(after)).max(0.) * 3.1

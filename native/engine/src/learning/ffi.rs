@@ -255,8 +255,6 @@ impl Host {
             &view,
             command,
             64,
-            0,
-            0,
             None,
             &crate::ai::keys::Keys::new(&Value::Null),
             &self.catalog,
@@ -277,7 +275,7 @@ impl Host {
     ) -> Result<Option<super::search::Boundary>, String> {
         let public = runtime::public_view(&self.positions[&0].state, actor)?.into_position();
         let Some(state) = crate::ai::search::training_reply_boundary(
-            &public,
+            public,
             command,
             actor,
             seed,

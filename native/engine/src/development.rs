@@ -1,6 +1,6 @@
 //! 可信开发协议与规则差分会话。
 use crate::{
-    canonical, catalog as rules_catalog,
+    catalog as rules_catalog,
     command::apply_runtime,
     geometry, inspection,
     model::{COMMANDS, Catalog, Command, Failure, PROTOCOL, RULESET, State},
@@ -8,9 +8,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::hint::black_box;
 use std::io::{self, BufRead, Write};
-use std::time::Instant;
 
 fn transition(s: &State, c: &Command, catalog: &Catalog) -> Result<State, Failure> {
     // 外部导出保持独立拥有；内部连续执行依靠 Rc 写时分离保留旧局面。
@@ -138,7 +136,6 @@ fn jobs(value: Value, catalog: &Catalog) -> Result<Vec<Job>, String> {
 fn handle(
     mut request: Value,
     catalog: &mut Option<Catalog>,
-    loaded: &mut Vec<Job>,
     resident: &mut Resident,
 ) -> Result<Value, String> {
     match request["op"].as_str().unwrap_or("") {
@@ -227,35 +224,16 @@ fn handle(
             front.as_object_mut().unwrap().remove("next");
             Ok(front)
         }
-        "hash-states" => {
-            // 比较类型化局面与 JSON 快照的既有规范表示。
-            let states: Vec<State> =
-                serde_json::from_value(request["states"].take()).map_err(|e| e.to_string())?;
-            Ok(json!(
-                states
-                    .iter()
-                    .map(|s| {
-                        let value = serde_json::to_value(s).unwrap();
-                        json!({"typed":canonical::hash(s),"value":canonical::hash(&value)})
-                    })
-                    .collect::<Vec<_>>()
-            ))
-        }
-        "run" | "load" => {
+        "run" => {
             let catalog = catalog.as_ref().ok_or("initialize first")?;
             let incoming = jobs(request["jobs"].take(), catalog)?;
-            if request["op"] == "load" {
-                *loaded = incoming;
-                Ok(json!({"jobs":loaded.len()}))
-            } else {
-                serde_json::to_value(
-                    incoming
-                        .iter()
-                        .map(|j| evaluate(j, catalog))
-                        .collect::<Vec<_>>(),
-                )
-                .map_err(|e| e.to_string())
-            }
+            serde_json::to_value(
+                incoming
+                    .iter()
+                    .map(|j| evaluate(j, catalog))
+                    .collect::<Vec<_>>(),
+            )
+            .map_err(|e| e.to_string())
         }
         "create" => {
             let catalog = catalog.as_ref().ok_or("initialize first")?;
@@ -286,25 +264,6 @@ fn handle(
                 .map(|v| v as usize)
                 .unwrap_or_else(|| runtime::viewer(state));
             runtime::observe(state, viewer)
-        }
-        "bench" => {
-            let catalog = catalog.as_ref().ok_or("initialize first")?;
-            let repeats = request["repeats"]
-                .as_u64()
-                .filter(|n| (1..=1000).contains(n))
-                .ok_or("invalid repeats")?;
-            if loaded.is_empty() {
-                return Err("load jobs first".into());
-            }
-            let start = Instant::now();
-            for _ in 0..repeats {
-                for job in loaded.iter() {
-                    black_box(evaluate(job, catalog));
-                }
-            }
-            Ok(
-                json!({"elapsedMs":start.elapsed().as_secs_f64()*1000.0,"jobs":loaded.len() as u64*repeats}),
-            )
         }
         "reset" => {
             let catalog = catalog.as_ref().ok_or("initialize first")?;
@@ -359,13 +318,12 @@ fn handle(
 }
 pub fn serve() -> io::Result<()> {
     let mut catalog = None;
-    let mut loaded = vec![];
     let mut resident = Resident::default();
     let mut output = io::BufWriter::new(io::stdout().lock());
     for line in io::stdin().lock().lines() {
         let answer = serde_json::from_str(&line?)
             .map_err(|e| e.to_string())
-            .and_then(|request| handle(request, &mut catalog, &mut loaded, &mut resident));
+            .and_then(|request| handle(request, &mut catalog, &mut resident));
         let answer = answer.unwrap_or_else(|error| json!({"error":error}));
         serde_json::to_writer(&mut output, &answer)?;
         writeln!(output)?;
@@ -380,61 +338,36 @@ mod tests {
     #[test]
     fn protocol_rejects_mismatch_and_does_not_partially_initialize() {
         let mut catalog = None;
-        let mut loaded = vec![];
         let mut resident = Resident::default();
         let mut init: Value = serde_json::from_slice(rules_catalog::RULES).unwrap();
         init["ruleset"] = json!("old");
-        assert!(handle(init.clone(), &mut catalog, &mut loaded, &mut resident).is_err());
+        assert!(handle(init.clone(), &mut catalog, &mut resident).is_err());
         assert!(catalog.is_none());
         init["ruleset"] = json!(RULESET);
         init["protocol"] = json!("unknown");
-        assert!(handle(init.clone(), &mut catalog, &mut loaded, &mut resident).is_err());
+        assert!(handle(init.clone(), &mut catalog, &mut resident).is_err());
         assert!(catalog.is_none());
         init["protocol"] = json!(PROTOCOL);
         let mut incomplete = init.clone();
         incomplete["recipes"] = json!([]);
-        assert!(handle(incomplete, &mut catalog, &mut loaded, &mut resident).is_err());
+        assert!(handle(incomplete, &mut catalog, &mut resident).is_err());
         assert!(catalog.is_none());
         assert_eq!(
-            handle(init.clone(), &mut catalog, &mut loaded, &mut resident).unwrap()["completeEngine"],
+            handle(init.clone(), &mut catalog, &mut resident).unwrap()["completeEngine"],
             true
         );
-        assert!(handle(init, &mut catalog, &mut loaded, &mut resident).is_err());
-        assert!(
-            handle(
-                json!({"op":"bench","repeats":1}),
-                &mut catalog,
-                &mut loaded,
-                &mut resident
-            )
-            .is_err()
-        );
-        assert!(
-            handle(
-                json!({"op":"run","jobs":[{}]}),
-                &mut catalog,
-                &mut loaded,
-                &mut resident
-            )
-            .is_err()
-        );
+        assert!(handle(init, &mut catalog, &mut resident).is_err());
+        assert!(handle(json!({"op":"run","jobs":[{}]}), &mut catalog, &mut resident).is_err());
         assert!(
             handle(
                 json!({"op":"step","revision":1,"commands":[]}),
                 &mut catalog,
-                &mut loaded,
                 &mut resident
             )
             .is_err()
         );
         assert_eq!(
-            handle(
-                json!({"op":"run","jobs":[]}),
-                &mut catalog,
-                &mut loaded,
-                &mut resident
-            )
-            .unwrap(),
+            handle(json!({"op":"run","jobs":[]}), &mut catalog, &mut resident).unwrap(),
             json!([])
         );
     }

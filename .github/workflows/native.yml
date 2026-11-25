@@ -36,13 +36,12 @@ jobs:
           node-version: '22'
       - run: npm ci --no-audit --no-fund
       - run: cargo fmt --manifest-path native/engine/Cargo.toml --check
-      - run: rustfmt --edition 2024 --check native/engine/src/modules.rs
       - run: npm run native:rules:check
       - run: npm run native:test
       - run: npm run native:check
       - run: npm run native:build
       - run: node --import tsx scripts/native/engine/validation/run.ts --output artifacts/native-rules
-      - run: node --import tsx scripts/native/learning/validate.ts --evaluation --candidates --search --decoder
+      - run: npm run training:validate
       - run: node --import tsx scripts/native/learning/teacher-validation.ts
       - uses: actions/upload-artifact@v4
         if: always()
