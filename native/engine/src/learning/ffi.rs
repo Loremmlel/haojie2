@@ -155,6 +155,11 @@ impl Host {
         self.positions.remove(&id);
     }
 
+    pub fn board_bundle(&self, id: u64) -> Result<Arc<Bundle>, String> {
+        let p = self.positions.get(&id).ok_or("unknown position")?;
+        encoding::Compact::board_bundle(&p.state, &self.catalog).map(Arc::new)
+    }
+
     pub fn decode_typed(&mut self, id: u64, prefix: usize) -> Result<Front, String> {
         let _scope = timing::scope(Phase::HostDecode);
         let p = self.positions.get_mut(&id).ok_or("unknown position")?;
@@ -231,6 +236,18 @@ impl Host {
         state.phase == "play" && state.pending.is_empty()
     }
 
+    pub fn own_turn(&self) -> bool {
+        self.positions[&0].state.pending.is_empty()
+    }
+
+    pub fn repetition_key(&self, id: u64) -> Result<String, String> {
+        let state = &self.positions.get(&id).ok_or("重复检测的局面不存在")?.state;
+        let mut public = runtime::public_view(state, runtime::viewer(state))?.into_position();
+        // 只去掉随命令递增的流水号，伤害、资源、行动方和未决公开事实都参与比较。
+        public.serial = 0;
+        Ok(crate::canonical::hash(&public))
+    }
+
     pub fn certain_root_win(&self, command: &Command, actor: usize) -> Result<bool, String> {
         // 正式 RNG 留在权威环境。只有完整枚举的非空概率树能证明这条命令必胜。
         let view = runtime::public_view(&self.positions[&0].state, actor)?.into_position();
@@ -256,6 +273,7 @@ impl Host {
         command: &Command,
         actor: usize,
         seed: u32,
+        board_only: bool,
     ) -> Result<Option<super::search::Boundary>, String> {
         let public = runtime::public_view(&self.positions[&0].state, actor)?.into_position();
         let Some(state) = crate::ai::search::training_reply_boundary(
@@ -281,7 +299,12 @@ impl Host {
         let id = self.next;
         self.next += 1;
         self.positions.insert(id, Position::new(state));
-        let result = self.encode_typed(id, false);
+        let result = if board_only {
+            self.info_typed(id)
+                .and_then(|info| self.board_bundle(id).map(|bundle| (info, bundle)))
+        } else {
+            self.encode_typed(id, false)
+        };
         self.discard_sample(id);
         let (info, bundle) = result?;
         Ok(Some(super::search::Boundary::Position(info, bundle)))
@@ -531,5 +554,48 @@ pub unsafe extern "C" fn hc_tensor(host: *const Host, out: *mut f32, capacity: u
 pub unsafe extern "C" fn hc_close(host: *mut Host) {
     if !host.is_null() {
         drop(unsafe { Box::from_raw(host) });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compact_leaf_matches_the_public_encoder_geometry() {
+        let mut host = Host::new(739).unwrap();
+        let mut state = host.positions[&0].state.fork();
+        state.active = 1;
+        state.phase = "play".into();
+        state.ply = 5.;
+        state.summon_slots = 0.;
+        state.turns.insert("1".into(), 3.);
+        state.turns.insert("2".into(), 2.);
+        let mut unit = crate::resolution::template(
+            &state,
+            "26",
+            1,
+            crate::model::Point { x: 5., y: 12. },
+            "attacker",
+            &host.catalog,
+        );
+        unit.born = 0.;
+        unit.shots = 1.;
+        state.units = vec![unit];
+        host.positions.insert(0, Position::new(state));
+        host.decode_typed(0, 0).unwrap();
+        let full = host.encode_typed(0, true).unwrap().1;
+        let leaf = host.board_bundle(0).unwrap();
+        assert_eq!(leaf.states, full.states);
+        assert!(leaf.records.is_empty() && leaf.owners.is_empty());
+        assert_eq!(leaf.relation_shape, [3, 4]);
+        let n = full.states.len() / encoding::STATE_WIDTH;
+        for i in 0..n {
+            for base in 0..3 {
+                let old = (i * n + base) * encoding::RELATION_WIDTH;
+                let new = (i * 3 + base) * 4;
+                assert_eq!(leaf.relations[new..new + 4], full.relations[old..old + 4]);
+            }
+        }
     }
 }

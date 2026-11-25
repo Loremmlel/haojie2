@@ -54,6 +54,7 @@ AUDIT_FILES = (
     "comparison-trials.jsonl",
     "value-forecasts.jsonl",
     "comparison-audit.jsonl",
+    "search-preferences.jsonl",
     "opening-predictions.jsonl",
     "opening-games.jsonl",
 )
@@ -68,6 +69,8 @@ def audit_offsets(directory):
 
 def restore_audits(directory, offsets):
     # 意外断电前可能已经记了尚未保存的分歧。保留这些原始字节，续训从同一保存边界计数。
+    # 旧版从未写过逐根策略偏好，首次升级后若在保存前退出，它的有效边界仍是零。
+    offsets = {"search-preferences.jsonl": 0, **offsets}
     for name in AUDIT_FILES:
         path = directory / name
         if name in offsets and path.exists() and path.stat().st_size > offsets[name]:
@@ -120,6 +123,8 @@ class GameBuffer:
         teacher_prefixes=0,
         *,
         keep_value=False,
+        feedback=None,
+        step=None,
     ):
         if decisions or keep_value:
             self.samples.append(
@@ -129,8 +134,9 @@ class GameBuffer:
                     actor,
                     ply,
                     version,
-                    self.metadata["steps"],
+                    self.metadata["steps"] if step is None else step,
                     teacher_prefixes,
+                    feedback,
                 )
             )
 
@@ -145,9 +151,16 @@ class GameBuffer:
 
     def flush(self):
         if self.samples:
-            bundles, decisions, actors, plies, versions, steps, teacher_prefixes = zip(
-                *self.samples
-            )
+            (
+                bundles,
+                decisions,
+                actors,
+                plies,
+                versions,
+                steps,
+                teacher_prefixes,
+                feedback,
+            ) = zip(*self.samples)
             states, records, owners, relations = zip(*bundles)
 
             def offsets(arrays):
@@ -180,6 +193,14 @@ class GameBuffer:
                 steps=np.asarray(steps),
                 teacher_prefixes=np.asarray(teacher_prefixes, dtype=np.int32),
             )
+            if any(item is not None for item in feedback):
+                chunk["trajectory_feedback"] = np.asarray(
+                    [item if item is not None else (0, 0, 0) for item in feedback],
+                    np.float32,
+                )
+                chunk["trajectory_rows"] = np.flatnonzero(
+                    chunk["trajectory_feedback"][:, 2] > 0
+                ).astype(np.int32)
             self.data["chunks"].append(chunk)
             if self.comparison:
                 chunk["policy_rows"] = np.flatnonzero(
@@ -218,7 +239,14 @@ class Replay:
             old["bytes"] = 0
 
     def batch(
-        self, size, rng, *, demo_values=False, comparison=False, policy_only=False
+        self,
+        size,
+        rng,
+        *,
+        demo_values=False,
+        comparison=False,
+        policy_only=False,
+        trajectory=False,
     ):
         available = []
         for game in self.games:
@@ -234,7 +262,7 @@ class Replay:
             if only_policy:
                 chunks = [c for c in chunks if len(c["policy_rows"])]
             if chunks:
-                available.append((chunks, meta, only_policy))
+                available.append((chunks, meta, "policy" if only_policy else "all"))
         if not available:
             return []
         terminal = [
@@ -244,6 +272,14 @@ class Replay:
             and p[1]["winner"] is not None
             and p[1]["game"]["opponent"] == "self"
         ]
+        if trajectory:
+            terminal = []
+            for chunks, meta, _ in available:
+                if meta["winner"] is None or meta["game"]["opponent"] != "self":
+                    continue
+                settled = [c for c in chunks if "trajectory_feedback" in c]
+                if settled:
+                    terminal.append((settled, meta, "trajectory"))
         result = []
         prioritized = size
         if comparison:
@@ -252,16 +288,23 @@ class Replay:
                 str(m["game"].get("start_id", m["game"]["id"])).split("/")[0]
                 for _, m, _ in terminal
             }
-            prioritized = min(size, 2 * (size * len(origins) // 32))
+            prioritized = min(
+                size, 2 * (size * len(origins) // (16 if trajectory else 32))
+            )
         for sample_index in range(size):
             population = (
                 terminal
                 if terminal and sample_index < prioritized and sample_index % 2 == 0
                 else available
             )
-            chunks, meta, only_policy = population[int(rng.integers(len(population)))]
+            chunks, meta, selection = population[int(rng.integers(len(population)))]
             data = chunks[int(rng.integers(len(chunks)))]
-            if only_policy:
+            if selection == "trajectory":
+                positions = data.get("trajectory_rows")
+                if positions is None:
+                    positions = np.flatnonzero(data["trajectory_feedback"][:, 2] > 0)
+                i = int(positions[int(rng.integers(len(positions)))])
+            elif selection == "policy":
                 i = int(
                     data["policy_rows"][int(rng.integers(len(data["policy_rows"])))]
                 )
@@ -318,13 +361,21 @@ class Replay:
                 value_weight = soft["weight"]
             timeline = meta["timeline"]
             step = int(data["steps"][i])
-            future = next(
-                (v for v in timeline[step:] if v[0] >= data["plies"][i] + 2), None
+            future = (
+                None
+                if trajectory
+                else next(
+                    (v for v in timeline[step:] if v[0] >= data["plies"][i] + 2), None
+                )
             )
             current = (
-                timeline[step - 1][1:]
-                if step
-                else meta["game"].get("initial_metrics", [0.0] * 4)
+                None
+                if trajectory
+                else (
+                    timeline[step - 1][1:]
+                    if step
+                    else meta["game"].get("initial_metrics", [0.0] * 4)
+                )
             )
             aux = (
                 ((np.asarray(future[1:]) - current) * (1 if actor == 1 else -1)).astype(
@@ -350,6 +401,12 @@ class Replay:
                     ),
                     demo_value,
                     "curriculum" if "start_id" in meta["game"] else "opening",
+                    *(
+                        (data["trajectory_feedback"][i],)
+                        if "trajectory_feedback" in data
+                        and data["trajectory_feedback"][i, 2] > 0
+                        else ()
+                    ),
                 )
             )
         return result

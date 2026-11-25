@@ -4,7 +4,7 @@ use crate::{
     learning::{
         ffi::{Bundle, Host, Info},
         random::{Functions, Random},
-        search::{Progress, Reply, Request, Search, SearchResult, Supervision},
+        search::{Progress, Repetitions, Reply, Request, Search, SearchResult, Supervision},
         timing::{self, Phase},
     },
     model::Command,
@@ -33,6 +33,7 @@ pub struct Lane {
     search: Option<Search>,
     answer: Option<Reply>,
     deep: bool,
+    repetitions: Repetitions,
     config: Arc<Config>,
 }
 
@@ -69,6 +70,13 @@ impl Lane {
             search: None,
             answer: None,
             deep: false,
+            repetitions: serde_json::from_value(
+                restored
+                    .get("repetitions")
+                    .cloned()
+                    .unwrap_or_else(|| json!(Repetitions::default())),
+            )
+            .map_err(|e| e.to_string())?,
             config,
         })
     }
@@ -145,6 +153,12 @@ impl Lane {
                 };
                 return Ok(Advanced::Record(self.commit(command, sample, None)?));
             }
+            let trajectory = !evaluation
+                && !self.deep
+                && self.config.trajectory_fraction > 0.
+                && self.game["opponent"] == "self"
+                && self.game["start_id"].is_null()
+                && self.rng.random() < self.config.trajectory_fraction;
             self.search = Some(
                 Search::new(
                     if self.deep {
@@ -156,6 +170,15 @@ impl Lane {
                     !evaluation && self.game["opponent"] != "evaluation",
                 )
                 .compare_root(self.config.comparison && self.deep)
+                .sample_policy(trajectory)
+                .leaf_values(self.config.lazy_value)
+                .turn_pairs(if self.host.own_turn() {
+                    self.config.turn_pairs
+                } else {
+                    0
+                })
+                .screen(self.config.turn_screen, self.config.turn_candidates)
+                .prefix_pairs(self.config.prefix_pair_fraction)
                 .confirm_reversals(
                     self.config.confirm_reversals
                         && self.deep
@@ -186,6 +209,7 @@ impl Lane {
                     && self.deep
                     && self.config.comparison
                     && !evaluation
+                    && self.config.turn_pairs == 0
                     && self.game["holdout"] != true
                     && self.config.teacher_label_interval > 0
                     && (self.game["opponent"] == "self"
@@ -264,6 +288,7 @@ impl Lane {
                     let mut teacher_prefixes = 0;
                     if !result.evidence.as_ref().is_some_and(|e| e.taught)
                         && interval > 0
+                        && self.config.turn_pairs == 0
                         && self
                             .steps
                             .wrapping_add(self.game["id"].as_u64().unwrap_or(0))
@@ -305,11 +330,24 @@ impl Lane {
 
     fn commit(
         &mut self,
-        command: Command,
-        sample: Option<LearningSample>,
-        result: Option<&SearchResult>,
+        mut command: Command,
+        mut sample: Option<LearningSample>,
+        mut result: Option<&SearchResult>,
     ) -> Result<Record, String> {
         let _scope = timing::scope(Phase::CommitRecord);
+        let mut escaped = false;
+        if (self.config.turn_pairs > 0 || self.config.trajectory_fraction > 0.)
+            && !self.teacher_turn()
+            && result.is_some_and(|r| r.bundle.is_some() && r.trajectory.is_none())
+            && let Some(other) =
+                self.repetitions
+                    .choose(&mut self.host, self.info.ply, &command, &mut self.rng)?
+        {
+            command = other;
+            sample = None;
+            result = None;
+            escaped = true;
+        }
         let board_turn = result.is_some_and(|r| r.evidence.is_some()) && self.host.board_turn();
         let info = self.host.apply(&command)?;
         self.steps += 1;
@@ -339,6 +377,14 @@ impl Lane {
         });
         let mut metadata = json!({"game":self.game,"info":info.value(),"command":command,
             "steps":self.steps,"done":self.done,"truncation":truncation,"sample":sample});
+        if escaped {
+            metadata["repetition_explored"] = json!(true);
+        }
+        if let Some(t) = result.and_then(|r| r.trajectory.as_ref())
+            && self.game["holdout"] != true
+        {
+            metadata["trajectory"] = t.clone();
+        }
         if let Some(r) = result
             && let Some(e) = &r.evidence
         {
@@ -404,7 +450,11 @@ impl Lane {
         } else {
             Value::Null
         };
-        json!({"game":self.game,"environment":self.host.snapshot(),"steps":self.steps,
-            "rng":self.root_rng.as_ref().unwrap_or(&self.rng).snapshot(),"root_version":self.root_version,"teacher":teacher})
+        let mut snapshot = json!({"game":self.game,"environment":self.host.snapshot(),"steps":self.steps,
+            "rng":self.root_rng.as_ref().unwrap_or(&self.rng).snapshot(),"root_version":self.root_version,"teacher":teacher});
+        if self.config.turn_pairs > 0 || self.config.trajectory_fraction > 0. {
+            snapshot["repetitions"] = json!(self.repetitions);
+        }
+        snapshot
     }
 }

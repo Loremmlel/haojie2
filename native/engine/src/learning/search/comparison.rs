@@ -1,6 +1,6 @@
 //! 对照深搜：先等量比较根命令，再用新增回报修正两个决赛命令的相对概率。
 use super::{Node, Supervision, sum_f64};
-use crate::learning::random::Random;
+use crate::learning::{encoding::OPTION_WIDTH, random::Random};
 use indexmap::IndexMap;
 use serde::Serialize;
 
@@ -8,6 +8,7 @@ use serde::Serialize;
 pub(super) struct Comparison {
     pub(super) proposed_paths: usize,
     pub(super) guide: Option<Vec<(usize, usize)>>,
+    pub(super) prefix_pair: Option<PrefixPair>,
     returns: Vec<Vec<f64>>,
     root_seeds: Vec<u32>,
     incumbent: Option<usize>,
@@ -19,12 +20,26 @@ pub(super) struct Comparison {
     depth_sum: usize,
     max_depth: usize,
     later_ply: usize,
+    after_reply: usize,
+    terminals: usize,
+    unfinished: Vec<(usize, usize)>,
+    pub(super) turn_pairs: usize,
+    pub(super) screen: Vec<f64>,
+    pub(super) screen_seed: Option<u32>,
 }
 
 struct ReplyCheck {
     seeds: [u32; 2],
     values: [Option<f64>; 4],
     next: usize,
+}
+
+#[derive(Clone, Copy, Serialize)]
+pub struct PrefixPair {
+    prefix: usize,
+    pub depth: usize,
+    pub options: usize,
+    choices: [usize; 2],
 }
 
 #[derive(Clone, Serialize)]
@@ -52,9 +67,53 @@ pub struct Evidence {
     pub tree_depth_sum: usize,
     pub tree_max_depth: usize,
     pub tree_later_ply: usize,
+    pub tree_after_reply: usize,
+    pub tree_terminals: usize,
+    pub turn_search: bool,
+    pub screen_candidates: usize,
+    pub prefix_pair: Option<PrefixPair>,
 }
 
 impl Comparison {
+    pub(super) fn propose_sibling(
+        &mut self,
+        root: &Node,
+        rng: &mut Random,
+    ) -> Result<bool, String> {
+        let path = &root.edges[0].paths[0].1;
+        let choices: Vec<_> = path
+            .iter()
+            .enumerate()
+            .filter(|(_, (p, _))| root.prefixes[p].next.len() > 1)
+            .collect();
+        if choices.is_empty() {
+            return Ok(false);
+        }
+        let pick = if choices.len() == 1 {
+            0
+        } else {
+            rng.choice(&vec![1.; choices.len()])?
+        };
+        let (depth, &(prefix, original)) = choices[pick];
+        let branch = &root.prefixes[&prefix];
+        let mut proposal = branch
+            .proposal
+            .clone()
+            .unwrap_or_else(|| branch.prior.clone());
+        proposal[original] = 0.;
+        let sibling = rng.choice(&proposal)?;
+        let mut guide = path[..depth].to_vec();
+        guide.push((prefix, sibling));
+        self.guide = Some(guide);
+        self.prefix_pair = Some(PrefixPair {
+            prefix,
+            depth,
+            options: proposal.len(),
+            choices: [original, sibling],
+        });
+        Ok(true)
+    }
+
     pub(super) fn next_reply(&mut self, rng: &mut Random) -> Option<(usize, usize, u32)> {
         let (b, _) = self.finalists?;
         let check = self.response.get_or_insert_with(|| ReplyCheck {
@@ -81,28 +140,40 @@ impl Comparison {
     pub(super) fn record_reply(&mut self, i: usize, value: f64) {
         self.response.as_mut().unwrap().values[i] = Some(value);
     }
-    pub(super) fn observe(&mut self, action: usize, value: f64, depth: usize, later_ply: bool) {
+    pub(super) fn observe(
+        &mut self,
+        action: usize,
+        value: f64,
+        depth: usize,
+        plies: f64,
+        terminal: bool,
+    ) {
         self.depth_sum += depth;
         self.max_depth = self.max_depth.max(depth);
-        self.later_ply += usize::from(later_ply);
+        self.later_ply += usize::from(plies >= 1.);
+        self.after_reply += usize::from(plies >= 2.);
+        self.terminals += usize::from(terminal);
         if self.returns.len() <= action {
             self.returns.resize_with(action + 1, Vec::new);
+        }
+        if self.turn_pairs > 0 && plies < 2. && !terminal {
+            self.unfinished.push((action, self.returns[action].len()));
         }
         self.returns[action].push(value);
     }
 
     pub(super) fn seed(&mut self, visits: usize, rng: &mut Random) -> u32 {
         // 第 n 次访问共用一个独立模拟种子，只配对根跃迁，不读取正式游戏 RNG。
-        if visits == self.root_seeds.len() {
+        while visits >= self.root_seeds.len() {
             self.root_seeds.push(rng.simulation_seed());
         }
         self.root_seeds[visits]
     }
 
-    pub(super) fn select(&mut self, root: &Node, budget: usize) -> usize {
+    pub(super) fn incumbent(&mut self, root: &Node) -> usize {
         let edges = &root.edges;
         // 分层逐项贪心只提供候选。完整命令的联合概率（含已知别名）决定真正的网络基准。
-        let a = *self.incumbent.get_or_insert_with(|| {
+        *self.incumbent.get_or_insert_with(|| {
             (0..edges.len())
                 .reduce(|x, y| {
                     if edges[y].prior > edges[x].prior {
@@ -112,9 +183,37 @@ impl Comparison {
                     }
                 })
                 .unwrap()
-        });
+        })
+    }
+
+    pub(super) fn select(&mut self, root: &Node, budget: usize) -> usize {
+        let edges = &root.edges;
+        let a = self.incumbent(root);
         if edges.len() < 2 {
             return 0;
+        }
+        if self.turn_pairs > 0 {
+            // 两个不同的完整命令各占一臂。A 始终按合并别名后的联合先验确定。
+            let b = if self.screen.is_empty() {
+                1 - a
+            } else {
+                (0..edges.len())
+                    .filter(|&i| i != a)
+                    .reduce(|x, y| {
+                        if self.screen[y] > self.screen[x] {
+                            y
+                        } else {
+                            x
+                        }
+                    })
+                    .unwrap()
+            };
+            self.finalists = Some((b, [0, 0]));
+            return if edges[a].visits <= edges[b].visits {
+                a
+            } else {
+                b
+            };
         }
         if self.finalists.is_none() {
             let quota = (budget / (2 * edges.len())).max(1) as u64;
@@ -135,6 +234,20 @@ impl Comparison {
         } else {
             b
         }
+    }
+
+    pub(super) fn quiet(&self, threshold: f64) -> bool {
+        self.finalists.is_none_or(|(b, _)| {
+            (self.screen[b] - self.screen[self.incumbent.unwrap()]).abs() < threshold
+        })
+    }
+
+    pub(super) fn first_pair_inconclusive(&self) -> bool {
+        self.turn_pairs == 2
+            && self.finalists.is_some_and(|(b, _)| {
+                !self.unfinished.is_empty()
+                    || self.returns[self.incumbent.unwrap()][0] == self.returns[b][0]
+            })
     }
 
     pub(super) fn needs_confirmation(&self, root: &Node) -> bool {
@@ -168,6 +281,11 @@ impl Comparison {
             tree_depth_sum: self.depth_sum,
             tree_max_depth: self.max_depth,
             tree_later_ply: self.later_ply,
+            tree_after_reply: self.after_reply,
+            tree_terminals: self.terminals,
+            turn_search: self.turn_pairs > 0,
+            screen_candidates: self.screen.len(),
+            prefix_pair: None,
         };
         if let Some(win) = self.proven {
             note.challenger = win;
@@ -180,14 +298,56 @@ impl Comparison {
             return note;
         };
         note.challenger = b;
-        let a_values = &self.returns[a][start[0]..];
-        let b_values = &self.returns[b][start[1]..];
+        if let Some(mut split) = self.prefix_pair {
+            let at = |edge: &super::Edge| {
+                let [(_, path)] = edge.paths.as_slice() else {
+                    return None;
+                };
+                path.get(split.depth)
+                    .filter(|(p, _)| *p == split.prefix)
+                    .map(|(_, i)| *i)
+            };
+            if let (Some(i), Some(j)) = (at(&root.edges[a]), at(&root.edges[b]))
+                && i != j
+            {
+                split.choices = [i, j];
+                note.prefix_pair = Some(split);
+            }
+        }
+        let a_values = &self.returns.get(a).map_or(&[][..], Vec::as_slice)[start[0]..];
+        let b_values = &self.returns.get(b).map_or(&[][..], Vec::as_slice)[start[1]..];
         let n = a_values.len().min(b_values.len());
         note.paired = n;
         let pa = root.edges[a].prior;
         let pb = root.edges[b].prior;
         note.before = pb / (pa + pb);
         note.after = note.before;
+        if self.turn_pairs > 0 {
+            let deltas: Vec<_> = (0..n)
+                .filter(|i| {
+                    !self.unfinished.contains(&(a, *i)) && !self.unfinished.contains(&(b, *i))
+                })
+                .map(|i| b_values[i] - a_values[i])
+                .collect();
+            note.reply_attempted = n > 0;
+            note.reply_pairs = deltas.len();
+            note.paired = deltas.len();
+            if deltas.len() < 2 {
+                return note;
+            }
+            note.advantage = sum_f64(&deltas) / deltas.len() as f64;
+            note.reply_advantage = note.advantage;
+            // 只教两个独立未来都支持的方向。中止的一臂没有可比较的回报。
+            note.taught =
+                note.advantage.abs() >= 0.05 && deltas.iter().all(|d| d * note.advantage > 0.);
+            if note.taught {
+                let better = note.advantage > 0.;
+                note.preferred = if better { b } else { a };
+                let step = (0.25 + note.advantage.abs()).min(0.75);
+                note.after = (1. - step) * note.before + step * f64::from(better);
+            }
+            return note;
+        }
         if n < 2 {
             return note;
         }
@@ -255,6 +415,21 @@ pub(super) fn targets(root: &Node, note: &Evidence) -> Vec<Supervision> {
     }
     let a = &root.edges[note.incumbent];
     let b = &root.edges[note.challenger];
+    if let Some(split) = note.prefix_pair {
+        // 只对实测分岔训练相对概率。共同祖先无需重教，前面各层的微小到达概率也不缩小这项信用。
+        let [i, j] = split.choices;
+        let branch = &root.prefixes[&split.prefix];
+        let before = branch.prior[j] / (branch.prior[i] + branch.prior[j]).max(1e-300);
+        let step = (0.25 + note.advantage.abs()).min(0.75);
+        let after = (1. - step) * before + step * f64::from(note.advantage > 0.);
+        let (rows, _) = branch.options.as_ref().unwrap().as_chunks::<OPTION_WIDTH>();
+        let options = [rows[i].as_slice(), rows[j].as_slice()].concat();
+        return vec![Supervision {
+            options: options.into(),
+            target: vec![(1. - after) as f32, after as f32].into(),
+            weight: 1.,
+        }];
+    }
     let shift = (a.prior + b.prior) * (note.after - note.before);
     let mut rows: IndexMap<usize, Vec<f64>> = IndexMap::new();
     for (edge, delta) in [(a, -shift), (b, shift)] {
@@ -287,4 +462,85 @@ pub(super) fn targets(root: &Node, note: &Evidence) -> Vec<Supervision> {
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::learning::{
+        ffi::Info,
+        search::{Edge, Prefix},
+    };
+
+    #[test]
+    fn sibling_test_can_choose_each_level_and_credits_only_the_tested_options() {
+        let mut root = Node::new(Info {
+            id: 0,
+            actor: 1,
+            ply: 1.,
+            winner: None,
+            key: "root".into(),
+            metrics: [0.; 4],
+        });
+        for (id, prior) in [(0, vec![0.01, 0.99]), (1, vec![0.2, 0.3, 0.5])] {
+            let options = prior
+                .iter()
+                .enumerate()
+                .flat_map(|(i, _)| vec![i as f32; crate::learning::encoding::OPTION_WIDTH])
+                .collect::<Vec<_>>();
+            let n = prior.len();
+            root.prefixes.insert(
+                id,
+                Prefix {
+                    next: (0..n).collect(),
+                    options: Some(options.into()),
+                    prior,
+                    proposal: None,
+                    remaining: vec![1.; n],
+                },
+            );
+        }
+        let edge = |p, path| Edge {
+            command: crate::model::Command::new("end"),
+            prior: p,
+            visits: 0,
+            total: 0.,
+            paths: vec![(p, path)],
+        };
+        root.edges.push(edge(0.002, vec![(0, 0), (1, 0)]));
+        let mut rng = crate::learning::random::testing();
+        let mut levels = std::collections::HashSet::new();
+        let mut c = Comparison {
+            turn_pairs: 2,
+            ..Default::default()
+        };
+        for _ in 0..64 {
+            assert!(c.propose_sibling(&root, &mut rng).unwrap());
+            levels.insert(c.prefix_pair.unwrap().depth);
+            if levels.len() == 2 && c.prefix_pair.unwrap().depth == 1 {
+                break;
+            }
+        }
+        assert_eq!(levels.len(), 2);
+        let b = c.guide.clone().unwrap();
+        assert_eq!(b[0], (0, 0));
+        assert_ne!(b[1], (1, 0));
+        root.edges.push(edge(0.001, b.clone()));
+        c.select(&root, 4);
+        for _ in 0..2 {
+            c.observe(0, -0.3, 3, 2., false);
+            c.observe(1, 0.3, 3, 2., false);
+        }
+        let note = c.evidence(&root, false);
+        let rows = targets(&root, &note);
+        assert!(note.taught && note.preferred == 1);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].weight, 1.);
+        assert_eq!(rows[0].target.len(), 2);
+        assert!(rows[0].target[1] > 0.75);
+        let size = crate::learning::encoding::OPTION_WIDTH;
+        assert_eq!(rows[0].options.len(), 2 * size);
+        assert_eq!(rows[0].options[0], 0.);
+        assert_eq!(rows[0].options[size], b[1].1 as f32);
+    }
 }

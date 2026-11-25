@@ -406,6 +406,7 @@ pub struct Bundle {
     pub records: Arc<[f32]>,
     pub owners: Arc<[f32]>,
     pub relations: Arc<[f32]>,
+    pub relation_shape: [usize; 2],
 }
 
 pub struct Compact {
@@ -415,6 +416,14 @@ pub struct Compact {
 }
 impl Compact {
     pub fn new(state: &State, catalog: &Catalog) -> Result<(Self, Bundle), String> {
+        Self::build(state, catalog, false)
+    }
+
+    pub fn board_bundle(state: &State, catalog: &Catalog) -> Result<Bundle, String> {
+        Self::build(state, catalog, true).map(|(_, bundle)| bundle)
+    }
+
+    fn build(state: &State, catalog: &Catalog, board_only: bool) -> Result<(Self, Bundle), String> {
         let _scope = timing::scope(Phase::StateEncoding);
         let public = timing::measure(Phase::PublicView, || {
             crate::runtime::public_view(state, crate::runtime::viewer(state))
@@ -439,14 +448,16 @@ impl Compact {
         }
         let mut records = vec![];
         let mut owners = vec![];
-        for (i, row) in raw.iter().enumerate() {
-            if entities.contains(&i) {
-                continue;
+        if !board_only {
+            for (i, row) in raw.iter().enumerate() {
+                if entities.contains(&i) {
+                    continue;
+                }
+                let owner = identities.get(&(row[4] as usize)).copied().unwrap_or(0);
+                mapping[i] = owner;
+                records.extend_from_slice(row);
+                owners.push(owner as f32);
             }
-            let owner = identities.get(&(row[4] as usize)).copied().unwrap_or(0);
-            mapping[i] = owner;
-            records.extend_from_slice(row);
-            owners.push(owner as f32);
         }
         let mut indices = HashMap::new();
         for (i, label) in labels.iter().enumerate() {
@@ -489,17 +500,25 @@ impl Compact {
             }
         }
         let n = entities.len();
-        let mut relations = vec![0.; n * n * RELATION_WIDTH];
+        // 棋盘价值只读取到前两座基地的距离和射程，直接省去其余实体对及攻击合法域计算。
+        let [columns, channels] = if board_only {
+            [3, 4]
+        } else {
+            [n, RELATION_WIDTH]
+        };
+        let mut relations = vec![0.; n * columns * channels];
         let mut queries = crate::inspection::Queries::default();
         let mut open = public.fork();
         open.units.clear();
         for i in 0..n {
-            for j in 0..n {
+            for j in 0..columns {
                 let row =
-                    &mut relations[(i * n + j) * RELATION_WIDTH..(i * n + j + 1) * RELATION_WIDTH];
-                row[6] = u8::from(
-                    raw[entities[i]][2] != 0. && raw[entities[i]][2] == raw[entities[j]][2],
-                ) as f32;
+                    &mut relations[(i * columns + j) * channels..(i * columns + j + 1) * channels];
+                if !board_only {
+                    row[6] = u8::from(
+                        raw[entities[i]][2] != 0. && raw[entities[i]][2] == raw[entities[j]][2],
+                    ) as f32;
+                }
                 if let (Some(from), Some(to)) = (&targets[i], &targets[j]) {
                     row[0] = ((to.at.x - from.at.x) / 9.) as f32;
                     row[1] = ((to.at.y - from.at.y) / 13.) as f32;
@@ -517,7 +536,7 @@ impl Compact {
                         let stats = queries.attributes(&public, unit, catalog);
                         let range = stats.range;
                         row[3] = (range / 100.) as f32;
-                        if i != j && distance <= range {
+                        if !board_only && i != j && distance <= range {
                             let reachable = queries
                                 .attacks
                                 .path(&public, unit, to, range, None, unit.piercing())
@@ -555,8 +574,16 @@ impl Compact {
             records: records.into(),
             owners: owners.into(),
             relations: relations.into(),
+            relation_shape: [columns, channels],
         };
-        Ok((Self { indices, raw, mapping }, bundle))
+        Ok((
+            Self {
+                indices,
+                raw,
+                mapping,
+            },
+            bundle,
+        ))
     }
     pub fn options(
         &self,

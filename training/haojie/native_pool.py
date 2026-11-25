@@ -120,7 +120,7 @@ class RequestBatch:
             pool.check(pool.lib.hc_pool_request_view(pool.handle, index, C.byref(view)))
             self.requests.append(
                 PoolRequest(
-                    "encode" if view.kind == 0 else "decode",
+                    ("encode", "decode", "value")[view.kind],
                     view.context,
                     tuple(a.array() for a in view.arrays[: view.array_count]),
                     view.id,
@@ -174,7 +174,7 @@ class RequestBatch:
 
 
 class NativePool:
-    def __init__(self, config, audit=False):
+    def __init__(self, config, audit=False, *, lazy_value=False):
         # ufunc capsule 是版本相关 ABI，升级 NumPy 时须重新完成搜索差分。
         if np.__version__ != "2.5.3":
             raise RuntimeError(
@@ -224,6 +224,7 @@ class NativePool:
         values = asdict(config) if not isinstance(config, dict) else dict(config)
         values.update(
             audit=audit,
+            lazy_value=lazy_value,
             exp_address=exp.function,
             exp_context=exp.context,
             exp_auxdata=exp.auxdata or 0,
@@ -238,6 +239,24 @@ class NativePool:
         self.handle = self.lib.hc_pool_new(data, len(data))
         if not self.handle:
             raise RuntimeError("原生线程池初始化失败")
+        if values.get("turn_pairs") or values.get("trajectory_fraction"):
+            try:
+                actual = self.status()
+                expected = dict(
+                    turn_pairs=values["turn_pairs"],
+                    turn_screen=values.get("turn_screen", 0),
+                    turn_candidates=values.get("turn_candidates", 4),
+                    trajectory_fraction=values.get("trajectory_fraction", 0),
+                )
+                if values.get("prefix_pair_fraction"):
+                    expected["prefix_pair_fraction"] = values["prefix_pair_fraction"]
+                if any(actual.get(name) != wanted for name, wanted in expected.items()):
+                    raise RuntimeError(
+                        "本机原生库未启用指定跨回合搜索设置，请重新构建训练库"
+                    )
+            except BaseException:
+                self.close()
+                raise
 
     def control(self, op, **args):
         data = json.dumps(

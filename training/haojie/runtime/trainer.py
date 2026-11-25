@@ -2,6 +2,7 @@
 
 import copy
 import json
+from collections import deque
 from pathlib import Path
 import time
 from dataclasses import asdict
@@ -11,10 +12,11 @@ import torch
 
 from ..native_pool import Request, search_values
 from ..native import Environment
-from .targets import Calibration
+from .targets import Calibration, finish_trajectory
 from ..opponents import Opponents
 from .storage import (
     CheckpointPickle,
+    GameBuffer,
     Replay,
     Weights,
     atomic_json,
@@ -115,6 +117,7 @@ class Trainer(Compute):
             "value_source_games": 0,
             "soft_value_samples": 0,
             "inference_roots": 0,
+            "inference_values": 0,
             "inference_decodes": 0,
             "inference_batches": 0,
             "inference_waves": 0,
@@ -168,6 +171,37 @@ class Trainer(Compute):
             self.replay = Replay(
                 config.replay_games, saved["replay"], config.replay_mib * 1024**2
             )
+            if config.trajectory_fraction:
+                settled = saved.get("terminal_trajectories")
+                journal = self.directory / "opening-games.jsonl"
+                if (
+                    settled is None
+                    and journal.is_file()
+                    and "opening-games.jsonl" in saved.get("audit_offsets", {})
+                ):
+                    with journal.open("rb") as stream:
+                        settled = deque(
+                            (
+                                r
+                                for line in stream
+                                if (r := json.loads(line)).get("terminal_policy")
+                            ),
+                            maxlen=16,
+                        )
+                for r in settled or ():
+                    game = dict(
+                        id=r["game"], seed=r["seed"], opponent="self", holdout=False
+                    )
+                    buffer = GameBuffer(game, comparison=True)
+                    buffer.data["commands"] = r["commands"]
+                    buffer.data["trajectory_steps"] = [
+                        (n["step"], n) for n in r["terminal_policy"]
+                    ]
+                    buffer.metadata.update(
+                        status="terminal", steps=len(r["commands"]), winner=r["winner"]
+                    )
+                    finish_trajectory(buffer, r["winner"])
+                    self.replay.add(buffer.flush())
             self.weights = Weights(
                 self.models, saved["weights"], (e["version"] for e in self.pool.entries)
             )
@@ -330,10 +364,37 @@ class Trainer(Compute):
         stats["comparison_changed"] += int(changed)
         stats["comparison_ordinary_changed"] += int(changed and ordinary)
         stats["comparison_taught"] += int(note["taught"])
+        if note.get("prefix_pair") is not None:
+            stats["prefix_pair_roots"] = stats.get("prefix_pair_roots", 0) + 1
+            stats["prefix_pair_taught"] = stats.get("prefix_pair_taught", 0) + int(
+                note["taught"] and not note["proven"]
+            )
         stats["comparison_proven"] += int(note["proven"])
         stats["reply_roots"] += int(note["reply_attempted"])
         stats["reply_complete_pairs"] += note["reply_pairs"]
         stats["reply_vetoes"] += int(note.get("reply_veto", False))
+        if (
+            self.config.audit_openings
+            and note.get("turn_search")
+            and note["taught"]
+            and not note["proven"]
+            and not writer.game.get("holdout")
+            and writer.game["opponent"] == "self"
+            and "start_id" not in writer.game
+        ):
+            # 用局号和命令序号关联完整棋谱或在途保存点，不在每个标签中复制前缀。
+            with (self.directory / "search-preferences.jsonl").open(
+                "a", encoding="utf-8"
+            ) as out:
+                row = dict(
+                    game=writer.game["id"],
+                    seed=writer.game["seed"],
+                    step=writer.metadata["steps"],
+                    evidence=note,
+                )
+                out.write(
+                    json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n"
+                )
         # 保留少量自然开局的可重放普通分歧；不为每一步复制或保存整盘。
         if (
             reversal
@@ -368,18 +429,36 @@ class Trainer(Compute):
             or note["saw_root_terminal"]
         ):
             return
-        for key in ("tree_visits", "tree_depth_sum", "tree_later_ply"):
+        for key in (
+            "tree_visits",
+            "tree_depth_sum",
+            "tree_later_ply",
+            "tree_after_reply",
+            "tree_terminals",
+        ):
             metric = "holdout_middle_" + key
-            self.stats[metric] = self.stats.get(metric, 0) + note[key]
-        if not note["tree_reversal"] or note["before"] >= 0.5 - 1e-7:
+            self.stats[metric] = self.stats.get(metric, 0) + note.get(key, 0)
+        turns = note.get("turn_search", False)
+        if note["before"] >= 0.5 - 1e-7:
             return
-        group = (
-            "confirmed" if note["taught"] and note["reply_confirms"] else "unconfirmed"
-        )
+        if turns:
+            if not note["taught"] or note["preferred"] == note["incumbent"]:
+                return
+            group = "prefix" if note.get("prefix_pair") is not None else "turn"
+        else:
+            if not note["tree_reversal"]:
+                return
+            group = (
+                "confirmed"
+                if note["taught"] and note["reply_confirms"]
+                else "unconfirmed"
+            )
         metric = "holdout_middle_" + group
         self.stats[metric] = self.stats.get(metric, 0) + 1
         sampled = "audit_" + group
-        if writer.data.get(sampled) or self.stats.get(sampled, 0) >= 24:
+        if writer.data.get(sampled) or self.stats.get(sampled, 0) >= (
+            96 if turns else 24
+        ):
             return
         row = dict(
             game=writer.game,
@@ -457,6 +536,7 @@ class Trainer(Compute):
             ]
         outcome = bool(
             self.phase == "self"
+            and not self.config.freeze_board_value
             and keys
             and self.config.batch > 1 + int(anchor)
             and (len(self.outcome_anchors) >= 8 or self.stats["updates"] % 4 == 0)
@@ -467,6 +547,7 @@ class Trainer(Compute):
             demo_values=self.config.comparison and self.phase == "imitation",
             comparison=self.config.comparison,
             policy_only=bool(budget and self.phase == "self"),
+            trajectory=bool(self.config.trajectory_fraction),
         )
         if rows and anchor:
             index = int(self.rng.integers(len(self.anchors)))
@@ -678,6 +759,8 @@ class Trainer(Compute):
                     commands=event["data"]["commands"],
                     finished=time.time(),
                 )
+                if event["data"].get("terminal_policy"):
+                    row["terminal_policy"] = event["data"]["terminal_policy"]
                 with (self.directory / "opening-games.jsonl").open(
                     "a", encoding="utf-8"
                 ) as out:
@@ -913,6 +996,19 @@ class Trainer(Compute):
             payload["anchors"] = self.anchors
             payload["outcome_anchors"] = self.outcome_anchors
             payload["audit_offsets"] = audit_offsets(self.directory)
+            if self.config.trajectory_fraction:
+                # 保存命令与行为概率，恢复时由裁判重建张量。已结算的标签不再赚取更新额度。
+                payload["terminal_trajectories"] = [
+                    dict(
+                        game=g["metadata"]["game"]["id"],
+                        seed=g["metadata"]["game"]["seed"],
+                        winner=g["metadata"]["winner"],
+                        commands=g["commands"],
+                        terminal_policy=g["terminal_policy"],
+                    )
+                    for g in self.replay.games
+                    if g.get("terminal_policy") and g["metadata"]["winner"] is not None
+                ][-16:]
         # 固定模型、优化器和小型状态；周期保存不清空正在使用的内存题库。
         return copy.deepcopy(payload)
 

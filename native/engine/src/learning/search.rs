@@ -1,5 +1,6 @@
 //! 完整命令级随机图搜索；在神经请求处挂起，单局模拟按原顺序串行推进。
 mod comparison;
+mod repetition;
 use super::{
     ffi::{Bundle, Front, Host, Info},
     random::Random,
@@ -8,6 +9,7 @@ use super::{
 use crate::model::Command;
 use comparison::{Comparison, Evidence};
 use indexmap::IndexMap;
+pub(crate) use repetition::Repetitions;
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
@@ -18,9 +20,14 @@ pub enum Boundary {
     Position(Info, Arc<Bundle>),
 }
 
+const TRAJECTORY_UNIFORM: f64 = 0.25;
+
 pub trait Environment {
     fn info(&self, id: u64) -> Result<Info, String>;
     fn encode(&mut self, id: u64) -> Result<(Info, Arc<Bundle>), String>;
+    fn leaf_bundle(&mut self, id: u64, _board_only: bool) -> Result<Arc<Bundle>, String> {
+        Ok(self.encode(id)?.1)
+    }
     fn decode(&mut self, id: u64, prefix: usize) -> Result<Front, String>;
     fn sample(&mut self, id: u64, command: &Command, seed: u32) -> Result<Info, String>;
     fn discard_sample(&mut self, id: u64);
@@ -32,6 +39,7 @@ pub trait Environment {
         _command: &Command,
         _actor: usize,
         _seed: u32,
+        _board_only: bool,
     ) -> Result<Option<Boundary>, String> {
         Ok(None)
     }
@@ -95,6 +103,7 @@ mod tests {
                     records: Arc::from([]),
                     owners: Arc::from([]),
                     relations: vec![0.0; 3 * 3 * 8].into(),
+                    relation_shape: [3, 8],
                 }),
             ))
         }
@@ -215,6 +224,7 @@ mod tests {
                 command: &Command,
                 _: usize,
                 seed: u32,
+                _: bool,
             ) -> Result<Option<Boundary>, String> {
                 let incumbent = command.x == Some(0.);
                 self.2.push((incumbent, seed));
@@ -297,6 +307,50 @@ mod tests {
     }
 
     #[test]
+    fn sampled_trajectory_records_its_own_path_probability_without_search_labels() {
+        let mut graph = Graph::new(3);
+        let mut rng = super::super::random::testing();
+        let mut seen = HashSet::new();
+        let logits = [2., 0., -2.];
+        let prior = probabilities(&logits, &rng).unwrap();
+        for _ in 0..128 {
+            let mut search = Search::new(8, 16, true).sample_policy(true);
+            let mut reply = None;
+            loop {
+                match search.advance(&mut graph, &mut rng, reply.take()).unwrap() {
+                    Progress::Request(req) => {
+                        reply = Some(Reply {
+                            values: if req.kind == 0 {
+                                vec![0.125, 0., 0., 0., 0.]
+                            } else {
+                                logits.to_vec()
+                            },
+                            version: 7,
+                        })
+                    }
+                    Progress::Done(r) => {
+                        let note = r.trajectory.unwrap();
+                        let choice = r.edges[0].command.x.unwrap() as usize;
+                        seen.insert(choice);
+                        assert_eq!(note["choices"], json!([choice]));
+                        assert_eq!(note["value"], 0.125);
+                        assert_eq!(note["version"], 7);
+                        assert!(
+                            (note["log_probability"].as_f64().unwrap().exp()
+                                - (0.75 * prior[choice] + 0.25 / 3.))
+                                .abs()
+                                < 1e-6
+                        );
+                        assert!(r.supervision.is_empty() && r.evidence.is_none());
+                        break;
+                    }
+                }
+            }
+        }
+        assert_eq!(seen.len(), 3);
+    }
+
+    #[test]
     fn same_player_backup_and_transposition_encode_once() {
         let mut graph = Graph::new(2);
         let result = run(&mut graph, 80, 8);
@@ -313,6 +367,86 @@ mod tests {
         assert_eq!(graph.encoded[&3], 1);
         assert_eq!(result.graph_nodes, 4);
         assert!(result.transpositions > 0);
+    }
+
+    #[test]
+    fn paired_policy_rollouts_score_complete_replies_and_skip_forced_encodes() {
+        struct Turns(Graph, [Vec<u32>; 2]);
+        impl Environment for Turns {
+            fn info(&self, id: u64) -> Result<Info, String> {
+                let mut info = self.0.info(id)?;
+                info.ply += ((id % 100) / 2) as f64;
+                info.actor = if info.ply == 2. { 2 } else { 1 };
+                Ok(info)
+            }
+            fn encode(&mut self, id: u64) -> Result<(Info, Arc<Bundle>), String> {
+                Ok((self.info(id)?, self.0.encode(id)?.1))
+            }
+            fn decode(&mut self, id: u64, prefix: usize) -> Result<Front, String> {
+                if id != 0 && prefix == 0 {
+                    return Ok(Graph::front(vec![1]));
+                }
+                self.0.decode(id, prefix)
+            }
+            fn sample(&mut self, id: u64, cmd: &Command, seed: u32) -> Result<Info, String> {
+                let next = if id == 0 {
+                    (cmd.x.unwrap() as u64 + 1) * 100 + 1
+                } else {
+                    id + 1
+                };
+                self.1[(next / 100 - 1) as usize].push(seed);
+                self.info(next)
+            }
+            fn discard_sample(&mut self, _: u64) {}
+        }
+        for (depth, screen) in [(3, 0.), (4, 0.), (4, 0.05)] {
+            let mut env = Turns(Graph::new(2), Default::default());
+            let mut rng = super::super::random::testing();
+            let mut search = Search::new(8, depth, false)
+                .compare_root(true)
+                .turn_pairs(2)
+                .screen(screen, 4);
+            let mut reply = None;
+            let mut leaf_reads = 0;
+            let result = loop {
+                match search.advance(&mut env, &mut rng, reply).unwrap() {
+                    Progress::Done(r) => break r,
+                    Progress::Request(q) => {
+                        let values = match q.kind {
+                            0 => {
+                                assert_eq!(q.context, 0);
+                                vec![0.; 5]
+                            }
+                            1 => vec![1., 0.],
+                            2 if q.context % 100 == 1 => {
+                                assert!(screen > 0.);
+                                vec![if q.context > 200 { 0.25 } else { -0.25 }]
+                            }
+                            2 => {
+                                assert_eq!(q.context % 100, 4);
+                                leaf_reads += 1;
+                                vec![if q.context > 200 { 0.5 } else { -0.5 }]
+                            }
+                            _ => unreachable!(),
+                        };
+                        reply = Some(Reply { values, version: 1 });
+                    }
+                }
+            };
+            let e = result.evidence.unwrap();
+            assert_eq!(e.screen_candidates, if screen > 0. { 2 } else { 0 });
+            assert_eq!(e.tree_depth_sum, 4 * depth);
+            assert_eq!(e.tree_later_ply, 4);
+            assert_eq!(env.1[0], env.1[1]);
+            assert_eq!(e.taught, depth == 4);
+            assert_eq!(result.supervision.is_empty(), depth == 3);
+            if depth == 4 {
+                assert_eq!((e.tree_after_reply, e.reply_pairs, leaf_reads), (4, 2, 2));
+                assert_eq!(e.preferred, e.challenger);
+            } else {
+                assert_eq!((e.tree_after_reply, e.reply_pairs, leaf_reads), (0, 0, 0));
+            }
+        }
     }
 
     #[test]
@@ -342,6 +476,47 @@ mod tests {
                 .all(|e| (e.prior - 1.0 / 6.0).abs() < 1e-7)
         );
         assert!((result.supervision.iter().map(|s| s.weight).sum::<f64>() - 2.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn lazy_leaf_requests_preserve_fixed_scores_visits_and_rng() {
+        for depth in [1, 4] {
+            let run = |lazy| {
+                let mut graph = Graph::new(2);
+                let mut rng = super::super::random::testing();
+                let mut search = Search::new(48, depth, false).leaf_values(lazy);
+                let mut reply = None;
+                let mut requests = [0; 3];
+                loop {
+                    match search.advance(&mut graph, &mut rng, reply).unwrap() {
+                        Progress::Done(r) => {
+                            let edges: Vec<_> = r
+                                .edges
+                                .into_iter()
+                                .map(|e| (e.command.x, e.prior, e.visits, e.total))
+                                .collect();
+                            break ((edges, r.policy, rng.snapshot()), requests);
+                        }
+                        Progress::Request(q) => {
+                            requests[q.kind as usize] += 1;
+                            let values = if q.kind == 1 {
+                                vec![0.25, -0.25]
+                            } else {
+                                vec![q.context as f32 / 8.]
+                            };
+                            reply = Some(Reply { values, version: 9 });
+                        }
+                    }
+                }
+            };
+            let (old, full) = run(false);
+            let (new, deferred) = run(true);
+            assert_eq!(old, new);
+            assert!(deferred[2] > 0);
+            if depth == 1 {
+                assert!(deferred[0] < full[0]);
+            }
+        }
     }
 
     #[test]
@@ -376,8 +551,9 @@ impl Environment for Host {
         command: &Command,
         actor: usize,
         seed: u32,
+        board_only: bool,
     ) -> Result<Option<Boundary>, String> {
-        self.reply_boundary(command, actor, seed)
+        self.reply_boundary(command, actor, seed, board_only)
     }
     fn proven_root_win(&self, command: &Command, actor: usize) -> Result<bool, String> {
         self.certain_root_win(command, actor)
@@ -387,6 +563,13 @@ impl Environment for Host {
     }
     fn encode(&mut self, id: u64) -> Result<(Info, Arc<Bundle>), String> {
         self.encode_typed(id, id == 0)
+    }
+    fn leaf_bundle(&mut self, id: u64, board_only: bool) -> Result<Arc<Bundle>, String> {
+        if board_only {
+            self.board_bundle(id)
+        } else {
+            Ok(self.encode(id)?.1)
+        }
     }
     fn decode(&mut self, id: u64, prefix: usize) -> Result<Front, String> {
         self.decode_typed(id, prefix)
@@ -429,6 +612,7 @@ pub struct Supervision {
     pub weight: f64,
 }
 pub struct SearchResult {
+    pub trajectory: Option<serde_json::Value>,
     pub info: Info,
     pub bundle: Option<Arc<Bundle>>,
     pub edges: Vec<EdgeResult>,
@@ -463,6 +647,7 @@ struct Node {
     by_command: HashMap<String, usize>,
     visits: u64,
     available: f64,
+    context_ready: bool,
 }
 impl Node {
     fn new(info: Info) -> Self {
@@ -475,6 +660,7 @@ impl Node {
             by_command: HashMap::new(),
             visits: 0,
             available: 1.0,
+            context_ready: false,
         }
     }
     fn request(&self, kind: u32, bundle: Option<Arc<Bundle>>, options: Arc<[f32]>) -> Request {
@@ -509,13 +695,16 @@ struct Expansion {
     logp: f64,
 }
 enum Pending {
+    Screen {
+        sign: f64,
+    },
     Boundary {
         index: usize,
         sign: f64,
     },
     Encode {
         node: usize,
-        root: bool,
+        backup: bool,
     },
     Decode {
         node: usize,
@@ -545,6 +734,12 @@ pub struct Search {
     comparison: Option<Comparison>,
     check_reply: bool,
     confirm_reversals: bool,
+    lazy_value: bool,
+    turn_search: bool,
+    sample_policy: bool,
+    turn_screen: f64,
+    turn_candidates: usize,
+    prefix_pair_fraction: f64,
 }
 
 // NumPy 对连续浮点数组使用八路分组的成对求和；保留原精度与分组顺序。
@@ -612,6 +807,12 @@ impl Search {
             comparison: None,
             check_reply: false,
             confirm_reversals: false,
+            lazy_value: false,
+            turn_search: false,
+            sample_policy: false,
+            turn_screen: 0.,
+            turn_candidates: 4,
+            prefix_pair_fraction: 0.,
         }
     }
 
@@ -622,6 +823,45 @@ impl Search {
 
     pub fn check_reply(mut self, enabled: bool) -> Self {
         self.check_reply = enabled;
+        self
+    }
+
+    pub fn leaf_values(mut self, enabled: bool) -> Self {
+        self.lazy_value = enabled;
+        self
+    }
+
+    pub fn sample_policy(mut self, enabled: bool) -> Self {
+        self.sample_policy = enabled;
+        if enabled {
+            self.simulations = 0;
+            self.noise = false;
+            self.comparison = None;
+        }
+        self
+    }
+
+    pub fn turn_pairs(mut self, pairs: usize) -> Self {
+        if pairs >= 2
+            && let Some(c) = &mut self.comparison
+        {
+            self.turn_search = true;
+            c.turn_pairs = pairs;
+            self.simulations = 2 * pairs;
+        }
+        self
+    }
+
+    pub fn screen(mut self, threshold: f64, candidates: usize) -> Self {
+        if self.turn_search {
+            self.turn_screen = threshold;
+            self.turn_candidates = candidates;
+        }
+        self
+    }
+
+    pub fn prefix_pairs(mut self, fraction: f64) -> Self {
+        self.prefix_pair_fraction = fraction;
         self
     }
 
@@ -636,7 +876,7 @@ impl Search {
         }
     }
 
-    fn backup(&mut self, mut actor: usize, mut value: f64, leaf_ply: f64) {
+    fn backup(&mut self, mut actor: usize, mut value: f64, leaf_ply: f64, terminal: bool) {
         for &(node, edge) in self.path.iter().rev() {
             let parent = &mut self.nodes[node];
             if parent.info.actor != actor {
@@ -653,7 +893,8 @@ impl Search {
                 edge,
                 value,
                 self.path.len(),
-                leaf_ply > self.nodes[0].info.ply,
+                leaf_ply - self.nodes[0].info.ply,
+                terminal,
             );
         }
         self.completed += 1;
@@ -677,6 +918,12 @@ impl Search {
         } else {
             vec![1.0]
         };
+        if self.sample_policy {
+            let n = prior.len() as f64;
+            for p in &mut prior {
+                *p = (1. - TRAJECTORY_UNIFORM) * *p + TRAJECTORY_UNIFORM / n;
+            }
+        }
         let comparison = self.comparison.is_some() && node == 0;
         if self.noise && !comparison && node == 0 && prefix == 0 && prior.len() > 1 {
             for (probability, noise) in prior.iter_mut().zip(rng.dirichlet(next.len())) {
@@ -731,7 +978,24 @@ impl Search {
                 .map(|edge| (edge.visits as f64 / total as f64) as f32)
                 .collect()
         };
-        let supervision = if let Some(note) = evidence.as_ref().filter(|n| !n.proven) {
+        let trajectory = self.sample_policy.then(|| {
+            let path = &root.edges[0].paths[0].1;
+            let log_probability: f64 = path
+                .iter()
+                .map(|(prefix, i)| root.prefixes[prefix].prior[*i].ln())
+                .sum();
+            serde_json::json!({
+                "choices": path.iter().map(|(_,i)| i).collect::<Vec<_>>(),
+                "log_probability": log_probability,
+                "value": root.value,
+                "mix": TRAJECTORY_UNIFORM,
+                "actor": root.info.actor,
+                "version": root.version,
+            })
+        });
+        let supervision = if self.sample_policy {
+            vec![]
+        } else if let Some(note) = evidence.as_ref().filter(|n| !n.proven) {
             comparison::targets(root, note)
         } else {
             let mut targets: IndexMap<usize, Vec<f64>> = IndexMap::new();
@@ -766,6 +1030,7 @@ impl Search {
                 .collect()
         };
         Ok(SearchResult {
+            trajectory,
             info: root.info.clone(),
             bundle: self.root_bundle.take(),
             edges: root
@@ -800,6 +1065,10 @@ impl Search {
         if let Some(pending) = self.pending.take() {
             let answer = answer.ok_or("缺少神经响应")?;
             match pending {
+                Pending::Screen { sign } => {
+                    let value = *answer.values.first().ok_or("缺少候选首步估值")? as f64;
+                    self.comparison.as_mut().unwrap().screen.push(sign * value);
+                }
                 Pending::Boundary { index, sign } => {
                     let value = *answer.values.first().ok_or("空回应边界估值")? as f64;
                     self.comparison
@@ -807,12 +1076,16 @@ impl Search {
                         .unwrap()
                         .record_reply(index, value * sign);
                 }
-                Pending::Encode { node, root } => {
-                    self.nodes[node].value = *answer.values.first().ok_or("空价值响应")? as f64;
-                    self.nodes[node].version = answer.version;
-                    if !root {
+                Pending::Encode { node, backup } => {
+                    let value = *answer.values.first().ok_or("空价值响应")? as f64;
+                    // 延迟展开只补策略上下文，保留首次回传时同一叶子的实际读数。
+                    if self.nodes[node].version < 0 {
+                        self.nodes[node].value = value;
+                        self.nodes[node].version = answer.version;
+                    }
+                    if backup {
                         let child = &self.nodes[node];
-                        self.backup(child.info.actor, child.value, child.info.ply);
+                        self.backup(child.info.actor, child.value, child.info.ply, false);
                     }
                 }
                 Pending::Decode {
@@ -836,6 +1109,7 @@ impl Search {
                 if let Some(command) = front.command {
                     self.finished = true;
                     return Ok(Progress::Done(Box::new(SearchResult {
+                        trajectory: None,
                         info: environment.info(0)?,
                         bundle: None,
                         edges: vec![EdgeResult {
@@ -860,10 +1134,11 @@ impl Search {
             let (info, bundle) = environment.encode(0)?;
             self.graph.insert(info.key.clone(), 0);
             self.nodes.push(Node::new(info));
+            self.nodes[0].context_ready = true;
             self.root_bundle = Some(bundle.clone());
             self.pending = Some(Pending::Encode {
                 node: 0,
-                root: true,
+                backup: false,
             });
             return Ok(Progress::Request(self.nodes[0].request(
                 0,
@@ -873,11 +1148,20 @@ impl Search {
         }
 
         loop {
+            if self.completed == 2
+                && self.comparison.as_ref().is_some_and(|c| {
+                    (self.turn_screen > 0. || c.prefix_pair.is_some())
+                        && c.first_pair_inconclusive()
+                })
+            {
+                return Ok(Progress::Done(Box::new(self.finish()?)));
+            }
             if (self.simulations > 0 && self.completed == self.simulations)
                 || self.comparison.as_ref().is_some_and(|c| c.proven.is_some())
             {
                 if let Some(c) = &mut self.comparison
                     && c.proven.is_none()
+                    && !self.turn_search
                     && (self.check_reply
                         || (self.confirm_reversals && c.needs_confirmation(&self.nodes[0])))
                     && let Some((i, edge, seed)) = c.next_reply(rng)
@@ -887,6 +1171,7 @@ impl Search {
                         &self.nodes[0].edges[edge].command,
                         actor,
                         seed,
+                        self.lazy_value,
                     )? {
                         None => (),
                         Some(Boundary::Terminal(v)) => c.record_reply(i, v),
@@ -896,7 +1181,7 @@ impl Search {
                                 sign: if info.actor == actor { 1. } else { -1. },
                             });
                             return Ok(Progress::Request(Request {
-                                kind: 0,
+                                kind: if self.lazy_value { 2 } else { 0 },
                                 context: info.id,
                                 key: info.key,
                                 bundle: Some(bundle),
@@ -916,16 +1201,33 @@ impl Search {
                 self.seen.insert(self.nodes[0].info.key.clone());
             }
             let node = self.current.unwrap();
-            if self.simulations > 0 && self.level >= self.depth {
+            let after_reply = self.nodes[node].info.ply >= self.nodes[0].info.ply + 2.;
+            if self.simulations > 0 && (self.level >= self.depth || self.turn_search && after_reply)
+            {
+                if self.turn_search && after_reply && self.nodes[node].version < 0 {
+                    let bundle =
+                        environment.leaf_bundle(self.nodes[node].info.id, self.lazy_value)?;
+                    self.pending = Some(Pending::Encode { node, backup: true });
+                    return Ok(Progress::Request(self.nodes[node].request(
+                        2,
+                        Some(bundle),
+                        Arc::from([]),
+                    )));
+                }
                 self.backup(
                     self.nodes[node].info.actor,
                     self.nodes[node].value,
                     self.nodes[node].info.ply,
+                    false,
                 );
                 continue;
             }
             if self.expansion.is_none() {
-                let limit = if node == 0 && self.comparison.is_some() {
+                let limit = if self.turn_screen > 0. && node == 0 {
+                    self.turn_candidates
+                } else if self.turn_search {
+                    if node == 0 { 2 } else { 1 }
+                } else if node == 0 && self.comparison.is_some() {
                     (self.simulations.isqrt() / 2).clamp(4, 16)
                 } else {
                     (2.0 * (self.nodes[node].visits as f64 + 1.0).sqrt()).ceil() as usize
@@ -998,6 +1300,20 @@ impl Search {
                         return Err("合法解码前缀没有后继".into());
                     }
                     if front.next.len() > 1 {
+                        if !self.nodes[node].context_ready {
+                            let bundle = environment.encode(self.nodes[node].info.id)?.1;
+                            self.nodes[node].context_ready = true;
+                            self.pending = Some(Pending::Encode {
+                                node,
+                                backup: false,
+                            });
+                            self.expansion = Some(expansion);
+                            return Ok(Progress::Request(self.nodes[node].request(
+                                0,
+                                Some(bundle),
+                                Arc::from([]),
+                            )));
+                        }
                         // 只有根节点的多选特征会写入监督样本。
                         let options = (node == 0).then(|| front.options.clone());
                         let request = self.nodes[node].request(1, None, front.options);
@@ -1041,8 +1357,16 @@ impl Search {
                     .filter(|(at, i)| *at == prefix && weights[*i] > 0.);
                 let choice = if let Some(&(_, i)) = guide {
                     i
-                } else if node == 0 && self.comparison.is_some() && self.nodes[0].edges.is_empty() {
+                } else if (node == 0 && self.comparison.is_some() && self.nodes[0].edges.is_empty())
+                    || (node != 0 && self.turn_search)
+                    || (node == 0
+                        && self
+                            .comparison
+                            .as_ref()
+                            .is_some_and(|c| c.prefix_pair.is_some()))
+                {
                     (0..branch.prior.len())
+                        .filter(|&i| weights[i] > 0.)
                         .reduce(|a, b| {
                             if branch.prior[b] > branch.prior[a] {
                                 b
@@ -1065,7 +1389,57 @@ impl Search {
                 && let Some(c) = &mut self.comparison
             {
                 c.proposed_paths += 1;
+                if self.turn_search
+                    && c.proposed_paths == 1
+                    && self.prefix_pair_fraction > 0.
+                    && rng.random() < self.prefix_pair_fraction
+                    && c.propose_sibling(&self.nodes[0], rng)?
+                {
+                    self.turn_screen = 0.;
+                }
                 continue;
+            }
+            if node == 0 && self.turn_screen > 0. {
+                let c = self.comparison.as_mut().unwrap();
+                let k = c.screen.len();
+                let root = &self.nodes[0];
+                c.incumbent(root);
+                if k < root.edges.len() {
+                    // 同一首步情景仅作提名，最终教回只用另外抽取的完整双方回应。
+                    let seed = *c.screen_seed.get_or_insert_with(|| rng.simulation_seed());
+                    let actor = root.info.actor;
+                    let cmd = &root.edges[k].command;
+                    let result = environment.sample(0, cmd, seed)?;
+                    if let Some(winner) = &result.winner {
+                        environment.discard_sample(result.id);
+                        let win = winner.as_u64() == Some(actor as u64);
+                        c.saw_root_terminal = true;
+                        if win && environment.proven_root_win(cmd, actor)? {
+                            c.proven = Some(k);
+                        }
+                        c.screen.push(if win {
+                            1.
+                        } else if winner == "draw" {
+                            0.
+                        } else {
+                            -1.
+                        });
+                    } else {
+                        let bundle = environment.leaf_bundle(result.id, self.lazy_value)?;
+                        environment.discard_sample(result.id);
+                        self.pending = Some(Pending::Screen {
+                            sign: if actor == result.actor { 1. } else { -1. },
+                        });
+                        return Ok(Progress::Request(Request {
+                            kind: 2,
+                            context: result.id,
+                            key: result.key,
+                            bundle: Some(bundle),
+                            options: Arc::from([]),
+                        }));
+                    }
+                    continue;
+                }
             }
             let edge = if let Some(edge) = chosen {
                 edge
@@ -1076,10 +1450,30 @@ impl Search {
             } else {
                 self.nodes[node].select()?
             };
+            if self.turn_screen > 0.
+                && node == 0
+                && self.completed == 0
+                && self.comparison.as_ref().unwrap().quiet(self.turn_screen)
+                && rng.random() >= 0.125
+            {
+                return Ok(Progress::Done(Box::new(self.finish()?)));
+            }
             if self.simulations == 0 {
                 return Ok(Progress::Done(Box::new(self.finish()?)));
             }
-            let seed = if node == 0
+            let seed = if self.turn_search {
+                // 两臂在各自回合的第 n 条命令共享规则抽样；己方步数不同不会错开对手的随机流。
+                let ply = self.nodes[node].info.ply;
+                let side = usize::from(ply > self.nodes[0].info.ply);
+                let ordinal = self
+                    .path
+                    .iter()
+                    .rev()
+                    .take_while(|(i, _)| self.nodes[*i].info.ply == ply)
+                    .count();
+                let slot = (self.completed / 2 * 2 + side) * self.depth + ordinal;
+                self.comparison.as_mut().unwrap().seed(slot, rng)
+            } else if node == 0
                 && let Some(c) = &mut self.comparison
             {
                 c.seed(self.nodes[node].edges[edge].visits as usize, rng)
@@ -1119,7 +1513,7 @@ impl Search {
                 } else {
                     -1.0
                 };
-                self.backup(result.actor, value, result.ply);
+                self.backup(result.actor, value, result.ply, true);
                 continue;
             }
             if let Some(&child) = self.graph.get(&result.key) {
@@ -1131,23 +1525,37 @@ impl Search {
                         self.nodes[child].info.actor,
                         self.nodes[child].value,
                         self.nodes[child].info.ply,
+                        false,
                     );
                 } else {
                     self.seen.insert(result.key);
                     self.current = Some(child);
                     self.level += 1;
                 }
+            } else if self.turn_search {
+                let child = self.nodes.len();
+                self.seen.insert(result.key.clone());
+                self.graph.insert(result.key.clone(), child);
+                self.nodes.push(Node::new(result));
+                self.current = Some(child);
+                self.level += 1;
             } else {
-                let (info, bundle) = environment.encode(result.id)?;
+                let (info, bundle) = if self.lazy_value {
+                    let bundle = environment.leaf_bundle(result.id, true)?;
+                    (result, bundle)
+                } else {
+                    environment.encode(result.id)?
+                };
                 let child = self.nodes.len();
                 self.graph.insert(info.key.clone(), child);
                 self.nodes.push(Node::new(info));
+                self.nodes[child].context_ready = !self.lazy_value;
                 self.pending = Some(Pending::Encode {
                     node: child,
-                    root: false,
+                    backup: true,
                 });
                 return Ok(Progress::Request(self.nodes[child].request(
-                    0,
+                    if self.lazy_value { 2 } else { 0 },
                     Some(bundle),
                     Arc::from([]),
                 )));

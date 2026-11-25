@@ -18,6 +18,7 @@ from training.haojie.runtime.storage import GameBuffer, Replay
 from training.haojie.runtime.config import Config
 from training.haojie.runtime.trainer import Trainer
 from training.haojie.runtime.targets import Calibration
+from training.haojie.runtime.targets import finish_trajectory
 from training.haojie.runtime.optimizer import CompensatedAdamW
 
 
@@ -310,6 +311,7 @@ class TrainingTests(unittest.TestCase):
         tensors = collate_states([(s, r, o, g)], "cpu")
         value = model.encode(*tensors)[1]
         self.assertGreater(value.item(), 0.4)
+        self.assertTrue(torch.equal(value, model.leaf_value([(s, r, o, g)], "cpu")))
         value.sum().backward()
         self.assertEqual(model.board_value.weight.grad.dtype, torch.bfloat16)
         self.assertIsNone(model.state.weight.grad)
@@ -339,6 +341,13 @@ class TrainingTests(unittest.TestCase):
         s[3:, 1] = [3, 4]
         s[3:, 2] = [1, -1]
         before = model.encode(*collate_states([(s, r, o, g)], "cpu"))[1]
+        items = [(s, r, o, g), bundle(8)]
+        self.assertTrue(
+            torch.equal(
+                model.encode(*collate_states(items, "cpu"))[1],
+                model.leaf_value(items, "cpu"),
+            )
+        )
         self.assertAlmostEqual(before.item(), np.tanh(1.0), delta=0.004)
         before.sum().backward()
         self.assertFalse(model.material_value_projection.requires_grad)
@@ -355,6 +364,83 @@ class TrainingTests(unittest.TestCase):
             restored.encode(*collate_states([(s, r, o, g)], "cpu"))[1].item(),
             -before.item(),
         )
+
+    def test_real_return_moves_sampled_policy_in_opposite_directions(self):
+        torch.manual_seed(124)
+        parent = Network(ModelConfig(width=32), relative_policy=True)
+        parent.enable_board_value()
+        state = bundle()
+        options = np.zeros((2, 704), np.float32)
+        options[1, 48:64] = 1
+        inputs = collate_states([state], "cpu")
+        actions = collate_options([options], "cpu")
+
+        def probability(model):
+            with torch.no_grad():
+                logits = model.decode(model.encode(*inputs)[0], *actions)
+                return 0.75 * float(logits.float().softmax(-1)[0, 1]) + 0.125
+
+        old = probability(parent)
+        for reward in (-1.0, 1.0):
+            with tempfile.TemporaryDirectory() as directory:
+                cfg = Config(
+                    device="cpu",
+                    recipe="comparison",
+                    warmup_games=0,
+                    value_game_budget=8,
+                    freeze_board_value=1,
+                    trajectory_fraction=0.5,
+                    learning_rate=0.002,
+                )
+                trainer = Trainer(directory, cfg, initial_weights=parent.state_dict())
+                row = (
+                    state,
+                    [(options, np.array([0.0, 1.0], np.float32), 1.0)],
+                    0.0,
+                    0.0,
+                    np.zeros(4, np.float32),
+                    False,
+                    False,
+                    False,
+                    False,
+                    False,
+                    "opening",
+                    (np.log(old), reward, 0.25),
+                )
+                trainer.update([row])
+                self.assertGreater((probability(trainer.model) - old) * reward, 0)
+                self.assertTrue(
+                    torch.equal(
+                        trainer.model.board_value.weight, parent.board_value.weight
+                    )
+                )
+                self.assertEqual(trainer.stats["trained_trajectory_positions"], 1)
+
+    def test_terminal_policy_draws_by_finished_game_and_never_settles_unknowns(self):
+        replay = Replay()
+        options = np.zeros((2, 704), np.float32)
+        decision = [(options, np.array([1.0, 0.0], np.float32), 1.0)]
+        for game_id in range(16):
+            game = dict(id=game_id, seed=game_id + 1, opponent="self", holdout=False)
+            writer = GameBuffer(game, comparison=True)
+            if game_id < 8:
+                writer.sample(bundle(), decision, 1, 1, 0, feedback=(-0.7, 1.0, 0.25))
+                writer.metadata["winner"] = 1
+            else:
+                writer.sample(bundle(), decision, 2, 1, 0)
+                writer.data["trajectory_steps"] = [(0, {})]
+                self.assertEqual(finish_trajectory(writer, None), 0)
+                self.assertNotIn("terminal_policy", writer.data)
+            replay.add(writer.flush())
+        rows = replay.batch(
+            16,
+            np.random.default_rng(625),
+            policy_only=True,
+            comparison=True,
+            trajectory=True,
+        )
+        self.assertGreaterEqual(sum(len(row) > 11 for row in rows), 8)
+        self.assertTrue(all(row[5] is False for row in rows))
 
     def test_board_value_optimizer_only_steps_with_a_real_label(self):
         with tempfile.TemporaryDirectory() as directory, Environment(9) as env:
@@ -373,6 +459,13 @@ class TrainingTests(unittest.TestCase):
             self.assertEqual(trainer.optimizer.state[param]["step"].item(), 1)
             self.assertTrue(torch.equal(param, before))
             self.assertGreater(before.abs().sum().item(), 0)
+        with tempfile.TemporaryDirectory() as directory:
+            cfg.freeze_board_value = 1
+            frozen = Trainer(directory, cfg, initial_weights=trainer.model.state_dict())
+            fixed = frozen.model.board_value.weight
+            frozen.update([(state, [], -1.0, 1.0, *rest)])
+            self.assertTrue(torch.equal(fixed, before))
+            self.assertEqual(frozen.optimizer.state[fixed]["step"].item(), 0)
 
     def test_value_budget_counts_origin_and_survives_restart(self):
         with tempfile.TemporaryDirectory() as directory, Environment(19) as env:

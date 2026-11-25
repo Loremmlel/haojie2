@@ -16,6 +16,7 @@ from ..profiling import Profile, TraceWindow
 from .gpu import Executor, Local, infer_batch
 from .evaluation import EvaluationSchedule, HistoryEvaluationSchedule
 from .storage import GameBuffer, atomic_json, clean_storage
+from .targets import finish_trajectory
 
 
 class Coordinator:
@@ -137,7 +138,7 @@ class Coordinator:
                         )
                     if config.audit_openings and "start_id" not in writer.game:
                         trainer.audit_prediction(writer.game, name, position)
-                if config.confirm_reversals:
+                if config.confirm_reversals or config.turn_pairs:
                     trainer.audit_confirmation(comparison, writer)
             if comparison and record.get("sample"):
                 trainer.record_comparison(record, writer)
@@ -204,7 +205,23 @@ class Coordinator:
             info, command = record["info"], record["command"]
             writer.transition(info, command)
             trainer.stats["commands"] += 1
+            if record.get("repetition_explored"):
+                trainer.stats["repetition_explored"] = (
+                    trainer.stats.get("repetition_explored", 0) + 1
+                )
+            if "trajectory" in record:
+                writer.data.setdefault("trajectory_steps", []).append(
+                    (record["steps"] - 1, record["trajectory"])
+                )
+                trainer.stats["trajectory_choices"] = (
+                    trainer.stats.get("trajectory_choices", 0) + 1
+                )
             done = record["done"]
+            if done and writer.data.get("trajectory_steps"):
+                count = finish_trajectory(writer, info["winner"])
+                trainer.stats["terminal_policy_positions"] = (
+                    trainer.stats.get("terminal_policy_positions", 0) + count
+                )
             if done and info["winner"] is None:
                 writer.metadata["status"] = "truncated"
                 writer.metadata["truncation"] = record["truncation"]
@@ -423,7 +440,12 @@ def run(trainer):
     trainer.pending_versions.clear()
     del initial
     trace = TraceWindow(executor.profile, executor.device)
-    pool = NativePool(trainer.config)
+    pool = NativePool(
+        trainer.config,
+        lazy_value=bool(
+            trainer.config.turn_pairs and hasattr(trainer.model, "board_value")
+        ),
+    )
     previous = signal.signal(
         signal.SIGINT, lambda *_: setattr(trainer, "stop_requested", True)
     )

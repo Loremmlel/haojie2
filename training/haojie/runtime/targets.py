@@ -1,8 +1,11 @@
-"""以独立完整对局留出集校准截断软目标；估计值始终与真实胜负分开。"""
+"""从真实终局构建策略反馈，并用独立对局校准截断价值目标。"""
 
+import numpy as np
 import torch
 from torch import nn
 from torch.nn import functional as F
+
+from ..native import Environment
 
 
 class Calibration:
@@ -95,3 +98,67 @@ class Calibration:
                 ).squeeze()
             )
         return max(-0.98, min(0.98, value)) * (1 if actor == 1 else -1)
+
+
+def finish_trajectory(writer, winner, limit=128):
+    marks = writer.data.pop("trajectory_steps", [])
+    if not marks or winner is None:
+        return 0
+    game = writer.game
+    if game["opponent"] != "self" or game.get("holdout") or "start_id" in game:
+        raise ValueError("终局策略样本只接受训练侧自然自对弈")
+    # 全部抽样手有同样的入选机会。选择只取决于开局种子、样本数和限额。
+    rng = np.random.default_rng([game["seed"], 0x7472616A])
+    selected = {
+        marks[i][0]: marks[i][1]
+        for i in rng.choice(len(marks), min(limit, len(marks)), replace=False)
+    }
+    if len(selected) != min(limit, len(marks)):
+        raise ValueError("同一正式命令重复记录了探索路径")
+    written = 0
+    with Environment(game["seed"]) as judge:
+        for step, command in enumerate(writer.data["commands"]):
+            if step in selected:
+                note = selected[step]
+                info, bundle = judge.encode()
+                assert info["winner"] is None and info["actor"] == note["actor"]
+                prefix = 0
+                decisions = []
+                for choice in note["choices"]:
+                    front, options = judge.decode(0, prefix)
+                    if front["leaf"] or not 0 <= choice < front["count"]:
+                        raise ValueError("正式采样路径与合法前缀不符")
+                    if front["count"] > 1:
+                        target = np.zeros(front["count"], np.float32)
+                        target[choice] = 1
+                        decisions.append((options, target, 1.0))
+                    prefix = front["next"][choice]
+                leaf, _ = judge.decode(0, prefix)
+                if leaf.get("command") != command or not decisions:
+                    raise ValueError("终局策略标签必须对应实际执行的非强制命令")
+                score = 0 if winner == "draw" else 1 if winner == info["actor"] else -1
+                writer.data.setdefault("terminal_policy", []).append(
+                    dict(note, step=step, score=score)
+                )
+                writer.sample(
+                    bundle,
+                    decisions,
+                    info["actor"],
+                    info["ply"],
+                    note["version"],
+                    step=step,
+                    feedback=(
+                        note["log_probability"],
+                        score - note["value"],
+                        note["mix"],
+                    ),
+                )
+                written += 1
+                if written % 16 == 0:
+                    writer.flush()
+            info = judge.call("apply", command=command)
+            if info.get("rejected"):
+                raise ValueError("复算终局策略样本时裁判拒绝命令")
+        if info["winner"] != winner or written != len(selected):
+            raise ValueError("终局或轨迹样本位置与正式对局不符")
+    return written

@@ -63,6 +63,12 @@ class Config:
     curriculum_fraction: float = 0.5
     reply_interval: int = 256
     confirm_reversals: int = 0
+    turn_pairs: int = 0
+    turn_screen: float = 0.0
+    turn_candidates: int = 4
+    prefix_pair_fraction: float = 0.0
+    trajectory_fraction: float = 0.0
+    freeze_board_value: int = 0
     holdout_interval: int = 16
     audit_openings: int = 0
     value_game_budget: int = 0
@@ -134,6 +140,28 @@ class Config:
             self.confirm_reversals and not self.comparison
         ):
             raise ValueError("改招回应确认只支持 comparison，取 0 或 1")
+        if (
+            self.turn_pairs < 0
+            or self.turn_pairs == 1
+            or (self.turn_pairs and not self.comparison)
+        ):
+            raise ValueError("跨回合搜索需要 comparison 和至少两对情景，0 关闭")
+        if not 0 <= self.turn_screen <= 2 or (self.turn_screen and not self.turn_pairs):
+            raise ValueError("首步估值筛选需要跨回合搜索，取 0 到 2")
+        if not 2 <= self.turn_candidates <= 64:
+            raise ValueError("跨回合首步筛选的候选数须在 2 到 64 之间")
+        if not 0 <= self.prefix_pair_fraction <= 1 or (
+            self.prefix_pair_fraction and not self.turn_pairs
+        ):
+            raise ValueError("条件前缀对照须开启跨回合搜索，比例取 0 到 1")
+        if not 0 <= self.trajectory_fraction <= 1 or (
+            self.trajectory_fraction and not self.comparison
+        ):
+            raise ValueError("自然自对弈轨迹采样需要 comparison，比例取 0 到 1")
+        if self.freeze_board_value not in (0, 1) or (
+            self.freeze_board_value and not (self.comparison and self.value_game_budget)
+        ):
+            raise ValueError("冻结棋盘读出需要 comparison 和正的逐局价值额度")
         if self.value_game_budget < 0 or (
             self.value_game_budget and not self.comparison
         ):

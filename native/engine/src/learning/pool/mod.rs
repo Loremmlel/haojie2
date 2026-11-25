@@ -46,7 +46,7 @@ impl Array {
             },
             Self {
                 values: bundle.relations.clone(),
-                shape: vec![n, n, 8],
+                shape: vec![n, bundle.relation_shape[0], bundle.relation_shape[1]],
             },
         ]
     }
@@ -66,6 +66,12 @@ struct Config {
     comparison: bool,
     reply_interval: u64,
     confirm_reversals: bool,
+    turn_pairs: usize,
+    turn_screen: f64,
+    turn_candidates: usize,
+    trajectory_fraction: f64,
+    prefix_pair_fraction: f64,
+    lazy_value: bool,
     profile: bool,
 }
 impl Config {
@@ -84,9 +90,18 @@ impl Config {
             comparison: v["recipe"] == "comparison",
             reply_interval: v["reply_interval"].as_u64().unwrap_or(256),
             confirm_reversals: v["confirm_reversals"] == 1,
+            turn_pairs: v["turn_pairs"].as_u64().unwrap_or(0) as usize,
+            turn_screen: v["turn_screen"].as_f64().unwrap_or(0.),
+            turn_candidates: v["turn_candidates"].as_u64().unwrap_or(4) as usize,
+            trajectory_fraction: v["trajectory_fraction"].as_f64().unwrap_or(0.),
+            prefix_pair_fraction: v["prefix_pair_fraction"].as_f64().unwrap_or(0.),
+            lazy_value: v["lazy_value"] == true,
             profile: std::env::var("HAOJIE_PROFILE").is_ok_and(|v| v == "1"),
         };
-        if result.workers == 0
+        if !(0. ..=1.).contains(&result.trajectory_fraction)
+            || !(0. ..=1.).contains(&result.prefix_pair_fraction)
+            || !(2..=64).contains(&result.turn_candidates)
+            || result.workers == 0
             || result.games_per_worker == 0
             || result.depth == 0
             || result.max_commands == 0
@@ -551,6 +566,7 @@ impl Pool {
                 let groups = self.inspect(false)?;
                 Ok(
                     json!({"error":error,"ready":groups.iter().all(|g|g["ready"]==true),
+                    "turn_pairs":self.config.turn_pairs,"turn_screen":self.config.turn_screen,"turn_candidates":self.config.turn_candidates,"trajectory_fraction":self.config.trajectory_fraction,"prefix_pair_fraction":self.config.prefix_pair_fraction,
                     "active":groups.iter().map(|g|g["active"].as_u64().unwrap()).sum::<u64>(),
                     "pending_requests":groups.iter().map(|g|g["pending_requests"].as_u64().unwrap()).sum::<u64>(),
                     "pending_records":groups.iter().map(|g|g["pending_records"].as_u64().unwrap()).sum::<u64>(),

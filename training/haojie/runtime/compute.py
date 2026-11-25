@@ -31,6 +31,10 @@ class Compute:
                 self.model.enable_per_game_value()
             elif "per_game_value_v1" in self.model._buffers:
                 raise ValueError("逐局价值权重需要正的 value_game_budget")
+            if self.config.freeze_board_value:
+                if not hasattr(self.model, "board_value"):
+                    raise ValueError("所载入的棋手缺少独立棋盘价值头")
+                self.model.board_value.requires_grad_(False)
             self.optimizer = CompensatedAdamW(
                 self.model.parameters(), self.config.learning_rate, 0.0001
             )
@@ -169,6 +173,14 @@ class Compute:
                                     row, : len(request.arrays[0])
                                 ].clone()
                         self.stats["inference_roots"] += len(selection)
+                    elif op == "value":
+                        values = model.leaf_value(
+                            [jobs[i][1].arrays for i in selection],
+                            self.device,
+                            pinned=self.device.type == "cuda",
+                        )
+                        packed_tensor = values[:, None].view(torch.uint16)
+                        self.stats["inference_values"] += len(selection)
                     else:
                         with self.profile.stage(
                             "inference.decode.context_pack", cuda=cuda
@@ -210,7 +222,7 @@ class Compute:
                 offset = 0
                 for selection, stride, op in layouts:
                     for i in selection:
-                        size = stride if op == "encode" else len(jobs[i][1].arrays[0])
+                        size = len(jobs[i][1].arrays[0]) if op == "decode" else stride
                         output[i] = flat[offset : offset + size].copy()
                         offset += stride
         self.stats["inference_seconds"] += time.perf_counter() - start
@@ -258,6 +270,10 @@ class Compute:
             policy_losses = torch.zeros(
                 len(batch), dtype=torch.bfloat16, device=self.device
             )
+            feedback = [r[11] if len(r) > 11 else None for r in batch]
+            terminal_indices = [i for i, f in enumerate(feedback) if f is not None]
+            if terminal_indices:
+                trajectory_logp = torch.zeros_like(policy_losses)
             for decisions in groups.values():
                 options = collate_options(
                     [d[1] for d in decisions],
@@ -283,9 +299,39 @@ class Compute:
                 )
                 logits = self.model.decode(context.index_select(0, indices), *options)
                 logp = F.log_softmax(logits, -1).masked_fill(~options[1], 0)
+                selected_logp = (target * logp).sum(-1)
+                if terminal_indices:
+                    mix = weight.new_tensor(
+                        [
+                            feedback[d[0]][2] if feedback[d[0]] is not None else 0.0
+                            for d in decisions
+                        ]
+                    )
+                    # 当时按同一混合分布逐前缀抽样。完整路径的对数概率是各层之和。
+                    legal_count = options[1].sum(-1).to(mix.dtype)
+                    probability = (1 - mix) * selected_logp.exp() + mix / legal_count
+                    trajectory_logp = trajectory_logp.index_add(
+                        0, indices, probability.clamp_min(1e-30).log() * (mix > 0)
+                    )
+                    weight = weight * (mix == 0)
                 policy_losses = policy_losses.index_add(
-                    0, indices, -(target * logp).sum(-1) * weight
+                    0, indices, -selected_logp * weight
                 )
+            if terminal_indices:
+                idx = torch.tensor(terminal_indices, device=self.device)
+                old = policy_losses.new_tensor(
+                    [feedback[i][0] for i in terminal_indices]
+                )
+                advantage = policy_losses.new_tensor(
+                    [feedback[i][1] for i in terminal_indices]
+                )
+                ratio = (
+                    (trajectory_logp.index_select(0, idx) - old).clamp(-16, 16).exp()
+                )
+                surrogate = torch.minimum(
+                    ratio * advantage, ratio.clamp(0.8, 1.2) * advantage
+                )
+                policy_losses = policy_losses.index_add(0, idx, -surrogate)
             policy_loss = policy_losses.mean()
             denominator = (
                 len(batch)
@@ -295,10 +341,14 @@ class Compute:
             value_loss = (
                 (values - returns).square() * value_weight
             ).sum() / denominator
-            aux_loss = (
-                F.smooth_l1_loss(predicted_aux, auxiliary, reduction="none").mean(-1)
-                * aux_mask
-            ).sum() / aux_mask.sum().clamp_min(1).to(torch.bfloat16)
+            aux_loss = policy_loss.new_zeros(())
+            if not self.config.trajectory_fraction:
+                aux_loss = (
+                    F.smooth_l1_loss(predicted_aux, auxiliary, reduction="none").mean(
+                        -1
+                    )
+                    * aux_mask
+                ).sum() / aux_mask.sum().clamp_min(1).to(torch.bfloat16)
             loss = policy_loss + value_loss + 0.1 * aux_loss
             if self.config.value_game_budget and not hasattr(self.model, "board_value"):
                 # 共享主干残差在真终局少时约束幅度；独立读出只用已知胜负学习。
@@ -331,6 +381,10 @@ class Compute:
         with self.profile.stage("training.report_sync"):
             self.stats["updates"] += 1
             self.stats["trained_samples"] += len(batch)
+            if terminal_indices:
+                self.stats["trained_trajectory_positions"] = self.stats.get(
+                    "trained_trajectory_positions", 0
+                ) + len(terminal_indices)
             self.stats["value_samples"] += sum(b[6] for b in batch)
             for key in ("opening", "curriculum"):
                 name = key + "_value_samples"

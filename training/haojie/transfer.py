@@ -55,7 +55,10 @@ def export_run(directory, output):
                 path = directory / name
                 if path.is_file():
                     with path.open("rb") as stream:
-                        data = stream.read(saved.get("audit_offsets", {}).get(name, -1))
+                        size = saved.get("audit_offsets", {}).get(
+                            name, 0 if name == "search-preferences.jsonl" else -1
+                        )
+                        data = stream.read(size)
                     archive.writestr(
                         "run/" + name, data, compress_type=zipfile.ZIP_DEFLATED
                     )

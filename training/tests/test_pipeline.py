@@ -45,6 +45,8 @@ def reference_search():
 
 def feedback(op, count):
     # 使用 BF16 可精确表示的非均匀反馈，覆盖价值和条件概率。
+    if op == "value":
+        return feedback("encode", 1)[:1]
     values = (
         np.array([0.125, 0, 0, 0, 0], np.float32)
         if op == "encode"
@@ -215,6 +217,176 @@ class PipelineTests(unittest.TestCase):
                     )
                 )
         self.assertEqual(outputs[0], outputs[1])
+
+    def test_compact_leaf_matches_full_public_rows_visits_and_private_seed_boundary(
+        self,
+    ):
+        with Environment(91) as env:
+            for cmd in ({"type": "summon", "ultimate": False},) * 2 + (
+                {"type": "begin"},
+            ):
+                self.assertFalse(env.call("apply", command=cmd).get("rejected"))
+            snapshot = env.call("snapshot")
+        for pairs in (0, 2):
+            cfg = Config(
+                recipe="comparison",
+                workers=1,
+                games_per_worker=1,
+                simulations=16,
+                full_fraction=1,
+                temperature=0,
+                depth=8,
+                teacher_label_interval=0,
+                reply_interval=0,
+                turn_pairs=pairs,
+                turn_screen=0.035 if pairs else 0,
+            )
+            expected = {}
+            results = []
+            for lazy, secret in ((False, 103), (True, 103), (True, 109)):
+                checked = []
+
+                def feedback_and_check(req):
+                    if req.op in ("encode", "value"):
+                        s, r, o, g = req.arrays
+                        if not lazy:
+                            expected[req.key] = (s.copy(), g[:, :3, :4].copy())
+                        elif req.op == "value":
+                            self.assertEqual(
+                                (len(r), len(o), g.shape), (0, 0, (len(s), 3, 4))
+                            )
+                            np.testing.assert_array_equal(s, expected[req.key][0])
+                            np.testing.assert_array_equal(g, expected[req.key][1])
+                            checked.append(req.key)
+                    return feedback(req.op, len(req.arrays[0]))
+
+                game = dict(
+                    id=6,
+                    seed=secret,
+                    search_seed=988,
+                    learner=1,
+                    opponent="self",
+                    ply_limit=0,
+                )
+                board = dict(
+                    snapshot, state=dict(snapshot["state"], seed=secret, rng=secret)
+                )
+                with NativePool(cfg, audit=True, lazy_value=lazy) as pool:
+                    pool.assign(0, game, dict(environment=board, steps=0))
+                    rec = next_record(pool, feedback_and_check)
+                    results.append(
+                        (
+                            rec["command"],
+                            rec["comparison"],
+                            rec["audit"]["edges"],
+                            rec["audit"]["rng_after"],
+                        )
+                    )
+                    if lazy:
+                        self.assertTrue(checked)
+            self.assertEqual(results[0], results[1])
+            self.assertEqual(results[0], results[2])
+
+    def test_trajectory_uses_search_rng_and_holds_out_the_whole_game(self):
+        cfg = Config(
+            recipe="comparison",
+            workers=1,
+            games_per_worker=1,
+            full_fraction=0,
+            trajectory_fraction=1,
+            teacher_label_interval=0,
+            reply_interval=0,
+        )
+        with Environment(91) as board:
+            for cmd in ({"type": "summon", "ultimate": False},) * 2 + (
+                {"type": "begin"},
+            ):
+                board.call("apply", command=cmd)
+            snap = board.call("snapshot")
+        results = []
+        for secret, holdout in [(103, False), (109, False), (109, True)]:
+            game = dict(
+                id=6,
+                seed=secret,
+                search_seed=988,
+                learner=1,
+                opponent="self",
+                holdout=holdout,
+                ply_limit=0,
+            )
+            restored = dict(snap, state=dict(snap["state"], seed=secret, rng=secret))
+            with NativePool(cfg, audit=True) as pool:
+                pool.assign(0, game, dict(environment=restored, steps=0))
+                record = next_record(
+                    pool, lambda req: feedback(req.op, len(req.arrays[0]))
+                )
+            self.assertIsNone(record["sample"])
+            self.assertEqual("trajectory" in record, not holdout)
+            results.append(
+                (
+                    record["command"],
+                    record["audit"]["rng_after"],
+                    record.get("trajectory"),
+                )
+            )
+        self.assertEqual(results[0], results[1])
+        self.assertEqual(results[1][:2], results[2][:2])
+
+    def test_prefix_challenger_keeps_the_chosen_ancestor_and_uses_no_private_seed(self):
+        cfg = Config(
+            recipe="comparison",
+            workers=1,
+            games_per_worker=1,
+            full_fraction=1,
+            simulations=12,
+            depth=48,
+            turn_pairs=2,
+            turn_screen=0.035,
+            turn_candidates=12,
+            prefix_pair_fraction=1,
+            teacher_label_interval=0,
+            reply_interval=0,
+        )
+        with Environment(91) as board:
+            for cmd in ({"type": "summon", "ultimate": False},) * 2 + (
+                {"type": "begin"},
+            ):
+                board.call("apply", command=cmd)
+            snapshot = board.call("snapshot")
+        records = []
+        for secret in (103, 109):
+            restored = dict(
+                snapshot, state=dict(snapshot["state"], seed=secret, rng=secret)
+            )
+            with (
+                NativePool(cfg, audit=True, lazy_value=True) as pool,
+                Environment(secret) as judge,
+            ):
+                game = dict(
+                    id=6,
+                    seed=secret,
+                    search_seed=988,
+                    learner=1,
+                    opponent="self",
+                    ply_limit=0,
+                )
+                pool.assign(0, game, dict(environment=restored, steps=0))
+                rec = next_record(
+                    pool, lambda req: feedback(req.op, len(req.arrays[0]))
+                )
+                note = rec["comparison"]
+                split = note["prefix_pair"]
+                self.assertIsNotNone(split)
+                self.assertEqual(note["screen_candidates"], 0)
+                judge.call("restore", snapshot=restored)
+                a, b = (judge.call("trace", id=0, command=note[k]) for k in ("a", "b"))
+                at = split["depth"]
+                self.assertEqual(a[:at], b[:at])
+                self.assertEqual(a[at][0], b[at][0])
+                self.assertNotEqual(a[at][1], b[at][1])
+                self.assertEqual(split["choices"], [a[at][1], b[at][1]])
+                records.append((rec["command"], note, rec["audit"]["rng_after"]))
+        self.assertEqual(records[0], records[1])
 
     def test_request_cleanup_preserves_first_failure(self):
         config = Config(workers=1, games_per_worker=1, warmup_games=0)

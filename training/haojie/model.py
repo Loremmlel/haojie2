@@ -191,6 +191,30 @@ class Network(nn.Module):
         unit_gap = owners.masked_fill(~((roles == 2) & mask), 0).sum(-1) / 32
         return (0.5 * (base_gap + unit_gap)).clamp(-1, 1)
 
+    def board_score(self, states, mask, state_ids, relations):
+        facts = BoardValue.features(states, mask, state_ids, relations)
+        if "material_value_projection" in self._buffers:
+            counts = BoardValue.piece_counts(states, mask, state_ids)
+            # 教师分数按双方差值拟合，投影不使用绝对先后手。
+            inputs = torch.cat(
+                (
+                    facts[:, :2],
+                    torch.zeros_like(facts[:, 2:3]),
+                    facts[:, 3:],
+                    (counts / 2).clamp(-4, 4),
+                ),
+                -1,
+            )
+            material = F.linear(inputs, self.material_value_projection).clamp(-3, 3)
+            facts = torch.cat((facts[:, :2], material), -1)
+        prior = self.public_value_logit(states, mask, state_ids)
+        return (prior + self.board_value(facts).squeeze(-1)).tanh()
+
+    def leaf_value(self, items, device, pinned=False):
+        if hasattr(self, "board_value"):
+            return self.board_score(*collate_board(items, device, pinned))
+        return self.encode(*collate_states(items, device, pinned))[1]
+
     def encode(
         self,
         states,
@@ -221,23 +245,7 @@ class Network(nn.Module):
             x = block(x, bias)
         x = self.norm(x)
         if hasattr(self, "board_value"):
-            facts = BoardValue.features(states, mask, state_ids, relations)
-            if "material_value_projection" in self._buffers:
-                counts = BoardValue.piece_counts(states, mask, state_ids)
-                # 教师分数按双方差值拟合，投影不使用绝对先后手。
-                inputs = torch.cat(
-                    (
-                        facts[:, :2],
-                        torch.zeros_like(facts[:, 2:3]),
-                        facts[:, 3:],
-                        (counts / 2).clamp(-4, 4),
-                    ),
-                    -1,
-                )
-                material = F.linear(inputs, self.material_value_projection).clamp(-3, 3)
-                facts = torch.cat((facts[:, :2], material), -1)
-            prior = self.public_value_logit(states, mask, state_ids)
-            value = (prior + self.board_value(facts).squeeze(-1)).tanh()
+            value = self.board_score(states, mask, state_ids, relations)
         elif "per_game_value_v1" in self._buffers:
             residual = self.value[2](self.value[1](self.value[0](x[:, 0]))).squeeze(-1)
             value = (self.public_value_logit(states, mask, state_ids) + residual).tanh()
@@ -290,6 +298,28 @@ def _host_tensor(array, dtype, pinned):
     if not pinned:
         return source.to(dtype=dtype)
     return torch.empty(array.shape, dtype=dtype, pin_memory=True).copy_(source)
+
+
+def collate_board(items, device, pinned=False):
+    # 独立读出只用实体的前 49 列和到两座基地的几何，不传效果记录或全体实体间的方阵。
+    sizes = np.array([len(item[0]) for item in items])
+    n = sizes.max()
+    states = np.zeros((len(items), n, 49), np.float32)
+    relations = np.zeros((len(items), n, 3, 4), np.float32)
+    for i, (s, _, _, g) in enumerate(items):
+        states[i, : len(s)] = s[:, :49]
+        columns = min(3, g.shape[1])
+        relations[i, : len(s), :columns] = g[:, :columns, :4]
+    arrays = (
+        (states, torch.bfloat16),
+        (np.arange(n) < sizes[:, None], torch.bool),
+        (states[..., :2], torch.int64),
+        (relations, torch.bfloat16),
+    )
+    return tuple(
+        _host_tensor(a, dtype, pinned).to(device, non_blocking=pinned)
+        for a, dtype in arrays
+    )
 
 
 def collate_states(

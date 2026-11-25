@@ -216,10 +216,11 @@ pub unsafe extern "C" fn hc_pool_reply(
                 .iter_mut()
                 .find(|r| r.id == response.id && !r.replied)
                 .ok_or("重复或未知神经回应")?;
-            let expected = if item.request.kind == 0 {
-                5
-            } else {
-                item.request.options.len() / 704
+            let expected = match item.request.kind {
+                0 => 5,
+                1 => item.request.options.len() / 704,
+                2 => 1,
+                _ => return Err("未知神经操作".into()),
             };
             if response.len != expected {
                 return Err("神经输出长度不匹配".into());
