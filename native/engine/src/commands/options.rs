@@ -1,6 +1,6 @@
 //! 引擎命令说明，对应 TS commands/options；只表达规则资格与参数域。
 use crate::inspection::Queries;
-use crate::model::{Catalog, Command, Failure, Point, State, Unit, extra_number};
+use crate::model::{Catalog, Command, Failure, Point, State, Unit, Winner, extra_number};
 use crate::movement::{charge_kind, reserve};
 use crate::preparation::kind;
 use crate::stats::Stats;
@@ -73,7 +73,10 @@ pub fn position(observation: &Value) -> Result<State, String> {
     serde_json::from_value(value).map_err(|e| e.to_string())
 }
 pub fn permitted_command(s: &State, actor: usize, c: &Command) -> bool {
-    if ![1, 2].contains(&actor) || c.player.is_some_and(|v| v != actor) || s.winner.is_some() {
+    if ![1, 2].contains(&actor)
+        || c.player.is_some_and(|v| v != actor)
+        || s.winner.is_some_and(Winner::terminal)
+    {
         return false;
     }
     if let Some(r) = s.pending.first() {
@@ -642,7 +645,7 @@ pub fn actions(
 ) -> Result<Vec<Action>, String> {
     let mut candidates = vec![];
     let simple = |id: &'static str, c: Command| action(id, c, &[]);
-    if s.winner.is_some() {
+    if s.winner.is_some_and(Winner::terminal) {
         return Ok(vec![]);
     }
     if let Some(r) = s.pending.first() {

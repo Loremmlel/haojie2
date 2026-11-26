@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{
     geometry::{self, Target},
-    model::{Catalog, Point, State, Unit},
+    model::{Catalog, Point, State, Unit, Winner},
 };
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -372,10 +372,10 @@ fn breakdown_inner(s: &State, side: usize, c: &Catalog) -> Value {
     let mut position = 0.;
     let mut formation_value = 0.;
     let mut effects = 0.;
-    if let Some(winner) = s.winner {
-        bases = if matches!(winner, crate::model::Winner::Draw(_)) {
+    if let Some(winner) = s.winner.filter(|w| w.terminal()) {
+        bases = if matches!(winner, Winner::Draw(_)) {
             0.
-        } else if winner == crate::model::Winner::Side(side) {
+        } else if winner == Winner::Side(side) {
             100000.
         } else {
             -100000.

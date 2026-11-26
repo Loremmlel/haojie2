@@ -8,7 +8,7 @@ use super::{
 };
 use crate::{
     geometry::{self, Target},
-    model::{Catalog, Command, Point, State, Unit},
+    model::{Catalog, Command, Point, State, Unit, Winner},
     options::{self, Action, Step},
 };
 use std::rc::Rc;
@@ -395,10 +395,7 @@ fn choices(
                     if side == owner
                         && !view.is_some_and(|u| {
                             t.unit.as_ref().is_some_and(|v| {
-                                c.by_kind(&u.kind).attack < 0.
-                                    || c.traits.signed(u)
-                                    || (!u.silenced && u.any(&["2", "u21", "sage"]))
-                                    || (!v.silenced && v.has("16"))
+                                c.traits.friendly(u, v, c)
                                     || cmd.mode.as_deref() == Some("heal")
                                         && crate::combat::healing_attack(u, c)
                             })
@@ -668,7 +665,7 @@ pub fn groups(s: &State, d: Difficulty, defer: bool, c: &Catalog) -> Result<Vec<
     super::spatial::with_cache(s, || groups_inner(s, d, defer, c))
 }
 fn groups_inner(s: &State, d: Difficulty, defer: bool, c: &Catalog) -> Result<Vec<Group>, String> {
-    if s.winner.is_some() {
+    if s.winner.is_some_and(Winner::terminal) {
         return Ok(vec![]);
     }
     let mut result = Vec::new();

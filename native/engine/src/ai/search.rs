@@ -8,7 +8,7 @@ use super::{
 };
 use crate::{
     geometry,
-    model::{Catalog, Command, State},
+    model::{Catalog, Command, State, Winner},
     runtime,
 };
 use serde_json::{Value, json};
@@ -120,7 +120,7 @@ impl Context<'_> {
     }
 }
 fn terminal(s: &State) -> bool {
-    s.winner.is_some()
+    s.winner.is_some_and(Winner::terminal)
 }
 fn expand(
     ctx: &mut Context,
@@ -888,4 +888,49 @@ pub fn teacher_next(
     record["budgets"][&key]["nodes"] = json!(nodes);
     record["budgets"][&key]["commands"] = json!(commands);
     Ok(decision)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{inspection::Queries, options};
+
+    #[test]
+    fn null_winner_keeps_legal_moves_evaluation_and_search() {
+        let catalog = crate::catalog::embedded().unwrap();
+        let mut base = runtime::create(19, false, &catalog).unwrap();
+        let side = base.active;
+        base.bases[side] -= 10.;
+        let mut observation = runtime::observe(&base, side).unwrap();
+        let choose =
+            |view: &Value| decide(view, side, Difficulty::Easy, Some(40), &catalog).unwrap();
+        let expected_decision = choose(&observation);
+        let expected_score = evaluation::breakdown(&base, side, &catalog);
+        assert_ne!(expected_score["total"].as_f64().unwrap(), 0.);
+        assert_eq!(expected_decision["command"]["type"], "summon");
+        let summon: Command = serde_json::from_value(expected_decision["command"].clone()).unwrap();
+
+        for marker in [Value::Null, json!(false), json!(0)] {
+            observation["winner"] = marker;
+            let state = options::position(&observation).unwrap();
+            assert_eq!(
+                evaluation::breakdown(&state, side, &catalog),
+                expected_score
+            );
+            assert!(options::permitted_command(&state, side, &summon));
+            let actions =
+                options::actions(&state, side, &catalog, &mut Queries::default()).unwrap();
+            assert!(actions.iter().any(|a| a.command.kind == "summon"));
+            let groups = candidates::groups(&state, Difficulty::Easy, false, &catalog).unwrap();
+            assert!(groups.iter().any(|g| g.family == "summon"));
+            assert_eq!(choose(&observation), expected_decision);
+        }
+
+        for (winner, score) in [(json!(side), 100000.), (json!("draw"), 0.)] {
+            observation["winner"] = winner;
+            let state = options::position(&observation).unwrap();
+            assert_eq!(evaluation::evaluate(&state, side, &catalog), score);
+            assert!(choose(&observation)["command"].is_null());
+        }
+    }
 }

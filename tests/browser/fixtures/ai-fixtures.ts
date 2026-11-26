@@ -1,6 +1,6 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { fixture, add } from '../../helpers';
-import { createDemoGame, createSession } from '../../../src/engine';
+import { applyCommand, createDemoGame, createSession } from '../../../src/engine';
 import type { GameState } from '../../../src/engine';
 import type { MatchSettings } from '../../../src/match/settings';
 mkdirSync('artifacts/ai-fixtures', { recursive: true });
@@ -30,11 +30,18 @@ barricade.hp = barricade.maxHp = 70;
 paced.log = ['5 · 独行侠准备攻击路障'];
 save('pacing', paced, { mode: 'ai', human: 2, difficulty: 'medium' });
 
-// 精确脱敏的 CLI 失败局面，位于错误的“部署后缓存结束回合”计划之前。
+// 按录像将 c424 部署到 (5,12)，从这个分支验证结束回合前的剩余攻击。
 import endTurnPosition from '../../fixtures/ai/end-turn-20260915.json';
 import { imagined } from '../../../src/ai/observation';
 import type { Observation } from '../../../src/ai/types';
-save('end-turn-value', imagined(endTurnPosition as Observation), {
+const afterDeploy = applyCommand(imagined(endTurnPosition as Observation), {
+  type: 'deploy',
+  cardId: 'c424',
+  charge: false,
+  x: 5,
+  y: 12,
+});
+save('end-turn-value', afterDeploy, {
   mode: 'ai',
   human: 1,
   difficulty: 'hard',
