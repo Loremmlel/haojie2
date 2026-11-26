@@ -23,7 +23,7 @@ import {
 import { eventActor, withEventFacts } from '../core/event-facts';
 import { availableGuardians, spentGuardSources } from '../core/protection';
 import { definition, COMBAT_RULES } from '../catalog';
-import { attackProfile, vampireRate } from '../core/attack-profile';
+import { attackProfile, attackRollKind, vampireRate } from '../core/attack-profile';
 import {
   attackPath,
   piercingTargets,
@@ -673,7 +673,6 @@ export function prepareAttack(
     attributes,
   );
 }
-const randomAttackKinds: readonly Kind[] = [1, 'u1', 'u8'];
 const randomConsequenceKinds: readonly Kind[] = ['s3', 's12', '17p', 20, 'u18'];
 const hasRandomConsequenceKind = (u: Unit) => anyTrait(u, randomConsequenceKinds);
 /** 沉默能力仍可能被击杀继承；检查全部后果来源，攻击者自身抽样另查。 */
@@ -709,7 +708,7 @@ export function inspectPreparedAttack(
   if (
     !canPierce &&
     (deterministic ? deterministic() : deterministicAttackPosition(s)) &&
-    !anyTrait(u, randomAttackKinds)
+    !abilityKinds(u).some((k) => attackRollKind(k) !== undefined)
   )
     return 'available';
 }

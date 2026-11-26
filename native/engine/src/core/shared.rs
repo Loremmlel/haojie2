@@ -10,23 +10,23 @@ use std::{
 };
 
 /// 只读分支共享整份 JSON；首次可变访问才复制，序列化仍是原始 JSON 值。
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(transparent)]
-pub struct SharedValue(Rc<Value>);
+pub struct SharedValue(Option<Rc<Value>>);
 impl From<Value> for SharedValue {
     fn from(value: Value) -> Self {
-        Self(Rc::new(value))
+        Self(Some(Rc::new(value)))
     }
 }
 impl Deref for SharedValue {
     type Target = Value;
     fn deref(&self) -> &Value {
-        &self.0
+        self.0.as_deref().unwrap_or(&Value::Null)
     }
 }
 impl DerefMut for SharedValue {
     fn deref_mut(&mut self) -> &mut Value {
-        Rc::make_mut(&mut self.0)
+        Rc::make_mut(self.0.get_or_insert_with(Default::default))
     }
 }
 
@@ -80,7 +80,7 @@ impl ValueMap {
     }
     pub fn remove(&mut self, key: &str) {
         if self.0.contains_key(key) {
-            Rc::make_mut(&mut self.0).swap_remove(key);
+            Rc::make_mut(&mut self.0).shift_remove(key);
         }
     }
     pub fn entry(&mut self, key: impl Into<String>) -> ValueEntry<'_> {

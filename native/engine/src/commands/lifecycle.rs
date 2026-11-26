@@ -1,11 +1,11 @@
 //! 实际回合与个人时钟分别推进。结束效果保留反应队列，清空后才切换玩家。
 use crate::damage::{Source, alive, area_damage, damage, freeze, heal, kill};
-use crate::geometry::{Target, can_deploy, covers, empty_for, find_target, neighbors, targets};
+use crate::geometry::{PlacementQuery, Target, covers, empty_for, find_target, targets};
 use crate::model::{Catalog, Failure, Point, State, Unit, ensure, number};
-use crate::preparation::{hand, hand_mut, kind};
+use crate::preparation::{hand, hand_mut};
 use crate::resolution::{Resolution, faction, reset_unit, template};
 use crate::stats::prune_siphons;
-use serde_json::{Value, json};
+use serde_json::json;
 
 pub fn all_cells() -> impl Iterator<Item = Point> {
     (1..=13).flat_map(|y| {
@@ -25,29 +25,22 @@ pub fn ice_marks(
     catalog: &Catalog,
     ctx: &mut Resolution,
 ) -> Result<(), Failure> {
-    for mark in s.extra["iceMarks"].as_array().unwrap().clone() {
-        if only.is_some_and(|id| mark["sourceId"] != id) {
+    for mark in s.ice_marks.clone().iter() {
+        if only.is_some_and(|id| mark.source_id != id) {
             continue;
         }
-        let u = s.units.iter().find(|u| mark["sourceId"] == u.id).cloned();
-        if u.as_ref()
-            .is_some_and(|u| number(&mark["due"]) > s.ply + u.offset)
-        {
+        let u = s.units.iter().find(|u| mark.source_id == u.id).cloned();
+        if u.as_ref().is_some_and(|u| mark.due > s.ply + u.offset) {
             continue;
         }
-        s.extra
-            .get_mut("iceMarks")
-            .unwrap()
-            .as_array_mut()
-            .unwrap()
-            .retain(|m| m["id"] != mark["id"]);
+        s.ice_marks.retain(|m| m.id != mark.id);
         let Some(u) = u.filter(|u| !u.silenced) else {
             continue;
         };
         ctx.token += 1;
         let p = Point {
-            x: number(&mark["x"]),
-            y: number(&mark["y"]),
+            x: mark.x,
+            y: mark.y,
         };
         if let Some(v) = s
             .units
@@ -93,7 +86,7 @@ pub fn advance(
 pub fn begin(s: &mut State, catalog: &Catalog, ctx: &mut Resolution) -> Result<(), Failure> {
     let owner = s.active;
     let key = owner.to_string();
-    *s.turns.get_mut(&key).unwrap() += 1.0;
+    s.turns[owner] += 1.0;
     crate::shrines::rebuild(s, catalog, ctx);
     for old in s.units.clone() {
         let ply = s.ply;
@@ -111,42 +104,32 @@ pub fn begin(s: &mut State, catalog: &Catalog, ctx: &mut Resolution) -> Result<(
             reset_unit(ply, u);
         }
     }
-    for p in ["1", "2"] {
-        s.base_effects
-            .get_mut(p)
-            .unwrap()
-            .retain(|e| e.until > s.ply);
+    for effects in s.base_effects.values_mut() {
+        effects.retain(|e| e.until > s.ply);
     }
     for c in hand(s).to_vec() {
-        if c.get("expiresAt")
-            .is_some_and(|v| number(v) <= s.turns[&key])
-        {
+        if c.expires_at.is_some_and(|v| v <= s.turns[owner]) {
             ctx.emit(
                 s,
                 json!({"type":"skill","owner":owner,"text":"储存到期"}),
-                Some(format!("{}已过期", catalog[&kind(&c["kind"]).key()].name)),
+                Some(format!("{}已过期", catalog[&c.kind.key()].name)),
             );
         }
     }
-    let turn = s.turns[&key];
-    hand_mut(s).retain(|c| c.get("expiresAt").is_none_or(|v| number(v) > turn));
-    for h in s.extra["hazards"].as_array().unwrap().clone() {
-        if number(&h["due"]) > s.ply {
+    let turn = s.turns[owner];
+    hand_mut(s).retain(|c| c.expires_at.is_none_or(|v| v > turn));
+    for h in s.hazards.clone().iter() {
+        if h.due > s.ply {
             continue;
         }
-        s.extra
-            .get_mut("hazards")
-            .unwrap()
-            .as_array_mut()
-            .unwrap()
-            .retain(|v| v["id"] != h["id"]);
+        s.hazards.retain(|v| v.id != h.id);
         ctx.token += 1;
-        let owner = number(&h["owner"]) as usize;
+        let owner = h.owner;
         let hit = |p: Point| {
-            if h["axis"] == "row" {
-                p.y == number(&h["line"])
+            if h.axis == "row" {
+                p.y == h.line
             } else {
-                p.x == number(&h["line"])
+                p.x == h.line
             }
         };
         let victims: Vec<_> = targets(s)
@@ -173,7 +156,9 @@ pub fn begin(s: &mut State, catalog: &Catalog, ctx: &mut Resolution) -> Result<(
         ctx.facts = prev;
     }
     ice_marks(s, None, catalog, ctx)?;
-    s.deploy_rows[key.clone()] = json!(crate::geometry::deployment_rows(s, owner));
+    if !s.deploy_rows.is_null() {
+        s.deploy_rows[key.clone()] = json!(crate::geometry::deployment_rows(s, owner));
+    }
     prune_siphons(s, catalog);
     s.phase = if crate::synthesis::available(s, catalog) {
         "synthesis"
@@ -181,14 +166,14 @@ pub fn begin(s: &mut State, catalog: &Catalog, ctx: &mut Resolution) -> Result<(
         "summon"
     }
     .into();
-    s.summon_slots = 2.0 + number(&s.extra["bonus"][&key]);
-    s.extra.get_mut("bonus").unwrap()[&key] = json!(0);
-    if s.extra.get("mode") == Some(&json!("shrine")) {
-        s.extra.insert("regularSummons".into(), json!(2));
+    s.summon_slots = 2.0 + s.bonus[owner];
+    s.bonus[owner] = 0.;
+    if s.mode.as_deref() == Some("shrine") {
+        s.regular_summons = Some(2.).into();
     }
     crate::movement::sync_banners(s, catalog);
     crate::shrines::capture_clock(s);
-    ctx.emit(s,json!({"type":"turn","owner":owner,"text":format!("{} · {}",faction(owner),if s.phase=="synthesis"{"合成阶段"}else{"召唤阶段"})}),Some(format!("{}第{}回合开始，可召唤{}次",faction(owner),s.turns[&key],s.summon_slots)));
+    ctx.emit(s,json!({"type":"turn","owner":owner,"text":format!("{} · {}",faction(owner),if s.phase=="synthesis"{"合成阶段"}else{"召唤阶段"})}),Some(format!("{}第{}回合开始，可召唤{}次",faction(owner),s.turns[owner],s.summon_slots)));
     Ok(())
 }
 pub fn switch(s: &mut State, catalog: &Catalog, ctx: &mut Resolution) -> Result<(), Failure> {
@@ -196,7 +181,7 @@ pub fn switch(s: &mut State, catalog: &Catalog, ctx: &mut Resolution) -> Result<
     s.ply += 1.0;
     begin(s, catalog, ctx)
 }
-pub fn prepare_end(s: &State, catalog: &Catalog) -> Result<Vec<Value>, Failure> {
+pub fn prepare_end(s: &State, catalog: &Catalog) -> Result<Vec<crate::model::Card>, Failure> {
     ensure(s.phase == "play", "请先完成召唤并进入行动阶段。")?;
     for u in &s.units {
         ensure(
@@ -206,11 +191,12 @@ pub fn prepare_end(s: &State, catalog: &Catalog) -> Result<Vec<Value>, Failure> 
     }
     let discarded = hand(s)
         .iter()
-        .filter(|c| !stored(catalog, &kind(&c["kind"]).key()))
+        .filter(|c| !stored(catalog, &c.kind.key()))
         .cloned()
         .collect::<Vec<_>>();
+    let places = std::cell::OnceCell::new();
     for c in &discarded {
-        let k = kind(&c["kind"]).key();
+        let k = c.kind.key();
         let ghost = template(
             s,
             &k,
@@ -219,7 +205,8 @@ pub fn prepare_end(s: &State, catalog: &Catalog) -> Result<Vec<Value>, Failure> 
             "preview",
             catalog,
         );
-        if all_cells().any(|p| can_deploy(s, &ghost, p, catalog)) {
+        let places = places.get_or_init(|| PlacementQuery::new(s));
+        if all_cells().any(|p| places.can_deploy(s, &ghost, p, catalog)) {
             return Err(Failure::InvalidOwned(format!(
                 "请先部署{}，随从不能储存。",
                 catalog[&k].name
@@ -230,14 +217,14 @@ pub fn prepare_end(s: &State, catalog: &Catalog) -> Result<Vec<Value>, Failure> 
 }
 pub fn end(s: &mut State, catalog: &Catalog, ctx: &mut Resolution) -> Result<(), Failure> {
     for c in prepare_end(s, catalog)? {
-        let k = kind(&c["kind"]).key();
+        let k = c.kind.key();
         ctx.emit(
             s,
             json!({"type":"skill","owner":s.active,"text":"无处部署"}),
             Some(format!("{}无合法格，自动弃置", catalog[&k].name)),
         );
     }
-    hand_mut(s).retain(|c| stored(catalog, &kind(&c["kind"]).key()));
+    hand_mut(s).retain(|c| stored(catalog, &c.kind.key()));
     for u in s.pieces().cloned().collect::<Vec<_>>() {
         for e in &u.effects {
             if (e.kind == "burn" || e.kind == "freeze") && s.active_effect(e, Some(&u)) {
@@ -260,75 +247,32 @@ pub fn end(s: &mut State, catalog: &Catalog, ctx: &mut Resolution) -> Result<(),
         }
     }
     prune_siphons(s, catalog);
-    for link in s.siphons.clone() {
-        let source = s.units.iter().find(|u| link["sourceId"] == u.id).cloned();
-        let from = find_target(s, link["fromId"].as_str().unwrap());
-        let to = find_target(s, link["toId"].as_str().unwrap());
+    for link in s.siphons.clone().iter() {
+        let source = s.units.iter().find(|u| link.source_id == u.id).cloned();
+        let from = find_target(s, &link.from_id);
+        let to = find_target(s, &link.to_id);
         if let (Some(source), Some(from), Some(to)) = (source, from, to) {
             ctx.token += 1;
             let prev = ctx.replace_facts(|| json!({"action":"siphon","stage":"trigger","actor":from.actor(),"subject":to.actor()}));
             let mut packet = Source::new(&source, "skill");
-            packet.owner = number(&link["owner"]) as usize;
+            packet.owner = link.owner;
             damage(s, &from, 20.0, &packet, catalog, ctx)?;
             heal(s, &to, 20.0, catalog, ctx)?;
             ctx.facts = prev;
         }
     }
     for lord in s.units.clone() {
-        if !alive(s, &lord.id)
-            || lord.owner != s.active
-            || !lord.has("firelord")
-            || lord.silenced
-            || s.effect(&lord, "freeze")
-        {
+        if !alive(s, &lord.id) || lord.owner != s.active {
             continue;
         }
-        let radius = catalog.rule("/firelord/radius");
-        let in_area = |p: Point| (p.x - lord.x).abs() <= radius && (p.y - lord.y).abs() <= radius;
-        let enemies: Vec<_> = targets(s)
-            .into_iter()
-            .filter(|t| t.unit.as_ref().map(Unit::side).unwrap_or(t.owner) != lord.owner)
-            .collect();
-        let mut candidates: Vec<_> = enemies
-            .iter()
-            .filter(|t| t.footprint().into_iter().any(&in_area))
-            .collect();
-        let hp = |t: &Target| {
-            t.unit
-                .as_ref()
-                .map(|u| u.hp)
-                .unwrap_or_else(|| number(&s.bases[t.owner.to_string()]))
-        };
-        candidates.sort_by(|a, b| {
-            hp(b)
-                .total_cmp(&hp(a))
-                .then(a.at.y.total_cmp(&b.at.y))
-                .then(a.at.x.total_cmp(&b.at.x))
-                .then(a.id.cmp(&b.id))
-        });
-        let Some(target) = candidates.first() else {
+        let Some(crate::firelord::Strike {
+            impact,
+            area,
+            victims,
+        }) = crate::firelord::strike(s, &lord, &catalog.combat)
+        else {
             continue;
         };
-        let mut points: Vec<_> = target
-            .footprint()
-            .into_iter()
-            .filter(|p| in_area(*p))
-            .collect();
-        points.sort_by(|a, b| a.y.total_cmp(&b.y).then(a.x.total_cmp(&b.x)));
-        let impact = points[0];
-        let area: Vec<_> = std::iter::once(impact).chain(neighbors(impact)).collect();
-        let mut victims: Vec<_> = enemies
-            .iter()
-            .filter(|t| t.footprint().contains(&impact))
-            .cloned()
-            .collect();
-        for t in &enemies {
-            if !victims.iter().any(|v| v.id == t.id)
-                && t.footprint().iter().any(|p| area[1..].contains(p))
-            {
-                victims.push(t.clone());
-            }
-        }
         ctx.token += 1;
         let prev = ctx
             .replace_facts(|| json!({"action":"judgement","actor":lord.actor_event(),"area":area}));
@@ -338,9 +282,9 @@ pub fn end(s: &mut State, catalog: &Catalog, ctx: &mut Resolution) -> Result<(),
             &victims,
             |p| {
                 if p == impact {
-                    catalog.rule("/firelord/damage")
+                    catalog.combat.firelord.damage
                 } else if area.contains(&p) {
-                    catalog.rule("/firelord/splash")
+                    catalog.combat.firelord.splash
                 } else {
                     0.0
                 }
@@ -358,7 +302,7 @@ pub fn end(s: &mut State, catalog: &Catalog, ctx: &mut Resolution) -> Result<(),
         ctx.emit(s, json!({"type":"turn","text":"回合结束效果结算"}), None);
         return Ok(());
     }
-    if number(&s.bases["1"]) > 0.0 && number(&s.bases["2"]) > 0.0 {
+    if s.bases[1] > 0.0 && s.bases[2] > 0.0 {
         switch(s, catalog, ctx)?;
     }
     Ok(())

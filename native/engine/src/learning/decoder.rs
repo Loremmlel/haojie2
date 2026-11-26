@@ -71,7 +71,7 @@ pub struct Decoder {
 
 impl Decoder {
     pub fn new(s: &State, catalog: &Catalog) -> Result<Self, String> {
-        if s.extra.contains_key("mode") {
+        if s.mode.is_some() {
             return Err("decoder supports classic only".into());
         }
         let mut queries = Queries::default();
@@ -149,14 +149,7 @@ impl Decoder {
                 options::inspect(s, crate::runtime::viewer(s), c, catalog, &mut self.queries)?;
             if status == "uncertain" && c.kind == "move" {
                 // 冲撞落脚取决于随机伤害。从根查合法性和实际展开时共用同一次完整枚举。
-                let result = crate::ai::distribution::distribution(
-                    s,
-                    c,
-                    64,
-                    None,
-                    &crate::ai::keys::Keys::new(&Value::Null),
-                    catalog,
-                )?;
+                let result = crate::ai::distribution::distribution(s, c, 64, None, catalog)?;
                 !result.sampled && !result.outcomes.is_empty()
             } else {
                 status != "invalid"
@@ -394,8 +387,8 @@ mod tests {
             state.phase = "play".into();
             state.summon_slots = 0.0;
             state.ply = 5.0;
-            state.turns.insert("1".into(), 3.0);
-            state.turns.insert("2".into(), 2.0);
+            state.turns[1] = 3.0;
+            state.turns[2] = 2.0;
             let mut runner = crate::resolution::template(
                 &state,
                 "u12p",
@@ -416,7 +409,7 @@ mod tests {
                 &catalog,
             );
             target.hp = 30.0;
-            state.units = vec![runner, target];
+            state.units = vec![runner, target].into();
             let command: Command = serde_json::from_value(json!({
                 "type":"move", "unitId":"runner", "x":4, "y":7
             }))

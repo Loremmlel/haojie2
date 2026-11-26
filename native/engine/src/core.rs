@@ -1,4 +1,5 @@
 pub mod allocation;
+pub(crate) mod battle;
 pub(crate) mod canonical;
 pub(crate) mod chance;
 pub(crate) mod command;

@@ -73,10 +73,7 @@ pub fn position(observation: &Value) -> Result<State, String> {
     serde_json::from_value(value).map_err(|e| e.to_string())
 }
 pub fn permitted_command(s: &State, actor: usize, c: &Command) -> bool {
-    if ![1, 2].contains(&actor)
-        || c.player.is_some_and(|v| v != actor)
-        || s.extra.contains_key("winner")
-    {
+    if ![1, 2].contains(&actor) || c.player.is_some_and(|v| v != actor) || s.winner.is_some() {
         return false;
     }
     if let Some(r) = s.pending.first() {
@@ -84,8 +81,7 @@ pub fn permitted_command(s: &State, actor: usize, c: &Command) -> bool {
     }
     if s.phase == "shrine-draft" {
         return c.kind == "choose-shrine"
-            && s.extra.get("shrineDraft").unwrap_or(&Value::Null)["committed"][actor.to_string()]
-                != true;
+            && s.shrine_draft.as_ref().is_none_or(|d| !d.committed[actor]);
     }
     let u = c.unit_id.as_deref().and_then(|id| s.unit(id));
     if c.unit_id.is_some() && u.is_none_or(|u| u.owner != actor) {
@@ -246,7 +242,7 @@ pub(crate) fn allowed(
         return Ok(false);
     }
     if id == "siphon"
-        && (free == s.ply || s.siphons.iter().filter(|l| l["sourceId"] == u.id).count() >= 3)
+        && (free == s.ply || s.siphons.iter().filter(|l| l.source_id == u.id).count() >= 3)
     {
         return Ok(false);
     }
@@ -284,7 +280,7 @@ pub(crate) fn unit_actions(s: &State, u: &Unit, catalog: &Catalog, st: &Stats) -
     }
     if st.actions > 0.0 && (u.silenced || !u.has("firelord")) {
         let c = base("attack");
-        if u.signed() {
+        if catalog.traits.signed(u) {
             result.push(action(
                 "attack",
                 {
@@ -349,11 +345,10 @@ pub(crate) fn unit_actions(s: &State, u: &Unit, catalog: &Catalog, st: &Stats) -
         && d.landmark.is_none()
         && !u.any(&["grave", "wall"])
         && ordinal.is_some_and(|n| {
-            array(&s.extra.get("auras").unwrap_or(&Value::Null)[u.owner.to_string()])
-                .iter()
-                .any(|a| {
-                    a["kind"] == "s9" && a["parity"] == if n % 2 == 1 { "odd" } else { "even" }
-                })
+            s.auras(u.owner).iter().any(|a| {
+                a.kind.is("s9")
+                    && a.parity.as_deref() == Some(if n % 2 == 1 { "odd" } else { "even" })
+            })
         })
     {
         result.push(action(
@@ -503,10 +498,10 @@ fn ability_actions(
         }
     }
 }
-pub(crate) fn card_actions(s: &State, card: &Value, catalog: &Catalog) -> Vec<Action> {
-    let k = kind(&card["kind"]);
-    let d = catalog.by_kind(&k);
-    let card_id: Rc<str> = Rc::from(text(&card["id"]));
+pub(crate) fn card_actions(s: &State, card: &crate::model::Card, catalog: &Catalog) -> Vec<Action> {
+    let k = &card.kind;
+    let d = catalog.by_kind(k);
+    let card_id: Rc<str> = Rc::from(card.id.as_str());
     let base = |t| Command {
         card_id: Some(Rc::clone(&card_id)),
         ..Command::new(t)
@@ -604,12 +599,12 @@ pub(crate) fn card_actions(s: &State, card: &Value, catalog: &Catalog) -> Vec<Ac
     result
 }
 pub(crate) fn pool<'a>(s: &State, c: &Command, catalog: &'a Catalog) -> Option<&'a str> {
-    let card = array(&s.extra["hands"][s.active.to_string()])
+    let card = s.hands[s.active]
         .iter()
-        .find(|v| v["id"].as_str() == c.card_id.as_deref());
+        .find(|v| Some(v.id.as_str()) == c.card_id.as_deref());
     match c.kind.as_str() {
         "summon" => Some(
-            if s.extra.get("mode") == Some(&json!("shrine")) || c.ultimate == Some(true) {
+            if s.mode.as_deref() == Some("shrine") || c.ultimate == Some(true) {
                 "ultimate"
             } else {
                 "normal"
@@ -620,8 +615,8 @@ pub(crate) fn pool<'a>(s: &State, c: &Command, catalog: &'a Catalog) -> Option<&
         } else {
             "ultimate"
         }),
-        "cast" if card.is_some_and(|v| v["kind"] == 25) => {
-            Some(if s.extra.get("mode") == Some(&json!("shrine")) {
+        "cast" if card.is_some_and(|v| v.kind.is("25")) => {
+            Some(if s.mode.as_deref() == Some("shrine") {
                 "ultimate"
             } else {
                 "normal"
@@ -647,7 +642,7 @@ pub fn actions(
 ) -> Result<Vec<Action>, String> {
     let mut candidates = vec![];
     let simple = |id: &'static str, c: Command| action(id, c, &[]);
-    if s.extra.contains_key("winner") {
+    if s.winner.is_some() {
         return Ok(vec![]);
     }
     if let Some(r) = s.pending.first() {
@@ -669,13 +664,16 @@ pub fn actions(
         ));
         candidates.push(simple("react", Command::new("react")));
     } else if s.phase == "shrine-draft" {
-        for k in
-            array(&s.extra.get("shrineDraft").unwrap_or(&Value::Null)["offers"][actor.to_string()])
+        for k in s
+            .shrine_draft
+            .as_ref()
+            .into_iter()
+            .flat_map(|d| d.offers[actor].iter())
         {
             let mut c = Command::new("choose-shrine");
             c.player = Some(actor);
-            c.shrine_kind = Some(kind(k));
-            if k == "s9" {
+            c.shrine_kind = Some(k.clone());
+            if k.is("s9") {
                 for p in ["odd", "even"] {
                     let mut command = c.clone();
                     command.parity = Some(p.into());
@@ -685,9 +683,9 @@ pub fn actions(
                 candidates.push(simple("choose-shrine", c));
             }
         }
-    } else if let Some(offer) = s.extra.get("summonOffer") {
-        for i in 0..array(&offer["groups"]).len() {
-            for j in i + 1..array(&offer["groups"]).len() {
+    } else if let Some(offer) = s.summon_offer.as_ref() {
+        for i in 0..offer.groups.len() {
+            for j in i + 1..offer.groups.len() {
                 let mut command = Command::new("choose-summons");
                 command.offer_indices = Some(vec![i as f64, j as f64]);
                 candidates.push(simple("choose-summons", command));
@@ -718,7 +716,7 @@ pub fn actions(
             candidates.extend(unit_actions(s, u, catalog, &stats));
         }
         if actor == s.active {
-            for c in array(&s.extra["hands"][actor.to_string()]) {
+            for c in s.hands[actor].iter() {
                 candidates.extend(card_actions(s, c, catalog));
             }
             candidates.push(action(
@@ -751,9 +749,10 @@ pub fn actions(
             }
         }
     }
-    let can_choose = array(&s.extra.get("auras").unwrap_or(&Value::Null)[actor.to_string()])
+    let can_choose = s
+        .auras(actor)
         .iter()
-        .any(|a| a["kind"] == "laoqian" && a["usedPly"] != s.ply);
+        .any(|a| a.kind.is("laoqian") && a.used_ply != Some(s.ply));
     let mut result = vec![];
     for mut a in candidates {
         if allowed(s, actor, &mut a, catalog, queries)? {

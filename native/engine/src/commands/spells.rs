@@ -3,9 +3,9 @@ use crate::abilities::{target, unit};
 use crate::damage::{Source, area_damage, heal, kill, protected};
 use crate::geometry::{Target, inside, targets};
 use crate::model::{Catalog, Command, Failure, Point, State, Unit, ensure, extra_number};
-use crate::preparation::{card, draw, kind, remove_card};
+use crate::preparation::{card, draw, remove_card};
 use crate::resolution::{Resolution, add_effect};
-use serde_json::{Value, json};
+use serde_json::json;
 
 pub fn cast(
     s: &mut State,
@@ -17,8 +17,8 @@ pub fn cast(
         let selected = card(s, c);
         let mut facts = json!({"stage":"apply"});
         if let Some(card) = selected.as_ref() {
-            let k = kind(&card["kind"]).key();
-            facts["ability"] = card["kind"].clone();
+            let k = card.kind.clone().key();
+            facts["ability"] = json!(card.kind);
             facts["action"] = json!(match k.as_str() {
                 "8" => "bomb",
                 "17" => "ward",
@@ -52,16 +52,16 @@ pub fn cast(
 }
 struct Prepared {
     owner: usize,
-    card: Value,
+    card: crate::model::Card,
     target: Option<Target>,
 }
 /// 对应 TS prepareCast；选择校验完整保留在反制随机数与支付之前。
 fn prepare(s: &State, c: &Command, catalog: &Catalog) -> Result<Prepared, Failure> {
     let owner = s.active;
     let card = card(s, c)
-        .filter(|v| catalog[&kind(&v["kind"]).key()].spell.is_some())
+        .filter(|v| catalog[&v.kind.clone().key()].spell.is_some())
         .ok_or(Failure::Invalid("请选择法术牌。"))?;
-    let k = kind(&card["kind"]).key();
+    let k = card.kind.clone().key();
     let t = if c.target_id.is_some() {
         Some(target(s, c.target_id.as_deref())?)
     } else {
@@ -174,7 +174,7 @@ pub fn prepare_inspection(s: &State, c: &Command, catalog: &Catalog) -> Result<b
     if !counters(s, prepared.owner).is_empty() {
         return Err(Failure::Uncertain);
     }
-    let k = kind(&prepared.card["kind"]).key();
+    let k = prepared.card.kind.clone().key();
     if ["17", "18", "22"].contains(&k.as_str()) {
         return Ok(true);
     }
@@ -189,7 +189,7 @@ pub fn points(
     c: &Command,
     catalog: &Catalog,
 ) -> Result<Option<Vec<(Point, bool)>>, Failure> {
-    let Some(card) = card(s, c).filter(|card| card["kind"] == 8) else {
+    let Some(card) = card(s, c).filter(|card| card.kind.is("8")) else {
         return Ok(None);
     };
     // 坐标由点域提供；其余前缀条件仍走与正式施法相同的准备入口。
@@ -205,7 +205,7 @@ pub fn points(
     if !counters(s, prepared.owner).is_empty() {
         return Ok(None);
     }
-    let k = kind(&card["kind"]).key();
+    let k = card.kind.clone().key();
     Ok(Some(
         crate::geometry::all_cells()
             .filter(|at| at.x <= 8.0 && at.y <= 12.0)
@@ -231,21 +231,21 @@ fn resolve(
         card,
         target: t,
     } = prepare(s, c, catalog)?;
-    let k = kind(&card["kind"]).key();
+    let k = card.kind.clone().key();
     let source = Source::effect(owner, "spell");
     for mage in counters(s, owner) {
         let chance = if mage.has("archmage") {
-            catalog.rule("/archmageCounterChance")
+            catalog.combat.archmage_counter_chance
         } else {
             1.0 / 3.0
         };
         if s.random_with(ctx.preview, &[0., chance, 1.])? < chance {
             if mage.has("archmage") {
-                s.unit_mut(&mage.id).unwrap().max_hp += catalog.rule("/archmageCounterHealth");
+                s.unit_mut(&mage.id).unwrap().max_hp += catalog.combat.archmage_counter_health;
                 heal(
                     s,
                     &crate::geometry::Target::from(&mage),
-                    catalog.rule("/archmageCounterHealth"),
+                    catalog.combat.archmage_counter_health,
                     catalog,
                     ctx,
                 )?;
@@ -260,14 +260,22 @@ fn resolve(
             if k == "8" {
                 ctx.emit(s,json!({"type":"skill","to":{"x":c.x.unwrap()+0.5,"y":c.y.unwrap()+0.5},"owner":owner,"text":"爆弹"}),None);
             } else {
-                let hazard = json!({"id":format!("hazard{}",s.serial),"owner":owner,"axis":c.mode,"line":if c.mode.as_deref()==Some("row"){c.row}else{c.column},"due":s.ply+2.0});
+                let hazard = crate::model::Hazard {
+                    id: format!("hazard{}", s.serial),
+                    owner,
+                    axis: c.mode.clone().unwrap(),
+                    line: (if c.mode.as_deref() == Some("row") {
+                        c.row
+                    } else {
+                        c.column
+                    })
+                    .unwrap(),
+                    due: s.ply + 2.,
+                    source_id: Default::default(),
+                    extra: Default::default(),
+                };
                 s.serial += 1;
-                s.extra
-                    .get_mut("hazards")
-                    .unwrap()
-                    .as_array_mut()
-                    .unwrap()
-                    .push(hazard);
+                s.hazards.push(hazard);
             }
             let victims = victims(s, owner, &k, c);
             area_damage(
@@ -320,7 +328,7 @@ fn resolve(
                     kill(s, &v, &Source::effect(owner, "sacrifice"), catalog, ctx)?;
                 }
             }
-            let ultimate = s.extra.get("mode") == Some(&json!("shrine"));
+            let ultimate = s.mode.as_deref() == Some("shrine");
             for i in 0..if double { 2 } else { 1 } {
                 draw(
                     s,

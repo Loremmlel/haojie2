@@ -18,10 +18,6 @@ pub fn track_draws<T>(run: impl FnOnce() -> T) -> (T, bool) {
     let result = run();
     (result, DRAWS.get() != before)
 }
-pub fn hash(text: &str) -> u32 {
-    text.encode_utf16()
-        .fold(2166136261, |n, v| (n ^ u32::from(v)).wrapping_mul(16777619))
-}
 pub fn supplied(boundaries: &[f64]) -> Option<Result<f64, Failure>> {
     DRAWS.set(DRAWS.get().wrapping_add(1));
     SOURCE.with(|slot| {
@@ -34,7 +30,10 @@ pub fn supplied(boundaries: &[f64]) -> Option<Result<f64, Failure>> {
         }
         if let Some((seed, lane, samples)) = source.fallback {
             let jitter =
-                (f64::from(hash(&format!("{seed}:{}:{lane}", source.index))) + 0.5) / 4294967296.;
+                (f64::from(
+                    crate::canonical::digest(&serde_json::json!([seed, source.index, lane])) as u32,
+                ) + 0.5)
+                    / 4294967296.;
             source.index += 1;
             return Some(Ok(if source.index == 1 {
                 (lane as f64 + jitter) / samples as f64

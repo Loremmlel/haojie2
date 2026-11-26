@@ -175,7 +175,7 @@ impl Host {
             .info
             .get_or_init(|| {
                 let s = position.public.position();
-                let winner = s.extra.get("winner").filter(|v| !v.is_null()).cloned();
+                let winner = s.winner.filter(|v| v.terminal()).map(|v| json!(v));
                 let mut hp = [0., 0.];
                 let mut count = [0., 0.];
                 for u in &s.units {
@@ -184,7 +184,7 @@ impl Host {
                         count[u.owner - 1] += 1.;
                     }
                 }
-                let h = s.extra.get("heads").unwrap_or(&Value::Null);
+                let h = &s.heads;
                 Info {
                     id,
                     actor: runtime::viewer(s),
@@ -194,11 +194,10 @@ impl Host {
                         StateKey::new(crate::canonical::bytes(s))
                     }),
                     metrics: [
-                        (s.bases["1"].as_f64().unwrap_or(0.) - s.bases["2"].as_f64().unwrap_or(0.))
-                            / 300.,
+                        (s.bases[1] - s.bases[2]) / 300.,
                         (count[0] - count[1]) / 32.,
                         (hp[0] - hp[1]) / 512.,
-                        (h["1"].as_f64().unwrap_or(0.) - h["2"].as_f64().unwrap_or(0.)) / 20.,
+                        (h[1] - h[2]) / 20.,
                     ],
                 }
             })
@@ -299,7 +298,7 @@ impl Host {
         }
         let state: State =
             serde_json::from_value(snapshot["state"].clone()).map_err(|e| e.to_string())?;
-        if state.extra.contains_key("mode") {
+        if state.mode.is_some() {
             return Err("only classic is supported".into());
         }
         self.positions.clear();
@@ -311,7 +310,11 @@ impl Host {
     pub fn teacher_next(&mut self, difficulty: &str) -> Result<Command, String> {
         let _scope = timing::scope(Phase::Teacher);
         let observation = timing::measure(Phase::PublicView, || {
-            crate::ai::keys::Keys::new(&Value::Null).observation(&self.positions[&0].state)
+            runtime::observe(
+                &self.positions[&0].state,
+                runtime::viewer(&self.positions[&0].state),
+            )
+            .expect("有效的公开观察者")
         });
         let difficulty = crate::ai::settings::Difficulty::parse(difficulty)?;
         let result = crate::ai::search::teacher_next(
@@ -352,8 +355,8 @@ impl Host {
         };
         let source = if let Some(seed) = seed {
             let mut public = position.public.position().fork();
-            public.extra.insert("rng".into(), json!(seed));
-            public.extra.insert("seed".into(), json!(seed));
+            public.rng = Some(seed).into();
+            public.seed = Some(seed).into();
             public
         } else {
             timing::measure(Phase::StateFork, || position.state.fork())
@@ -374,7 +377,7 @@ impl Host {
             Err(error) => return Err(TransitionError::Rule(format!("rule failure: {error:?}"))),
         };
         next.events.clear();
-        next.extra.insert("log".into(), json!([]));
+        next.log = Default::default();
         let next_id = if seed.is_some() {
             let value = self.next;
             self.next += 1;
@@ -478,7 +481,7 @@ impl Host {
                     })
                     .map_err(|e| format!("复算命令 {i} 被拒绝: {e:?}"))?;
                     state.events.clear();
-                    state.extra.insert("log".into(), json!([]));
+                    state.log = Default::default();
                 }
                 let next = Position::new(state)?;
                 self.positions.clear();
@@ -527,7 +530,11 @@ impl Host {
             }
             "teacher-next" => {
                 let observation = request.get("observation").cloned().unwrap_or_else(|| {
-                    crate::ai::keys::Keys::new(&Value::Null).observation(&self.positions[&0].state)
+                    runtime::observe(
+                        &self.positions[&0].state,
+                        runtime::viewer(&self.positions[&0].state),
+                    )
+                    .expect("有效的公开观察者")
                 });
                 let difficulty = crate::ai::settings::Difficulty::parse(
                     request["difficulty"].as_str().unwrap_or("easy"),
@@ -665,6 +672,14 @@ mod tests {
     fn repetition_crosses_quiet_plies_but_preserves_live_hand_timers() {
         let mut host = Host::new(739).unwrap();
         let state = host.positions[&0].state.fork();
+        let mut wire = serde_json::to_value(host.positions[&0].public.position()).unwrap();
+        wire["serial"] = 0.into();
+        wire["ply"] = 0.into();
+        wire["turns"] = json!({});
+        assert_eq!(
+            host.repetition_key(0).unwrap(),
+            StateKey::new(crate::canonical::bytes(&wire)).short
+        );
         let mut later = state.fork();
         later.ply += 2.;
         later.serial += 2;
@@ -679,8 +694,8 @@ mod tests {
         );
         let mut early = state.fork();
         let hands = json!({"1":[{"id":"c1","kind":1,"expiresAt":5}],"2":[]});
-        early.extra.insert("hands".into(), hands.clone());
-        later.extra.insert("hands".into(), hands);
+        early.hands = serde_json::from_value(hands.clone()).unwrap();
+        later.hands = serde_json::from_value(hands).unwrap();
         host.positions.insert(0, Position::new(early).unwrap());
         host.positions.insert(1, Position::new(later).unwrap());
         assert_ne!(
@@ -695,8 +710,8 @@ mod tests {
         let fixture = |ply: f64, turn: f64| {
             let mut s = host.positions[&0].state.fork();
             s.ply = ply;
-            s.turns.insert("1".into(), turn);
-            s.turns.insert("2".into(), turn);
+            s.turns[1] = turn;
+            s.turns[2] = turn;
             let mut u = crate::resolution::template(
                 &s,
                 "4",
@@ -727,8 +742,8 @@ mod tests {
             ] {
                 u.extra.insert(field.into(), json!(time));
             }
-            u.extra
-                .insert("receivedDamage".into(), json!([{"ply":ply-1.,"amount":3}]));
+            u.received_damage =
+                Some(serde_json::from_value(json!([{"ply":ply-1.,"amount":3}])).unwrap());
             let effect = crate::model::Effect {
                 kind: "freeze".into(),
                 from: ply + 2.,
@@ -739,21 +754,24 @@ mod tests {
                 global: None,
             };
             u.effects.push(effect.clone());
-            s.base_effects.get_mut("1").unwrap().push(effect);
+            s.base_effects[1].push(effect);
             s.pending
                 .push(crate::model::Reaction::new("reflect", &u, 3.));
-            s.units = vec![u];
-            s.extra
-                .insert("hazards".into(), json!([{"id":"h","due":ply+2.}]));
-            s.extra.insert(
-                "iceMarks".into(),
-                json!([{"id":"i","sourceId":"unit","due":ply+3.}]),
-            );
-            s.extra.insert(
-                "auras".into(),
-                json!({"1":[{"kind":"laoqian","usedPly":ply}],"2":[]}),
-            );
-            s.extra.insert("hands".into(), json!({"1":[{"id":"c","kind":1,"drawnAt":turn,"summonedPly":ply,"expiresAt":turn+2.}],"2":[]}));
+            s.units = vec![u].into();
+            s.hazards = serde_json::from_value(
+                json!([{"id":"h","owner":1,"axis":"row","line":2,"due":ply+2.}]),
+            )
+            .unwrap();
+            s.ice_marks = serde_json::from_value(
+                json!([{"id":"i","owner":1,"sourceId":"unit","x":1,"y":2,"due":ply+3.}]),
+            )
+            .unwrap();
+            s.auras = Some(
+                serde_json::from_value(json!({"1":[{"kind":"laoqian","usedPly":ply}],"2":[]}))
+                    .unwrap(),
+            )
+            .into();
+            s.hands=serde_json::from_value(json!({"1":[{"id":"c","kind":1,"drawnAt":turn,"summonedPly":ply,"expiresAt":turn+2.}],"2":[]})).unwrap();
             s.deaths = std::rc::Rc::new(vec![std::rc::Rc::new(
                 json!({"id":"d","kind":1,"owner":1,"ply":ply-3.}),
             )]);
@@ -784,7 +802,7 @@ mod tests {
     fn random_reveal_drops_the_sample_even_when_the_public_result_matches() {
         let mut host = Host::new(739).unwrap();
         let summon = Command::new("summon");
-        let seed = host.positions[&0].state.extra["rng"].as_u64().unwrap() as u32;
+        let seed = host.positions[&0].state.rng.unwrap();
         let (random, origin) = host.search_transition(0, &summon, seed).unwrap();
         assert_eq!(origin, TransitionOrigin::Stochastic);
         assert!(host.positions[&0].children.is_empty());

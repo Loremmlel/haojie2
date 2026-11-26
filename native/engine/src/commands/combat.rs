@@ -1,10 +1,10 @@
 use crate::damage::{Source, alive, damage, heal, protected, set_effects};
 use crate::geometry::{Target, attack_path, find_target, top_target};
-use crate::model::{Catalog, Command, Failure, Kind, State, Unit, ensure, extra_number, number};
+use crate::model::{Catalog, Command, Failure, Kind, State, Unit, ensure, extra_number};
 use crate::movement::{actor, consume, finish, reserve, sync};
 use crate::resolution::{Resolution, active_target, add_effect, normalize_guards, terminal};
 use crate::stats::{Stats, attack_charge, stats};
-use serde_json::{Value, json};
+use serde_json::json;
 use std::borrow::Cow;
 use std::rc::Rc;
 
@@ -30,7 +30,7 @@ pub struct Prepared {
 }
 pub fn healing_attack(u: &Unit, catalog: &Catalog) -> bool {
     catalog.by_kind(&u.kind).attack < 0.0
-        || u.signed()
+        || catalog.traits.signed(u)
         || (!u.silenced && u.any(&["2", "u21", "s14"]))
 }
 fn prepare(
@@ -50,7 +50,7 @@ fn prepare(
     let healing = !o.force_hostile
         && (catalog.by_kind(&u.kind).attack < 0.0
             || (!u.silenced && u.has("s14"))
-            || if u.signed() {
+            || if catalog.traits.signed(u) {
                 o.mode.as_deref() == Some("heal") || (o.mode.is_none() && ally)
             } else {
                 healing_attack(u, catalog) && ally
@@ -68,12 +68,10 @@ fn prepare(
             || catalog.by_kind(&u.kind).attack < 0.0,
         "该棋子不能选择治疗。",
     )?;
-    let friendly = t.unit.as_ref().is_some_and(|v| {
-        catalog.by_kind(&u.kind).attack < 0.0
-            || u.signed()
-            || (!u.silenced && u.any(&["2", "u21", "sage", "s5", "s14"]))
-            || (!v.silenced && v.any(&["16", "s6"]))
-    });
+    let friendly = t
+        .unit
+        .as_ref()
+        .is_some_and(|v| catalog.traits.friendly(u, v, catalog));
     ensure(
         !ally || o.force_hostile || (t.unit.is_some() && (friendly || healing)),
         "该棋子不能对所选友方进行这种攻击。",
@@ -201,25 +199,6 @@ fn prepare(
         source_stats: None,
     })
 }
-enum AttackRoll {
-    Charger,
-    SuperCritical,
-    Vampire,
-}
-impl AttackRoll {
-    // 正式掷骰与预检共用随机来源分类；概率为 1 时仍须进入同一个随机边界。
-    fn for_kind(kind: &Kind) -> Option<Self> {
-        if kind.is("1") {
-            Some(Self::Charger)
-        } else if kind.is("u1") {
-            Some(Self::SuperCritical)
-        } else if kind.is("u8") {
-            Some(Self::Vampire)
-        } else {
-            None
-        }
-    }
-}
 fn attack_roll(
     s: &mut State,
     u: &Unit,
@@ -228,67 +207,22 @@ fn attack_roll(
     catalog: &Catalog,
     ctx: &mut Resolution,
 ) -> Result<f64, Failure> {
-    if u.silenced {
-        return Ok(amount);
-    }
-    for k in u.kinds() {
-        if let Some(roll) = AttackRoll::for_kind(&k) {
-            let cuts = match roll {
-                AttackRoll::Charger => vec![
-                    0.,
-                    catalog.rule("/charger/heavyChance"),
-                    catalog.rule("/charger/criticalChance"),
-                    1.,
-                ],
-                AttackRoll::SuperCritical => vec![
-                    0.,
-                    catalog.rule("/superCritical/lethalChance"),
-                    catalog.rule("/superCritical/lethalChance")
-                        + catalog.rule("/superCritical/doubleChance"),
-                    1.,
-                ],
-                AttackRoll::Vampire => vec![0., vampire(u, catalog).min(1.), 1.],
+    if !u.silenced {
+        for k in u.kinds() {
+            let profile =
+                crate::attack_profile::attack_profile(&catalog.combat, &k, amount, u.kills, base);
+            let draw = if let Some(cuts) = profile.cuts() {
+                s.random_with(ctx.preview, cuts)?
+            } else {
+                0.
             };
-            let r = s.random_with(ctx.preview, &cuts)?;
-            match roll {
-                AttackRoll::Charger => {
-                    amount += if r < catalog.rule("/charger/heavyChance") {
-                        catalog.rule("/charger/heavyBonus")
-                    } else if r < catalog.rule("/charger/criticalChance") {
-                        catalog.rule("/charger/bonus")
-                    } else {
-                        0.0
-                    };
-                }
-                AttackRoll::SuperCritical => {
-                    amount = if r < catalog.rule("/superCritical/lethalChance") {
-                        catalog.rule("/superCritical/lethalDamage")
-                    } else if r < catalog.rule("/superCritical/lethalChance")
-                        + catalog.rule("/superCritical/doubleChance")
-                    {
-                        amount * 2.0
-                    } else {
-                        amount
-                    };
-                }
-                AttackRoll::Vampire => {
-                    if r < vampire(u, catalog).min(1.0) {
-                        amount *= 2.0;
-                    }
-                }
-            }
-        }
-        if k.is("u27") && base {
-            amount = catalog.rule("/minerBaseDamage");
+            amount = profile.roll(draw);
         }
     }
     Ok(amount)
 }
-fn vampire(u: &Unit, catalog: &Catalog) -> f64 {
-    catalog.rule("/vampire/base") + catalog.rule("/vampire/perKill") * extra_number(u, "kills")
-}
 fn convert_target(s: &mut State, id: &str, owner: usize) {
-    let turn = s.turns[&owner.to_string()];
+    let turn = s.turns[owner];
     let ply = s.ply;
     if let Some(v) = s.unit_mut(id) {
         v.owner = owner;
@@ -512,7 +446,7 @@ fn resolve(
         if !protected(s, t, &skill, catalog, ctx)? {
             let amount = if catalog.by_kind(&u.kind).attack < 0.0 || u.has("s14") {
                 20.0
-            } else if u.signed() {
+            } else if catalog.traits.signed(u) {
                 catalog.by_kind(&u.kind).attack.abs()
             } else if u.has("2") {
                 20.0
@@ -567,7 +501,7 @@ fn resolve(
         .unit
         .as_ref()
         .map(|v| v.effects.clone())
-        .unwrap_or_else(|| s.base_effects[&t.owner.to_string()].clone());
+        .unwrap_or_else(|| s.base_effects[t.owner].clone());
     let marks: Vec<_> = if !p.ally && !u.has("10") {
         target_effects
             .iter()
@@ -603,15 +537,14 @@ fn resolve(
         .unit
         .as_ref()
         .map(|v| (v.max_hp - v.hp).max(0.0))
-        .unwrap_or(300.0 - number(&s.bases[t.owner.to_string()]));
+        .unwrap_or(300.0 - s.bases[t.owner]);
     let reflected = if !u.silenced && u.has("s6") {
-        u.extra
-            .get("receivedDamage")
-            .and_then(Value::as_array)
+        u.received_damage
+            .as_ref()
             .into_iter()
-            .flatten()
-            .filter(|v| number(&v["ply"]) >= s.ply - 1.0)
-            .map(|v| number(&v["amount"]))
+            .flat_map(|rs| rs.iter())
+            .filter(|r| r.ply >= s.ply - 1.)
+            .map(|r| r.amount)
             .sum()
     } else {
         0.0
@@ -621,13 +554,13 @@ fn resolve(
     } else if u.has("slayer") {
         1.0
     } else if u.has("u8") {
-        vampire(u, catalog)
+        crate::attack_profile::vampire_rate(&catalog.combat, u.kills)
     } else {
         0.0
     };
     let mut packet = Source::new(u, "attack");
     packet.path = p.path.clone();
-    packet.credit_friendly = p.ally && (u.signed() || u.has("s5"));
+    packet.credit_friendly = p.ally && (catalog.traits.signed(u) || u.has("s5"));
     let attack_loss = damage(s, t, amount, &packet, catalog, ctx)?;
     ctx.attack_hits
         .push((u.id.clone(), t.id.clone(), attack_loss));
@@ -672,12 +605,12 @@ fn resolve(
                 s.unit(&v.id)
                     .is_some_and(|current| current.hp >= current.max_hp)
             })
-            .unwrap_or(number(&s.bases[t.owner.to_string()]) >= 300.0);
+            .unwrap_or(s.bases[t.owner] >= 300.0);
         if full {
             loss += damage(
                 s,
                 t,
-                catalog.rule("/catapultMarkDamage"),
+                catalog.combat.catapult_mark_damage,
                 &packet,
                 catalog,
                 ctx,
@@ -686,10 +619,7 @@ fn resolve(
             if let Some(v) = s.unit_mut(&t.id) {
                 v.effects.push(e);
             } else if t.unit.is_none() {
-                s.base_effects
-                    .get_mut(&t.owner.to_string())
-                    .unwrap()
-                    .push(e);
+                s.base_effects[t.owner].push(e);
             }
             ctx.emit(s,json!({"type":"skill","to":t.actor(),"owner":u.owner,"action":"mark","stage":"apply","text":"标记"}),None);
         }
@@ -699,7 +629,7 @@ fn resolve(
         loss += damage(
             s,
             t,
-            catalog.rule("/catapultMarkDamage"),
+            catalog.combat.catapult_mark_damage,
             &Source::new(u, "status"),
             catalog,
             ctx,
@@ -802,7 +732,11 @@ fn resolve(
         if !u.silenced && u.has("u20") {
             knockback(s, u, t, &p.path, catalog, ctx)?;
         }
-        if u.has("formless") && !u.silenced && alive(s, &u.id) && !victim.has("5") {
+        if u.has("formless")
+            && !u.silenced
+            && alive(s, &u.id)
+            && !catalog.traits.hook_immune(&victim)
+        {
             let source = s.unit(&u.id).unwrap();
             s.pending.push(crate::model::Reaction {
                 target_id: Some(t.id.clone()),
@@ -978,7 +912,7 @@ pub fn prepare_inspection(
             .unit
             .as_ref()
             .map(|v| &v.effects)
-            .unwrap_or_else(|| &s.base_effects[&t.owner.to_string()]);
+            .unwrap_or_else(|| &s.base_effects[t.owner]);
         if !effects
             .iter()
             .any(|e| e.kind == "mark" && s.active_effect(e, t.unit.as_ref()))
@@ -994,7 +928,7 @@ pub fn prepare_inspection(
             .iter()
             .any(|e| e.kind == "execute" && s.active_effect(e, Some(u)))
         && u.native_and_traits()
-            .any(|kind| AttackRoll::for_kind(kind).is_some())
+            .any(crate::attack_profile::random_attack)
     {
         return Err(Failure::Uncertain);
     }
@@ -1002,7 +936,7 @@ pub fn prepare_inspection(
         && deterministic()
         && !u
             .native_and_traits()
-            .any(|kind| AttackRoll::for_kind(kind).is_some())
+            .any(crate::attack_profile::random_attack)
     {
         return Ok(None);
     }

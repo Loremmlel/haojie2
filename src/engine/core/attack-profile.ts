@@ -6,6 +6,8 @@ export interface DamagePacket {
   probability: number;
 }
 export const vampireRate = (kills: number) => rules.vampire.base + rules.vampire.perKill * kills;
+export const attackRollKind = (kind: Kind) =>
+  kind === 1 || kind === 'u1' || kind === 'u8' ? kind : undefined;
 export function attackProfile(
   kind: Kind,
   attack: number,
@@ -14,7 +16,8 @@ export function attackProfile(
   base: boolean,
 ): { packets: DamagePacket[]; cuts?: number[] } {
   if (silenced) return { packets: [{ damage: attack, probability: 1 }] };
-  if (kind === 1) {
+  const roll = attackRollKind(kind);
+  if (roll === 1) {
     const r = rules.charger;
     return {
       cuts: [0, r.heavyChance, r.criticalChance, 1],
@@ -25,7 +28,7 @@ export function attackProfile(
       ],
     };
   }
-  if (kind === 'u1') {
+  if (roll === 'u1') {
     const r = rules.superCritical,
       doubleEnd = r.lethalChance + r.doubleChance;
     return {
@@ -37,7 +40,7 @@ export function attackProfile(
       ],
     };
   }
-  if (kind === 'u8') {
+  if (roll === 'u8') {
     const p = Math.min(1, vampireRate(kills));
     return {
       cuts: [0, p, 1],

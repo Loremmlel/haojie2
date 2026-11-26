@@ -1,7 +1,6 @@
 //! 神龛的实际回合时钟、暗选和局部快照；不保存或重置规则随机状态。
 use crate::geometry::{Target, attack_path, covers};
 use crate::model::{Catalog, Command, Failure, Point, State, Unit, ensure, number};
-use crate::preparation::kind;
 use crate::resolution::{Resolution, reset_unit};
 use crate::stats::stats;
 use serde_json::{Value, json};
@@ -20,13 +19,9 @@ pub fn point(c: &Command) -> Result<Point, Failure> {
 pub fn capture_clock(s: &mut State) {
     if !s.aura(1, "s10")
         && !s.aura(2, "s10")
-        && !["1", "2"].iter().any(|p| {
-            s.extra["hands"][p]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|c| c["kind"] == "s10")
-        })
+        && ![1, 2]
+            .into_iter()
+            .any(|p| s.hands[p].iter().any(|c| c.kind.is("s10")))
     {
         return;
     }
@@ -127,26 +122,24 @@ pub fn choose(
     catalog: &Catalog,
     ctx: &mut Resolution,
 ) -> Result<(), Failure> {
-    let d = s.extra.get("shrineDraft");
+    let d = s.shrine_draft.as_deref();
     ensure(
-        s.phase == "shrine-draft" && d.is_some_and(|d| d["revealed"] != true),
+        s.phase == "shrine-draft" && d.is_some_and(|d| !d.revealed),
         "当前不是神龛选择阶段。",
     )?;
     let p = c.player.unwrap_or(0);
     ensure(p == 1 || p == 2, "请选择作出决定的一方。")?;
     let key = p.to_string();
     let d = d.unwrap();
-    ensure(d["committed"][&key] != true, "这一方已经锁定，不可改选。")?;
-    let selected = c.shrine_kind.as_ref().map(|k| json!(k));
+    ensure(!d.committed[p], "这一方已经锁定，不可改选。")?;
+    let selected = c.shrine_kind.clone();
     ensure(
-        selected
-            .as_ref()
-            .is_some_and(|k| d["offers"][&key].as_array().unwrap().contains(k)),
+        selected.as_ref().is_some_and(|k| d.offers[p].contains(k)),
         "只能选择本方三个候选中的一个。",
     )?;
     let selected = selected.unwrap();
     ensure(
-        selected != "s9"
+        !selected.is("s9")
             || c.parity
                 .as_deref()
                 .is_some_and(|p| ["odd", "even"].contains(&p)),
@@ -155,49 +148,52 @@ pub fn choose(
     if ctx.preview {
         return Ok(());
     }
-    let d = s.extra.get_mut("shrineDraft").unwrap();
-    let mut choice = json!({"kind":selected});
-    if selected == "s9" {
-        choice["parity"] = json!(c.parity);
-    }
-    d["choices"][&key] = choice;
-    d["committed"][&key] = json!(true);
+    let d = std::rc::Rc::make_mut(s.shrine_draft.as_mut().unwrap());
+    let parity = if selected.is("s9") {
+        c.parity.clone()
+    } else {
+        None
+    };
+    d.choices.insert(
+        key,
+        crate::model::ShrineChoice {
+            kind: selected,
+            parity: parity.into(),
+            extra: Default::default(),
+        },
+    );
+    d.committed[p] = true;
     ctx.emit(
         s,
         json!({"type":"turn","owner":p,"text":"神龛已锁定"}),
         Some("一方已锁定神龛，等待另一方".into()),
     );
-    if s.extra["shrineDraft"]["committed"][(3 - p).to_string()] != true {
+    if !s.shrine_draft.as_ref().unwrap().committed[3 - p] {
         s.active = 3 - p;
         return Ok(());
     }
-    let d = s.extra.get_mut("shrineDraft").unwrap();
+    let d = std::rc::Rc::make_mut(s.shrine_draft.as_mut().unwrap());
     ensure(
-        !d["choices"]["1"].is_null() && !d["choices"]["2"].is_null(),
+        d.choices.contains_key("1") && d.choices.contains_key("2"),
         "等待另一方的保密选择；观察视图不能代替权威对局。",
     )?;
-    d["revealed"] = json!(true);
+    d.revealed = true;
     s.active = 1;
     s.phase = "shrine-setup".into();
     for owner in 1..=2 {
-        let choice = s.extra["shrineDraft"]["choices"][owner.to_string()].clone();
+        let choice = s.shrine_draft.as_ref().unwrap().choices[&owner.to_string()].clone();
         let mut card =
-            json!({"id":format!("c{}",s.serial),"kind":choice["kind"],"drawnAt":0,"summonedPly":0});
+            crate::model::Card::new(format!("c{}", s.serial), choice.kind.clone(), 0., 0.);
         s.serial += 1;
-        if let Some(parity) = choice.get("parity") {
-            card["parity"] = parity.clone();
-        }
-        s.extra.get_mut("hands").unwrap()[owner.to_string()]
-            .as_array_mut()
-            .unwrap()
-            .push(card);
-        let name = &catalog[&kind(&choice["kind"]).key()].name;
+        card.parity = choice.parity.clone();
+        s.hands[owner].push(card);
+        let name = &catalog[&choice.kind.clone().key()].name;
         ctx.emit(
             s,
             json!({"type":"summon","owner":owner,"text":name,"ultimate":true}),
             Some(format!(
                 "{owner}方揭示：{name}{}",
-                match choice["parity"].as_str() {
+                match choice.parity.as_deref() {
                     Some("odd") => " · 奇数",
                     Some("even") => " · 偶数",
                     _ => "",
@@ -217,7 +213,7 @@ fn restored(s: &State, u: &Unit, catalog: &Catalog) -> Result<Unit, Failure> {
     if let (Some(frame), Some(old)) = (frame, old) {
         let mut v = old.clone();
         let shift = s.ply - frame.ply;
-        v.born += s.turns[&v.owner.to_string()] - frame.turns[&v.owner.to_string()];
+        v.born += s.turns[v.owner] - frame.turns[v.owner];
         for e in &mut v.effects {
             e.from += shift;
             e.until = (e.until + shift).min(9007199254740991.0);
@@ -247,13 +243,9 @@ fn restored(s: &State, u: &Unit, catalog: &Catalog) -> Result<Unit, Failure> {
                 }
             }
         }
-        if let Some(records) = v
-            .extra
-            .get_mut("receivedDamage")
-            .and_then(Value::as_array_mut)
-        {
-            for r in records {
-                r["ply"] = json!(number(&r["ply"]) + shift);
+        if let Some(records) = &mut v.received_damage {
+            for r in records.iter_mut() {
+                r.ply += shift;
             }
         }
         return Ok(v);
@@ -280,15 +272,9 @@ fn restored(s: &State, u: &Unit, catalog: &Catalog) -> Result<Unit, Failure> {
 }
 /// 与 TS prepareClockRestore 相同的只读准备；预检和正式结算共用，不支付光环次数。
 pub fn prepare_clock(s: &State, c: &Command, catalog: &Catalog) -> Result<(Unit, Unit), Failure> {
-    let a = s
-        .extra
-        .get("auras")
-        .and_then(|a| a.get(s.active.to_string()))
-        .and_then(Value::as_array)
-        .and_then(|a| a.iter().find(|v| v["kind"] == "s10"));
+    let a = s.auras(s.active).iter().find(|v| v.kind.is("s10"));
     ensure(
-        s.phase == "play"
-            && a.is_some_and(|a| a.get("usedPly").and_then(Value::as_f64) != Some(s.ply)),
+        s.phase == "play" && a.is_some_and(|a| a.used_ply != Some(s.ply)),
         "时钟每个实际己方回合只能使用一次。",
     )?;
     let u = crate::abilities::unit(s, c.target_id.as_deref())?;
@@ -311,12 +297,10 @@ pub fn prepare_clock(s: &State, c: &Command, catalog: &Catalog) -> Result<(Unit,
             .and_then(|v| v.get(k.key()));
         if let Some(id) = id {
             ensure(
-                !["1", "2"].iter().any(|p| {
-                    s.extra["hands"][p]
-                        .as_array()
-                        .unwrap()
+                ![1, 2].into_iter().any(|p| {
+                    s.hands[p]
                         .iter()
-                        .any(|c| c["id"] == *id)
+                        .any(|c| Some(c.id.as_str()) == id.as_str())
                 }) && !s.units.iter().any(|v| {
                     v.id != u.id
                         && v.extra
@@ -337,12 +321,12 @@ pub fn clock(
     ctx: &mut Resolution,
 ) -> Result<(), Failure> {
     let (u, restored) = prepare_clock(s, c, catalog)?;
-    s.extra.get_mut("auras").unwrap()[s.active.to_string()]
-        .as_array_mut()
-        .unwrap()
+    let ply = s.ply;
+    s.auras_mut(s.active)
         .iter_mut()
-        .find(|v| v["kind"] == "s10")
-        .unwrap()["usedPly"] = json!(s.ply);
+        .find(|v| v.kind.is("s10"))
+        .unwrap()
+        .used_ply = Some(ply).into();
     if !crate::damage::protected(
         s,
         &Target::from(&u),
@@ -370,12 +354,7 @@ pub fn shatter(
         .trim_end_matches('p')
         .parse::<u32>()
         .ok();
-    let aura = s
-        .extra
-        .get("auras")
-        .and_then(|a| a.get(u.owner.to_string()))
-        .and_then(Value::as_array)
-        .and_then(|a| a.iter().find(|v| v["kind"] == "s9"));
+    let aura = s.auras(u.owner).iter().find(|v| v.kind.is("s9"));
     ensure(
         d.spell.is_none()
             && d.weapon.is_none()
@@ -383,7 +362,9 @@ pub fn shatter(
             && d.landmark.is_none()
             && !u.any(&["grave", "wall"])
             && ordinal.is_some_and(|n| {
-                aura.is_some_and(|a| a["parity"] == if n % 2 == 1 { "odd" } else { "even" })
+                aura.is_some_and(|a| {
+                    a.parity.as_deref() == Some(if n % 2 == 1 { "odd" } else { "even" })
+                })
             }),
         "玉碎只对所选奇偶编号的友方随从开放。",
     )?;
@@ -461,36 +442,18 @@ pub fn steal(
             - killer
                 .equipment
                 .iter()
-                .map(crate::preparation::weapon_health)
+                .map(|k| catalog.traits.weapon_health(k))
                 .sum::<f64>();
         let mage = killer.native_and_traits().any(|k| catalog.by_kind(k).mage);
-        if without + crate::preparation::weapon_health(&k) > 0.0
+        if without + catalog.traits.weapon_health(&k) > 0.0
             && (!(k.is("u5") || k.is("s16")) || mage)
             && (!k.is("u28") || !mage)
         {
-            killer.max_hp = without;
-            killer.hp = killer.hp.min(without);
-            killer.equipment = vec![k.clone()];
             let id = victim
                 .extra
                 .get("equipmentIds")
-                .and_then(|v| v.get(k.key()))
-                .cloned();
-            killer.extra.insert(
-                "equipmentIds".into(),
-                id.map(|id| json!({k.key():id}))
-                    .unwrap_or_else(|| json!({})),
-            );
-            killer.extra.insert("bladeQualified".into(), json!(false));
-            killer.max_hp += crate::preparation::weapon_health(&k);
-            if k.is("u28") || k.is("s2") {
-                killer.hp += crate::preparation::weapon_health(&k);
-            }
-            killer.hp = killer.hp.min(killer.max_hp);
-            if k.is("u28") {
-                killer.effects.retain(|e| e.kind != "freeze");
-            }
-            killer.extra.remove("overMaxFromBanner");
+                .and_then(|v| v.get(k.key()));
+            crate::traits::install_weapon(killer, &k, without, id, &catalog.traits);
             victim.equipment.clear();
             victim.extra.insert("equipmentIds".into(), json!({}));
         }

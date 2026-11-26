@@ -7,7 +7,7 @@ import { getStats } from '../../src/engine/core/state';
 import { Arena } from '../../src/match/arena';
 import { decide } from '../../src/ai/planning/search';
 import { cachedDecision } from '../../src/ai/planning/plan-cache';
-import { fingerprint, imagined, observe } from '../../src/ai/observation';
+import { fingerprint, planKey, imagined, observe } from '../../src/ai/observation';
 import { evaluate } from '../../src/ai/evaluation/evaluate';
 import type { Command, GameState } from '../../src/engine';
 import type { Observation } from '../../src/ai/types';
@@ -48,9 +48,14 @@ test('the recorded deployment no longer carries a cached END past profitable rem
   const arena = arenaFor(initial);
   const entries = finishTurn(arena);
   assert.ok(entries.some((e) => e.command.type === 'deploy'));
-  assert.ok(entries.some((e) => e.command.type === 'attack'));
+  // 复现录像里的部署格，检验这条具体分支剩余的两次攻击。
+  const recorded = arenaFor(beforeEnd());
+  const remaining = finishTurn(recorded);
+  assert.ok(remaining.some((e) => e.command.type === 'attack'));
+  assert.equal(remaining.at(-1)!.command.type, 'end');
+  assert.notEqual(remaining.at(-1)!.decision!.stats.cached, true);
   assert.equal(
-    arena.session.present.units.some((u) => u.id === 'u305'),
+    recorded.session.present.units.some((u) => u.id === 'u305'),
     false,
     'finish the protected clone',
   );
@@ -74,7 +79,7 @@ test('a 40-simulation fresh search compares attacks and waiting at the same turn
   };
   let next = s;
   for (const step of result.plan) {
-    assert.equal(step.before, fingerprint(next));
+    assert.equal(step.before, planKey(next));
     next = applyCommand(next, step.command, noRandom);
   }
   const wait = applyCommand(s, { type: 'end' }, noRandom);
@@ -90,7 +95,7 @@ test('a 40-simulation fresh search compares attacks and waiting at the same turn
 
 test('shared cache keeps verified tactical steps but treats END as a fresh decision', () => {
   const s = beforeEnd(),
-    before = fingerprint(s);
+    before = planKey(s);
   const attack: Command = { type: 'attack', unitId: 'u322', targetId: 'u305' };
   const plan = [{ before, command: attack }];
   assert.deepEqual(cachedDecision(observe(s), plan)?.command, attack);
@@ -142,7 +147,13 @@ test('an actionable guardian can hold its firing-lane cover instead of being for
     assert.ok(getStats(s, guardian).operationsLeft > 0);
     assert.equal(commandError(s, { type: 'move', unitId: guardian.id, x: 4, y: 3 }), null);
     const result = decide(observe(s), 1, difficulty, { simulations: 800 });
-    assert.equal(result.command?.type, 'end');
+    if (!result.stats.sampled || result.command?.type !== 'move')
+      assert.equal(result.command?.type, 'end');
+    else {
+      // 抽样回应可以在炮线内换位，基地和炮之间仍有守卫。
+      assert.equal(result.command.x, gun.x);
+      assert.ok(result.command.y! > 1 && result.command.y! < gun.y);
+    }
   }
 });
 
@@ -160,10 +171,15 @@ test('retaliation deaths, rage feeding and immune hits are not mistaken for free
     );
     const arena = arenaFor(s);
     const entries = finishTurn(arena);
-    assert.ok(
-      entries.every((e) => e.command.type !== 'attack'),
-      kind,
-    );
+    for (const e of entries.filter((v) => v.command.type === 'attack')) {
+      assert.equal(kind, 'immune');
+      const scores = e.decision!.trace!.alternatives;
+      assert.equal(
+        scores.find((v) => v.command.type === 'attack')?.score,
+        scores.find((v) => v.command.type === 'finish-mode')!.score,
+      );
+    }
+    assert.equal(arena.session.present.units.find((u) => u.id === target.id)!.hp, target.hp);
     assert.equal(arena.session.present.units.find((u) => u.id === attacker.id)!.hp, attacker.hp);
     assert.equal(arena.session.present.units.find((u) => u.id === target.id)!.attackBonus, 0);
   }

@@ -9,7 +9,7 @@ import { preparationFixtures } from '../engine/fixtures/preparation';
 import { observe, decisionOwner } from '../../../src/ai/observation';
 import { decoderFrontier } from '../../../src/ai/classic/decoder';
 import { classicRelations } from '../../../src/ai/classic/relations';
-import { imagined, positionKey, fingerprint } from '../../../src/ai/observation';
+import { imagined, positionKey, planKey } from '../../../src/ai/observation';
 import { explainEvaluation } from '../../../src/ai/evaluation/evaluate';
 import { definition } from '../../../src/engine/catalog';
 import { commandError } from '../../../src/engine/commands/game';
@@ -110,7 +110,7 @@ try {
     if (checks.has('search')) {
       const keys = await native.request({ op: 'classic-keys', observation });
       assert.equal(keys.position, positionKey(imagined(observation)), `${name}: position key`);
-      assert.equal(keys.fingerprint, fingerprint(imagined(observation)), `${name}: fingerprint`);
+      assert.equal(keys.fingerprint, planKey(observation), `${name}: fingerprint`);
       for (const difficulty of ['easy', 'medium', 'hard'] as const) {
         const side = decisionOwner(observation),
           simulations = 40;

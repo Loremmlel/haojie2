@@ -1,4 +1,4 @@
-import { positionKey as rawPositionKey, fingerprint as rawFingerprint } from '../observation';
+import { positionKey as rawPositionKey, planKey as rawFingerprint } from '../observation';
 import type { GameState } from '../../engine/types';
 /** 每次搜索独立持有；只接收已结算且此后不再修改的内部快照，不改变公共指纹语义。 */
 export function createStateKeys() {

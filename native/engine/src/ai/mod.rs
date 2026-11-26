@@ -14,7 +14,7 @@ pub fn passive(_s: &State, u: &Unit) -> bool {
     !u.silenced
 }
 pub fn hp(s: &State, side: usize) -> f64 {
-    s.bases[side.to_string()].as_f64().unwrap_or(0.)
+    s.bases[side]
 }
 pub fn stored(c: &Catalog, k: &crate::model::Kind) -> bool {
     let d = c.by_kind(k);

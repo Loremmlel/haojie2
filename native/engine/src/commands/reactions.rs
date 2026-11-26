@@ -3,7 +3,7 @@ use crate::damage::{Source, alive, damage, kill, protected};
 use crate::geometry::{
     Target, attack_path, can_place, distance, empty_for, inside, neighbors, targets,
 };
-use crate::model::{Catalog, Command, Failure, Point, State, Unit, ensure, number};
+use crate::model::{Catalog, Command, Failure, Point, State, Unit, ensure};
 use crate::movement::{consume, finish, sync};
 use crate::resolution::{Resolution, add_unit, normalize_guards, template, terminal};
 use crate::stats::stats;
@@ -231,7 +231,10 @@ pub fn react(
                 let u = s.unit(&source.id).cloned();
                 let victim = r.target_id.as_deref().and_then(|id| s.unit(id)).cloned();
                 let pair = u.zip(victim).filter(|(u, v)| {
-                    !v.has("5") && u.owner == owner && !u.silenced && v.side() != owner
+                    !catalog.traits.hook_immune(v)
+                        && u.owner == owner
+                        && !u.silenced
+                        && v.side() != owner
                 });
                 let destination = pair.and_then(|(u, v)| {
                     let to = Point {
@@ -340,11 +343,7 @@ pub fn react(
         }
         _ => return Err(Failure::Unsupported("reaction-kind")),
     }
-    if s.pending.is_empty()
-        && s.summon_slots == -1.0
-        && number(&s.bases["1"]) > 0.0
-        && number(&s.bases["2"]) > 0.0
-    {
+    if s.pending.is_empty() && s.summon_slots == -1.0 && s.bases[1] > 0.0 && s.bases[2] > 0.0 {
         crate::lifecycle::switch(s, catalog, ctx)?;
     }
     Ok(())

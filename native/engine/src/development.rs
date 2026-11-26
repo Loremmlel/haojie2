@@ -107,7 +107,7 @@ fn jobs(value: Value, catalog: &Catalog) -> Result<Vec<Job>, String> {
     let jobs: Vec<Job> = serde_json::from_value(value).map_err(|e| e.to_string())?;
     for job in &jobs {
         let s = &job.state;
-        if ![1, 2].contains(&s.active) || !s.turns.contains_key("1") || !s.turns.contains_key("2") {
+        if ![1, 2].contains(&s.active) {
             return Err("unsupported-state: player/turns".into());
         }
         for u in s.units.iter().chain(s.landmarks().iter()) {
@@ -178,8 +178,8 @@ fn handle(
         }
         "classic-keys" => {
             let state = crate::options::position(&request["observation"])?;
-            let keys = crate::ai::keys::Keys::new(&request["observation"]);
-            Ok(json!({"position":keys.position(&state),"fingerprint":keys.fingerprint(&state)}))
+            use crate::ai::keys;
+            Ok(json!({"position":keys::position(&state),"fingerprint":keys::fingerprint(&state)}))
         }
         "classic-candidates" => {
             let catalog = catalog.as_ref().ok_or("initialize first")?;
@@ -249,7 +249,7 @@ fn handle(
             let mut state = runtime::create(seed as i64 as u32, rules == "shrine", catalog)?;
             if request["clearHistory"] == true {
                 state.events.clear();
-                state.extra.insert("log".into(), json!([]));
+                state.log = Default::default();
             }
             let observation = runtime::observe(&state, runtime::viewer(&state))?;
             resident.state = Some(state);
@@ -296,7 +296,7 @@ fn handle(
                         });
                         if clear {
                             next.events.clear();
-                            next.extra.insert("log".into(), json!([]));
+                            next.log = Default::default();
                         }
                         resident.state = Some(next);
                         resident.revision += 1;

@@ -107,7 +107,7 @@ fn hook_destination(
 ) -> Result<Point, Failure> {
     let to = point(c)?;
     let v = t.unit.as_ref().unwrap();
-    ensure(!v.has("5"), "大肉比不能被钩子牵引。")?;
+    ensure(!catalog.traits.hook_immune(v), "大肉比不能被钩子牵引。")?;
     let mut moved = v.fork();
     moved.x = to.x;
     moved.y = to.y;
@@ -138,10 +138,10 @@ fn prepare_sacrifice(
         v.id != u.id && !v.kind.is("u25"),
         "不可献祭自身或克隆军团。",
     )?;
-    if u.max_hp < catalog.rule("/sacrificeMaxHpCost") {
+    if u.max_hp < catalog.combat.sacrifice_max_hp_cost {
         return Err(Failure::InvalidOwned(format!(
             "生命上限不足{}。",
-            catalog.rule("/sacrificeMaxHpCost")
+            catalog.combat.sacrifice_max_hp_cost
         )));
     }
     let same = v.kind.is("14");
@@ -450,7 +450,7 @@ pub fn skill(
     });
     let mut a = c.target_id.as_deref().and_then(|id| find_target(s, id));
     let b = c.second_id.as_deref().and_then(|id| find_target(s, id));
-    let links: Vec<_> = s.siphons.iter().map(|l| l["id"].clone()).collect();
+    let links: Vec<_> = s.siphons.iter().map(|l| l.id.clone()).collect();
     resolve_skill(s, c, &key, catalog, ctx)?;
     if inherited && let Some(u) = s.unit_mut(&raw.id) {
         let usage = crate::model::AbilityUsage {
@@ -473,7 +473,7 @@ pub fn skill(
     {
         t.unit = Some(u.clone());
     }
-    let link_created = s.siphons.iter().any(|l| !links.contains(&l["id"]));
+    let link_created = s.siphons.iter().any(|l| !links.contains(&l.id));
     if let Some(e) = s.events.last_mut().filter(|e| e["type"] == "skill") {
         if key == "u14" {
             e["stage"] = json!(if link_created { "apply" } else { "blocked" });
@@ -564,7 +564,7 @@ fn resolve_skill(
                 &victims,
                 |p| {
                     if ring(&u, &[p]) {
-                        catalog.rule("/giantAreaDamage")
+                        catalog.combat.giant_area_damage
                     } else {
                         0.0
                     }
@@ -599,7 +599,7 @@ fn resolve_skill(
                 target,
                 amount,
             } = prepare_sacrifice(s, &u, c, range, catalog)?;
-            lower_max(s, &u.id, catalog.rule("/sacrificeMaxHpCost"), catalog, ctx)?;
+            lower_max(s, &u.id, catalog.combat.sacrifice_max_hp_cost, catalog, ctx)?;
             let mut sacrifice = source.clone();
             sacrifice.kind = "sacrifice";
             kill(s, &v, &sacrifice, catalog, ctx)?;
@@ -754,7 +754,7 @@ fn resolve_skill(
                 "虹吸两个目标均须在射程内。",
             )?;
             ensure(
-                s.siphons.iter().filter(|l| l["sourceId"] == u.id).count() < 3,
+                s.siphons.iter().filter(|l| l.source_id == u.id).count() < 3,
                 "最多存在3条虹吸。",
             )?;
             ensure(
@@ -765,7 +765,14 @@ fn resolve_skill(
             if !protected(s, &a, &source, catalog, ctx)?
                 && !protected(s, &b, &source, catalog, ctx)?
             {
-                s.siphons.push(json!({"id":format!("link{}",s.serial),"sourceId":u.id,"owner":u.owner,"fromId":a.id,"toId":b.id}));
+                s.siphons.push(crate::model::Siphon {
+                    id: format!("link{}", s.serial),
+                    source_id: u.id.clone(),
+                    owner: u.owner,
+                    from_id: a.id.clone(),
+                    to_id: b.id.clone(),
+                    extra: Default::default(),
+                });
                 s.serial += 1;
             }
         }
@@ -808,7 +815,7 @@ fn resolve_skill(
                     u.y - v.size
                 },
             };
-            ensure(!v.has("5"), "大肉比不能被钩子牵引。")?;
+            ensure(!catalog.traits.hook_immune(v), "大肉比不能被钩子牵引。")?;
             ensure(can_place(s, v, to, catalog), "身前没有合法落位。")?;
             if !protected(s, &t, &source, catalog, ctx)? {
                 ctx.emit(s,json!({"type":"move","stage":"trigger","from":v.actor_event(),"to":to,"unitId":v.id,"owner":v.owner,"text":"超级牵引"}),None);
@@ -820,14 +827,17 @@ fn resolve_skill(
         }
         "u24" => {
             let to = prepare_ice_mark(&u, c)?;
-            let mark = json!({"id":format!("ice{}",s.serial),"sourceId":u.id,"owner":u.owner,"x":to.x,"y":to.y,"due":s.ply+u.offset+2.0});
+            let mark = crate::model::IceMark {
+                id: format!("ice{}", s.serial),
+                source_id: u.id.clone(),
+                owner: u.owner,
+                x: to.x,
+                y: to.y,
+                due: s.ply + u.offset + 2.,
+                extra: Default::default(),
+            };
             s.serial += 1;
-            s.extra
-                .get_mut("iceMarks")
-                .unwrap()
-                .as_array_mut()
-                .unwrap()
-                .push(mark);
+            s.ice_marks.push(mark);
         }
         _ => {
             return Err(Failure::Invalid(
@@ -885,7 +895,7 @@ mod tests {
         state.phase = "play".into();
         state.summon_slots = 0.0;
         state.ply = 5.0;
-        state.turns.insert("1".into(), 3.0);
+        state.turns[1] = 3.0;
         let mut source = template(
             &state,
             "u24",
@@ -896,7 +906,7 @@ mod tests {
         );
         source.born = 0.0;
         source.silenced = true;
-        state.units = vec![source];
+        state.units = vec![source].into();
         for preview in [false, true] {
             let mut context = Resolution {
                 preview,
@@ -926,7 +936,7 @@ mod tests {
         source.phase = "play".into();
         source.summon_slots = 0.0;
         source.ply = 5.0;
-        source.turns.insert("1".into(), 3.0);
+        source.turns[1] = 3.0;
         deploy_unit(
             &mut source,
             "u19",
@@ -972,11 +982,11 @@ mod tests {
         assert_eq!(next.deaths[239]["kind"], "u19");
         assert_eq!(next.deaths[239]["owner"], 1);
         assert_eq!(next.deaths[239]["ply"], 5.0);
-        assert_eq!(next.extra["heads"], source.extra["heads"]);
+        assert_eq!(next.heads, source.heads);
         assert_eq!(serde_json::to_value(&source).unwrap(), before);
         assert_eq!(serde_json::to_value(&sibling).unwrap(), before);
         assert_eq!(public.position().deaths[239]["revived"], false);
-        assert!(!public.position().extra.contains_key("rng"));
+        assert!(public.position().rng.is_none());
         assert_eq!(
             crate::runtime::observe(&next, 2).unwrap()["deaths"],
             serde_json::to_value(&next.deaths).unwrap()

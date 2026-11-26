@@ -84,7 +84,7 @@ impl Queries {
                     let card = preparation::deploy_card(s, c, catalog)?;
                     Ok(crate::resolution::template(
                         s,
-                        &preparation::kind(&card["kind"]).key(),
+                        &card.kind.key(),
                         s.active,
                         Point { x: 1.0, y: 1.0 },
                         "preview",
@@ -274,8 +274,8 @@ mod raw_attribute_tests {
         state.phase = "play".into();
         state.summon_slots = 0.0;
         state.ply = 5.0;
-        state.turns.insert("1".into(), 3.0);
-        state.turns.insert("2".into(), 2.0);
+        state.turns[1] = 3.0;
+        state.turns[2] = 2.0;
         let mut source = crate::resolution::template(
             &state,
             "26",
@@ -311,7 +311,7 @@ mod raw_attribute_tests {
             "healer",
             &catalog,
         );
-        state.units = vec![source, victim, runner, healer];
+        state.units = vec![source, victim, runner, healer].into();
         for u in &mut state.units {
             u.born = 0.0;
         }

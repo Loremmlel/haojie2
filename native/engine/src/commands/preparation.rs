@@ -1,48 +1,54 @@
 //! 召唤、部署与准备操作的等价移植。只消费初始化注入的图鉴/编号池，不维护第二份数值表。
 //! 所有支付、随机数和卡牌变化发生在命令副本上；失败或预检遇随机边界时整条命令丢弃。
 use crate::geometry::can_deploy;
-use crate::model::{Catalog, Command, Failure, Kind, Point, State, ensure, extra_number, number};
+use crate::model::{
+    Card, Catalog, Command, Failure, Kind, Point, State, ensure, extra_number, number,
+};
 use crate::movement::{actor, finish, movement_stats, reserve, sync};
 use crate::resolution::{Resolution, deploy_unit, normalize_guards, template, terminal};
 use serde_json::{Value, json};
 use std::rc::Rc;
 
-pub fn hand(s: &State) -> &[Value] {
-    s.extra["hands"][s.active.to_string()].as_array().unwrap()
+pub fn hand(s: &State) -> &[Card] {
+    &s.hands[s.active]
 }
-pub fn hand_mut(s: &mut State) -> &mut Vec<Value> {
-    s.extra.get_mut("hands").unwrap()[s.active.to_string()]
-        .as_array_mut()
-        .unwrap()
+pub fn hand_mut(s: &mut State) -> &mut Vec<Card> {
+    &mut s.hands[s.active]
 }
-pub fn card(s: &State, c: &Command) -> Option<Value> {
+pub fn card(s: &State, c: &Command) -> Option<Card> {
     hand(s)
         .iter()
-        .find(|v| v["id"].as_str() == c.card_id.as_deref())
+        .find(|v| Some(v.id.as_str()) == c.card_id.as_deref())
         .cloned()
 }
 pub fn kind(v: &Value) -> Kind {
-    serde_json::from_value(v.clone()).expect("规范局面的卡牌编号")
+    if let Some(s) = v.as_str() {
+        Kind::Text(s.into())
+    } else {
+        Kind::Number(
+            v.as_i64()
+                .and_then(|n| i32::try_from(n).ok())
+                .expect("规范局面的卡牌编号"),
+        )
+    }
 }
-pub fn remove_card(s: &mut State, card: &Value) {
-    hand_mut(s).retain(|v| v["id"] != card["id"]);
+pub fn remove_card(s: &mut State, card: &Card) {
+    hand_mut(s).retain(|v| v.id != card.id);
 }
 pub fn pay(s: &mut State, cost: f64, message: &'static str) -> Result<(), Failure> {
-    let heads = &mut s.extra.get_mut("heads").unwrap()[s.active.to_string()];
-    ensure(number(heads) >= cost, message)?;
-    *heads = json!(number(heads) - cost);
+    let heads = &mut s.heads[s.active];
+    ensure(*heads >= cost, message)?;
+    *heads -= cost;
     Ok(())
 }
 fn chosen(s: &mut State, k: &Kind, ultimate: bool, catalog: &Catalog) -> Result<(), Failure> {
     let ply = s.ply;
     let aura = s
-        .extra
-        .get_mut("auras")
-        .and_then(|a| a.get_mut(s.active.to_string()))
-        .and_then(Value::as_array_mut)
-        .and_then(|a| a.iter_mut().find(|v| v["kind"] == "laoqian"));
+        .auras
+        .as_mut()
+        .and_then(|a| a[s.active].iter_mut().find(|v| v.kind.is("laoqian")));
     let aura = aura
-        .filter(|a| a.get("usedPly").and_then(Value::as_f64) != Some(ply))
+        .filter(|a| a.used_ply != Some(ply))
         .ok_or(Failure::Invalid(
             "本回合牢千K自选召唤已使用，或尚未获得光环。",
         ))?;
@@ -50,7 +56,7 @@ fn chosen(s: &mut State, k: &Kind, ultimate: bool, catalog: &Catalog) -> Result<
         catalog.pools[if ultimate { "ultimate" } else { "normal" }].contains(k),
         "自选结果必须属于本次召唤的来源池。",
     )?;
-    aura["usedPly"] = json!(ply);
+    aura.used_ply = Some(ply).into();
     Ok(())
 }
 /// 每次完整抽取含派生变体和克隆整批；预检在第一次真正需要随机数时停止。
@@ -60,7 +66,7 @@ pub fn draw(
     selected: Option<&Kind>,
     catalog: &Catalog,
     ctx: &mut Resolution,
-) -> Result<Vec<Value>, Failure> {
+) -> Result<Vec<Card>, Failure> {
     if let Some(k) = selected {
         chosen(s, k, ultimate, catalog)?;
     }
@@ -78,8 +84,8 @@ pub fn draw(
             k = Kind::Text("3p".into());
         }
         if k.is("17")
-            && s.random_with(ctx.preview, &[0., catalog.rule("/goldSpellChance"), 1.])?
-                >= catalog.rule("/goldSpellChance")
+            && s.random_with(ctx.preview, &[0., catalog.combat.gold_spell_chance, 1.])?
+                >= catalog.combat.gold_spell_chance
         {
             k = Kind::Text("17p".into());
         }
@@ -97,13 +103,19 @@ pub fn draw(
     let d = catalog.by_kind(&k);
     let mut cards = vec![];
     for _ in 0..if group.is_some() { 8 } else { 1 } {
-        let mut card = json!({"id":format!("c{}",s.serial),"kind":k,"drawnAt":s.turns[&s.active.to_string()],"summonedPly":s.ply,"summonPool":if ultimate {"ultimate"} else {"normal"}});
+        let mut card = Card::new(
+            format!("c{}", s.serial),
+            k.clone(),
+            s.turns[s.active],
+            s.ply,
+        );
+        card.summon_pool = Some(if ultimate { "ultimate" } else { "normal" }.into()).into();
         s.serial += 1;
         if let Some(limit) = d.spell.or(d.weapon).filter(|v| *v >= 0.0) {
-            card["expiresAt"] = json!(s.turns[&s.active.to_string()] + limit);
+            card.expires_at = Some(s.turns[s.active] + limit).into();
         }
         if let Some(group) = &group {
-            card["group"] = json!(group);
+            card.group = Some(group.clone()).into();
         }
         hand_mut(s).push(card.clone());
         cards.push(card);
@@ -133,12 +145,9 @@ fn summon(
     summon_prepared(s, c, catalog, ctx, shrine, ultimate)
 }
 pub fn prepare_summon(s: &State, c: &Command) -> Result<(bool, bool), Failure> {
-    ensure(
-        !s.extra.contains_key("summonOffer"),
-        "先从候选召唤中选出两个结果。",
-    )?;
+    ensure(!s.summon_offer.is_some(), "先从候选召唤中选出两个结果。")?;
     ensure(s.summon_slots > 0.0, "本回合召唤次数已用完。")?;
-    let shrine = s.extra.get("mode") == Some(&json!("shrine"));
+    let shrine = s.mode.as_deref() == Some("shrine");
     if shrine {
         ensure(
             c.ultimate != Some(false) || c.mode.as_deref() != Some("normal"),
@@ -147,10 +156,7 @@ pub fn prepare_summon(s: &State, c: &Command) -> Result<(bool, bool), Failure> {
     }
     let ultimate = shrine || c.ultimate == Some(true);
     if !shrine && ultimate {
-        ensure(
-            number(&s.extra["heads"][s.active.to_string()]) >= 2.0,
-            "终极召唤需要2人头。",
-        )?;
+        ensure(s.heads[s.active] >= 2.0, "终极召唤需要2人头。")?;
     }
     Ok((shrine, ultimate))
 }
@@ -162,10 +168,7 @@ fn summon_prepared(
     shrine: bool,
     ultimate: bool,
 ) -> Result<(), Failure> {
-    if shrine
-        && s.extra.get("regularSummons").and_then(Value::as_f64) == Some(2.0)
-        && s.aura(s.active, "s13")
-    {
+    if shrine && *s.regular_summons == Some(2.0) && s.aura(s.active, "s13") {
         let count = if s.random_with(ctx.preview, &[0., 1. / 3., 1.])? < 1.0 / 3.0 {
             4
         } else {
@@ -181,32 +184,35 @@ fn summon_prepared(
                 ctx,
             )?);
         }
-        hand_mut(s).retain(|v| !groups.iter().flatten().any(|card| card["id"] == v["id"]));
-        s.extra.insert(
-            "summonOffer".into(),
-            json!({"owner":s.active,"groups":groups,"count":2}),
-        );
+        hand_mut(s).retain(|v| !groups.iter().flatten().any(|card| card.id == v.id));
+        s.summon_offer = (Some(
+            crate::model::SummonOffer {
+                owner: s.active,
+                groups,
+                count: 2,
+                extra: Default::default(),
+            }
+            .into(),
+        ))
+        .into();
         s.summon_slots -= 2.0;
-        s.extra.insert("regularSummons".into(), json!(0));
+        s.regular_summons = (Some(0.)).into();
     } else {
         draw(s, ultimate, c.chosen_kind.as_ref(), catalog, ctx)?;
         s.summon_slots -= 1.0;
-        if shrine && s.extra.get("regularSummons").map(number).unwrap_or(0.0) > 0.0 {
-            s.extra.insert(
-                "regularSummons".into(),
-                json!(number(&s.extra["regularSummons"]) - 1.0),
-            );
+        if shrine && s.regular_summons.unwrap_or(0.) > 0.0 {
+            s.regular_summons = (s.regular_summons.map(|n| n - 1.)).into();
         }
     }
     Ok(())
 }
 fn choose_summons(s: &mut State, c: &Command, ctx: &mut Resolution) -> Result<(), Failure> {
     let offer = s
-        .extra
-        .get("summonOffer")
-        .filter(|v| v["owner"] == s.active)
+        .summon_offer
+        .as_ref()
+        .filter(|v| v.owner == s.active)
         .ok_or(Failure::Invalid("当前没有待选的召唤结果。"))?;
-    let groups = offer["groups"].as_array().unwrap();
+    let groups = &offer.groups;
     let indices = c.offer_indices.as_deref().unwrap_or(&[]);
     ensure(
         indices.len() == 2
@@ -218,10 +224,10 @@ fn choose_summons(s: &mut State, c: &Command, ctx: &mut Resolution) -> Result<()
     )?;
     let cards: Vec<_> = indices
         .iter()
-        .flat_map(|i| groups[*i as usize].as_array().unwrap().iter().cloned())
+        .flat_map(|i| groups[*i as usize].iter().cloned())
         .collect();
     hand_mut(s).extend(cards);
-    s.extra.remove("summonOffer");
+    s.summon_offer = (None).into();
     ctx.emit(
         s,
         json!({"type":"summon","owner":s.active,"text":"老千K · 选定两个结果"}),
@@ -229,27 +235,23 @@ fn choose_summons(s: &mut State, c: &Command, ctx: &mut Resolution) -> Result<()
     );
     Ok(())
 }
-pub fn deploy_card(s: &State, c: &Command, catalog: &Catalog) -> Result<Value, Failure> {
+pub fn deploy_card(s: &State, c: &Command, catalog: &Catalog) -> Result<Card, Failure> {
     card(s, c)
         .filter(|v| {
-            let d = &catalog[&kind(&v["kind"]).key()];
+            let d = &catalog[&v.kind.clone().key()];
             d.spell.is_none() && d.weapon.is_none() && !d.aura
         })
         .ok_or(Failure::Invalid("请选择待部署随从。"))
 }
 /// 对应 TS prepareDeploy；先只读检查部署域，通过后才复制和模拟完整结算。
-pub fn prepare_deploy(
-    s: &State,
-    c: &Command,
-    catalog: &Catalog,
-) -> Result<(Value, Point), Failure> {
+pub fn prepare_deploy(s: &State, c: &Command, catalog: &Catalog) -> Result<(Card, Point), Failure> {
     let card = deploy_card(s, c, catalog)?;
     let (Some(x), Some(y)) = (c.x, c.y) else {
         return Err(Failure::Invalid("请选择棋盘格。"));
     };
     ensure(x.fract() == 0.0 && y.fract() == 0.0, "请选择棋盘格。")?;
     let at = Point { x, y };
-    let k = kind(&card["kind"]).key();
+    let k = card.kind.clone().key();
     let ghost = template(s, &k, s.active, at, "preview", catalog);
     ensure(
         can_deploy(s, &ghost, at, catalog),
@@ -264,13 +266,13 @@ fn deploy(
     ctx: &mut Resolution,
 ) -> Result<(), Failure> {
     let (card, at) = prepare_deploy(s, c, catalog)?;
-    let k = kind(&card["kind"]).key();
+    let k = card.kind.clone().key();
     deploy_unit(
         s,
         &k,
         s.active,
         at,
-        card["group"].as_str(),
+        card.group.as_deref(),
         c.charge == Some(true),
         catalog,
         ctx,
@@ -313,7 +315,7 @@ pub fn prepare_charge(
     } else if mode == "attack" && k.is("4") && !u.silenced {
         5.0
     } else if mode == "attack" && k.is("15") && !u.silenced {
-        catalog.rule("/accumulator/max")
+        catalog.combat.accumulator.max
     } else if mode == "attack" && k.is("u2") && !u.silenced {
         4.0
     } else if mode == "skill" && k.is("21") && !u.silenced {
@@ -363,25 +365,16 @@ fn charge(
     ctx.facts = None;
     Ok(())
 }
-pub fn weapon_health(k: &Kind) -> f64 {
-    match k.key().as_str() {
-        "u11" => 25.0,
-        "u28" => 5.0,
-        "s2" => 20.0,
-        "s15" => -5.0,
-        _ => 0.0,
-    }
-}
 /// 全部装备拒绝条件先只读验证；正式替换与预检共享顺序，后续没有随机边界。
 pub fn prepare_equip(
     s: &State,
     c: &Command,
     catalog: &Catalog,
-) -> Result<(Value, Kind, f64), Failure> {
+) -> Result<(Card, Kind, f64), Failure> {
     let card = card(s, c)
-        .filter(|v| catalog[&kind(&v["kind"]).key()].weapon.is_some())
+        .filter(|v| catalog[&v.kind.clone().key()].weapon.is_some())
         .ok_or(Failure::Invalid("请选择武器牌。"))?;
-    let k = kind(&card["kind"]);
+    let k = card.kind.clone();
     let u = s
         .unit(c.target_id.as_deref().unwrap_or(""))
         .ok_or(Failure::Invalid("请选择仍在场上的随从。"))?;
@@ -397,9 +390,13 @@ pub fn prepare_equip(
         !k.is("u28") || !u.charged_on_deploy || extra_number(u, "deployedAt") != s.ply,
         "冲锋随从部署当回合不能装备炎魔之心。",
     )?;
-    let without = u.max_hp - u.equipment.iter().map(weapon_health).sum::<f64>();
+    let without = u.max_hp
+        - u.equipment
+            .iter()
+            .map(|k| catalog.traits.weapon_health(k))
+            .sum::<f64>();
     ensure(
-        without + weapon_health(&k) > 0.0,
+        without + catalog.traits.weapon_health(&k) > 0.0,
         "更换这件武器会使生命上限归零，不能装备。",
     )?;
     Ok((card, k, without))
@@ -412,21 +409,7 @@ fn equip(
 ) -> Result<(), Failure> {
     let (card, k, without) = prepare_equip(s, c, catalog)?;
     let u = s.unit_mut(c.target_id.as_deref().unwrap()).unwrap();
-    u.max_hp = without;
-    u.hp = u.hp.min(without);
-    u.equipment = vec![k.clone()];
-    u.extra
-        .insert("equipmentIds".into(), json!({k.key():card["id"]}));
-    u.extra.insert("bladeQualified".into(), json!(false));
-    u.max_hp += weapon_health(&k);
-    if k.is("u28") || k.is("s2") {
-        u.hp += weapon_health(&k);
-    }
-    u.hp = u.hp.min(u.max_hp);
-    if k.is("u28") {
-        u.effects.retain(|e| e.kind != "freeze");
-    }
-    u.extra.remove("overMaxFromBanner");
+    crate::traits::install_weapon(u, &k, without, Some(&json!(card.id)), &catalog.traits);
     let event = json!({"type":"shield","to":u.actor_event(),"owner":u.owner,"text":format!("装备 · {}",catalog.by_kind(&k).name),"ultimate":true});
     remove_card(s, &card);
     ctx.facts = ctx
@@ -447,32 +430,29 @@ fn aura(
         "请在行动或开局入场阶段启用光环。",
     )?;
     let card = card(s, c)
-        .filter(|v| catalog[&kind(&v["kind"]).key()].aura)
+        .filter(|v| catalog[&v.kind.clone().key()].aura)
         .ok_or(Failure::Invalid("请选择光环牌。"))?;
-    let k = kind(&card["kind"]);
+    let k = card.kind.clone();
     ensure(!s.aura(s.active, &k.key()), "这个永久光环已经启用。")?;
-    let mut entry = json!({"kind":k});
-    if let Some(parity) = card.get("parity") {
-        entry["parity"] = parity.clone();
-    }
+    let entry = crate::model::Aura {
+        kind: k.clone(),
+        parity: card.parity.clone(),
+        used_ply: Default::default(),
+        extra: Default::default(),
+    };
     ensure(
-        !k.is("s9") || entry.get("parity").is_some(),
+        !k.is("s9") || entry.parity.is_some(),
         "玉碎的开局奇偶选择缺失。",
     )?;
-    s.extra
-        .entry("auras")
-        .or_insert_with(|| json!({"1":[],"2":[]}))[s.active.to_string()]
-    .as_array_mut()
-    .unwrap()
-    .push(entry);
+    s.auras_mut(s.active).push(entry);
     remove_card(s, &card);
     ctx.emit(s,json!({"type":"skill","owner":s.active,"text":format!("永久光环 · {}",catalog.by_kind(&k).name)}),None);
     Ok(())
 }
 /// 对应 TS summonPool：新牌优先保存的来源池，旧牌按图鉴与派生种类回退。
-pub fn summon_pool<'a>(card: &'a Value, catalog: &Catalog) -> Option<&'a str> {
-    card["summonPool"].as_str().or_else(|| {
-        let k = kind(&card["kind"]);
+pub fn summon_pool<'a>(card: &'a Card, catalog: &Catalog) -> Option<&'a str> {
+    card.summon_pool.as_deref().or_else(|| {
+        let k = card.kind.clone();
         if catalog.pools["normal"].contains(&k) || k.is("3p") || k.is("17p") {
             Some("normal")
         } else if catalog.pools["ultimate"].contains(&k) || k.is("u12p") {
@@ -483,34 +463,27 @@ pub fn summon_pool<'a>(card: &'a Value, catalog: &Catalog) -> Option<&'a str> {
     })
 }
 /// 对应 TS rerollCommands；候选与正式资格共用可用来源，不用错误文本过滤。
-pub fn reroll_commands(s: &State, card: &Value, catalog: &Catalog) -> Vec<Command> {
-    let group = card["group"].as_str();
+pub fn reroll_commands(s: &State, card: &Card, catalog: &Catalog) -> Vec<Command> {
+    let group = card.group.as_deref();
     if ["synthesis", "shrine-draft", "shrine-setup"].contains(&s.phase.as_str())
-        || s.extra.get("summonOffer").is_some_and(|v| !v.is_null())
-        || s.extra
-            .get("winner")
-            .is_some_and(|v| !v.is_null() && v != false && v != 0)
+        || s.summon_offer.is_some()
+        || s.winner.is_some_and(crate::model::Winner::terminal)
         || !s.pending.is_empty()
         || s.summon_slots != 0.0
-        || card["summonedPly"] != s.ply
-        || !hand(s).iter().any(|v| v["id"] == card["id"])
+        || card.summoned_ply != Some(s.ply)
+        || !hand(s).iter().any(|v| v.id == card.id)
         || summon_pool(card, catalog).is_none()
-        || (group.is_some()
-            && hand(s)
-                .iter()
-                .filter(|v| v["group"] == card["group"])
-                .count()
-                != 8)
+        || (group.is_some() && hand(s).iter().filter(|v| v.group == card.group).count() != 8)
     {
         return vec![];
     }
-    let card_id: Rc<str> = Rc::from(card["id"].as_str().unwrap());
+    let card_id: Rc<str> = Rc::from(card.id.as_str());
     let base = || Command {
         card_id: Some(Rc::clone(&card_id)),
         ..Command::new("reroll")
     };
     let mut commands = vec![];
-    if card["kind"] == "u13" && s.turns[&s.active.to_string()] <= 5.0 && card["rerolled"] != true {
+    if card.kind.is("u13") && s.turns[s.active] <= 5.0 && card.rerolled != Some(true) {
         commands.push(base());
     }
     let mut mages: Vec<_> = s
@@ -536,18 +509,14 @@ pub fn reroll_commands(s: &State, card: &Value, catalog: &Catalog) -> Vec<Comman
     commands
 }
 /// 改判移除手牌、占用来源与抽牌之前的完整只读准备。
-pub fn prepare_reroll(s: &State, c: &Command, catalog: &Catalog) -> Result<(Value, bool), Failure> {
+pub fn prepare_reroll(s: &State, c: &Command, catalog: &Catalog) -> Result<(Card, bool), Failure> {
     let card = card(s, c)
-        .filter(|v| v["summonedPly"] == s.ply)
+        .filter(|v| v.summoned_ply == Some(s.ply))
         .ok_or(Failure::Invalid("改判仅限本回合刚召唤的牌。"))?;
-    let group = card["group"].as_str();
+    let group = card.group.as_deref();
     if group.is_some() {
         ensure(
-            hand(s)
-                .iter()
-                .filter(|v| v["group"] == card["group"])
-                .count()
-                == 8,
+            hand(s).iter().filter(|v| v.group == card.group).count() == 8,
             "已有克隆部署，不可对半批军团改判。",
         )?;
     }
@@ -571,8 +540,8 @@ fn reroll(
     ctx: &mut Resolution,
 ) -> Result<(), Failure> {
     let (card, ultimate) = prepare_reroll(s, c, catalog)?;
-    let group = card["group"].as_str();
-    let k = kind(&card["kind"]);
+    let group = card.group.as_deref();
+    let k = card.kind.clone();
     if let Some(id) = &c.unit_id {
         let ply = s.ply;
         s.unit_mut(id)
@@ -582,15 +551,15 @@ fn reroll(
     }
     hand_mut(s).retain(|v| {
         if group.is_some() {
-            v["group"] != card["group"]
+            v.group != card.group
         } else {
-            v["id"] != card["id"]
+            v.id != card.id
         }
     });
     let cards = draw(s, ultimate, c.chosen_kind.as_ref(), catalog, ctx)?;
     for v in hand_mut(s) {
-        if cards.iter().any(|c| c["id"] == v["id"]) {
-            v["rerolled"] = json!(true);
+        if cards.iter().any(|c| c.id == v.id) {
+            v.rerolled = Some(true).into();
         }
     }
     ctx.emit(
@@ -613,9 +582,7 @@ pub fn prepare_phase(s: &State, command: &str) -> Result<(), Failure> {
 }
 pub fn prepare_extra(s: &State, c: &Command) -> Result<(bool, f64, &'static str), Failure> {
     ensure(
-        s.extra.get("mode") == Some(&json!("shrine"))
-            && s.phase == "summon"
-            && !s.extra.contains_key("summonOffer"),
+        s.mode.as_deref() == Some("shrine") && s.phase == "summon" && !s.summon_offer.is_some(),
         "人头额外召唤仅限神龛模式回合开始。",
     )?;
     let ultimate = c.ultimate != Some(false);
@@ -625,10 +592,7 @@ pub fn prepare_extra(s: &State, c: &Command) -> Result<(bool, f64, &'static str)
     } else {
         "本次普通召唤需要2人头。"
     };
-    ensure(
-        number(&s.extra["heads"][s.active.to_string()]) >= cost,
-        message,
-    )?;
+    ensure(s.heads[s.active] >= cost, message)?;
     Ok((ultimate, cost, message))
 }
 pub fn apply(
@@ -659,12 +623,9 @@ pub fn apply(
         "choose-shrine" => crate::shrines::choose(&mut s, c, catalog, &mut ctx)?,
         "finish-shrine-setup" => {
             prepare_phase(&s, &c.kind)?;
-            s.extra
-                .entry("shrineSetupDone")
-                .or_insert_with(|| json!([]))
-                .as_array_mut()
-                .unwrap()
-                .push(json!(s.active));
+            s.shrine_setup_done
+                .get_or_insert_with(Vec::new)
+                .push(s.active);
             if s.active == 1 {
                 s.active = 2;
             } else {
@@ -724,11 +685,12 @@ mod reroll_tests {
         s.phase = "play".into();
         s.summon_slots = 0.0;
         s.ply = 5.0;
-        s.turns.insert("1".into(), 3.0);
-        s.extra.get_mut("hands").unwrap()["1"] = json!([
+        s.turns[1] = 3.0;
+        s.hands[1] = serde_json::from_value(json!([
             {"id":"fresh","kind":"u13","drawnAt":3,"summonedPly":5,"summonPool":"ultimate"},
             {"id":"old","kind":1,"drawnAt":2,"summonedPly":3,"summonPool":"normal"}
-        ]);
+        ]))
+        .unwrap();
         for (i, (id, deployed, silenced, used)) in [
             ("late", 3.0, false, false),
             ("early", 1.0, false, false),

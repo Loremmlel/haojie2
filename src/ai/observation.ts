@@ -1,3 +1,4 @@
+import { structuredKey } from './simulation/structured-key';
 import { visibleShrineDraft } from '../engine/online/player-view';
 import { deploymentRows } from '../engine/core/geometry';
 import type { GameState, Player } from '../engine/types';
@@ -78,13 +79,16 @@ export function hash(text: string): number {
   for (let i = 0; i < text.length; i++) result = Math.imul(result ^ text.charCodeAt(i), 16777619);
   return result >>> 0;
 }
-/** 供界面复用的紧凑缓存键；搜索去重还保留完整局面文本。 */
+/** 历史录像和 Arena 使用的原版指纹。 */
 export function fingerprint(s: GameState | Observation): string {
   const text = JSON.stringify('rng' in s ? fields(s) : s);
   return `${hash(text).toString(36)}:${text.length}`;
 }
+export function planKey(s: GameState | Observation): string {
+  return structuredKey('events' in s ? fields(s) : s);
+}
 export function positionKey(s: GameState): string {
   const o = fields(s);
   // 事件标识影响 serial，但不影响规则；保留对象 ID 及反应、死亡记录的关联。
-  return JSON.stringify({ ...o, serial: 0 });
+  return structuredKey({ ...o, serial: 0 });
 }

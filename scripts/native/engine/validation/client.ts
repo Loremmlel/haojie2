@@ -1,3 +1,4 @@
+import { TRAIT_RULES } from '../../../../src/engine/core/traits';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
@@ -70,6 +71,7 @@ export async function nativeClient(executable: string, timeoutMs = 60_000) {
       ruleset: RULESET_ID,
       catalog: CATALOG,
       combat: COMBAT_RULES,
+      traits: TRAIT_RULES,
       summonPools: {
         normal: SUMMON_POOL,
         ultimate: ULTIMATE_POOL,

@@ -10,6 +10,7 @@ mod setup;
 
 use commands::{abilities, combat, damage, lifecycle, preparation, reactions};
 pub use commands::{inspection, movement, options, spells};
+use core::battle::{attack_profile, firelord, traits};
 pub use core::{allocation, geometry, resolution};
 use core::{canonical, chance, command, entities, shared, stats};
 use setup::shrines;

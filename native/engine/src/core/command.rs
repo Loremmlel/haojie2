@@ -6,17 +6,18 @@ use std::ops::Deref;
 
 macro_rules! command_kinds {
     ($($variant:ident => $wire:literal),+ $(,)?) => {
-        #[derive(Clone, Debug, PartialEq, Eq)]
-        pub enum CommandKind { $($variant,)+ Unknown(String) }
+        #[repr(u8)]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        pub enum CommandKind { $($variant,)+ Unknown }
         pub const COMMANDS: &[&str] = &[$($wire,)+];
         impl CommandKind {
             pub fn as_str(&self) -> &str {
-                match self { $(Self::$variant => $wire,)+ Self::Unknown(s) => s }
+                match self { $(Self::$variant => $wire,)+ Self::Unknown => "" }
             }
         }
         impl From<&str> for CommandKind {
             fn from(value: &str) -> Self {
-                match value { $($wire => Self::$variant,)+ _ => Self::Unknown(value.into()) }
+                match value { $($wire => Self::$variant,)+ _ => Self::Unknown }
             }
         }
     };
@@ -32,7 +33,7 @@ command_kinds! {
 }
 impl Default for CommandKind {
     fn default() -> Self {
-        Self::Unknown(String::new())
+        Self::Unknown
     }
 }
 impl Deref for CommandKind {

@@ -3,7 +3,7 @@ import { definition } from '../../engine/catalog';
 import { canChooseSummon, selectableSummons } from '../../engine/setup/shrines';
 import type { Command, GameState, Kind, Player } from '../../engine/types';
 import type { Decision } from '../types';
-import { fingerprint } from '../observation';
+import { planKey } from '../observation';
 export const auraValue: Partial<Record<Kind, number>> = {
   s9: 55,
   s10: 100,
@@ -51,7 +51,7 @@ export function draftDecision(s: GameState, side: Player): Decision {
     : null;
   return {
     command,
-    plan: command ? [{ before: fingerprint(s), command }] : [],
+    plan: command ? [{ before: planKey(s), command }] : [],
     stats: {
       simulations: 0,
       candidates: kind ? 3 : 0,

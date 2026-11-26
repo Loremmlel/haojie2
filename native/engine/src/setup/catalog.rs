@@ -1,5 +1,7 @@
 //! 共用规则包边界：完整校验后返回不可变目录。
+mod combat;
 use crate::model::{self, Catalog, Definition, PROTOCOL, RULESET};
+pub use combat::CombatRules;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -40,46 +42,14 @@ pub fn from_request(mut request: Value) -> Result<Catalog, String> {
     if entries.is_empty() {
         return Err("empty catalog".into());
     }
-    let combat = request["combat"].take();
-    let mut rule_values = rustc_hash::FxHashMap::default();
-    for path in [
-        "/accumulator/attack",
-        "/accumulator/range",
-        "/accumulator/max",
-        "/goldSpellChance",
-        "/sageAuraAttack",
-        "/littleGoldImmunity",
-        "/kingAttackImmunity",
-        "/frontDamageCap",
-        "/slayerReflectRate",
-        "/catapultMarkDamage",
-        "/charger/heavyChance",
-        "/charger/criticalChance",
-        "/charger/heavyBonus",
-        "/charger/bonus",
-        "/superCritical/lethalChance",
-        "/superCritical/doubleChance",
-        "/superCritical/lethalDamage",
-        "/vampire/base",
-        "/vampire/perKill",
-        "/minerBaseDamage",
-        "/sacrificeMaxHpCost",
-        "/giantAreaDamage",
-        "/firelord/radius",
-        "/firelord/damage",
-        "/firelord/splash",
-        "/archmageCounterChance",
-        "/archmageCounterHealth",
-    ] {
-        let value = combat.pointer(path);
-        if !value.is_some_and(Value::is_number) {
-            return Err(format!("missing combat rule: {path}"));
-        }
-        // 只缓存已校验的固定路径；扩展路径继续使用原 JSON Pointer 规则。
-        if let Some(value) = value.and_then(Value::as_f64) {
-            rule_values.insert(path, value);
-        }
-    }
+    let combat = serde_json::from_value(request["combat"].take())
+        .map_err(|e| format!("invalid combat rules: {e}"))?;
+    let flags = if let Some(flags) = request.get_mut("traits") {
+        flags.take()
+    } else {
+        serde_json::from_slice::<Value>(RULES).map_err(|e| e.to_string())?["traits"].take()
+    };
+    let traits = serde_json::from_value(flags).map_err(|e| format!("invalid trait rules: {e}"))?;
     let pools: BTreeMap<String, Vec<model::Kind>> =
         serde_json::from_value(request["summonPools"].take()).map_err(|e| e.to_string())?;
     for name in ["normal", "ultimate", "shrine"] {
@@ -112,7 +82,7 @@ pub fn from_request(mut request: Value) -> Result<Catalog, String> {
         numbers: std::array::from_fn(|i| entries.get(&i.to_string()).cloned()),
         entries,
         combat,
-        rule_values,
+        traits,
         pools,
         recipes,
     })
@@ -124,40 +94,17 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn numeric_rule_cache_preserves_loaded_values_pointer_fallback_and_validation_order() {
+    fn combat_rules_preserve_loaded_numbers_and_reject_missing_fields() {
         let mut request: Value = serde_json::from_slice(RULES).unwrap();
         request["combat"]["sageAuraAttack"] = json!(-0.0);
         request["combat"]["charger"]["heavyChance"] = json!(0.125);
-        request["combat"]["extension"] = json!({"~2": -3.75, "a/b": [0.1]});
-        let combat = request["combat"].clone();
-        let catalog = from_request(request).unwrap();
-        assert_eq!(catalog.combat, combat);
-        assert!(catalog.rule_values.contains_key("/charger/heavyChance"));
-        assert!(!catalog.rule_values.contains_key("/extension/~2"));
-        for path in [
-            "/sageAuraAttack",
-            "/charger/heavyChance",
-            "/extension/~2",
-            "/extension/~02",
-            "/extension/a~1b/0",
-        ] {
-            assert_eq!(
-                catalog.rule(path).to_bits(),
-                combat
-                    .pointer(path)
-                    .and_then(Value::as_f64)
-                    .unwrap()
-                    .to_bits(),
-                "{path}"
-            );
-        }
-
-        let mut invalid: Value = serde_json::from_slice(RULES).unwrap();
-        invalid["combat"]["accumulator"]["attack"] = Value::Null;
-        invalid["combat"]["goldSpellChance"] = Value::Null;
-        assert_eq!(
-            from_request(invalid).err().as_deref(),
-            Some("missing combat rule: /accumulator/attack")
-        );
+        let c = from_request(request.clone()).unwrap();
+        assert_eq!(c.combat.sage_aura_attack.to_bits(), (-0.0f64).to_bits());
+        assert_eq!(c.combat.charger.heavy_chance, 0.125);
+        request["combat"]["accumulator"]
+            .as_object_mut()
+            .unwrap()
+            .remove("attack");
+        assert!(from_request(request).err().unwrap().contains("attack"));
     }
 }

@@ -44,11 +44,10 @@ fn group(
     }
 }
 fn summon_choices(s: &State, cmd: Command, pool: &str, c: &Catalog) -> Vec<Command> {
-    let available = options::array(
-        &s.extra.get("auras").unwrap_or(&serde_json::Value::Null)[s.active.to_string()],
-    )
-    .iter()
-    .any(|a| a["kind"] == "laoqian" && a["usedPly"] != s.ply);
+    let available = s
+        .auras(s.active)
+        .iter()
+        .any(|a| a.kind.is("laoqian") && a.used_ply != Some(s.ply));
     if !available {
         return vec![cmd];
     }
@@ -130,7 +129,7 @@ fn points_inner(
     let raw = card.as_ref().map(|v| {
         ghost(
             s,
-            &crate::preparation::kind(&v["kind"]).key(),
+            &v.kind.key(),
             s.active,
             s.turn(s.active),
             Point { x: 1., y: 1. },
@@ -397,7 +396,7 @@ fn choices(
                         && !view.is_some_and(|u| {
                             t.unit.as_ref().is_some_and(|v| {
                                 c.by_kind(&u.kind).attack < 0.
-                                    || u.signed()
+                                    || c.traits.signed(u)
                                     || (!u.silenced && u.any(&["2", "u21", "sage"]))
                                     || (!v.silenced && v.has("16"))
                                     || cmd.mode.as_deref() == Some("heal")
@@ -438,7 +437,7 @@ fn choices(
                     "secondId" => next.second_id = Some(t.id),
                     _ => next.target_id = Some(Rc::from(t.id.as_str())),
                 };
-                super::keys::append(&mut next, &[step.field]);
+
                 next
             })
             .collect();
@@ -446,14 +445,10 @@ fn choices(
     if step.kind == "point" {
         return points(s, a, cmd, rows, true, c)
             .into_iter()
-            .map(|p| {
-                let mut next = Command {
-                    x: Some(p.x),
-                    y: Some(p.y),
-                    ..cmd.clone()
-                };
-                super::keys::append(&mut next, &["x", "y"]);
-                next
+            .map(|p| Command {
+                x: Some(p.x),
+                y: Some(p.y),
+                ..cmd.clone()
             })
             .collect();
     }
@@ -480,7 +475,7 @@ fn choices(
             .map(|d| {
                 let mut next = cmd.clone();
                 next.death_id = Some(d["id"].as_str().unwrap().into());
-                super::keys::append(&mut next, &["deathId"]);
+
                 next
             })
             .collect();
@@ -493,7 +488,7 @@ fn choices(
             } else {
                 next.column = Some(line as f64);
             }
-            super::keys::append(&mut next, &[step.kind]);
+
             let score = geometry::targets(s)
                 .iter()
                 .map(|t| {
@@ -536,8 +531,8 @@ pub fn expand(
     target: Option<&str>,
     c: &Catalog,
 ) -> Vec<Command> {
-    let mut base = a.command.clone();
-    super::keys::tag(&mut base);
+    let base = a.command.clone();
+
     let mut drafts = vec![base];
     for (i, step) in a.steps.iter().enumerate() {
         let last = i + 1 == a.steps.len();
@@ -592,13 +587,9 @@ pub fn expand(
                 if routes.len() > 1 {
                     routes
                         .into_iter()
-                        .map(|d| {
-                            let mut next = Command {
-                                direction: Some(std::borrow::Cow::Borrowed(d)),
-                                ..cmd.clone()
-                            };
-                            super::keys::append(&mut next, &["direction"]);
-                            next
+                        .map(|d| Command {
+                            direction: Some(std::borrow::Cow::Borrowed(d)),
+                            ..cmd.clone()
                         })
                         .collect()
                 } else {
@@ -677,7 +668,7 @@ pub fn groups(s: &State, d: Difficulty, defer: bool, c: &Catalog) -> Result<Vec<
     super::spatial::with_cache(s, || groups_inner(s, d, defer, c))
 }
 fn groups_inner(s: &State, d: Difficulty, defer: bool, c: &Catalog) -> Result<Vec<Group>, String> {
-    if s.extra.contains_key("winner") {
+    if s.winner.is_some() {
         return Ok(vec![]);
     }
     let mut result = Vec::new();
@@ -792,11 +783,7 @@ fn groups_inner(s: &State, d: Difficulty, defer: bool, c: &Catalog) -> Result<Ve
         let mut normal = Command::new("summon");
         normal.ultimate = Some(false);
         let mut list = summon_choices(s, normal, "normal", c);
-        if s.extra["heads"][s.active.to_string()]
-            .as_f64()
-            .unwrap_or(0.)
-            >= 2.
-        {
+        if s.heads[s.active] >= 2. {
             let mut ultimate = Command::new("summon");
             ultimate.ultimate = Some(true);
             list.extend(summon_choices(s, ultimate, "ultimate", c));

@@ -37,20 +37,26 @@ export const ordinal = (kind: Kind): number | null => {
   const match = /^(?:u|s)(\d+)(?:p)?$/.exec(kind);
   return match ? Number(match[1]) : null;
 };
-export const signedAttack = (u: Unit): boolean => anyTrait(u, ['u21', 'sage', 's4', 's6']);
+export const TRAIT_RULES = {
+  signedAttack: ['u21', 'sage', 's4', 's6'],
+  friendlySource: [2, 'u21', 'sage', 's5', 's14'],
+  friendlyTarget: [16, 's6'],
+  hookImmune: [5],
+  weaponHealth: { u11: 25, u28: 5, s2: 20, s15: -5 } as Partial<Record<Kind, number>>,
+} as const;
+export const signedAttack = (u: Unit): boolean => anyTrait(u, TRAIT_RULES.signedAttack);
 export const canAttackFriend = (u: Unit, target: Unit): boolean =>
   definition(u.kind).attack < 0 ||
   signedAttack(u) ||
-  (!u.silenced && anyTrait(u, [2, 'u21', 'sage', 's5', 's14'])) ||
-  (!target.silenced && anyTrait(target, [16, 's6']));
+  (!u.silenced && anyTrait(u, TRAIT_RULES.friendlySource)) ||
+  (!target.silenced && anyTrait(target, TRAIT_RULES.friendlyTarget));
 // 大肉比限制也适用于继承能力，并在沉默后保留。
 export const refusesConversion = (u: Unit): boolean => hasTrait(u, 5);
-export const isHookImmune = (u: Unit): boolean => hasTrait(u, 5);
+export const isHookImmune = (u: Unit): boolean => anyTrait(u, TRAIT_RULES.hookImmune);
 // 原生装备限制在沉默后保留；继承的装备限制按能力规则生效。
 export const refusesWeapons = (u: Unit): boolean => anyTrait(u, [10, 's7']);
 export const refusesFriendlyAttackBuff = (u: Unit): boolean => anyTrait(u, [10, 's7']);
-export const weaponHealth = (kind: Kind): number =>
-  kind === 'u11' ? 25 : kind === 'u28' ? 5 : kind === 's2' ? 20 : kind === 's15' ? -5 : 0;
+export const weaponHealth = (kind: Kind): number => TRAIT_RULES.weaponHealth[kind] ?? 0;
 
 export function chargeFor(u: Unit, kind: Kind): AbilityCharge {
   if (kind === u.kind) return u;

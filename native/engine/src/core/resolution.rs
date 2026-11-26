@@ -1,5 +1,5 @@
 use crate::geometry::{Target, attack_path};
-use crate::model::{Catalog, Failure, Point, State, Unit, number};
+use crate::model::{Catalog, Failure, Point, State, Unit};
 use crate::stats::stats;
 use serde_json::{Value, json};
 use std::cell::Cell;
@@ -128,8 +128,8 @@ impl Resolution {
         }
         s.events.push(result);
         if let Some(message) = message {
-            let log = s.extra.get_mut("log").unwrap().as_array_mut().unwrap();
-            log.push(json!(format!("{} · {message}", s.ply)));
+            let log = &mut s.log;
+            log.push(format!("{} · {message}", s.ply));
             if log.len() > 180 {
                 log.remove(0);
             }
@@ -267,7 +267,7 @@ pub fn template(
         hp: d.health,
         max_hp: d.health,
         size: d.size.unwrap_or(1.0),
-        born: s.turns[&owner.to_string()],
+        born: s.turns[owner],
         offset: 0.0,
         deployed_at: 0.0,
         charged_on_deploy: ["u1", "u12", "u12p"].contains(&kind),
@@ -297,6 +297,7 @@ pub fn template(
         range_bonus: 0.0,
         guard_used: false,
         effects: vec![],
+        received_damage: None,
         equipment: vec![],
         silenced: false,
         free_used: -1.0,
@@ -374,20 +375,19 @@ pub fn deploy_unit(
     ctx.emit(s,json!({"type":"spawn","to":at,"unitId":id,"owner":owner,"ultimate":catalog[kind].tier!="normal"}),Some(format!("{}部署{}",faction(owner),catalog[kind].name)));
 }
 pub fn terminal(s: &mut State, ctx: &mut Resolution) {
-    if number(&s.bases["1"]) > 0.0 && number(&s.bases["2"]) > 0.0 {
+    if s.bases[1] > 0.0 && s.bases[2] > 0.0 {
         return;
     }
-    let winner = if number(&s.bases["1"]) <= 0.0 && number(&s.bases["2"]) <= 0.0 {
-        json!("draw")
+    let winner = if s.bases[1] <= 0.0 && s.bases[2] <= 0.0 {
+        crate::model::Winner::Draw(crate::model::Draw::Draw)
     } else {
-        json!(if number(&s.bases["1"]) <= 0.0 { 2 } else { 1 })
+        crate::model::Winner::Side(if s.bases[1] <= 0.0 { 2 } else { 1 })
     };
-    s.extra.insert("winner".into(), winner.clone());
+    s.winner = Some(winner);
     s.pending.clear();
-    let message = if winner == "draw" {
-        "双方基地失守，平局".into()
-    } else {
-        format!("{}获胜", faction(winner.as_u64().unwrap() as usize))
+    let message = match winner {
+        crate::model::Winner::Side(p) => format!("{}获胜", faction(p)),
+        _ => "双方基地失守，平局".into(),
     };
     ctx.emit(s, json!({"type":"turn","text":"对局结束"}), Some(message));
 }
@@ -433,7 +433,8 @@ mod tests {
                 "second",
                 &catalog,
             ),
-        ];
+        ]
+        .into();
         state.units[1].hp = 0.0;
         state.units[1].silenced = true;
         let unchanged = serde_json::to_value(&state).unwrap();
@@ -474,7 +475,7 @@ mod tests {
         let mut state = crate::runtime::create(73127, false, &catalog).unwrap();
         state.events.clear();
         let serial = state.serial;
-        let log = state.extra["log"].clone();
+        let log = state.log.to_vec();
         context.preview = true;
         let previous = context.enter(|| panic!("预检不得构造展示事实"));
         assert!(context.facts.is_none());
@@ -484,7 +485,7 @@ mod tests {
         raw["id"] = json!(format!("e{serial}"));
         assert_eq!(state.events, vec![raw]);
         assert_eq!(state.serial, serial + 1);
-        assert_eq!(state.extra["log"], log);
+        assert_eq!(state.log.as_slice(), log);
         context.facts = previous;
     }
 }

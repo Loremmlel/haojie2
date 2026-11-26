@@ -13,7 +13,8 @@ import {
 import { DIFFICULTIES } from '../difficulty';
 import { analyzePayload } from '../evaluation/threats';
 import { evaluate, explainEvaluation, materialValue } from '../evaluation/evaluate';
-import { decisionOwner, hash, imagined } from '../observation';
+import { decisionOwner, imagined } from '../observation';
+import { structuredKey, structuredSeed } from '../simulation/structured-key';
 import { createStateKeys } from '../simulation/state-key';
 import { distribution as rawDistribution } from '../simulation/simulate';
 import type { Outcome } from '../simulation/simulate';
@@ -51,7 +52,7 @@ function scenarioKey(
   sample: number,
 ): string {
   const u = s.units.find((v) => v.id === command.unitId);
-  return JSON.stringify([
+  return structuredKey([
     ctx.scenarioSeed,
     sample,
     s.ply,
@@ -138,7 +139,7 @@ function* expand(
       )
         return result;
       const command = group.commands[group.index++],
-        key = JSON.stringify(command);
+        key = structuredKey(command);
       if (seen.has(key)) continue;
       seen.add(key);
       const d = distribution(
@@ -165,7 +166,7 @@ function* expand(
             expectation(ctx, d.outcomes) -
             nextPath.filter((p) => p.command.type === 'move').length * 0.2,
           path: nextPath,
-          root: path.length ? JSON.stringify(path[0].command) : key,
+          root: path.length ? structuredKey(path[0].command) : key,
           expandable:
             !!only &&
             !only.winner &&
@@ -331,7 +332,9 @@ function* rollout(
     const choice = selectForOwner(nodes, ctx, mover);
     if (!choice) break;
     // 不按评分挑选推演样本，结果选择独立固定。
-    let draw = (hash(scenarioKey(ctx, state, choice.path[0].command, scenario)) + 0.5) / 4294967296;
+    let draw =
+      (structuredSeed(scenarioKey(ctx, state, choice.path[0].command, scenario)) + 0.5) /
+      4294967296;
     let selected = choice.outcomes.at(-1)!;
     for (const out of choice.outcomes) {
       draw -= out.weight;
@@ -418,7 +421,7 @@ function* reconsiderEnd(
   );
   for (const node of alternatives) {
     if (stopped(ctx)) break;
-    const key = JSON.stringify(node.path.map((p) => p.command));
+    const key = structuredKey(node.path.map((p) => p.command));
     if (seen.has(key)) continue;
     seen.add(key);
     const candidate = yield* atTurnEnd(ctx, s, node);
@@ -460,7 +463,7 @@ export function* search(
     side,
     difficulty,
     cache: new Map(),
-    scenarioSeed: hash(keys.positionKey(s)),
+    scenarioSeed: structuredSeed(keys.positionKey(s)),
   };
   if (s.winner || decisionOwner(s) !== side)
     return {
@@ -532,7 +535,7 @@ export function* search(
       for (let index = 0; index < shortlist.length; index++) {
         if (stopped(ctx)) break;
         const node = shortlist[index];
-        let draw = (hash(ctx.keys.fingerprint(s) + ':reply:' + sample) + 0.5) / 4294967296;
+        let draw = (structuredSeed([ctx.keys.fingerprint(s), 'reply', sample]) + 0.5) / 4294967296;
         let state = node.outcomes.at(-1)!.state;
         for (const out of node.outcomes) {
           draw -= out.weight;
@@ -578,7 +581,7 @@ export function* search(
     Math.abs(selected.score) < 90000
   ) {
     const near = choices.filter((n) => selected!.score - n.score <= cfg.noise).slice(0, 3);
-    selected = near[hash(ctx.keys.fingerprint(s)) % near.length];
+    selected = near[structuredSeed(ctx.keys.fingerprint(s)) % near.length];
   }
   // 缓存不能盲目执行后续结束回合；新决策再次提出结束时，
   // 即使束搜索和回应预算已用完，也要检查未兑现的战术收益。

@@ -1,3 +1,4 @@
+import { TRAIT_RULES } from '../../../src/engine/core/traits';
 import { createHash } from 'node:crypto';
 import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import {
@@ -19,6 +20,7 @@ const content =
     ruleset: RULESET_ID,
     catalog: CATALOG,
     combat: COMBAT_RULES,
+    traits: TRAIT_RULES,
     summonPools: { normal: SUMMON_POOL, ultimate: ULTIMATE_POOL, shrine: SHRINE_POOL },
     recipes: SYNTHESIS_RECIPES,
   }) + '\n';

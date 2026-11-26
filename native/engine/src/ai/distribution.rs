@@ -1,4 +1,4 @@
-use super::keys::{Keys, SearchState};
+use super::keys::SearchState;
 use crate::{
     chance,
     model::{Catalog, Command, Failure, State},
@@ -20,7 +20,6 @@ pub fn distribution(
     c: &Command,
     limit: usize,
     sampling: Option<(usize, &dyn Fn() -> u32)>,
-    keys: &Keys,
     catalog: &Catalog,
 ) -> Result<Distribution, String> {
     let mut result = Distribution {
@@ -40,7 +39,7 @@ pub fn distribution(
         match next {
             Ok(mut state) => {
                 state.events.clear();
-                state.extra.insert("log".into(), serde_json::json!([]));
+                state.log = Default::default();
                 result.outcomes.push(Outcome {
                     state: SearchState::new(state),
                     weight,
@@ -80,7 +79,7 @@ pub fn distribution(
             match next {
                 Ok(mut state) => {
                     state.events.clear();
-                    state.extra.insert("log".into(), serde_json::json!([]));
+                    state.log = Default::default();
                     result.outcomes.push(Outcome {
                         state: SearchState::new(state),
                         weight: 1. / samples as f64,
@@ -96,7 +95,7 @@ pub fn distribution(
     }
     let mut grouped = indexmap::IndexMap::<Rc<str>, Outcome>::new();
     for outcome in result.outcomes {
-        let key = outcome.state.position(keys);
+        let key = outcome.state.position();
         if let Some(old) = grouped.get_mut(&key) {
             old.weight += outcome.weight;
         } else {

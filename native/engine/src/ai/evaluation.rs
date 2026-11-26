@@ -27,7 +27,7 @@ fn material_value(s: &State, u: &Unit, c: &Catalog) -> f64 {
     let attack = if passive(s, u) && u.kind.is("u2") {
         (st.attack - u.reserve.charge * 15.).max(0.)
     } else if passive(s, u) && u.kind.is("15") {
-        (st.attack - u.reserve.charge * c.rule("/accumulator/attack")).max(0.)
+        (st.attack - u.reserve.charge * c.combat.accumulator.attack).max(0.)
     } else if passive(s, u) && u.kind.is("4") {
         st.attack / 3.
     } else if c.by_kind(&u.kind).actions == 0.5 {
@@ -41,7 +41,7 @@ fn material_value(s: &State, u: &Unit, c: &Catalog) -> f64 {
         + attack * st.actions.sqrt() * (0.65 + 0.3 * ratio)
         + (st.range
             - if passive(s, u) && u.kind.is("15") {
-                u.reserve.charge * c.rule("/accumulator/range")
+                u.reserve.charge * c.combat.accumulator.range
             } else {
                 0.
             })
@@ -171,8 +171,8 @@ pub fn unit(s: &State, u: &Unit, value_of: &dyn Fn(&Unit) -> f64, c: &Catalog) -
     }
     value
 }
-pub fn card(s: &State, card: &Value, owner: usize, c: &Catalog) -> f64 {
-    let kind = crate::preparation::kind(&card["kind"]);
+pub fn card(s: &State, card: &crate::model::Card, owner: usize, c: &Catalog) -> f64 {
+    let kind = card.kind.clone();
     if !stored(c, &kind) {
         let mut raw = crate::resolution::template(
             s,
@@ -188,7 +188,7 @@ pub fn card(s: &State, card: &Value, owner: usize, c: &Catalog) -> f64 {
         raw.born = 0.;
         return material(s, &raw, c) * 0.76;
     }
-    let remaining = card["expiresAt"].as_f64().unwrap_or(s.turn(owner) + 20.) - s.turn(owner);
+    let remaining = card.expires_at.unwrap_or(s.turn(owner) + 20.) - s.turn(owner);
     let value = match kind.key_ref().as_ref() {
         "8" => 22.,
         "17" => 14.,
@@ -372,10 +372,10 @@ fn breakdown_inner(s: &State, side: usize, c: &Catalog) -> Value {
     let mut position = 0.;
     let mut formation_value = 0.;
     let mut effects = 0.;
-    if let Some(winner) = s.extra.get("winner") {
-        bases = if winner == "draw" {
+    if let Some(winner) = s.winner {
+        bases = if matches!(winner, crate::model::Winner::Draw(_)) {
             0.
-        } else if winner == side {
+        } else if winner == crate::model::Winner::Side(side) {
             100000.
         } else {
             -100000.
@@ -401,21 +401,17 @@ fn breakdown_inner(s: &State, side: usize, c: &Catalog) -> Value {
                 } else {
                     0.
                 });
-        let cards = s.extra["hands"][p.to_string()].as_array().unwrap();
+        let cards = &s.hands[p];
         resources += sign
-            * (head_value(s.extra["heads"][p.to_string()].as_f64().unwrap_or(0.))
-                + s.extra["bonus"][p.to_string()].as_f64().unwrap_or(0.) * 28.
+            * (head_value(s.heads[p])
+                + s.bonus[p] * 28.
                 + (if s.phase == "play" && s.active == p {
                     s.summon_slots.max(0.) * 28.
                 } else {
                     0.
                 })
                 + cards.iter().map(|v| card(s, v, p, c)).sum::<f64>());
-        let reinforcements = cards
-            .iter()
-            .filter(|v| !stored(c, &crate::preparation::kind(&v["kind"])))
-            .count()
-            .min(2);
+        let reinforcements = cards.iter().filter(|v| !stored(c, &v.kind)).count().min(2);
         position += sign
             * geometry::deployment_rows(s, p)
                 .iter()
@@ -423,7 +419,7 @@ fn breakdown_inner(s: &State, side: usize, c: &Catalog) -> Value {
                 .count() as f64
             * (2. + reinforcements as f64 * 8.);
         formation_value += sign * formation(s, p, c);
-        for e in &s.base_effects[&p.to_string()] {
+        for e in &s.base_effects[p] {
             if e.kind == "mark" {
                 let t = geometry::find_target(s, &format!("base-{p}")).unwrap();
                 effects -= sign * 5. * 0.9 * threats::mark_follow(s, &t, e.owner, e.until, c);
@@ -455,29 +451,29 @@ fn breakdown_inner(s: &State, side: usize, c: &Catalog) -> Value {
                         .max(0.)
                         * 0.25);
         }
-        for h in s.extra["hazards"].as_array().into_iter().flatten() {
+        for h in s.hazards.iter() {
             if geometry::cell_iter(u, u.at()).any(|p| {
-                if h["axis"] == "row" {
-                    Some(p.y) == h["line"].as_f64()
+                if h.axis == "row" {
+                    Some(p.y) == Some(h.line)
                 } else {
-                    Some(p.x) == h["line"].as_f64()
+                    Some(p.x) == Some(h.line)
                 }
             }) {
                 effects -= sign * u.hp.min(20.) * 0.5;
             }
         }
-        for m in s.extra["iceMarks"].as_array().into_iter().flatten() {
-            if m["owner"] != u.owner
+        for m in s.ice_marks.iter() {
+            if m.owner != u.owner
                 && geometry::cell_iter(u, u.at())
-                    .any(|p| Some(p.x) == m["x"].as_f64() && Some(p.y) == m["y"].as_f64())
+                    .any(|p| Some(p.x) == Some(m.x) && Some(p.y) == Some(m.y))
             {
                 effects -= sign * 18.;
             }
         }
     }
-    for link in &s.siphons {
-        let from_id = link["fromId"].as_str().unwrap_or("");
-        let to_id = link["toId"].as_str().unwrap_or("");
+    for link in s.siphons.iter() {
+        let from_id = link.from_id.as_str();
+        let to_id = link.to_id.as_str();
         let from = s.unit(from_id);
         let to = s.unit(to_id);
         let owner = |id: &str, u: Option<&Unit>| {

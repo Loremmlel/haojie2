@@ -5,30 +5,61 @@ use std::collections::BTreeMap;
 use std::ops::{Deref, DerefMut};
 use std::rc::Rc;
 
+mod symbols;
+pub use symbols::{EffectKind, KindText, Phase, UnitMode};
+mod records;
+pub use records::{
+    Aura, Card, DamageRecord, Hazard, IceMark, List, ShrineChoice, ShrineDraft, Siphon, SummonOffer,
+};
+mod units;
+pub use units::Units;
+mod sides;
+pub use sides::{Draw, Optional, Sides, Winner};
 pub const RULESET: &str = "3.0-feedback5-live-deployment-2026-09-23";
 pub const PROTOCOL: &str = "haojie-native-engine-v4";
 pub use crate::command::{COMMANDS, CommandKind};
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[repr(u8)]
 #[serde(untagged)]
 pub enum Kind {
     Number(i32),
-    Text(Rc<str>),
+    Text(KindText),
+}
+impl std::hash::Hash for Kind {
+    fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
+        match self {
+            Self::Number(n) => {
+                0isize.hash(h);
+                n.hash(h)
+            }
+            Self::Text(s) => {
+                1isize.hash(h);
+                s.hash(h)
+            }
+        }
+    }
 }
 impl Kind {
     pub fn key(&self) -> String {
         self.key_ref().into_owned()
     }
-    /// 文本编号直接借用不可变内容；数值编号仍按原方式生成十进制键。
+    /// 图鉴编号直接借用静态文本，旧档扩展编号保留其原始类型。
     pub fn key_ref(&self) -> Cow<'_, str> {
         match self {
+            Self::Number(n @ 0..=26) => Cow::Borrowed(
+                [
+                    "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14",
+                    "15", "16", "17", "18", "19", "20", "21", "22", "23", "24", "25", "26",
+                ][*n as usize],
+            ),
             Self::Number(n) => Cow::Owned(n.to_string()),
             Self::Text(s) => Cow::Borrowed(s.as_ref()),
         }
     }
     pub fn is(&self, key: &str) -> bool {
         match self {
-            Self::Number(n) => key.parse::<i32>() == Ok(*n),
+            Self::Number(_) => self.key_ref().as_ref() == key,
             Self::Text(s) => s.as_ref() == key,
         }
     }
@@ -68,8 +99,8 @@ pub struct Definition {
 pub struct Catalog {
     pub entries: BTreeMap<String, Rc<Definition>>,
     pub numbers: [Option<Rc<Definition>>; 32],
-    pub combat: Value,
-    pub rule_values: rustc_hash::FxHashMap<&'static str, f64>,
+    pub combat: crate::catalog::CombatRules,
+    pub traits: crate::traits::TraitRules,
     pub pools: BTreeMap<String, Vec<Kind>>,
     pub recipes: Vec<Value>,
 }
@@ -92,13 +123,6 @@ impl Catalog {
             Kind::Text(s) => self.entries.get(s.as_ref()).map(Rc::as_ref),
             _ => self.entries.get(&k.key()).map(Rc::as_ref),
         }
-    }
-    pub fn rule(&self, path: &str) -> f64 {
-        self.rule_values
-            .get(path)
-            .copied()
-            .or_else(|| self.combat.pointer(path).and_then(Value::as_f64))
-            .expect("初始化已校验战斗数值")
     }
 }
 
@@ -126,6 +150,7 @@ impl DerefMut for Unit {
 /// 核心字段建类型，其余字段无损保留；只接受入口已校验的规范实体。
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
+#[repr(u8)]
 pub enum ChargeMode {
     Move,
     Attack,
@@ -197,7 +222,7 @@ pub struct AbilityUsage {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Effect {
     #[serde(rename = "type")]
-    pub kind: String,
+    pub kind: EffectKind,
     pub from: f64,
     pub until: f64,
     pub owner: usize,
@@ -220,7 +245,7 @@ pub struct UnitData {
     pub size: f64,
     pub hp: f64,
     pub max_hp: f64,
-    pub mode: String,
+    pub mode: UnitMode,
     pub operations: f64,
     pub shots: f64,
     pub moves: f64,
@@ -245,6 +270,8 @@ pub struct UnitData {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ability_usage: Option<indexmap::IndexMap<String, AbilityUsage>>,
     pub effects: Vec<Effect>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub received_damage: Option<List<DamageRecord>>,
     pub equipment: Vec<Kind>,
     #[serde(flatten)]
     pub reserve: Charge,
@@ -282,9 +309,6 @@ impl Unit {
     }
     pub fn any(&self, kinds: &[&str]) -> bool {
         kinds.iter().any(|k| self.has(k))
-    }
-    pub fn signed(&self) -> bool {
-        self.any(&["u21", "sage", "s4", "s6"])
     }
     pub fn piercing(&self) -> bool {
         self.weapon("u28") || (!self.silenced && self.has("slayer"))
@@ -354,7 +378,7 @@ impl Reaction {
 #[serde(deny_unknown_fields)]
 pub struct ClockFrame {
     pub ply: f64,
-    pub turns: BTreeMap<String, f64>,
+    pub turns: Sides<f64>,
     pub units: Vec<Unit>,
 }
 #[derive(Clone, Default, Deserialize, Serialize)]
@@ -367,17 +391,17 @@ pub struct ClockFrames {
 }
 
 #[derive(Clone, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(remote = "Self", rename_all = "camelCase")]
 pub struct State {
     #[serde(skip)]
     pub entities: crate::entities::EntityIndex,
     pub version: u8,
     pub ply: f64,
     pub active: usize,
-    pub phase: String,
+    pub phase: Phase,
     pub summon_slots: f64,
-    pub turns: BTreeMap<String, f64>,
-    pub units: Vec<Unit>,
+    pub turns: Sides<f64>,
+    pub units: Units,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub landmarks: Option<Vec<Unit>>,
     pub pending: Vec<Reaction>,
@@ -385,16 +409,67 @@ pub struct State {
     pub deaths: Rc<Vec<Rc<Value>>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub clock_frames: Option<BTreeMap<String, ClockFrames>>,
-    pub siphons: Vec<Value>,
+    pub log: List<String>,
+    #[serde(default, skip_serializing_if = "Optional::missing")]
+    pub mode: Optional<String>,
+    #[serde(default, skip_serializing_if = "Optional::missing")]
+    pub shrine_draft: Optional<Rc<ShrineDraft>>,
+    #[serde(default, skip_serializing_if = "Optional::missing")]
+    pub summon_offer: Optional<Rc<SummonOffer>>,
+    #[serde(default, skip_serializing_if = "Optional::missing")]
+    pub shrine_setup_done: Optional<Vec<usize>>,
+    #[serde(default, skip_serializing_if = "Optional::missing")]
+    pub regular_summons: Optional<f64>,
+    pub hands: Sides<List<Card>>,
+    #[serde(default, skip_serializing_if = "Optional::missing")]
+    pub auras: Optional<Sides<List<Aura>>>,
+    pub hazards: List<Hazard>,
+    pub ice_marks: List<IceMark>,
+    pub siphons: List<Siphon>,
     pub events: Vec<Value>,
+    #[serde(getter = "State::rows_for_wire")]
     pub deploy_rows: crate::shared::SharedValue,
-    pub bases: crate::shared::SharedValue,
-    pub base_effects: BTreeMap<String, Vec<Effect>>,
+    pub bases: Sides<f64>,
+    pub heads: Sides<f64>,
+    pub bonus: Sides<f64>,
+    #[serde(default, skip_serializing_if = "Optional::missing")]
+    pub seed: Optional<u32>,
+    #[serde(default, skip_serializing_if = "Optional::missing")]
+    pub rng: Optional<u32>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "sides::present"
+    )]
+    pub winner: Option<Winner>,
+    #[serde(default, skip_serializing_if = "Optional::missing")]
+    pub transit_unit_id: Optional<Rc<str>>,
+    pub base_effects: Sides<Vec<Effect>>,
     pub serial: u64,
     #[serde(flatten)]
     pub extra: crate::shared::ValueMap,
 }
+impl Serialize for State {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        Self::serialize(self, s)
+    }
+}
+impl<'de> Deserialize<'de> for State {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Self::deserialize(d)
+    }
+}
 impl State {
+    pub fn live_rows(&self) -> crate::shared::SharedValue {
+        json!({"1":crate::geometry::deployment_rows(self,1),"2":crate::geometry::deployment_rows(self,2)}).into()
+    }
+    pub fn rows_for_wire(&self) -> crate::shared::SharedValue {
+        if self.deploy_rows.is_null() {
+            self.live_rows()
+        } else {
+            self.deploy_rows.clone()
+        }
+    }
     /// 与 TS forkPosition 相同：实体和扩展字段按需复制，小型核心容器立即隔离。
     /// 预检/失败丢弃；内部成功直接保留，外部 transition 另行导出独立快照。
     pub fn fork(&self) -> Self {
@@ -410,10 +485,10 @@ impl State {
             version: self.version,
             ply: self.ply,
             active: self.active,
-            phase: self.phase.clone(),
+            phase: self.phase,
             summon_slots: self.summon_slots,
             turns: self.turns.clone(),
-            units: self.units.iter().map(Unit::fork).collect(),
+            units: self.units.clone(),
             landmarks: self
                 .landmarks
                 .as_ref()
@@ -421,6 +496,16 @@ impl State {
             pending: self.pending.iter().map(Reaction::fork).collect(),
             deaths: Rc::clone(&self.deaths),
             clock_frames: self.clock_frames.clone(),
+            log: self.log.clone(),
+            mode: self.mode.clone(),
+            shrine_draft: self.shrine_draft.clone(),
+            summon_offer: self.summon_offer.clone(),
+            shrine_setup_done: self.shrine_setup_done.clone(),
+            regular_summons: self.regular_summons,
+            hands: self.hands.clone(),
+            auras: self.auras.clone(),
+            hazards: self.hazards.clone(),
+            ice_marks: self.ice_marks.clone(),
             siphons: self.siphons.clone(),
             events: if copy_events {
                 self.events.clone()
@@ -429,6 +514,12 @@ impl State {
             },
             deploy_rows: self.deploy_rows.clone(),
             bases: self.bases.clone(),
+            heads: self.heads.clone(),
+            bonus: self.bonus.clone(),
+            seed: self.seed,
+            rng: self.rng,
+            winner: self.winner,
+            transit_unit_id: self.transit_unit_id.clone(),
             base_effects: self.base_effects.clone(),
             serial: self.serial,
             extra: self.extra.fork(),
@@ -438,11 +529,7 @@ impl State {
         self.entities.handle(self, id).and_then(|h| self.entity(h))
     }
     pub fn turn(&self, owner: usize) -> f64 {
-        match owner {
-            1 => self.turns["1"],
-            2 => self.turns["2"],
-            _ => self.turns[&owner.to_string()],
-        }
+        self.turns[owner]
     }
     pub fn entity(&self, h: crate::entities::EntityHandle) -> Option<&Unit> {
         let (landmark, index) = self.entities.location(self, h)?;
@@ -472,11 +559,13 @@ impl State {
         e.from <= clock && e.until > clock
     }
     pub fn aura(&self, owner: usize, kind: &str) -> bool {
-        self.extra
-            .get("auras")
-            .and_then(|a| a.get(owner.to_string()))
-            .and_then(Value::as_array)
-            .is_some_and(|a| a.iter().any(|v| v["kind"] == kind))
+        self.auras(owner).iter().any(|v| v.kind.is(kind))
+    }
+    pub fn auras(&self, owner: usize) -> &[Aura] {
+        self.auras.as_ref().map_or(&[], |a| a[owner].as_slice())
+    }
+    pub fn auras_mut(&mut self, owner: usize) -> &mut Vec<Aura> {
+        &mut self.auras.get_or_insert_with(Default::default)[owner]
     }
     pub fn random(&mut self, preview: bool) -> Result<f64, Failure> {
         self.random_with(preview, &[0., 1.])
@@ -489,14 +578,12 @@ impl State {
             return value;
         }
         let mut x = self
-            .extra
-            .get("rng")
-            .and_then(Value::as_u64)
-            .ok_or(Failure::Unsupported("missing-authoritative-rng"))? as u32;
+            .rng
+            .ok_or(Failure::Unsupported("missing-authoritative-rng"))?;
         x ^= x << 13;
         x ^= x >> 17;
         x ^= x << 5;
-        self.extra.insert("rng".into(), json!(x));
+        self.rng = Some(x).into();
         Ok(x as f64 / 4294967296.0)
     }
     pub fn landmarks(&self) -> &[Unit] {
@@ -542,8 +629,6 @@ pub fn extra_number(u: &Unit, key: &str) -> f64 {
 /// 序列化仍使用原平面字段与顺序，外部输入不接受内部 extra 字段作为规则参数。
 #[derive(Clone, Default)]
 pub struct Command {
-    /// 手工策略的 JS 对象构造顺序，仅用于原有场景种子；不进入规则协议。
-    pub(crate) ai_order: Option<Rc<Vec<String>>>,
     pub kind: CommandKind,
     pub unit_id: Option<Rc<str>>,
     pub x: Option<f64>,
@@ -557,6 +642,8 @@ pub struct Command {
 #[derive(Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CommandExtras {
+    #[serde(skip)]
+    unknown_kind: Option<String>,
     pub mode: Option<String>,
     pub path: Option<Vec<Point>>,
     pub ability: Option<Kind>,
@@ -578,6 +665,7 @@ pub struct CommandExtras {
 }
 
 const EMPTY_COMMAND_EXTRAS: CommandExtras = CommandExtras {
+    unknown_kind: None,
     mode: None,
     path: None,
     ability: None,
@@ -612,11 +700,41 @@ impl std::ops::DerefMut for Command {
     }
 }
 
+macro_rules! command_fields {
+    ($visit:ident) => {
+        $visit!(unit_id, "unitId");
+        $visit!(x, "x");
+        $visit!(y, "y");
+        $visit!(target_id, "targetId");
+        $visit!(direction, "direction");
+        $visit!(mode, "mode");
+        $visit!(path, "path");
+        $visit!(card_id, "cardId");
+        $visit!(ability, "ability");
+        $visit!(chosen_kind, "chosenKind");
+        $visit!(ultimate, "ultimate");
+        $visit!(charge, "charge");
+        $visit!(offer_indices, "offerIndices");
+        $visit!(player, "player");
+        $visit!(shrine_kind, "shrineKind");
+        $visit!(parity, "parity");
+        $visit!(recipe_id, "recipeId");
+        $visit!(material_ids, "materialIds");
+        $visit!(second_id, "secondId");
+        $visit!(death_id, "deathId");
+        $visit!(column, "column");
+        $visit!(row, "row");
+        $visit!(card_ids, "cardIds");
+        $visit!(sacrifice_ids, "sacrificeIds");
+    };
+}
+
+pub(crate) use command_fields;
 impl Serialize for Command {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeMap;
         let mut map = serializer.serialize_map(None)?;
-        map.serialize_entry("type", &self.kind)?;
+        map.serialize_entry("type", self.kind_name())?;
         macro_rules! optional {
             ($field:ident, $name:literal) => {
                 if let Some(value) = &self.$field {
@@ -624,30 +742,7 @@ impl Serialize for Command {
                 }
             };
         }
-        optional!(unit_id, "unitId");
-        optional!(x, "x");
-        optional!(y, "y");
-        optional!(target_id, "targetId");
-        optional!(direction, "direction");
-        optional!(mode, "mode");
-        optional!(path, "path");
-        optional!(card_id, "cardId");
-        optional!(ability, "ability");
-        optional!(chosen_kind, "chosenKind");
-        optional!(ultimate, "ultimate");
-        optional!(charge, "charge");
-        optional!(offer_indices, "offerIndices");
-        optional!(player, "player");
-        optional!(shrine_kind, "shrineKind");
-        optional!(parity, "parity");
-        optional!(recipe_id, "recipeId");
-        optional!(material_ids, "materialIds");
-        optional!(second_id, "secondId");
-        optional!(death_id, "deathId");
-        optional!(column, "column");
-        optional!(row, "row");
-        optional!(card_ids, "cardIds");
-        optional!(sacrifice_ids, "sacrificeIds");
+        command_fields!(optional);
         map.end()
     }
 }
@@ -657,7 +752,7 @@ impl<'de> Deserialize<'de> for Command {
         #[serde(rename_all = "camelCase")]
         struct Wire {
             #[serde(rename = "type")]
-            kind: CommandKind,
+            kind: String,
             unit_id: Option<Rc<str>>,
             x: Option<f64>,
             y: Option<f64>,
@@ -667,9 +762,14 @@ impl<'de> Deserialize<'de> for Command {
             #[serde(flatten)]
             extra: CommandExtras,
         }
-        let wire = Wire::deserialize(deserializer)?;
+        let mut wire = Wire::deserialize(deserializer)?;
+        let kind = CommandKind::from(wire.kind.as_str());
+        if kind == CommandKind::Unknown {
+            wire.extra.unknown_kind = Some(wire.kind);
+        }
         let e = &wire.extra;
-        let empty = e.mode.is_none()
+        let empty = e.unknown_kind.is_none()
+            && e.mode.is_none()
             && e.path.is_none()
             && e.ability.is_none()
             && e.chosen_kind.is_none()
@@ -688,8 +788,7 @@ impl<'de> Deserialize<'de> for Command {
             && e.card_ids.is_none()
             && e.sacrifice_ids.is_none();
         Ok(Self {
-            ai_order: None,
-            kind: wire.kind,
+            kind,
             unit_id: wire.unit_id,
             x: wire.x,
             y: wire.y,
@@ -702,6 +801,13 @@ impl<'de> Deserialize<'de> for Command {
 }
 
 impl Command {
+    pub fn kind_name(&self) -> &str {
+        if self.kind == CommandKind::Unknown {
+            self.unknown_kind.as_deref().unwrap_or("")
+        } else {
+            self.kind.as_str()
+        }
+    }
     /// 方向候选与协议输入共用静态已知值；未知方向原样保留拥有型字符串。
     pub fn shared_direction(value: String) -> Cow<'static, str> {
         match value.as_str() {
@@ -713,11 +819,15 @@ impl Command {
         }
     }
     /// 内部构造不经过 JSON；可选参数保持缺失状态，外部边界仍独立校验。
-    pub fn new(kind: &str) -> Self {
-        Self {
-            kind: kind.into(),
+    pub fn new(name: &str) -> Self {
+        let mut c = Self {
+            kind: name.into(),
             ..Self::default()
+        };
+        if c.kind == CommandKind::Unknown {
+            c.unknown_kind = Some(name.into());
         }
+        c
     }
 }
 
@@ -729,14 +839,15 @@ mod command_tests {
     fn command_fork_resets_events_and_preserves_snapshot_isolation_and_serial() {
         let catalog = crate::catalog::embedded().unwrap();
         let mut source = crate::runtime::create(73127, false, &catalog).unwrap();
-        source.units.push(crate::resolution::template(
+        let u = crate::resolution::template(
             &source,
             "26",
             1,
             Point { x: 3.0, y: 5.0 },
             "source",
             &catalog,
-        ));
+        );
+        source.units.push(u);
         source.events = vec![json!({"id":"previous","nested":{"value":"旧事件"}})];
         let frozen = serde_json::to_value(&source).unwrap();
         let mut regular = source.fork();
@@ -760,7 +871,7 @@ mod command_tests {
         assert_eq!(command.events[0]["id"], format!("e{serial}"));
         assert_eq!(command.serial, serial + 1);
         command.units[0].hp -= 1.0;
-        command.extra.insert("log".into(), json!(["命令分支日志"]));
+        command.log.push("命令分支日志".into());
         assert_eq!(serde_json::to_value(&source).unwrap(), frozen);
     }
 
@@ -796,14 +907,11 @@ mod command_tests {
             assert_eq!(actual.key(), actual.key_ref());
             let sibling = actual.clone();
             assert_eq!(sibling, actual);
-            if let Kind::Text(text) = &actual {
-                let Kind::Text(shared) = &sibling else {
+            if let Kind::Text(KindText::Extension(text)) = &actual {
+                let Kind::Text(KindText::Extension(shared)) = &sibling else {
                     unreachable!()
                 };
                 assert!(Rc::ptr_eq(text, shared));
-                assert!(matches!(actual.key_ref(), Cow::Borrowed(_)));
-            } else {
-                assert!(matches!(actual.key_ref(), Cow::Owned(_)));
             }
         }
         assert_ne!(Kind::Number(12), Kind::Text("12".into()));
@@ -819,10 +927,8 @@ mod command_tests {
         );
         let mut branch = source.fork();
         branch.hp -= 1.0;
-        let (Kind::Text(original), Kind::Text(shared)) = (&source.kind, &branch.kind) else {
-            unreachable!()
-        };
-        assert!(Rc::ptr_eq(original, shared));
+        assert!(matches!(source.kind, Kind::Text(KindText::Catalog(_))));
+        assert_eq!(branch.kind, source.kind);
         branch.kind = Kind::Text("u19".into());
         assert!(source.kind.is("u13"));
         assert!(branch.kind.is("u19"));
@@ -912,7 +1018,7 @@ mod command_tests {
             json!({"type":"attack","path":[],"charge":false})
         );
         let unknown: Command = serde_json::from_str(r#"{"type":"unknown-command"}"#).unwrap();
-        assert_eq!(unknown.kind.as_str(), "unknown-command");
+        assert_eq!(unknown.kind_name(), "unknown-command");
         assert_eq!(
             serde_json::to_value(unknown).unwrap(),
             json!({"type":"unknown-command"})

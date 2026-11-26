@@ -260,9 +260,13 @@ impl Encoder<'_> {
             row[1] = self.kind(&key);
             self.push(row, item);
         }
-        for (i, hit) in array(extra("receivedDamage")).iter().enumerate() {
-            let row = self.json_row(9., hit, id, i, &["ply", "amount"], None);
-            self.push(row, text(&hit["id"]));
+        if let Some(hits) = &u.received_damage {
+            for (i, hit) in hits.iter().enumerate() {
+                let mut row = self.row(9., None, "", id, i);
+                scalar(&mut row, 0, Some(hit.ply));
+                scalar(&mut row, 1, Some(hit.amount));
+                self.push(row, "");
+            }
         }
     }
 }
@@ -294,19 +298,17 @@ fn detailed(
     {
         scalar(&mut e.rows[0], i, Some(n));
     }
-    let extra = |key: &str| s.extra.get(key).unwrap_or(&Value::Null);
     for side in [viewer, 3 - viewer] {
         let id = format!("base-{side}");
-        let key = side.to_string();
         let mut row = e.row(1., Some(side), &id, "", side);
-        for (i, v) in [&s.bases[&key], &extra("heads")[&key], &extra("bonus")[&key]]
+        for (i, v) in [s.bases[side], s.heads[side], s.bonus[side]]
             .into_iter()
             .enumerate()
         {
-            scalar(&mut row, i, number(v));
+            scalar(&mut row, i, Some(v));
         }
         e.push(row, &id);
-        for (i, eff) in s.base_effects.get(&key).into_iter().flatten().enumerate() {
+        for (i, eff) in s.base_effects[side].iter().enumerate() {
             e.effect(eff, &id, i);
         }
     }
@@ -317,50 +319,71 @@ fn detailed(
         e.unit(u, "", i, s);
     }
     for side in [viewer, 3 - viewer] {
-        for (i, card) in array(&extra("hands")[side.to_string()]).iter().enumerate() {
-            let mut row = e.json_row(
-                3.,
-                card,
-                "",
-                i,
-                &["drawnAt", "expiresAt", "rerolled", "summonedPly"],
-                Some(side),
-            );
+        for (i, card) in s.hands[side].iter().enumerate() {
+            let mut row = e.row(3., Some(side), &card.id, "", i);
+            row[1] = e.kind(&card.kind.key_ref());
+            if let Some(g) = card.group.as_ref() {
+                row[7] = e.reference(&format!("group:{g}"));
+            }
+            for (j, n) in [
+                *card.drawn_at,
+                *card.expires_at,
+                card.rerolled.map(f64::from),
+                *card.summoned_ply,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                scalar(&mut row, j, n);
+            }
             scalar(
                 &mut row,
                 4,
-                Some(category(text(&card["summonPool"]), &["normal", "ultimate"]) as f64),
+                Some(category(
+                    card.summon_pool.as_deref().unwrap_or(""),
+                    &["normal", "ultimate"],
+                ) as f64),
             );
-            e.push(row, text(&card["id"]));
+            e.push(row, &card.id);
         }
     }
     for (i, d) in s.deaths.iter().enumerate() {
         let row = e.json_row(4., d, "", i, &["ply", "revived"], None);
         e.push(row, text(&d["id"]));
     }
-    for (i, h) in array(extra("hazards")).iter().enumerate() {
-        let mut row = e.json_row(10., h, "", i, &["line", "due"], None);
+    for (i, h) in s.hazards.iter().enumerate() {
+        let mut row = e.row(10., Some(h.owner), &h.id, "", i);
+        row[5] = e.reference(h.source_id.as_deref().unwrap_or(""));
+        scalar(&mut row, 0, Some(h.line));
+        scalar(&mut row, 1, Some(h.due));
         scalar(
             &mut row,
             2,
-            Some(category(text(&h["axis"]), &["row", "column"]) as f64),
+            Some(category(&h.axis, &["row", "column"]) as f64),
         );
-        e.push(row, text(&h["id"]));
+        e.push(row, &h.id);
     }
     for (i, v) in s.siphons.iter().enumerate() {
-        let mut row = e.json_row(11., v, "", i, &[], None);
-        row[9] = e.reference(text(&v["fromId"]));
-        row[10] = e.reference(text(&v["toId"]));
-        e.push(row, text(&v["id"]));
+        let mut row = e.row(11., Some(v.owner), &v.id, "", i);
+        row[5] = e.reference(&v.source_id);
+        row[9] = e.reference(&v.from_id);
+        row[10] = e.reference(&v.to_id);
+        e.push(row, &v.id);
     }
-    for (i, v) in array(extra("iceMarks")).iter().enumerate() {
-        let row = e.json_row(12., v, "", i, &["x", "y", "due"], None);
-        e.push(row, text(&v["id"]));
+    for (i, v) in s.ice_marks.iter().enumerate() {
+        let mut row = e.row(12., Some(v.owner), &v.id, "", i);
+        row[5] = e.reference(&v.source_id);
+        for (j, n) in [v.x, v.y, v.due].into_iter().enumerate() {
+            scalar(&mut row, j, Some(n));
+        }
+        e.push(row, &v.id);
     }
     for side in [viewer, 3 - viewer] {
-        for (i, v) in array(&extra("auras")[side.to_string()]).iter().enumerate() {
-            let row = e.json_row(14., v, "", i, &["usedPly"], Some(side));
-            e.push(row, text(&v["id"]));
+        for (i, v) in s.auras(side).iter().enumerate() {
+            let mut row = e.row(14., Some(side), "", "", i);
+            row[1] = e.kind(&v.kind.key_ref());
+            scalar(&mut row, 0, *v.used_ply);
+            e.push(row, "");
         }
     }
     for (i, r) in s.pending.iter().enumerate() {
@@ -374,7 +397,7 @@ fn detailed(
         e.push(row, "");
         e.unit(&r.source, &parent, i, s);
     }
-    e.rows[0][9] = e.reference(text(extra("transitUnitId")));
+    e.rows[0][9] = e.reference(s.transit_unit_id.as_deref().unwrap_or(""));
     Ok((e.rows, e.indices))
 }
 

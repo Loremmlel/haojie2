@@ -6,8 +6,33 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, rc::Rc};
 
+pub trait Sink {
+    fn put(&mut self, bytes: &[u8]);
+}
+impl Sink for Vec<u8> {
+    fn put(&mut self, bytes: &[u8]) {
+        self.extend_from_slice(bytes);
+    }
+}
+struct Fnv64(u64);
+impl Sink for Fnv64 {
+    fn put(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0 ^ u64::from(b)).wrapping_mul(0x100000001b3);
+        }
+    }
+}
+pub fn digest(value: &impl Canonical) -> u64 {
+    let mut hash = Fnv64(0xcbf29ce484222325);
+    value.write(&mut hash);
+    hash.0
+}
+pub fn key(value: &impl Canonical) -> String {
+    format!("ak1-{:016x}", digest(value))
+}
+
 pub trait Canonical {
-    fn write(&self, out: &mut Vec<u8>);
+    fn write(&self, out: &mut dyn Sink);
 }
 pub fn bytes(value: &impl Canonical) -> Vec<u8> {
     let mut out = Vec::new();
@@ -18,50 +43,88 @@ pub fn bytes(value: &impl Canonical) -> Vec<u8> {
 pub fn hash(value: &impl Canonical) -> String {
     format!("{:x}", Sha256::digest(bytes(value)))
 }
-fn size(out: &mut Vec<u8>, tag: u8, size: usize) {
-    out.extend([tag]);
-    out.extend((size as u64).to_le_bytes());
+fn size(out: &mut dyn Sink, tag: u8, size: usize) {
+    out.put(&[tag]);
+    out.put(&(size as u64).to_le_bytes());
 }
 impl Canonical for str {
-    fn write(&self, out: &mut Vec<u8>) {
+    fn write(&self, out: &mut dyn Sink) {
         size(out, 3, self.len());
-        out.extend(self.as_bytes());
+        out.put(self.as_bytes());
     }
 }
 impl Canonical for String {
-    fn write(&self, out: &mut Vec<u8>) {
+    fn write(&self, out: &mut dyn Sink) {
         self.as_str().write(out);
     }
 }
 impl Canonical for bool {
-    fn write(&self, out: &mut Vec<u8>) {
-        out.extend([1, u8::from(*self)]);
+    fn write(&self, out: &mut dyn Sink) {
+        out.put(&[1, u8::from(*self)]);
     }
 }
 impl Canonical for f64 {
-    fn write(&self, out: &mut Vec<u8>) {
+    fn write(&self, out: &mut dyn Sink) {
         // serde_json 对非有限数值输出 null；入口规则仍负责拒绝非法状态。
         if !self.is_finite() {
-            out.extend([0]);
+            out.put(&[0]);
             return;
         }
-        out.extend([2]);
-        out.extend((if *self == 0.0 { 0.0 } else { *self }).to_le_bytes());
+        out.put(&[2]);
+        out.put(&(if *self == 0.0 { 0.0 } else { *self }).to_le_bytes());
     }
 }
 macro_rules! numbers {
     ($($t:ty),*) => { $(impl Canonical for $t {
-        fn write(&self, out: &mut Vec<u8>) { (*self as f64).write(out); }
+        fn write(&self, out: &mut dyn Sink) { (*self as f64).write(out); }
     })* };
 }
-numbers!(u8, u64, usize, i32);
+numbers!(u8, u32, u64, usize, i32);
+impl Canonical for Rc<str> {
+    fn write(&self, out: &mut dyn Sink) {
+        self.as_ref().write(out)
+    }
+}
+impl<T: Canonical> Canonical for Sides<T> {
+    fn write(&self, out: &mut dyn Sink) {
+        object(
+            out,
+            &[field("1", &self.one), field("2", &self.two)],
+            self.extra
+                .iter()
+                .map(|(k, v)| (k.as_str(), v as &dyn Canonical)),
+        );
+    }
+}
+impl<T: Canonical> Canonical for Optional<T> {
+    fn write(&self, out: &mut dyn Sink) {
+        if let Some(v) = self.as_ref() {
+            v.write(out)
+        } else {
+            out.put(&[0])
+        }
+    }
+}
+fn present_field<'a, T: Canonical>(key: &'a str, v: &'a Optional<T>) -> Field<'a> {
+    (key, (!v.missing()).then_some(v as &dyn Canonical))
+}
+impl Canonical for Winner {
+    fn write(&self, out: &mut dyn Sink) {
+        match self {
+            Self::Side(p) => p.write(out),
+            Self::Draw(_) => "draw".write(out),
+            Self::Legacy(b) => b.write(out),
+            Self::Null(_) => out.put(&[0]),
+        }
+    }
+}
 impl<T: Canonical> Canonical for Rc<T> {
-    fn write(&self, out: &mut Vec<u8>) {
+    fn write(&self, out: &mut dyn Sink) {
         self.as_ref().write(out);
     }
 }
 impl<T: Canonical> Canonical for Vec<T> {
-    fn write(&self, out: &mut Vec<u8>) {
+    fn write(&self, out: &mut dyn Sink) {
         size(out, 4, self.len());
         for v in self {
             v.write(out);
@@ -76,7 +139,7 @@ fn optional<'a, T: Canonical>(name: &'a str, value: &'a Option<T>) -> Field<'a> 
     (name, value.as_ref().map(|v| v as &dyn Canonical))
 }
 fn object<'a>(
-    out: &mut Vec<u8>,
+    out: &mut dyn Sink,
     fixed: &[Field<'a>],
     extra: impl Iterator<Item = (&'a str, &'a dyn Canonical)>,
 ) {
@@ -110,11 +173,11 @@ fn object<'a>(
         value.write(out);
     }
 }
-fn fields(out: &mut Vec<u8>, values: &[Field<'_>]) {
+fn fields(out: &mut dyn Sink, values: &[Field<'_>]) {
     object(out, values, std::iter::empty());
 }
 impl<T: Canonical> Canonical for BTreeMap<String, T> {
-    fn write(&self, out: &mut Vec<u8>) {
+    fn write(&self, out: &mut dyn Sink) {
         size(out, 5, self.len());
         for (key, value) in self {
             key.write(out);
@@ -123,7 +186,7 @@ impl<T: Canonical> Canonical for BTreeMap<String, T> {
     }
 }
 impl<T: Canonical> Canonical for indexmap::IndexMap<String, T> {
-    fn write(&self, out: &mut Vec<u8>) {
+    fn write(&self, out: &mut dyn Sink) {
         object(
             out,
             &[],
@@ -132,36 +195,68 @@ impl<T: Canonical> Canonical for indexmap::IndexMap<String, T> {
     }
 }
 impl Canonical for Value {
-    fn write(&self, out: &mut Vec<u8>) {
+    fn write(&self, out: &mut dyn Sink) {
         match self {
-            Value::Null => out.extend([0]),
+            Value::Null => out.put(&[0]),
             Value::Bool(v) => v.write(out),
             Value::Number(v) => v.as_f64().unwrap().write(out),
             Value::String(v) => v.write(out),
             Value::Array(v) => v.write(out),
-            Value::Object(v) => object(
-                out,
-                &[],
-                v.iter().map(|(k, v)| (k.as_str(), v as &dyn Canonical)),
-            ),
+            Value::Object(v) => {
+                size(out, 5, v.len());
+                for (k, value) in v {
+                    k.write(out);
+                    value.write(out);
+                }
+            }
         }
     }
 }
+impl Canonical for Point {
+    fn write(&self, out: &mut dyn Sink) {
+        fields(out, &[field("x", &self.x), field("y", &self.y)]);
+    }
+}
+impl Canonical for std::borrow::Cow<'_, str> {
+    fn write(&self, out: &mut dyn Sink) {
+        self.as_ref().write(out);
+    }
+}
+impl Canonical for Command {
+    fn write(&self, out: &mut dyn Sink) {
+        let name = self.kind_name();
+        let mut values: Vec<(&str, &dyn Canonical)> = vec![("type", &name)];
+        macro_rules! known {
+            ($f:ident,$k:literal) => {
+                if let Some(v) = &self.$f {
+                    values.push(($k, v));
+                }
+            };
+        }
+        crate::model::command_fields!(known);
+        object(out, &[], values.into_iter());
+    }
+}
+impl Canonical for &str {
+    fn write(&self, out: &mut dyn Sink) {
+        (*self).write(out);
+    }
+}
 impl Canonical for Kind {
-    fn write(&self, out: &mut Vec<u8>) {
+    fn write(&self, out: &mut dyn Sink) {
         match self {
             Self::Number(n) => n.write(out),
-            Self::Text(s) => s.write(out),
+            Self::Text(s) => s.as_ref().write(out),
         }
     }
 }
 impl Canonical for ChargeMode {
-    fn write(&self, out: &mut Vec<u8>) {
+    fn write(&self, out: &mut dyn Sink) {
         self.as_str().write(out);
     }
 }
 impl Canonical for Charge {
-    fn write(&self, out: &mut Vec<u8>) {
+    fn write(&self, out: &mut dyn Sink) {
         fields(
             out,
             &[
@@ -174,12 +269,12 @@ impl Canonical for Charge {
     }
 }
 impl Canonical for AbilityUsage {
-    fn write(&self, out: &mut Vec<u8>) {
+    fn write(&self, out: &mut dyn Sink) {
         fields(out, &[field("free", &self.free), field("once", &self.once)]);
     }
 }
 impl Canonical for Effect {
-    fn write(&self, out: &mut Vec<u8>) {
+    fn write(&self, out: &mut dyn Sink) {
         fields(
             out,
             &[
@@ -195,12 +290,12 @@ impl Canonical for Effect {
     }
 }
 impl Canonical for Unit {
-    fn write(&self, out: &mut Vec<u8>) {
+    fn write(&self, out: &mut dyn Sink) {
         (**self).write(out);
     }
 }
 impl Canonical for UnitData {
-    fn write(&self, out: &mut Vec<u8>) {
+    fn write(&self, out: &mut dyn Sink) {
         object(
             out,
             &[
@@ -233,6 +328,7 @@ impl Canonical for UnitData {
                 field("owner", &self.owner),
                 field("rangeBonus", &self.range_bonus),
                 field("readyCharge", &self.reserve.ready_charge),
+                optional("receivedDamage", &self.received_damage),
                 field("shots", &self.shots),
                 field("silenced", &self.silenced),
                 field("size", &self.size),
@@ -249,7 +345,7 @@ impl Canonical for UnitData {
     }
 }
 impl Canonical for Reaction {
-    fn write(&self, out: &mut Vec<u8>) {
+    fn write(&self, out: &mut dyn Sink) {
         fields(
             out,
             &[
@@ -263,7 +359,7 @@ impl Canonical for Reaction {
     }
 }
 impl Canonical for ClockFrame {
-    fn write(&self, out: &mut Vec<u8>) {
+    fn write(&self, out: &mut dyn Sink) {
         fields(
             out,
             &[
@@ -275,7 +371,7 @@ impl Canonical for ClockFrame {
     }
 }
 impl Canonical for ClockFrames {
-    fn write(&self, out: &mut Vec<u8>) {
+    fn write(&self, out: &mut dyn Sink) {
         fields(
             out,
             &[
@@ -285,30 +381,279 @@ impl Canonical for ClockFrames {
         );
     }
 }
+impl Canonical for ShrineDraft {
+    fn write(&self, out: &mut dyn Sink) {
+        object(
+            out,
+            &[
+                field("choices", &self.choices),
+                field("committed", &self.committed),
+                field("offers", &self.offers),
+                field("revealed", &self.revealed),
+            ],
+            self.extra
+                .iter()
+                .map(|(k, v)| (k.as_str(), v as &dyn Canonical)),
+        );
+    }
+}
+impl Canonical for ShrineChoice {
+    fn write(&self, out: &mut dyn Sink) {
+        object(
+            out,
+            &[
+                field("kind", &self.kind),
+                present_field("parity", &self.parity),
+            ],
+            self.extra
+                .iter()
+                .map(|(k, v)| (k.as_str(), v as &dyn Canonical)),
+        );
+    }
+}
+impl Canonical for SummonOffer {
+    fn write(&self, out: &mut dyn Sink) {
+        object(
+            out,
+            &[
+                field("count", &self.count),
+                field("groups", &self.groups),
+                field("owner", &self.owner),
+            ],
+            self.extra
+                .iter()
+                .map(|(k, v)| (k.as_str(), v as &dyn Canonical)),
+        );
+    }
+}
+impl Canonical for DamageRecord {
+    fn write(&self, out: &mut dyn Sink) {
+        object(
+            out,
+            &[field("amount", &self.amount), field("ply", &self.ply)],
+            self.extra
+                .iter()
+                .map(|(k, v)| (k.as_str(), v as &dyn Canonical)),
+        );
+    }
+}
+impl Canonical for Card {
+    fn write(&self, out: &mut dyn Sink) {
+        object(
+            out,
+            &[
+                present_field("drawnAt", &self.drawn_at),
+                present_field("expiresAt", &self.expires_at),
+                present_field("group", &self.group),
+                field("id", &self.id),
+                field("kind", &self.kind),
+                present_field("parity", &self.parity),
+                present_field("rerolled", &self.rerolled),
+                present_field("summonPool", &self.summon_pool),
+                present_field("summonedPly", &self.summoned_ply),
+            ],
+            self.extra
+                .iter()
+                .map(|(k, v)| (k.as_str(), v as &dyn Canonical)),
+        )
+    }
+}
+impl Canonical for Aura {
+    fn write(&self, out: &mut dyn Sink) {
+        object(
+            out,
+            &[
+                field("kind", &self.kind),
+                present_field("parity", &self.parity),
+                present_field("usedPly", &self.used_ply),
+            ],
+            self.extra
+                .iter()
+                .map(|(k, v)| (k.as_str(), v as &dyn Canonical)),
+        )
+    }
+}
+impl Canonical for Hazard {
+    fn write(&self, out: &mut dyn Sink) {
+        object(
+            out,
+            &[
+                field("axis", &self.axis),
+                field("due", &self.due),
+                field("id", &self.id),
+                field("line", &self.line),
+                field("owner", &self.owner),
+                present_field("sourceId", &self.source_id),
+            ],
+            self.extra
+                .iter()
+                .map(|(k, v)| (k.as_str(), v as &dyn Canonical)),
+        )
+    }
+}
+impl Canonical for IceMark {
+    fn write(&self, out: &mut dyn Sink) {
+        object(
+            out,
+            &[
+                field("due", &self.due),
+                field("id", &self.id),
+                field("owner", &self.owner),
+                field("sourceId", &self.source_id),
+                field("x", &self.x),
+                field("y", &self.y),
+            ],
+            self.extra
+                .iter()
+                .map(|(k, v)| (k.as_str(), v as &dyn Canonical)),
+        )
+    }
+}
+impl Canonical for Siphon {
+    fn write(&self, out: &mut dyn Sink) {
+        object(
+            out,
+            &[
+                field("fromId", &self.from_id),
+                field("id", &self.id),
+                field("owner", &self.owner),
+                field("sourceId", &self.source_id),
+                field("toId", &self.to_id),
+            ],
+            self.extra
+                .iter()
+                .map(|(k, v)| (k.as_str(), v as &dyn Canonical)),
+        )
+    }
+}
+
+impl<T: Canonical> Canonical for List<T> {
+    fn write(&self, out: &mut dyn Sink) {
+        size(out, 4, self.len());
+        for item in self.iter() {
+            item.write(out);
+        }
+    }
+}
+impl Canonical for Units {
+    fn write(&self, out: &mut dyn Sink) {
+        size(out, 4, self.len());
+        for u in self {
+            u.write(out);
+        }
+    }
+}
+pub struct PublicKey<'a> {
+    pub state: &'a State,
+    pub viewer: usize,
+    pub serial: u64,
+}
+impl Canonical for PublicKey<'_> {
+    fn write(&self, out: &mut dyn Sink) {
+        self.state
+            .write_fields(out, Some((self.viewer, self.serial)), &self.state.turns);
+    }
+}
 impl Canonical for State {
-    fn write(&self, out: &mut Vec<u8>) {
+    fn write(&self, out: &mut dyn Sink) {
+        self.write_fields(out, None, &self.turns);
+    }
+}
+impl State {
+    pub(crate) fn repetition_bytes(&self, turns: &BTreeMap<String, f64>) -> Vec<u8> {
+        let mut out = Vec::new();
+        self.write_fields(&mut out, None, turns);
+        out
+    }
+    fn write_fields(&self, out: &mut dyn Sink, view: Option<(usize, u64)>, turns: &dyn Canonical) {
+        let serial = view.map_or(self.serial, |v| v.1);
+        let rows = if view.is_some() {
+            self.live_rows()
+        } else {
+            self.rows_for_wire()
+        };
+        let visible_draft: Optional<_> = view
+            .and_then(|(p, _)| {
+                self.shrine_draft
+                    .as_ref()
+                    .map(|d| std::rc::Rc::new(d.visible(p)))
+            })
+            .into();
+        let draft = if view.is_some() {
+            &visible_draft
+        } else {
+            &self.shrine_draft
+        };
+        let winner = if view.is_some() {
+            self.winner.filter(|v| v.terminal())
+        } else {
+            self.winner
+        };
+        let private = [
+            field("events", &self.events),
+            field("log", &self.log),
+            present_field("rng", &self.rng),
+            present_field("seed", &self.seed),
+        ];
+        let private = private.into_iter().filter_map(|(k, v)| v.map(|v| (k, v)));
+
         object(
             out,
             &[
                 field("active", &self.active),
+                if view.is_some() {
+                    optional("auras", &self.auras)
+                } else {
+                    present_field("auras", &self.auras)
+                },
                 field("baseEffects", &self.base_effects),
-                field("bases", &*self.bases),
+                field("bases", &self.bases),
+                field("bonus", &self.bonus),
                 optional("clockFrames", &self.clock_frames),
                 field("deaths", &self.deaths),
-                field("deployRows", &*self.deploy_rows),
-                field("events", &self.events),
+                field("deployRows", &*rows),
+                field("hands", &self.hands),
+                field("hazards", &self.hazards),
+                field("heads", &self.heads),
+                field("iceMarks", &self.ice_marks),
                 optional("landmarks", &self.landmarks),
+                if view.is_some() {
+                    optional("mode", &self.mode)
+                } else {
+                    present_field("mode", &self.mode)
+                },
                 field("pending", &self.pending),
                 field("phase", &self.phase),
                 field("ply", &self.ply),
-                field("serial", &self.serial),
+                present_field("regularSummons", &self.regular_summons),
+                field("serial", &serial),
+                present_field("shrineDraft", draft),
+                if view.is_some() {
+                    optional("shrineSetupDone", &self.shrine_setup_done)
+                } else {
+                    present_field("shrineSetupDone", &self.shrine_setup_done)
+                },
                 field("siphons", &self.siphons),
+                if view.is_some() {
+                    optional("summonOffer", &self.summon_offer)
+                } else {
+                    present_field("summonOffer", &self.summon_offer)
+                },
                 field("summonSlots", &self.summon_slots),
-                field("turns", &self.turns),
+                if view.is_some() {
+                    optional("transitUnitId", &self.transit_unit_id)
+                } else {
+                    present_field("transitUnitId", &self.transit_unit_id)
+                },
+                ("turns", Some(turns)),
                 field("units", &self.units),
                 field("version", &self.version),
+                optional("winner", &winner),
             ],
-            self.extra.iter().map(|(k, v)| (k, v as &dyn Canonical)),
+            private
+                .filter(|(k, _)| !self.extra.contains_key(k))
+                .chain(self.extra.iter().map(|(k, v)| (k, v as &dyn Canonical)))
+                .filter(|_| view.is_none()),
         );
     }
 }
@@ -322,6 +667,30 @@ mod tests {
         assert_eq!(hash(state), hash(&serde_json::to_value(state).unwrap()));
     }
 
+    #[test]
+    fn typed_snapshot_roundtrips_nulls_omissions_and_record_extensions() {
+        let c = crate::catalog::embedded().unwrap();
+        let base = crate::runtime::create(19, false, &c).unwrap();
+        let mut wire = serde_json::to_value(&base).unwrap();
+        wire["winner"] = Value::Null;
+        wire["mode"] = Value::Null;
+        wire["transitUnitId"] = Value::Null;
+        wire["regularSummons"] = Value::Null;
+        wire["hands"]["1"] =
+            json!([{"kind":1,"id":"c1","expiresAt":null,"extraCard":{"future":true}}]);
+        let loaded: State = serde_json::from_value(wire.clone()).unwrap();
+        let written = serde_json::to_value(&loaded).unwrap();
+        assert_eq!(wire, written);
+        assert_eq!(bytes(&loaded), bytes(&wire));
+        let observed = crate::runtime::observe(&loaded, 1).unwrap();
+        assert!(observed.get("seed").is_none() && observed.get("rng").is_none());
+        assert_eq!(observed["hands"], wire["hands"]);
+        assert_eq!(crate::ai::keys::fingerprint(&loaded), key(&observed));
+        assert_eq!(std::mem::size_of::<CommandKind>(), 1);
+        assert_eq!(std::mem::size_of::<Phase>(), 1);
+        assert_eq!(std::mem::size_of::<EffectKind>(), 1);
+        assert_eq!(std::mem::size_of::<UnitMode>(), 1);
+    }
     #[test]
     fn typed_stream_matches_value_tree_for_presence_extensions_snapshots_and_rollback() {
         let catalog = crate::catalog::embedded().unwrap();
@@ -378,7 +747,7 @@ mod tests {
             let frame = Rc::new(ClockFrame {
                 ply: s.ply,
                 turns: s.turns.clone(),
-                units: s.units.clone(),
+                units: s.units.to_vec(),
             });
             s.clock_frames = Some(BTreeMap::from([(
                 "1".into(),
@@ -406,7 +775,7 @@ mod tests {
             let mut draft = s.fork();
             draft.units[0].extra.insert("new".into(), json!(true));
             draft.units[0].effects[0].amount = None;
-            draft.extra.insert("hands".into(), json!({"1":[],"2":[]}));
+            draft.hands = Default::default();
             same(&draft);
             assert_ne!(hash(&draft), saved);
             assert_eq!(hash(&s), saved);
@@ -415,12 +784,10 @@ mod tests {
             for p in [1, 2] {
                 same(crate::runtime::public_view(&s, p).unwrap().position());
             }
-            // 两个共享 JSON 字段仍保留未知键与顺序；普通快照和内部分支任一写入都隔离。
-            for key in ["0", "10", "2", "未知🌸"] {
-                s.bases
-                    .as_object_mut()
-                    .unwrap()
-                    .insert(key.into(), json!({"nested":[1]}));
+            // 显式席位和兼容扩展均独立写入，同时保留旧档的额外数据。
+            s.deploy_rows = s.rows_for_wire();
+            for key in ["0", "10", "3", "未知🌸"] {
+                s.bases.extra.insert(key.into(), json!({"nested":[1]}));
                 s.deploy_rows
                     .as_object_mut()
                     .unwrap()
@@ -430,18 +797,17 @@ mod tests {
             let unchanged_hash = hash(&s);
             let mut snapshot = s.clone();
             let mut branch = s.fork();
-            assert!(std::ptr::eq(&*s.bases, &*snapshot.bases));
             assert!(std::ptr::eq(&*s.deploy_rows, &*branch.deploy_rows));
-            snapshot.bases["未知🌸"]["nested"][0] = json!(2);
+            snapshot.bases.extra.get_mut("未知🌸").unwrap()["nested"][0] = json!(2);
             snapshot.deploy_rows["未知🌸"]["nested"][0] = json!(2);
-            branch.bases["1"] = json!(7);
+            branch.bases[1] = 7.;
             branch.deploy_rows["1"] = json!([3, 2, 1]);
             assert_eq!(serde_json::to_value(&s).unwrap(), unchanged);
             assert_eq!(hash(&s), unchanged_hash);
             same(&snapshot);
             same(&branch);
             let frozen_snapshot = serde_json::to_string(&snapshot).unwrap();
-            s.bases["1"] = json!(9);
+            s.bases[1] = 9.;
             s.deploy_rows["1"] = json!([1]);
             assert_eq!(serde_json::to_string(&snapshot).unwrap(), frozen_snapshot);
             let loaded: State = serde_json::from_value(serde_json::to_value(&s).unwrap()).unwrap();

@@ -1,4 +1,4 @@
-use crate::geometry::{adjacent, can_place, deployment_rows, distance, empty_for};
+use crate::geometry::{adjacent, can_place, distance, empty_for};
 use crate::model::{
     COMMANDS, Catalog, Command, Failure, Kind, Point, State, Unit, ensure, extra_number,
 };
@@ -51,14 +51,42 @@ pub fn reserve(u: &Unit, kind: &Kind, catalog: &Catalog) -> crate::model::Charge
 
 /// getStats 的移动依赖投影：只计算睡眠、冻结、眩晕、操作预算和移动力。
 /// 公式和时钟来自 TS，不计算移动入口不读取的攻击、治疗和攻击光环字段。
+pub struct Mobility {
+    pub locked: bool,
+    pub left: f64,
+    pub movement: f64,
+    pub limit: f64,
+    pub sleeping: bool,
+    pub adjacent_enemy: bool,
+    pub frozen: bool,
+    pub stunned: bool,
+    pub attack_bonus: f64,
+    pub inner_fire: bool,
+}
 pub fn movement_stats(s: &State, u: &Unit, catalog: &Catalog) -> (bool, f64, f64) {
+    let q = mobility(s, u, catalog);
+    (q.locked, q.left, q.movement)
+}
+pub fn mobility(s: &State, u: &Unit, catalog: &Catalog) -> Mobility {
     let age = s.turn(u.owner) + u.offset / 2.0 - u.born;
     let sleeping = if catalog.by_kind(&u.kind).landmark.is_some() {
         u.hp <= 0.0
     } else {
         age <= 0.0 || (!u.silenced && u.has("23") && age < 2.0)
     };
-    let locked = sleeping || s.effect(u, "freeze") || s.effect(u, "stun");
+    let (mut frozen, mut stunned, mut inner_fire, mut attack_bonus) = (false, false, false, 0.);
+    for e in &u.effects {
+        if s.active_effect(e, Some(u)) {
+            match e.kind {
+                crate::model::EffectKind::Freeze => frozen = true,
+                crate::model::EffectKind::Stun => stunned = true,
+                crate::model::EffectKind::InnerFire => inner_fire = true,
+                crate::model::EffectKind::Attack => attack_bonus += e.amount.unwrap_or(0.),
+                _ => {}
+            }
+        }
+    }
+    let locked = sleeping || frozen || stunned;
     let limit = (if !u.silenced && u.has("u27") && age == 1.0 {
         2.0
     } else {
@@ -69,26 +97,30 @@ pub fn movement_stats(s: &State, u: &Unit, catalog: &Catalog) -> (bool, f64, f64
     } else {
         (limit - u.operations).max(0.0)
     };
-    let mut movement = catalog.by_kind(&u.kind).movement;
-    if !u.silenced
+    let adjacent_enemy = !u.silenced
         && u.has("12")
         && s.units
             .iter()
-            .any(|v| v.side() != u.owner && v.id != u.id && adjacent(u, v))
-    {
-        movement -= 1.0;
+            .any(|v| v.side() != u.owner && v.id != u.id && adjacent(u, v));
+    let movement = catalog.by_kind(&u.kind).movement - f64::from(adjacent_enemy);
+    Mobility {
+        locked,
+        left,
+        movement,
+        limit,
+        sleeping,
+        adjacent_enemy,
+        frozen,
+        stunned,
+        attack_bonus,
+        inner_fire,
     }
-    (locked, left, movement)
 }
 pub fn stage(s: &State, c: &Command, catalog: &Catalog) -> Result<(), Failure> {
     stage_with_transit(s, c, || transit(s, catalog).map(str::to_owned))
 }
 pub fn transit<'a>(s: &'a State, catalog: &Catalog) -> Option<&'a str> {
-    if let Some(id) = s
-        .extra
-        .get("transitUnitId")
-        .and_then(serde_json::Value::as_str)
-    {
+    if let Some(id) = s.transit_unit_id.as_deref() {
         return Some(id);
     }
     s.units
@@ -106,9 +138,7 @@ pub fn refresh_transit(s: &mut State, c: &Command, catalog: &Catalog) {
     let id = if c.kind == "move" {
         c.unit_id.as_deref()
     } else {
-        s.extra
-            .get("transitUnitId")
-            .and_then(serde_json::Value::as_str)
+        s.transit_unit_id.as_deref()
     };
     let moving = id
         .and_then(|id| s.unit(id))
@@ -119,12 +149,7 @@ pub fn refresh_transit(s: &mut State, c: &Command, catalog: &Catalog) {
                 && !empty_for(s, u, catalog)
         })
         .map(|u| u.id.clone());
-    if let Some(id) = moving {
-        s.extra
-            .insert("transitUnitId".into(), serde_json::json!(id));
-    } else {
-        s.extra.remove("transitUnitId");
-    }
+    s.transit_unit_id = moving.map(Into::into).into();
 }
 pub fn stage_with_transit(
     s: &State,
@@ -139,9 +164,7 @@ pub fn stage_with_transit(
         "此命令只接受浩劫2.0局面；旧版对局不会被静默迁移。",
     )?;
     ensure(
-        !s.extra
-            .get("winner")
-            .is_some_and(|w| !w.is_null() && w != false && w != 0),
+        !s.winner.is_some_and(crate::model::Winner::terminal),
         "对局已经结束，可悔棋或开新局。",
     )?;
     ensure(
@@ -176,7 +199,7 @@ pub fn stage_with_transit(
         "第0回合仅能部署、装备、启用或储存神龛。",
     )?;
     ensure(
-        !s.extra.get("summonOffer").is_some_and(|v| !v.is_null()) || c.kind == "choose-summons",
+        s.summon_offer.is_none() || c.kind == "choose-summons",
         "请先从候选召唤中选出两个结果。",
     )?;
     ensure(
@@ -441,9 +464,12 @@ pub fn sync(s: &mut State, catalog: &Catalog) {
     crate::resolution::normalize_guards(s);
     sync_banners(s, catalog);
     crate::stats::prune_siphons(s, catalog);
-    s.deploy_rows = json!({"1":deployment_rows(s,1),"2":deployment_rows(s,2)}).into();
+    s.deploy_rows = Default::default();
 }
 pub fn sync_banners(s: &mut State, catalog: &Catalog) {
+    if s.landmarks.is_none() && !s.units.placement().banner_changes() {
+        return;
+    }
     let mut banners = [0.0; 3];
     for l in s.landmarks() {
         if l.live() && !l.silenced && l.has("s8") {
@@ -542,8 +568,8 @@ mod tests {
                 s.phase = "play".into();
                 s.summon_slots = 0.0;
                 s.ply = 5.0;
-                s.turns.insert("1".into(), 3.0);
-                s.turns.insert("2".into(), 2.0);
+                s.turns[1] = 3.0;
+                s.turns[2] = 2.0;
                 let mut stationary = crate::resolution::template(
                     &s,
                     "u12p",
@@ -568,7 +594,7 @@ mod tests {
                 mover.reserve.charge = 1.0;
                 mover.reserve.ready_charge = 1.0;
                 mover.reserve.charge_type = crate::model::ChargeMode::Move;
-                s.units = vec![stationary, mover];
+                s.units = vec![stationary, mover].into();
                 if reversed {
                     s.units.reverse();
                 }
@@ -583,7 +609,7 @@ mod tests {
                 c.x = Some(3.0);
                 let escaped = crate::command::apply_runtime(&restored, &c, &catalog).unwrap();
                 assert_eq!(transit(&escaped, &catalog), None);
-                assert!(!escaped.extra.contains_key("transitUnitId"));
+                assert!(escaped.transit_unit_id.is_none());
                 assert_eq!(escaped.unit("stationary").unwrap().moves, 1.0);
                 assert!(crate::lifecycle::prepare_end(&escaped, &catalog).is_ok());
             }
@@ -599,8 +625,8 @@ mod tests {
             state.phase = "play".into();
             state.summon_slots = 0.0;
             state.ply = 5.0;
-            state.turns.insert("1".into(), 3.0);
-            state.turns.insert("2".into(), 2.0);
+            state.turns[1] = 3.0;
+            state.turns[2] = 2.0;
             let mut stationary = crate::resolution::template(
                 &state,
                 "u12p",
@@ -622,7 +648,7 @@ mod tests {
                 unit.moves = 1.0;
                 unit.born = 0.0;
             }
-            state.units = vec![stationary, mover];
+            state.units = vec![stationary, mover].into();
             assert_eq!(transit(&state, &catalog), Some("mover"));
             let mut command = Command::new("move");
             command.unit_id = Some("mover".into());

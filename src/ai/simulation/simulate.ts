@@ -1,7 +1,8 @@
 import { applyCommand } from '../../engine/commands/game';
 import { RuleError } from '../../engine/core/state';
 import type { Command, GameState } from '../../engine/types';
-import { hash, positionKey } from '../observation';
+import { structuredKey, structuredSeed } from './structured-key';
+import { positionKey } from '../observation';
 export interface Outcome {
   state: GameState;
   weight: number;
@@ -71,13 +72,13 @@ export function distribution(
     }
     if (sampled) {
       outcomes.length = 0;
-      const seed = hash(sampleKey === undefined ? keyOf(s) + JSON.stringify(c) + salt : sampleKey);
+      const seed = structuredSeed(sampleKey ?? [keyOf(s), structuredKey(c), salt]);
       for (let lane = 0; lane < samples; lane++) {
         let index = 0;
         outcomes.push({
           state: run([], () => {
             // 使用共用的独立分层样本；不读取 state.rng，不以未来随机结果为条件。
-            const jitter = (hash(`${seed}:${index++}:${lane}`) + 0.5) / 4294967296;
+            const jitter = (structuredSeed([seed, index++, lane]) + 0.5) / 4294967296;
             return index === 1 ? (lane + jitter) / samples : jitter;
           }),
           weight: 1 / samples,

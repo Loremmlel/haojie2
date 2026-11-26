@@ -123,8 +123,7 @@ fn make_window(s: &State, side: usize, delta: u8) -> State {
     view.active = side;
     view.phase = "play".into();
     view.pending.clear();
-    view.turns
-        .insert(side.to_string(), s.turn(side) + f64::from(delta != 0));
+    view.turns[side] = s.turn(side) + f64::from(delta != 0);
     view.units
         .retain(|u| !u.extra.contains_key("expiresAt") || extra_number(u, "expiresAt") > view.ply);
     if delta != 0 {

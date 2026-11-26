@@ -1,6 +1,6 @@
-use crate::geometry::{Target, adjacent, attack_path, cell_iter};
+use crate::geometry::{Target, attack_path, cell_iter};
 use crate::model::{Catalog, Kind, State, Unit, extra_number};
-use crate::movement::{movement_stats, reserve};
+use crate::movement::{mobility, reserve};
 use serde::Serialize;
 use std::borrow::Cow;
 
@@ -36,15 +36,16 @@ pub fn banner_count(s: &State, owner: usize) -> usize {
 pub fn stats(s: &State, u: &Unit, catalog: &Catalog) -> Stats {
     let d = catalog.by_kind(&u.kind);
     let enabled = !u.silenced;
-    let age = s.turn(u.owner) + u.offset / 2.0 - u.born;
-    let frozen = s.effect(u, "freeze");
-    let stunned = s.effect(u, "stun");
-    let sleeping = if d.landmark.is_some() {
-        u.hp <= 0.0
-    } else {
-        age <= 0.0 || (enabled && u.has("23") && age < 2.0)
-    };
-    let (locked, left, movement) = movement_stats(s, u, catalog);
+    let mobility = mobility(s, u, catalog);
+    let crate::movement::Mobility {
+        locked,
+        left,
+        movement,
+        frozen,
+        stunned,
+        sleeping,
+        ..
+    } = mobility;
     let mut attack = d.attack + extra_number(u, "attackBonus");
     let mut range = d.range + extra_number(u, "rangeBonus");
     let mut actions = if d.landmark.is_some() || (d.actions > 0.0 && d.actions < 1.0) {
@@ -69,8 +70,8 @@ pub fn stats(s: &State, u: &Unit, catalog: &Catalog) -> Stats {
     if enabled && u.has("15") {
         let r = reserve(u, &Kind::Number(15), catalog);
         if r.charge_type.as_str() == "attack" {
-            attack += r.charge * catalog.rule("/accumulator/attack");
-            range += r.charge * catalog.rule("/accumulator/range");
+            attack += r.charge * catalog.combat.accumulator.attack;
+            range += r.charge * catalog.combat.accumulator.range;
         }
     }
     if enabled && u.has("u2") {
@@ -88,28 +89,17 @@ pub fn stats(s: &State, u: &Unit, catalog: &Catalog) -> Stats {
     if u.weapon("u11") {
         attack += 5.0;
     }
-    if enabled
-        && u.has("12")
-        && s.units
-            .iter()
-            .any(|v| v.side() != u.owner && v.id != u.id && adjacent(u, v))
-    {
-        actions -= 1.0;
-    }
-    attack += u
-        .effects
-        .iter()
-        .filter(|e| e.kind == "attack" && s.active_effect(e, Some(u)))
-        .map(|e| e.amount.unwrap_or(0.0))
-        .sum::<f64>();
+    actions -= f64::from(mobility.adjacent_enemy);
+    attack += mobility.attack_bonus;
     if !u.any(&["10", "s7"]) && u.side() == u.owner {
         let sources = s
             .units
+            .placement()
+            .sages()
             .iter()
+            .map(|&i| &s.units[i])
             .filter(|v| {
-                v.has("sage")
-                    && v.owner == u.owner
-                    && !v.silenced
+                v.owner == u.owner
                     && attack_path(
                         s,
                         v,
@@ -127,10 +117,10 @@ pub fn stats(s: &State, u: &Unit, catalog: &Catalog) -> Stats {
                     .is_some()
             })
             .count();
-        attack += sources as f64 * catalog.rule("/sageAuraAttack");
+        attack += sources as f64 * catalog.combat.sage_aura_attack;
         attack += banner_count(s, u.owner) as f64 * 10.0;
     }
-    if s.effect(u, "inner-fire") {
+    if mobility.inner_fire {
         attack = u.hp;
     }
     let negative = d.attack < 0.0 || (enabled && u.has("s14"));
@@ -156,19 +146,8 @@ pub fn stats(s: &State, u: &Unit, catalog: &Catalog) -> Stats {
         actions: actions.max(0.0),
         remaining,
         movement,
-        // 固定模式复用只读字面量；兼容输入的其他字符串仍拥有原内容。
-        mode: match u.mode.as_str() {
-            "none" => Cow::Borrowed("none"),
-            "move" => Cow::Borrowed("move"),
-            "attack" => Cow::Borrowed("attack"),
-            "skill" => Cow::Borrowed("skill"),
-            _ => Cow::Owned(u.mode.clone()),
-        },
-        operation_limit: (if enabled && u.has("u27") && age == 1.0 {
-            2.0
-        } else {
-            1.0
-        }) + extra_number(u, "extraOperations"),
+        mode: Cow::Borrowed(u.mode.as_str()),
+        operation_limit: mobility.limit,
         operations_left: left,
         frozen,
         stunned,
@@ -181,22 +160,14 @@ pub fn prune_siphons(s: &mut State, catalog: &Catalog) {
         .siphons
         .iter()
         .filter(|link| {
-            let Some(u) = s
-                .units
-                .iter()
-                .find(|u| Some(u.id.as_str()) == link["sourceId"].as_str())
-            else {
+            let Some(u) = s.units.iter().find(|u| u.id == link.source_id) else {
                 return false;
             };
             if u.silenced {
                 return false;
             }
-            let a = link["fromId"]
-                .as_str()
-                .and_then(|id| crate::geometry::find_target(s, id));
-            let b = link["toId"]
-                .as_str()
-                .and_then(|id| crate::geometry::find_target(s, id));
+            let a = crate::geometry::find_target(s, &link.from_id);
+            let b = crate::geometry::find_target(s, &link.to_id);
             let range = stats(s, u, catalog).range;
             a.zip(b).is_some_and(|(a, b)| {
                 attack_path(s, u, &a, range, None, false).is_some()

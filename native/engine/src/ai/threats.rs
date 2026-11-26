@@ -8,17 +8,8 @@ use crate::{
     model::{Catalog, Point, State, Unit},
 };
 
-#[derive(Clone, Copy)]
-pub struct Packet {
-    pub damage: f64,
-    pub probability: f64,
-}
-fn packet(damage: f64, probability: f64) -> Packet {
-    Packet {
-        damage,
-        probability,
-    }
-}
+pub use crate::attack_profile::Packet;
+use crate::attack_profile::{attack_profile, packet};
 pub fn ready(s: &State, u: &Unit, c: &Catalog) -> bool {
     let st = stats_for(s, u, c);
     st.remaining > 0.
@@ -47,41 +38,8 @@ pub fn hit_packets(
             packets = packets
                 .into_iter()
                 .flat_map(|p| {
-                    let choices = match k.key_ref().as_ref() {
-                        "1" => vec![
-                            packet(
-                                p.damage + c.rule("/charger/heavyBonus"),
-                                c.rule("/charger/heavyChance"),
-                            ),
-                            packet(
-                                p.damage + c.rule("/charger/bonus"),
-                                c.rule("/charger/criticalChance") - c.rule("/charger/heavyChance"),
-                            ),
-                            packet(p.damage, 1. - c.rule("/charger/criticalChance")),
-                        ],
-                        "u1" => vec![
-                            packet(
-                                c.rule("/superCritical/lethalDamage"),
-                                c.rule("/superCritical/lethalChance"),
-                            ),
-                            packet(p.damage * 2., c.rule("/superCritical/doubleChance")),
-                            packet(
-                                p.damage,
-                                1. - c.rule("/superCritical/lethalChance")
-                                    - c.rule("/superCritical/doubleChance"),
-                            ),
-                        ],
-                        "u8" => {
-                            let rate = (c.rule("/vampire/base")
-                                + c.rule("/vampire/perKill") * u.kills)
-                                .min(1.);
-                            vec![packet(p.damage * 2., rate), packet(p.damage, 1. - rate)]
-                        }
-                        "u27" if t.unit.is_none() => vec![packet(c.rule("/minerBaseDamage"), 1.)],
-                        _ => vec![packet(p.damage, 1.)],
-                    };
-                    choices
-                        .into_iter()
+                    attack_profile(&c.combat, &k, p.damage, u.kills, t.unit.is_none())
+                        .packets()
                         .map(move |q| packet(q.damage, p.probability * q.probability))
                 })
                 .collect();
@@ -95,7 +53,7 @@ pub fn hit_packets(
                 if attack > 0. {
                     attack
                 } else if full {
-                    c.rule("/catapultMarkDamage")
+                    c.combat.catapult_mark_damage
                 } else {
                     0.
                 },
@@ -107,7 +65,7 @@ pub fn hit_packets(
         if passive(s, v) {
             if v.has("u18") {
                 for p in &mut packets {
-                    if p.damage <= c.rule("/kingAttackImmunity") {
+                    if p.damage <= c.combat.king_attack_immunity {
                         p.damage = 0.;
                     }
                 }
@@ -123,7 +81,7 @@ pub fn hit_packets(
             };
             if v.has("24") && frontal {
                 for p in &mut packets {
-                    p.damage = p.damage.min(c.rule("/frontDamageCap"));
+                    p.damage = p.damage.min(c.combat.front_damage_cap);
                 }
             }
         }
@@ -133,10 +91,10 @@ pub fn hit_packets(
                 .flat_map(|p| {
                     if p.damage > 0. {
                         vec![
-                            packet(0., p.probability * c.rule("/littleGoldImmunity")),
+                            packet(0., p.probability * c.combat.little_gold_immunity),
                             packet(
                                 p.damage,
-                                p.probability * (1. - c.rule("/littleGoldImmunity")),
+                                p.probability * (1. - c.combat.little_gold_immunity),
                             ),
                         ]
                     } else {
@@ -161,48 +119,15 @@ pub fn pressure(s: &State, u: &Unit, t: &Target, ignore: &str, c: &Catalog) -> f
             view.units.retain(|v| v.id != t.id);
             view.units.push(v.fork());
         }
-        let enemies: Vec<_> = geometry::targets(&view)
-            .into_iter()
-            .filter(|v| v.unit.as_ref().map_or(v.owner, |v| v.side()) != u.owner)
-            .collect();
-        let inside = |p: Point| {
-            geometry::inside(p)
-                && (p.x - u.x).abs() <= c.rule("/firelord/radius")
-                && (p.y - u.y).abs() <= c.rule("/firelord/radius")
-        };
-        let mut candidates: Vec<_> = enemies
-            .iter()
-            .filter(|v| v.footprint().into_iter().any(inside))
-            .collect();
-        candidates.sort_by(|a, b| {
-            b.unit
-                .as_ref()
-                .map_or(hp(s, b.owner), |v| v.hp)
-                .total_cmp(&a.unit.as_ref().map_or(hp(s, a.owner), |v| v.hp))
-                .then(a.at.y.total_cmp(&b.at.y))
-                .then(a.at.x.total_cmp(&b.at.x))
-                .then(a.id.cmp(&b.id))
-        });
-        let Some(target) = candidates.first() else {
+        let Some(strike) = crate::firelord::strike(&view, u, &c.combat) else {
             return 0.;
         };
-        let mut cells: Vec<_> = target
-            .footprint()
-            .into_iter()
-            .filter(|p| inside(*p))
-            .collect();
-        cells.sort_by(|a, b| a.y.total_cmp(&b.y).then(a.x.total_cmp(&b.x)));
-        let impact = cells[0];
-        return if t.footprint().contains(&impact) {
-            c.rule("/firelord/damage")
-        } else if t
-            .footprint()
-            .iter()
-            .any(|p| geometry::neighbors(impact).any(|q| q == *p))
-        {
-            c.rule("/firelord/splash")
-        } else {
+        return if !strike.victims.iter().any(|v| v.id == t.id) {
             0.
+        } else if t.footprint().contains(&strike.impact) {
+            c.combat.firelord.damage
+        } else {
+            c.combat.firelord.splash
         };
     }
     if stats_for(s, u, c).attack < 0.

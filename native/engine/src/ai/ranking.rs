@@ -78,10 +78,10 @@ pub fn target_rank(s: &State, a: &Action, cmd: &Command, t: &Target, c: &Catalog
     if cmd.kind == "cast"
         && card
             .as_ref()
-            .is_some_and(|v| v["kind"] == 18 || v["kind"] == 22)
+            .is_some_and(|v| v.kind.is("18") || v.kind.is("22"))
         && let Some(carrier) = t.unit.as_ref()
     {
-        let kind = if card.unwrap()["kind"] == 18 {
+        let kind = if card.unwrap().kind.is("18") {
             "execute"
         } else {
             "convert"
@@ -266,7 +266,7 @@ pub fn point_rank(
                 .unwrap_or("1".into())
         } else {
             crate::preparation::card(s, cmd)
-                .map(|v| crate::preparation::kind(&v["kind"]).key())
+                .map(|v| v.kind.key())
                 .unwrap_or("1".into())
         };
         let raw = ghost(s, &kind, owner, 0., p, c);
@@ -280,11 +280,9 @@ pub fn point_rank(
         if cmd.kind == "move"
             && let Some(u) = u
         {
-            let cards: Vec<_> = s.extra["hands"][u.owner.to_string()]
-                .as_array()
-                .unwrap()
+            let cards: Vec<_> = s.hands[u.owner]
                 .iter()
-                .filter(|v| !stored(c, &crate::preparation::kind(&v["kind"])))
+                .filter(|v| !stored(c, &v.kind))
                 .collect();
             if !cards.is_empty() {
                 let before = geometry::deployment_rows(s, u.owner);
@@ -305,14 +303,7 @@ pub fn point_rank(
                             gained.contains(&(at.y as usize))
                                 && geometry::can_deploy(
                                     &view,
-                                    &ghost(
-                                        &view,
-                                        &crate::preparation::kind(&card["kind"]).key(),
-                                        u.owner,
-                                        0.,
-                                        at,
-                                        c,
-                                    ),
+                                    &ghost(&view, &card.kind.key(), u.owner, 0., at, c),
                                     at,
                                     c,
                                 )

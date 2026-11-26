@@ -2,12 +2,12 @@ use super::{
     candidates,
     distribution::{self, Distribution, Outcome},
     evaluation,
-    keys::{self, Keys, SearchState},
+    keys::{self, SearchState},
     ranking::command_priority,
     settings::Difficulty,
 };
 use crate::{
-    chance, geometry,
+    geometry,
     model::{Catalog, Command, State},
     runtime,
 };
@@ -32,7 +32,6 @@ struct Node {
     sampled: bool,
 }
 struct Context<'a> {
-    keys: Keys,
     catalog: &'a Catalog,
     count: usize,
     candidates: usize,
@@ -51,7 +50,7 @@ impl Context<'_> {
         self.count >= self.stop_at
     }
     fn value(&mut self, s: &SearchState) -> f64 {
-        let key = s.position(&self.keys);
+        let key = s.position();
         if let Some(v) = self.cache.get(&key) {
             return *v;
         }
@@ -97,7 +96,7 @@ impl Context<'_> {
         if let Some(value) = u.and_then(|u| u.extra.get("rerollUsedPly")) {
             values.push(value.clone());
         }
-        keys::stringify(&json!(values))
+        crate::canonical::key(&json!(values))
     }
     fn simulate(
         &mut self,
@@ -109,21 +108,10 @@ impl Context<'_> {
         key: Option<&str>,
     ) -> Result<Distribution, String> {
         let seed = || match key {
-            Some(key) => chance::hash(key),
-            None => chance::hash(&format!(
-                "{}{}{salt}",
-                s.position(&self.keys),
-                keys::command(c)
-            )),
+            Some(key) => crate::canonical::digest(&json!(key)) as u32,
+            None => crate::canonical::digest(&json!([s.position(), keys::command(c), salt])) as u32,
         };
-        let d = distribution::distribution(
-            s,
-            c,
-            limit,
-            Some((samples, &seed)),
-            &self.keys,
-            self.catalog,
-        )?;
+        let d = distribution::distribution(s, c, limit, Some((samples, &seed)), self.catalog)?;
         self.count += d.attempts;
         if d.sampled {
             self.sampled += 1;
@@ -132,7 +120,7 @@ impl Context<'_> {
     }
 }
 fn terminal(s: &State) -> bool {
-    s.extra.contains_key("winner")
+    s.winner.is_some()
 }
 fn expand(
     ctx: &mut Context,
@@ -228,7 +216,7 @@ fn expand_inner(
                 }
                 let mut next_path = path.to_vec();
                 next_path.push(Step {
-                    before: s.fingerprint(&ctx.keys).to_owned(),
+                    before: s.fingerprint().to_owned(),
                     command,
                 });
                 let only = if d.outcomes.len() == 1 {
@@ -318,7 +306,7 @@ fn deployment_continuations(
                 && d.outcomes[0].state.active == state.active;
             let mut path = root.path.clone();
             path.push(Step {
-                before: state.fingerprint(&ctx.keys).to_owned(),
+                before: state.fingerprint().to_owned(),
                 command,
             });
             ctx.depth = ctx.depth.max(path.len());
@@ -417,7 +405,7 @@ fn attack_continuations(
                 let target = command.target_id == first.target_id;
                 let mut path = current.path.clone();
                 path.push(Step {
-                    before: state.fingerprint(&ctx.keys).to_owned(),
+                    before: state.fingerprint().to_owned(),
                     command,
                 });
                 ctx.depth = ctx.depth.max(path.len());
@@ -450,7 +438,7 @@ fn attack_continuations(
     }
     Ok(added)
 }
-fn diverse(ctx: &Context, nodes: &[Node], width: usize, seen: &mut HashSet<Rc<str>>) -> Vec<Node> {
+fn diverse(nodes: &[Node], width: usize, seen: &mut HashSet<Rc<str>>) -> Vec<Node> {
     let mut sorted = nodes.to_vec();
     sorted.sort_by(|a, b| b.score.total_cmp(&a.score));
     let mut chosen = Vec::new();
@@ -459,7 +447,7 @@ fn diverse(ctx: &Context, nodes: &[Node], width: usize, seen: &mut HashSet<Rc<st
         if !node.expandable {
             continue;
         }
-        let key = node.outcomes[0].state.position(&ctx.keys);
+        let key = node.outcomes[0].state.position();
         if seen.contains(&key) || *roots.get(&node.root).unwrap_or(&0) >= 2.max(width.div_ceil(3)) {
             continue;
         }
@@ -495,11 +483,12 @@ fn rollout(
         let Some(choice) = nodes.first() else {
             break;
         };
-        let mut draw = (f64::from(chance::hash(&ctx.scenario(
+        let mut draw = (f64::from(crate::canonical::digest(&json!(ctx.scenario(
             &state,
             &choice.path[0].command,
             scenario,
-        ))) + 0.5)
+        ))) as u32)
+            + 0.5)
             / 4294967296.;
         let mut selected = choice.outcomes.last().unwrap();
         for out in &choice.outcomes {
@@ -602,11 +591,8 @@ fn reconsider(ctx: &mut Context, s: &State, nodes: &[Node]) -> Result<(Vec<Node>
         if ctx.stopped() {
             break;
         }
-        let key = keys::stringify(&json!(
-            node.path
-                .iter()
-                .map(|p| keys::command_value(&p.command))
-                .collect::<Vec<_>>()
+        let key = crate::canonical::key(&json!(
+            node.path.iter().map(|p| &p.command).collect::<Vec<_>>()
         ));
         if !seen.insert(key) {
             continue;
@@ -637,7 +623,7 @@ pub fn decide(
     catalog: &Catalog,
 ) -> Result<Value, String> {
     let s = SearchState::new(crate::options::position(observation)?);
-    if s.extra.contains_key("mode") {
+    if s.mode.is_some() {
         return Err("Rust AI supports classic only".into());
     }
     let cfg = difficulty.settings();
@@ -648,10 +634,8 @@ pub fn decide(
         0
     };
     let search_max = max - reserve;
-    let keys = Keys::new(observation);
-    let scenario_seed = chance::hash(&s.position(&keys));
+    let scenario_seed = crate::canonical::digest(&json!(s.position())) as u32;
     let mut ctx = Context {
-        keys,
         catalog,
         count: 0,
         candidates: 0,
@@ -687,7 +671,7 @@ pub fn decide(
         search_max
     };
     let mut seen = HashSet::new();
-    let mut beam = diverse(&ctx, &roots, cfg.width, &mut seen);
+    let mut beam = diverse(&roots, cfg.width, &mut seen);
     for _ in 2..=cfg.depth {
         if synthesis || beam.is_empty() || ctx.stopped() {
             break;
@@ -715,7 +699,7 @@ pub fn decide(
             }
             children.extend(next);
         }
-        beam = diverse(&ctx, &children, cfg.width, &mut seen);
+        beam = diverse(&children, cfg.width, &mut seen);
     }
     let mut choices: Vec<_> = by_root.into_values().collect();
     choices.sort_by(|a, b| b.score.total_cmp(&a.score));
@@ -749,11 +733,11 @@ pub fn decide(
                 if ctx.stopped() {
                     break;
                 }
-                let mut draw = (f64::from(chance::hash(&format!(
-                    "{}:reply:{sample}",
-                    s.fingerprint(&ctx.keys)
-                ))) + 0.5)
-                    / 4294967296.;
+                let mut draw =
+                    (f64::from(
+                        crate::canonical::digest(&json!([s.fingerprint(), "reply", sample])) as u32,
+                    ) + 0.5)
+                        / 4294967296.;
                 let mut state = Rc::clone(&node.outcomes.last().unwrap().state);
                 for out in &node.outcomes {
                     draw -= out.weight;
@@ -810,7 +794,10 @@ pub fn decide(
             .filter(|n| selected.as_ref().unwrap().score - n.score <= cfg.noise)
             .take(3)
             .collect();
-        selected = Some(near[chance::hash(s.fingerprint(&ctx.keys)) as usize % near.len()].clone());
+        selected = Some(
+            near[(crate::canonical::digest(&json!(s.fingerprint())) as u32) as usize % near.len()]
+                .clone(),
+        );
     }
     let exhausted = ctx.stopped();
     let node_limit = ctx.count >= ctx.stop_at;
@@ -834,7 +821,7 @@ pub fn decide(
     }
     let plan = selected.map(|n| n.path).unwrap_or_default();
     Ok(
-        json!({"command":plan.first().map(|p|keys::command_value(&p.command)),"plan":plan.iter().map(|p|json!({"before":p.before,"command":keys::command_value(&p.command)})).collect::<Vec<_>>(),
+        json!({"command":plan.first().map(|p|&p.command),"plan":plan.iter().map(|p|json!({"before":p.before,"command":&p.command})).collect::<Vec<_>>(),
         "stats":{"simulations":ctx.count,"candidates":ctx.candidates,"depth":ctx.depth,"replies":ctx.replies,"sampled":ctx.sampled,"exhausted":exhausted||ctx.stopped(),"mode":"work","stopReason":if node_limit||ctx.count>=max{"nodes"}else{"complete"},"replyCandidates":reply_candidates,"replySamples":reply_samples,"selectedDepth":plan.len(),"endTurnChecks":checks,"endTurnImproved":improved}}),
     )
 }
@@ -859,7 +846,7 @@ pub fn teacher_next(
         .as_array()
         .ok_or("invalid teacher plans")?;
     let cached = plan.first().filter(|p| {
-        p["command"]["type"] != "end" && p["before"] == keys::public_fingerprint(observation)
+        p["command"]["type"] != "end" && p["before"] == crate::canonical::key(observation)
     });
     let decision = if let Some(next) = cached {
         json!({"command":next["command"],"plan":plan,"stats":{"simulations":0,"candidates":0,"depth":0,"replies":0,"sampled":0,"exhausted":false,"cached":true}})

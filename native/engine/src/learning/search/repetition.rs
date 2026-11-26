@@ -54,13 +54,9 @@ fn normalize_unit(u: &mut Unit, ply: f64, turns: &[f64; 3], deployments: &[f64])
         map_time(u.extra.get_mut(field), |t| remaining(t, clock));
     }
     map_time(u.extra.get_mut("rerollUsedPly"), |t| used(t, ply));
-    if let Some(hits) = u
-        .extra
-        .get_mut("receivedDamage")
-        .and_then(Value::as_array_mut)
-    {
-        for hit in hits {
-            map_time(hit.get_mut("ply"), |t| (ply - t).min(2.));
+    if let Some(hits) = &mut u.received_damage {
+        for hit in hits.iter_mut() {
+            hit.ply = (ply - hit.ply).min(2.);
         }
     }
     for effect in &mut u.effects {
@@ -82,7 +78,8 @@ pub(crate) fn repetition_key(view: &PublicPosition) -> u128 {
     let mut public = state.fork();
     public.serial = 0;
     public.ply = 0.;
-    public.turns.clear();
+    // v5 的重复历史仅写入影响当前改判的席位，保留已有检查点中的键。
+    let mut relevant_turns = std::collections::BTreeMap::new();
     let mut deployments: Vec<_> = state.units.iter().map(|u| u.deployed_at).collect();
     deployments.sort_unstable_by(f64::total_cmp);
     deployments.dedup();
@@ -107,50 +104,37 @@ pub(crate) fn repetition_key(view: &PublicPosition) -> u128 {
         }
     }
     for (owner, &turn) in turns.iter().enumerate().skip(1) {
-        let side = owner.to_string();
-        if let Some(hand) = public
-            .extra
-            .get_mut("hands")
-            .and_then(|v| v.get_mut(&side))
-            .and_then(Value::as_array_mut)
-        {
-            for card in hand {
-                // 当回合新抽的 U13 在前五个己方回合有一次自身改判。
-                if card["kind"] == "u13" && card["summonedPly"] == ply && card["rerolled"] != true {
-                    public.turns.insert(side.clone(), f64::from(turn <= 5.));
+        for card in public.hands[owner].iter_mut() {
+            if card.kind.is("u13") && card.summoned_ply == Some(ply) && card.rerolled != Some(true)
+            {
+                relevant_turns.insert(owner.to_string(), f64::from(turn <= 5.));
+            }
+            if let Some(t) = card.drawn_at.as_mut() {
+                *t = 0.;
+            }
+            if let Some(t) = card.expires_at.as_mut() {
+                *t = remaining(*t, turn);
+            }
+            if let Some(t) = card.summoned_ply.as_mut() {
+                *t = used(*t, ply);
+            }
+        }
+        if let Some(a) = public.auras.as_mut() {
+            for v in a[owner].iter_mut() {
+                if let Some(t) = v.used_ply.as_mut() {
+                    *t = used(*t, ply);
                 }
-                map_time(card.get_mut("drawnAt"), |_| 0.);
-                map_time(card.get_mut("expiresAt"), |t| remaining(t, turn));
-                map_time(card.get_mut("summonedPly"), |t| used(t, ply));
-            }
-        }
-        if let Some(auras) = public
-            .extra
-            .get_mut("auras")
-            .and_then(|v| v.get_mut(&side))
-            .and_then(Value::as_array_mut)
-        {
-            for aura in auras {
-                map_time(aura.get_mut("usedPly"), |t| used(t, ply));
             }
         }
     }
-    for field in ["hazards", "iceMarks"] {
-        if let Some(rows) = public.extra.get_mut(field).and_then(Value::as_array_mut) {
-            for row in rows {
-                let offset = if field == "iceMarks" {
-                    row["sourceId"]
-                        .as_str()
-                        .and_then(|id| state.unit(id))
-                        .map_or(0., |u| u.offset)
-                } else {
-                    0.
-                };
-                map_time(row.get_mut("due"), |t| remaining(t, ply + offset));
-            }
-        }
+    for h in public.hazards.iter_mut() {
+        h.due = remaining(h.due, ply);
     }
-    StateKey::new(crate::canonical::bytes(&public)).short
+    for m in public.ice_marks.iter_mut() {
+        let offset = state.unit(&m.source_id).map_or(0., |u| u.offset);
+        m.due = remaining(m.due, ply + offset);
+    }
+    StateKey::new(public.repetition_bytes(&relevant_turns)).short
 }
 
 #[derive(Default, Clone, Deserialize, Serialize)]

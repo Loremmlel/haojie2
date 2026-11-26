@@ -1,6 +1,6 @@
 //! 配方由 TS 初始化注入。材料移除不是死亡，先在独立视图校验落点，再原子提交。
 use crate::geometry::can_deploy;
-use crate::model::{Catalog, Command, Failure, Point, State, ensure, number};
+use crate::model::{Catalog, Command, Failure, Point, State, ensure};
 use crate::preparation::{hand, hand_mut, kind};
 use crate::resolution::{Resolution, deploy_unit, template};
 use serde_json::{Value, json};
@@ -19,11 +19,10 @@ pub fn materials(s: &State, recipe: &Value) -> Vec<String> {
         hand(s)
             .iter()
             .filter(|c| {
-                c["kind"] == recipe["material"]
-                    && c.get("expiresAt")
-                        .is_none_or(|v| number(v) > s.turns[&s.active.to_string()])
+                c.kind == kind(&recipe["material"])
+                    && c.expires_at.is_none_or(|v| v > s.turns[s.active])
             })
-            .map(|c| c["id"].as_str().unwrap().into())
+            .map(|c| c.id.clone())
             .collect()
     }
 }
@@ -99,26 +98,21 @@ pub fn synthesize(
     if recipe["source"] == "board" {
         s.units.retain(|u| !ids.contains(&u.id));
         s.siphons.retain(|l| {
-            ["sourceId", "fromId", "toId"]
+            [&l.source_id, &l.from_id, &l.to_id]
                 .iter()
-                .all(|k| !ids.iter().any(|id| l[k] == *id))
+                .all(|k| !ids.iter().any(|id| *k == id))
         });
-        s.extra
-            .get_mut("iceMarks")
-            .unwrap()
-            .as_array_mut()
-            .unwrap()
-            .retain(|m| !ids.iter().any(|id| m["sourceId"] == *id));
+        s.ice_marks.retain(|m| !ids.contains(&m.source_id));
     } else {
-        hand_mut(s).retain(|c| !ids.iter().any(|id| c["id"] == *id));
+        hand_mut(s).retain(|c| !ids.contains(&c.id));
     }
     if result == "laoqian" {
-        s.extra
-            .entry("auras")
-            .or_insert_with(|| json!({"1":[],"2":[]}))[s.active.to_string()]
-        .as_array_mut()
-        .unwrap()
-        .push(json!({"kind":"laoqian"}));
+        s.auras_mut(s.active).push(crate::model::Aura {
+            kind: kind(&recipe["result"]),
+            used_ply: Default::default(),
+            parity: Default::default(),
+            extra: Default::default(),
+        });
         ctx.emit(
             s,
             json!({"type":"skill","owner":s.active,"text":"合成 · 牢千K"}),

@@ -1,5 +1,5 @@
 use crate::geometry::{Target, attack_path, covers, find_target, frontal};
-use crate::model::{Catalog, Failure, State, Unit, extra_number, number};
+use crate::model::{Catalog, Failure, State, Unit, extra_number};
 use crate::movement::sync_banners as sync;
 use crate::resolution::{Resolution, active_target, add_unit, faction, guardian};
 use crate::stats::stats;
@@ -120,7 +120,7 @@ fn effects(s: &State, t: &Target) -> Vec<crate::model::Effect> {
     t.unit
         .as_ref()
         .map(|u| u.effects.clone())
-        .unwrap_or_else(|| s.base_effects[&t.owner.to_string()].clone())
+        .unwrap_or_else(|| s.base_effects[t.owner].clone())
 }
 pub fn set_effects(s: &mut State, t: &Target, e: Vec<crate::model::Effect>) {
     if t.unit.is_some() {
@@ -128,7 +128,7 @@ pub fn set_effects(s: &mut State, t: &Target, e: Vec<crate::model::Effect>) {
             u.effects = e;
         }
     } else {
-        s.base_effects.insert(t.owner.to_string(), e);
+        s.base_effects[t.owner] = e;
     }
 }
 pub fn protected(
@@ -189,13 +189,13 @@ pub fn heal(
         .unit
         .as_ref()
         .map(|u| u.max_hp - u.hp)
-        .unwrap_or(300.0 - number(&s.bases[t.owner.to_string()]));
+        .unwrap_or(300.0 - s.bases[t.owner]);
     let gain = amount.min(gap).max(0.0);
     if let Some(u) = s.unit_mut(&t.id) {
         u.hp = ((u.hp + gain) * 1e6).round() / 1e6;
     } else if t.unit.is_none() {
-        let p = t.owner.to_string();
-        s.bases[&p] = json!(number(&s.bases[&p]) + gain);
+        let p = t.owner;
+        s.bases[p] += gain;
     }
     if gain != 0.0 {
         ctx.emit(
@@ -216,7 +216,7 @@ pub fn heal(
         .unit
         .as_ref()
         .map(|u| u.hp >= u.max_hp)
-        .unwrap_or(number(&s.bases[t.owner.to_string()]) >= 300.0);
+        .unwrap_or(s.bases[t.owner] >= 300.0);
     if full {
         for e in effects(s, &t)
             .into_iter()
@@ -248,7 +248,7 @@ pub fn heal(
             damage(
                 s,
                 &t,
-                catalog.rule("/catapultMarkDamage"),
+                catalog.combat.catapult_mark_damage,
                 &source,
                 catalog,
                 ctx,
@@ -324,11 +324,13 @@ pub fn kill(
                     s.serial += 1;
                     id
                 });
-            let card = json!({"id":id,"kind":k,"drawnAt":s.turns[&u.owner.to_string()],"summonedPly":s.ply});
-            s.extra.get_mut("hands").unwrap()[u.owner.to_string()]
-                .as_array_mut()
-                .unwrap()
-                .push(card);
+            let card = crate::model::Card::new(
+                id.as_str().unwrap().into(),
+                k.clone(),
+                s.turns[u.owner],
+                s.ply,
+            );
+            s.hands[u.owner].push(card);
             ctx.emit(s,json!({"type":"skill","owner":u.owner,"text":format!("{}返回储存区",catalog.by_kind(k).name)}),None);
         }
     }
@@ -353,21 +355,14 @@ pub fn kill(
         )),
     );
     s.siphons
-        .retain(|l| l["sourceId"] != u.id && l["fromId"] != u.id && l["toId"] != u.id);
-    s.extra
-        .get_mut("iceMarks")
-        .unwrap()
-        .as_array_mut()
-        .unwrap()
-        .retain(|m| m["sourceId"] != u.id);
+        .retain(|l| l.source_id != u.id && l.from_id != u.id && l.to_id != u.id);
+    s.ice_marks.retain(|m| m.source_id != u.id);
     let group_final = u.extra.get("group").is_none_or(|group| {
         !s.units.iter().any(|v| v.extra.get("group") == Some(group))
-            && ["1", "2"].iter().all(|p| {
-                !s.extra["hands"][p]
-                    .as_array()
-                    .unwrap()
+            && [1, 2].into_iter().all(|p| {
+                !s.hands[p]
                     .iter()
-                    .any(|c| c.get("group") == Some(group))
+                    .any(|c| c.group.as_deref() == group.as_str())
             })
     });
     let cities: Vec<_> = s
@@ -406,9 +401,7 @@ pub fn kill(
         && source.kind != "sacrifice"
         && source.kind != "expire";
     if u.side() != 0 && (enemy || (source.credit_friendly && source.owner == u.owner)) && !deny {
-        let p = source.owner.to_string();
-        let heads = s.extra.get_mut("heads").unwrap();
-        heads[&p] = json!(number(&heads[&p]) + 1.0);
+        s.heads[source.owner] += 1.;
         ctx.emit(
             s,
             json!({"type":"skill","owner":source.owner,"text":"+1 人头"}),
@@ -463,9 +456,7 @@ pub fn kill(
     }
     if enabled {
         if u.has("11") {
-            let p = u.owner.to_string();
-            let bonus = s.extra.get_mut("bonus").unwrap();
-            bonus[&p] = json!(number(&bonus[&p]) + 1.0);
+            s.bonus[u.owner] += 1.;
         }
         if u.has("12") {
             let start = s.events.len();
@@ -591,9 +582,9 @@ pub fn damage(
     }
     let t = active_target(s, target);
     if t.unit.is_none() {
-        let p = t.owner.to_string();
-        let loss = number(&s.bases[&p]).min(amount);
-        s.bases[&p] = json!(number(&s.bases[&p]) - loss);
+        let p = t.owner;
+        let loss = s.bases[p].min(amount);
+        s.bases[p] -= loss;
         if loss != 0.0 {
             ctx.emit(
                 s,
@@ -630,8 +621,8 @@ pub fn damage(
     }
     if !u.silenced
         && u.has("17p")
-        && s.random_with(ctx.preview, &[0., catalog.rule("/littleGoldImmunity"), 1.])?
-            < catalog.rule("/littleGoldImmunity")
+        && s.random_with(ctx.preview, &[0., catalog.combat.little_gold_immunity, 1.])?
+            < catalog.combat.little_gold_immunity
     {
         ctx.emit(s,json!({"type":"shield","to":u.actor_event(),"owner":u.owner,"action":"ward","stage":"blocked","text":"小金耶 · 免疫"}),None);
         return Ok(0.0);
@@ -639,13 +630,13 @@ pub fn damage(
     if !u.silenced
         && u.has("u18")
         && source.kind == "attack"
-        && amount <= catalog.rule("/kingAttackImmunity")
+        && amount <= catalog.combat.king_attack_immunity
     {
         ctx.emit(s,json!({"type":"shield","to":u.actor_event(),"owner":u.owner,"action":"ward","stage":"blocked","text":"王之蔑视"}),None);
         return Ok(0.0);
     }
     if !u.silenced && u.has("24") && frontal(&source.path, u.owner) {
-        amount = amount.min(catalog.rule("/frontDamageCap"));
+        amount = amount.min(catalog.combat.front_damage_cap);
     }
     let guard = if amount >= u.hp {
         guardian(s, u, catalog)
@@ -682,17 +673,16 @@ pub fn damage(
         .find(|v| v.id == u.id)
         .unwrap();
     if loss > 0.0 {
-        let received = v
-            .extra
-            .entry("receivedDamage")
-            .or_insert_with(|| json!([]))
-            .as_array_mut()
-            .unwrap();
-        received.retain(|r| number(&r["ply"]) >= ply - 1.0);
-        if let Some(r) = received.iter_mut().find(|r| number(&r["ply"]) == ply) {
-            r["amount"] = json!(number(&r["amount"]) + loss);
+        let received = v.received_damage.get_or_insert_with(Default::default);
+        received.retain(|r| r.ply >= ply - 1.);
+        if let Some(r) = received.iter_mut().find(|r| r.ply == ply) {
+            r.amount += loss;
         } else {
-            received.push(json!({"ply":ply,"amount":loss}));
+            received.push(crate::model::DamageRecord {
+                ply,
+                amount: loss,
+                extra: Default::default(),
+            });
         }
     }
     if v.hp <= v.max_hp {
@@ -726,7 +716,7 @@ pub fn damage(
         damage(
             s,
             origin,
-            loss * catalog.rule("/slayerReflectRate"),
+            loss * catalog.combat.slayer_reflect_rate,
             &Source::new(&snap, "reflect"),
             catalog,
             ctx,

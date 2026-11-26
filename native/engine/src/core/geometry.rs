@@ -1,6 +1,5 @@
 use crate::model::{Catalog, Point, State, Unit};
 use rustc_hash::FxHashMap as HashMap;
-use std::cell::OnceCell;
 
 pub fn inside(p: Point) -> bool {
     p.x.fract() == 0.0
@@ -353,7 +352,7 @@ mod attack_query_tests {
                     "source",
                     &catalog,
                 );
-                state.units = vec![source.clone()];
+                state.units = vec![source.clone()].into();
                 for (kind, side, at, id) in [
                     ("wall", 3 - owner, Point { x: 5.0, y: 5.0 }, "wall"),
                     ("5", 3 - owner, Point { x: 6.0, y: 6.0 }, "giant"),
@@ -431,7 +430,8 @@ mod attack_query_tests {
                         "blocker",
                         &catalog,
                     ),
-                ];
+                ]
+                .into();
                 for (kind, side, at, id) in [
                     ("u25", 3 - owner, victim.at(), "stacked"),
                     ("5", 3 - owner, Point { x: 6.0, y: 6.0 }, "giant"),
@@ -439,9 +439,8 @@ mod attack_query_tests {
                     ("grave", owner, Point { x: 3.0, y: 6.0 }, "neutral"),
                     ("26", 3 - owner, base_point(3 - owner), "base-overlay"),
                 ] {
-                    state.units.push(crate::resolution::template(
-                        &state, kind, side, at, id, &catalog,
-                    ));
+                    let unit = crate::resolution::template(&state, kind, side, at, id, &catalog);
+                    state.units.push(unit);
                 }
                 state.landmarks = Some(vec![crate::resolution::template(
                     &state,
@@ -581,7 +580,7 @@ mod attack_query_tests {
             "base-2",
             &catalog,
         );
-        state.units = vec![source.clone(), blocker.clone()];
+        state.units = vec![source.clone(), blocker.clone()].into();
         let base = targets(&state)
             .into_iter()
             .find(|target| target.id == "base-2" && target.unit.is_none())
@@ -921,6 +920,15 @@ pub struct MovementField {
 }
 impl MovementField {
     pub fn new(u: &Unit, limit: f64, straight: bool, place: impl Fn(Point) -> bool) -> Self {
+        Self::build(u, limit, straight, place, None)
+    }
+    fn build(
+        u: &Unit,
+        limit: f64,
+        straight: bool,
+        place: impl Fn(Point) -> bool,
+        destination: Option<usize>,
+    ) -> Self {
         let mut f = Self {
             parent: [-1; 117],
             depth: [0; 117],
@@ -952,6 +960,9 @@ impl MovementField {
                 }
                 f.parent[next] = cell as i16;
                 f.depth[next] = f.depth[cell] + 1;
+                if Some(next) == destination {
+                    return f;
+                }
                 queue[tail] = next;
                 tail += 1;
             }
@@ -999,66 +1010,101 @@ pub fn expansion_anchors(s: &State, u: &Unit, catalog: &Catalog) -> Vec<Point> {
     .collect()
 }
 pub fn deployment_rows(s: &State, owner: usize) -> Vec<usize> {
-    let mut counts = [0_i32; 14];
-    for u in &s.units {
-        if u.side() == 0 {
-            continue;
-        }
-        for dy in 0..u.size as usize {
-            let row = u.y as usize + dy;
-            if row < 14 {
-                counts[row] += if u.side() == owner { 1 } else { -1 };
-            }
-        }
-    }
-    (1..=13)
-        .filter(|&y| (if owner == 1 { y <= 8 } else { y >= 6 }) || counts[y] >= 2)
-        .collect()
+    let mask = s.units.placement().0.rows[owner];
+    (1..=13).filter(|y| mask & (1 << y) != 0).collect()
 }
 
 /// 与 TS placement 共用部署/移动判定顺序；地标单独占层，克隆和禁区按原数组判定。
 pub fn can_place(s: &State, u: &Unit, at: Point, catalog: &Catalog) -> bool {
-    placement(s, u, at, catalog, false, None)
+    s.units.placement().can_place(s, u, at, catalog)
 }
 pub fn can_deploy(s: &State, u: &Unit, at: Point, catalog: &Catalog) -> bool {
-    placement(s, u, at, catalog, true, None)
+    s.units.placement().can_deploy(s, u, at, catalog)
 }
 /// 与 TS createPlacementQuery 对齐；索引只属于单一不可变观察，不限制每格实体数量。
-pub struct PlacementQuery {
-    occupants: Vec<Vec<usize>>,
+#[derive(Default, Clone, Copy)]
+struct Bitboard(u128);
+impl Bitboard {
+    fn footprint(u: &Unit, at: Point) -> Self {
+        Self(
+            cell_iter(u, at)
+                .filter(|&p| inside(p))
+                .fold(0, |mask, p| mask | 1u128 << index(p)),
+        )
+    }
+    fn intersects(self, other: Self) -> bool {
+        self.0 & other.0 != 0
+    }
+}
+#[derive(Clone)]
+pub struct PlacementQuery(std::rc::Rc<Board>);
+struct Board {
+    occupied: Bitboard,
+    pieces: Vec<Bitboard>,
     friends: [Vec<usize>; 3],
     loners: [Vec<usize>; 3],
-    rows: [OnceCell<Vec<usize>>; 3],
+    rows: [u16; 3],
+    sages: Vec<usize>,
+    banner_changes: bool,
 }
 impl PlacementQuery {
     pub fn new(s: &State) -> Self {
-        let mut q = Self {
-            occupants: vec![vec![]; 117],
+        s.units.placement().clone()
+    }
+    pub fn sages(&self) -> &[usize] {
+        &self.0.sages
+    }
+    pub fn banner_changes(&self) -> bool {
+        self.0.banner_changes
+    }
+    pub(crate) fn build(units: &[Unit]) -> Self {
+        let mut counts = [0i32; 14];
+        let mut q = Board {
+            banner_changes: false,
+            sages: vec![],
+            occupied: Bitboard::default(),
+            pieces: Vec::with_capacity(units.len()),
             friends: Default::default(),
             loners: Default::default(),
             rows: Default::default(),
         };
-        for (i, u) in s.units.iter().enumerate() {
-            for p in cells(u, u.at()) {
-                if inside(p) {
-                    q.occupants[index(p)].push(i);
-                }
+        for (i, u) in units.iter().enumerate() {
+            if u.has("sage") && !u.silenced {
+                q.sages.push(i);
             }
+            q.banner_changes |=
+                u.extra.contains_key("bannerHp") || u.extra.contains_key("overMaxFromBanner");
+            let mask = Bitboard::footprint(u, u.at());
+            q.occupied.0 |= mask.0;
+            q.pieces.push(mask);
             let side = u.side();
             if side == 1 || side == 2 {
+                for dy in 0..u.size as usize {
+                    if let Some(count) = counts.get_mut(u.y as usize + dy) {
+                        *count += if side == 1 { 1 } else { -1 };
+                    }
+                }
                 q.friends[side].push(i);
                 if u.has("23") && !u.silenced {
                     q.loners[side].push(i);
                 }
             }
         }
-        q
+        for (y, &n) in counts.iter().enumerate().skip(1) {
+            if y <= 8 || n >= 2 {
+                q.rows[1] |= 1 << y;
+            }
+            if y >= 6 || n <= -2 {
+                q.rows[2] |= 1 << y;
+            }
+        }
+        Self(std::rc::Rc::new(q))
     }
     pub fn can_place(&self, s: &State, u: &Unit, at: Point, catalog: &Catalog) -> bool {
-        placement(s, u, at, catalog, false, Some(self))
+        placement(s, u, at, catalog, false, &self.0)
     }
     pub fn can_deploy(&self, s: &State, u: &Unit, at: Point, catalog: &Catalog) -> bool {
-        placement(s, u, at, catalog, true, Some(self))
+        placement(s, u, at, catalog, true, &self.0)
     }
 }
 fn placement(
@@ -1067,10 +1113,10 @@ fn placement(
     at: Point,
     catalog: &Catalog,
     deployment: bool,
-    query: Option<&PlacementQuery>,
+    query: &Board,
 ) -> bool {
-    let footprint = cells(u, at);
-    if footprint.iter().any(|&p| !inside(p) || base(p)) {
+    let footprint = cell_iter(u, at);
+    if footprint.clone().any(|p| !inside(p) || base(p)) {
         return false;
     }
     if let Some(rule) = &catalog.by_kind(&u.kind).landmark {
@@ -1092,28 +1138,20 @@ fn placement(
         let over: Vec<_> = s.units.iter().filter(|v| covers(v, at)).collect();
         return over.len() <= 1 && over.iter().all(|v| v.side() == u.owner);
     }
-    let uncached_rows;
-    let rows = if !deployment {
-        &[][..]
-    } else if let Some(q) = query {
-        q.rows[u.owner].get_or_init(|| deployment_rows(s, u.owner))
-    } else {
-        uncached_rows = deployment_rows(s, u.owner);
-        &uncached_rows
-    };
+    let rows = query.rows[u.owner];
     if deployment
         && !u.has("u27")
-        && footprint.iter().any(|p| {
-            !rows.contains(&(p.y as usize))
+        && footprint.clone().any(|p| {
+            rows & (1 << p.y as usize) == 0
                 && !s
                     .landmarks()
                     .iter()
-                    .any(|l| l.at() == *p && l.live() && l.side() == u.owner)
+                    .any(|l| l.at() == p && l.live() && l.side() == u.owner)
         })
     {
         return false;
     }
-    for &p in &footprint {
+    for p in footprint.clone() {
         if let Some(l) = s.landmarks().iter().find(|l| l.at() == p)
             && (u.size > 1.0
                 || (deployment && l.live() && l.side() != u.owner)
@@ -1124,42 +1162,35 @@ fn placement(
     }
     let overlapping = |v: &Unit| {
         v.id != u.id
-            && footprint.iter().any(|&p| covers(v, p))
+            && footprint.clone().any(|p| covers(v, p))
             && !(u.kind.is("u25")
                 && v.kind.is("u25")
                 && u.owner == v.owner
                 && u.size == 1.0
                 && v.size == 1.0)
     };
-    let occupied = if let Some(q) = query {
-        footprint
+    let area = Bitboard::footprint(u, at);
+    if query.occupied.intersects(area)
+        && query
+            .pieces
             .iter()
-            .flat_map(|p| &q.occupants[index(*p)])
-            .any(|i| overlapping(&s.units[*i]))
-    } else {
-        s.units.iter().any(overlapping)
-    };
-    if occupied {
+            .enumerate()
+            .any(|(i, mask)| mask.intersects(area) && overlapping(&s.units[i]))
+    {
         return false;
     }
     let isolated = |v: &Unit| {
         v.id != u.id
             && v.side() == u.owner
             && ((v.has("23") && !v.silenced) || (u.has("23") && !u.silenced))
-            && cells(v, v.at())
-                .iter()
-                .any(|&a| footprint.iter().any(|&b| near(a, b)))
+            && cell_iter(v, v.at()).any(|a| footprint.clone().any(|b| near(a, b)))
     };
-    !if let Some(q) = query {
-        let indices = if u.has("23") && !u.silenced {
-            &q.friends[u.owner]
-        } else {
-            &q.loners[u.owner]
-        };
-        indices.iter().any(|i| isolated(&s.units[*i]))
+    let indices = if u.has("23") && !u.silenced {
+        &query.friends[u.owner]
     } else {
-        s.units.iter().any(isolated)
-    }
+        &query.loners[u.owner]
+    };
+    !indices.iter().any(|i| isolated(&s.units[*i]))
 }
 pub fn empty_for(s: &State, u: &Unit, catalog: &Catalog) -> bool {
     can_place(s, u, u.at(), catalog)
@@ -1215,29 +1246,5 @@ pub fn movement_with_place(
     if distance(u.at(), to) > limit.ceil().max(0.0) {
         return None;
     }
-    let index = |p: Point| ((p.y as usize - 1) * 9) + (p.x as usize - 1);
-    let mut seen = [false; 117];
-    seen[index(u.at())] = true;
-    let mut queue = vec![vec![u.at()]];
-    let mut i = 0;
-    while i < queue.len() {
-        if (queue[i].len() - 1) as f64 >= limit {
-            i += 1;
-            continue;
-        }
-        for p in neighbors(*queue[i].last().unwrap()) {
-            if seen[index(p)] || !place(p) {
-                continue;
-            }
-            let mut next = queue[i].clone();
-            next.push(p);
-            if p == to {
-                return Some(next);
-            }
-            seen[index(p)] = true;
-            queue.push(next);
-        }
-        i += 1;
-    }
-    None
+    MovementField::build(u, limit, false, place, Some(index(to))).path(to)
 }
