@@ -4,6 +4,8 @@ on:
     branches: [main]
     paths: &native-paths
       - 'native/**'
+      - 'rust-toolchain.toml'
+      - 'tests/fixtures/game.ts'
       - 'src/engine/**'
       - 'src/ai/**'
       - 'scripts/native/**'
@@ -28,9 +30,7 @@ jobs:
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.98.1
-        with:
-          components: rustfmt, clippy
+      - run: rustup show active-toolchain
       - uses: actions/setup-node@v4
         with:
           node-version: '22'

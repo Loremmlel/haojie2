@@ -14,7 +14,7 @@ crate 输出 `haojie-engine` 可信开发验证程序及 `haojie_native` 动态�
 
 ## 构建与验证
 
-需要 Rust 1.98.1 和平台链接器。Windows/Linux 使用同一实现。
+需要 rustup 和平台链接器，Rust 版本和组件由根目录的 [rust-toolchain.toml](../../rust-toolchain.toml) 指定。Windows/Linux 使用同一实现。
 
 ```sh
 npm run native:rules:check

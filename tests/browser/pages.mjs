@@ -3,7 +3,7 @@ import { createServer } from 'node:http';
 import { existsSync } from 'node:fs';
 import { readFile, writeFile, mkdir } from 'node:fs/promises';
 import { execFileSync } from 'node:child_process';
-import { chromium } from 'playwright';
+import { launchBrowser, testContext } from './support/harness.mjs';
 import { build } from 'esbuild';
 
 await mkdir('artifacts', { recursive: true });
@@ -35,25 +35,20 @@ const server = createServer((request, response) => {
 });
 await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
 const origin = `http://127.0.0.1:${server.address().port}`;
-const browser = await chromium.launch({
-  executablePath:
-    process.env.BROWSER_PATH || (existsSync('/usr/bin/chromium') ? '/usr/bin/chromium' : undefined),
-  args: ['--no-sandbox', '--disable-dev-shm-usage'],
-});
+const browser = await launchBrowser();
 const checks = [],
   errors = [],
   external = [];
-const context = await browser.newContext({
-  viewport: { width: 1440, height: 1080 },
-  acceptDownloads: true,
-  reducedMotion: 'reduce',
-});
-context.on('page', (p) => {
-  p.on('pageerror', (e) => errors.push(e.message));
-  p.on('request', (req) => {
-    if (/^https?:/.test(req.url()) && !req.url().startsWith(origin + '/')) external.push(req.url());
-  });
-});
+const context = await testContext(
+  browser,
+  {
+    viewport: { width: 1440, height: 1080 },
+    acceptDownloads: true,
+    reducedMotion: 'reduce',
+  },
+  { errors, network: external },
+  origin,
+);
 let page = await context.newPage();
 page.setDefaultTimeout(10000);
 const exported = async () => {

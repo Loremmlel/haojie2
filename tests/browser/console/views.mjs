@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { readFile, mkdir } from 'node:fs/promises';
-import { chromium } from 'playwright';
+import { launchBrowser, testContext } from '../support/harness.mjs';
 
 // 图表视觉与草稿回执验收使用明确标注的合成数据，不作为训练记录。
 const python =
@@ -109,12 +109,20 @@ let state = {
     results: [{ difficulty: '512', pair: 0, seed: 71, learner: 1, winner: 1, steps: 1600 }],
   },
 };
-const browser = await chromium.launch({ headless: true });
+const browser = await launchBrowser();
 try {
-  const page = await browser.newPage({
-    viewport: { width: 1440, height: 1080 },
-    reducedMotion: 'reduce',
-  });
+  const errors = [],
+    external = [];
+  const context = await testContext(
+    browser,
+    {
+      viewport: { width: 1440, height: 1080 },
+      reducedMotion: 'reduce',
+    },
+    { errors, network: external },
+    'http://127.0.0.1:48765',
+  );
+  const page = await context.newPage();
   await page.route('http://127.0.0.1:48765/**', async (route) => {
     const url = new URL(route.request().url());
     if (url.pathname === '/') return route.fulfill({ contentType: 'text/html', body: html });
@@ -217,6 +225,8 @@ try {
   console.log(
     '图表平滑、原始线、时间范围、键盘读数、桌面/手机布局、参数草稿和服务重启重连：通过（合成数据）。',
   );
+  assert.deepEqual(errors, []);
+  assert.deepEqual(external, []);
 } finally {
   await browser.close();
 }

@@ -1,43 +1,7 @@
 /** 仅开发使用的真实命令场景，不进入生产构建。 */
 import { applyCommand, type Command, type GameState } from '../../src/engine';
 import { addEffect } from '../../src/engine/core/state';
-import { createGame, definition, type Kind, type Player } from '../../src/engine';
-import { template, random } from '../../src/engine/core/state';
-function fixture(): GameState {
-  const s = createGame(19);
-  s.phase = 'play';
-  s.summonSlots = 0;
-  s.ply = 5;
-  s.turns = { 1: 3, 2: 2 };
-  s.events = [];
-  return s;
-}
-function add(s: GameState, kind: Kind, owner: Player, x: number, y: number) {
-  const u = template(kind, owner, 0, { x, y }, `test${s.serial++}`);
-  s.units.push(u);
-  return u;
-}
-function card(s: GameState, kind: Kind) {
-  const id = `card${s.serial++}`,
-    limit = definition(kind).spell ?? definition(kind).weapon;
-  s.hands[s.active].push({
-    id,
-    kind,
-    drawnAt: s.turns[s.active],
-    summonedPly: s.ply,
-    ...(limit !== undefined ? { expiresAt: s.turns[s.active] + limit } : {}),
-  });
-  return id;
-}
-function seedFor(min: number, max: number) {
-  for (let seed = 1; seed < 1e6; seed++) {
-    const s = fixture();
-    s.rng = seed;
-    const value = random(s);
-    if (value >= min && value < max) return seed;
-  }
-  throw new Error('No seed found');
-}
+import { fixture, add, card, seedFor } from '../../tests/fixtures/game';
 
 export interface Scenario {
   name: string;

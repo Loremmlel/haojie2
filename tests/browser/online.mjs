@@ -1,10 +1,8 @@
 import assert from 'node:assert/strict';
-import { existsSync } from 'node:fs';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
-import { pathToFileURL } from 'node:url';
 import { build } from 'esbuild';
-import { chromium } from 'playwright';
+import { renderOnly, openFile, launchBrowser, testContext } from './support/harness.mjs';
 await mkdir('artifacts', { recursive: true });
 const bundle = await build({
   entryPoints: ['tests/browser/fixtures/online-host.tsx'],
@@ -22,17 +20,18 @@ const css = bundle.outputFiles.find((f) => f.path.endsWith('.css'))?.text ?? '';
 const html = `<!doctype html><html lang="zh"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Two controlled clients</title><style>body{margin:0}#player-1,#player-2{--haojie-height:950px}${css}</style><div id="root"></div><script>${js.replace(/<\/script/gi, '<\\/script')}</script></html>`;
 const file = resolve('artifacts/online-host.html');
 await writeFile(file, html);
-const renderOnly = process.env.HAOJIE_RENDER_ONLY === '1';
-const browser = await chromium.launch({
-  executablePath:
-    process.env.BROWSER_PATH || (existsSync('/usr/bin/chromium') ? '/usr/bin/chromium' : undefined),
-  args: ['--no-sandbox', '--disable-dev-shm-usage'],
-});
-const context = await browser.newContext({
-  viewport: { width: 1440, height: 1080 },
-  reducedMotion: 'reduce',
-});
-await context.setOffline(true);
+const browser = await launchBrowser();
+const errors = [],
+  network = [],
+  checks = [];
+const context = await testContext(
+  browser,
+  {
+    viewport: { width: 1440, height: 1080 },
+    reducedMotion: 'reduce',
+  },
+  { errors, network },
+);
 await context.addInitScript(() => {
   window.localAccess = [];
   for (const method of ['getItem', 'setItem', 'removeItem', 'clear']) {
@@ -52,13 +51,6 @@ await context.addInitScript(() => {
 });
 const page = await context.newPage();
 page.setDefaultTimeout(12000);
-const errors = [],
-  network = [],
-  checks = [];
-page.on('pageerror', (error) => errors.push(error.message));
-page.on('request', (r) => {
-  if (/^https?:/.test(r.url())) network.push(r.url());
-});
 const client = (p = 1) => page.locator(`#player-${p}`);
 const button = (p, name) => client(p).getByRole('button', { name, exact: true });
 const cell = (p, x, y) => client(p).locator(`[data-cell="${x},${y}"]`);
@@ -102,8 +94,7 @@ async function deployAll(p) {
   assert.fail('fixture deployment loop exceeded its bound');
 }
 try {
-  if (renderOnly) await page.setContent(html);
-  else await page.goto(pathToFileURL(file).href);
+  await openFile(page, file);
   await page.locator('.hj-game').nth(1).waitFor();
   assert.equal(await page.locator('.hj-game').count(), 2);
   for (const name of ['新对局', '悔棋', '重做', '导出存档'])

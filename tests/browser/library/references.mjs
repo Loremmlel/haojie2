@@ -1,34 +1,25 @@
 import assert from 'node:assert/strict';
-import { existsSync } from 'node:fs';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
-import { resolve } from 'node:path';
-import { pathToFileURL } from 'node:url';
-import { chromium } from 'playwright';
+import { mkdir, writeFile } from 'node:fs/promises';
+import { renderOnly, openFile, launchBrowser, testContext } from '../support/harness.mjs';
 
 // 从生产 HTML 验证公开交互；不读取 React 状态或向页面注入规则实现。
-const renderOnly = process.env.HAOJIE_RENDER_ONLY === '1';
-const browser = await chromium.launch({
-  executablePath:
-    process.env.BROWSER_PATH || (existsSync('/usr/bin/chromium') ? '/usr/bin/chromium' : undefined),
-});
+const browser = await launchBrowser();
 const errors = [],
   network = [],
   checks = [];
 await mkdir('artifacts', { recursive: true });
 try {
   for (const width of [1440, 390]) {
-    const context = await browser.newContext({
-      viewport: { width, height: 1000 },
-      reducedMotion: 'reduce',
-    });
-    await context.setOffline(true);
+    const context = await testContext(
+      browser,
+      {
+        viewport: { width, height: 1000 },
+        reducedMotion: 'reduce',
+      },
+      { errors, network },
+    );
     const page = await context.newPage();
-    page.on('pageerror', (error) => errors.push(error.message));
-    page.on('request', (request) => {
-      if (/^https?:/.test(request.url())) network.push(request.url());
-    });
-    if (renderOnly) await page.setContent(await readFile('dist/index.html', 'utf8'));
-    else await page.goto(pathToFileURL(resolve('dist/index.html')).href);
+    await openFile(page);
     const button = (name) => page.getByRole('button', { name, exact: true });
     await button('棋子图鉴').click();
     const codex = page.getByRole('dialog', { name: '浩劫图鉴', exact: true });

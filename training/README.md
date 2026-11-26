@@ -4,7 +4,7 @@ v5 从随机权重开始，由 Rust 推进普通局与公开信息搜索，由�
 
 ## 安装
 
-在仓库根目录执行。需要 Python 3.12、Rust 1.98.1 和平台链接器。安装依赖后，正式训练不需要 Node、V8、C++ 宿主或 LibTorch 开发包。
+在仓库根目录执行。需要 Python 3.12、rustup 和平台链接器，Rust 工具链由 [rust-toolchain.toml](../rust-toolchain.toml) 指定。安装依赖后，正式训练不需要 Node、V8、C++ 宿主或 LibTorch 开发包。
 
 ```powershell
 python -m venv training/.venv

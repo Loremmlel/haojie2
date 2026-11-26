@@ -3,7 +3,7 @@ import { spawn } from 'node:child_process';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { chromium } from 'playwright';
+import { launchBrowser, testContext } from '../support/harness.mjs';
 
 const directory = await mkdtemp(join(tmpdir(), 'haojie-console-'));
 const python =
@@ -30,18 +30,19 @@ try {
   await wait(() => /http:\/\/127\.0\.0\.1:\d+/.test(output), '服务启动');
   url = output.match(/http:\/\/127\.0\.0\.1:\d+/)[0];
   const state = () => fetch(`${url}/api/state`).then((r) => r.json());
-  browser = await chromium.launch({ headless: true });
-  const context = await browser.newContext({
-    viewport: { width: 1440, height: 1080 },
-    reducedMotion: 'reduce',
-  });
-  const page = await context.newPage();
+  browser = await launchBrowser();
   const errors = [],
     external = [];
-  page.on('pageerror', (e) => errors.push(e.message));
-  page.on('request', (r) => {
-    if (!r.url().startsWith(url)) external.push(r.url());
-  });
+  const context = await testContext(
+    browser,
+    {
+      viewport: { width: 1440, height: 1080 },
+      reducedMotion: 'reduce',
+    },
+    { errors, network: external },
+    url,
+  );
+  const page = await context.newPage();
   await page.goto(url);
   await page.getByRole('button', { name: '开始训练' }).waitFor();
   await wait(

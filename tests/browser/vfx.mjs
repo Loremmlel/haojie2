@@ -1,42 +1,32 @@
 import assert from 'node:assert/strict';
-import { existsSync } from 'node:fs';
-import { readFile, writeFile, mkdir } from 'node:fs/promises';
+import { writeFile, mkdir } from 'node:fs/promises';
 import { execFileSync } from 'node:child_process';
-import { resolve } from 'node:path';
-import { pathToFileURL } from 'node:url';
-import { chromium } from 'playwright';
+import { renderOnly, openFile, launchBrowser, testContext } from './support/harness.mjs';
 
-const renderOnly = process.env.HAOJIE_RENDER_ONLY === '1';
 await mkdir('artifacts', { recursive: true });
 execFileSync(process.execPath, ['scripts/vfx/build-preview.mjs']);
 execFileSync(process.execPath, ['--import', 'tsx', 'tests/browser/fixtures/fixtures.ts']);
-const browser = await chromium.launch({
-  executablePath:
-    process.env.BROWSER_PATH || (existsSync('/usr/bin/chromium') ? '/usr/bin/chromium' : undefined),
-  args: ['--no-sandbox', '--disable-dev-shm-usage'],
-});
+const browser = await launchBrowser();
 const errors = [],
   network = [],
   checks = [];
-const context = await browser.newContext({
-  viewport: { width: 1280, height: 1000 },
-  reducedMotion: 'no-preference',
-});
-await context.setOffline(true);
+const context = await testContext(
+  browser,
+  {
+    viewport: { width: 1280, height: 1000 },
+    reducedMotion: 'no-preference',
+  },
+  { errors, network },
+);
 const page = await context.newPage();
 page.setDefaultTimeout(7000);
-page.on('pageerror', (error) => errors.push(error.message));
-page.on('request', (r) => {
-  if (/^https?:/.test(r.url())) network.push(r.url());
-});
 const button = (name) => page.getByRole('button', { name, exact: true });
 const check = (name) => {
   checks.push(name);
   console.log(`✓ ${name}`);
 };
 async function open(path) {
-  if (renderOnly) await page.setContent(await readFile(path, 'utf8'));
-  else await page.goto(pathToFileURL(resolve(path)).href);
+  await openFile(page, path);
 }
 async function sample(name) {
   await button(name).click();

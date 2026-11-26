@@ -1,36 +1,26 @@
 import assert from 'node:assert/strict';
-import { existsSync } from 'node:fs';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, writeFile } from 'node:fs/promises';
 import { execFileSync } from 'node:child_process';
-import { resolve } from 'node:path';
-import { pathToFileURL } from 'node:url';
-import { chromium } from 'playwright';
+import { renderOnly, openFile, launchBrowser, testContext } from './support/harness.mjs';
 import { verifyWorkbench } from './layout.mjs';
 import { verifyPacing } from './pacing.mjs';
-const renderOnly = process.env.HAOJIE_RENDER_ONLY === '1';
 await mkdir('artifacts', { recursive: true });
 execFileSync(process.execPath, ['--import', 'tsx', 'tests/browser/fixtures/ai-fixtures.ts']);
-const html = await readFile('dist/index.html', 'utf8');
-const browser = await chromium.launch({
-  executablePath:
-    process.env.BROWSER_PATH || (existsSync('/usr/bin/chromium') ? '/usr/bin/chromium' : undefined),
-  args: ['--no-sandbox', '--disable-dev-shm-usage'],
-});
+const browser = await launchBrowser();
 const checks = [],
   errors = [],
   requests = [];
-const context = await browser.newContext({
-  viewport: { width: 1440, height: 1080 },
-  acceptDownloads: true,
-  reducedMotion: 'reduce',
-});
-await context.setOffline(true);
+const context = await testContext(
+  browser,
+  {
+    viewport: { width: 1440, height: 1080 },
+    acceptDownloads: true,
+    reducedMotion: 'reduce',
+  },
+  { errors, network: requests },
+);
 const page = await context.newPage();
 page.setDefaultTimeout(10000);
-page.on('pageerror', (e) => errors.push(e.message));
-page.on('request', (r) => {
-  if (/^https?:/.test(r.url())) requests.push(r.url());
-});
 const button = (name) => page.getByRole('button', { name, exact: true });
 const exported = async () => {
   await page.evaluate(() => {
@@ -67,8 +57,7 @@ async function installExportProbe() {
   });
 }
 try {
-  if (renderOnly) await page.setContent(html);
-  else await page.goto(pathToFileURL(resolve('dist/index.html')).href);
+  await openFile(page);
   await page.getByRole('gridcell').first().waitFor();
   await installExportProbe();
   await verifyWorkbench(page, { renderOnly });

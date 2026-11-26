@@ -1,12 +1,8 @@
 import assert from 'node:assert/strict';
-import { existsSync } from 'node:fs';
 import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
 import { execFileSync } from 'node:child_process';
-import { resolve } from 'node:path';
-import { pathToFileURL } from 'node:url';
-import { chromium } from 'playwright';
+import { renderOnly, openFile, launchBrowser, testContext } from './support/harness.mjs';
 
-const renderOnly = process.env.HAOJIE_RENDER_ONLY === '1';
 await mkdir('artifacts', { recursive: true });
 execFileSync(process.execPath, ['--import', 'tsx', 'tests/browser/fixtures/fixtures.ts'], {
   stdio: 'inherit',
@@ -14,12 +10,7 @@ execFileSync(process.execPath, ['--import', 'tsx', 'tests/browser/fixtures/fixtu
 assert.deepEqual(await readdir('dist'), ['index.html']);
 const html = await readFile('dist/index.html', 'utf8');
 assert.doesNotMatch(html, /<script[^>]+src\s*=|<link[^>]+rel=["']stylesheet/i);
-const b = await chromium.launch({
-  executablePath:
-    process.env.BROWSER_PATH || (existsSync('/usr/bin/chromium') ? '/usr/bin/chromium' : undefined),
-  headless: true,
-  args: ['--no-sandbox', '--disable-dev-shm-usage'],
-});
+const b = await launchBrowser();
 const checks = [],
   errors = [],
   network = [];
@@ -70,16 +61,14 @@ const scenario = (name) => {
   console.log(`✓ ${name}`);
 };
 async function open(viewport, reducedMotion = 'no-preference') {
-  const context = await b.newContext({ viewport, reducedMotion, acceptDownloads: true });
-  await context.setOffline(true);
+  const context = await testContext(
+    b,
+    { viewport, reducedMotion, acceptDownloads: true },
+    { errors, network },
+  );
   const p = await context.newPage();
   p.setDefaultTimeout(7000);
-  p.on('pageerror', (e) => errors.push(e.message));
-  p.on('request', (r) => {
-    if (/^https?:/.test(r.url())) network.push(r.url());
-  });
-  if (renderOnly) await p.setContent(html);
-  else await p.goto(pathToFileURL(resolve('dist/index.html')).href);
+  await openFile(p);
   await p.getByRole('heading', { name: '浩劫3.0', exact: true }).waitFor();
   return { p, context };
 }

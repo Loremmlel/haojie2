@@ -1,32 +1,23 @@
 import assert from 'node:assert/strict';
-import { existsSync } from 'node:fs';
 import { readFile, writeFile } from 'node:fs/promises';
 import { execFileSync } from 'node:child_process';
-import { resolve } from 'node:path';
-import { pathToFileURL } from 'node:url';
-import { chromium } from 'playwright';
-const renderOnly = process.env.HAOJIE_RENDER_ONLY === '1';
+import { renderOnly, openFile, launchBrowser, testContext } from './support/harness.mjs';
 execFileSync(process.execPath, ['--import', 'tsx', 'tests/browser/fixtures/feedback3-fixtures.ts']);
-const browser = await chromium.launch({
-  executablePath:
-    process.env.BROWSER_PATH || (existsSync('/usr/bin/chromium') ? '/usr/bin/chromium' : undefined),
-  args: ['--no-sandbox', '--disable-dev-shm-usage'],
-});
-const context = await browser.newContext({
-  viewport: { width: 1440, height: 1080 },
-  acceptDownloads: true,
-  reducedMotion: 'reduce',
-});
-await context.setOffline(true);
-const page = await context.newPage();
-page.setDefaultTimeout(10000);
+const browser = await launchBrowser();
 const errors = [],
   network = [],
   checks = [];
-page.on('pageerror', (e) => errors.push(e.message));
-page.on('request', (r) => {
-  if (/^https?:/.test(r.url())) network.push(r.url());
-});
+const context = await testContext(
+  browser,
+  {
+    viewport: { width: 1440, height: 1080 },
+    acceptDownloads: true,
+    reducedMotion: 'reduce',
+  },
+  { errors, network },
+);
+const page = await context.newPage();
+page.setDefaultTimeout(10000);
 const button = (name) => page.getByRole('button', { name, exact: true });
 const cell = (x, y) => page.locator(`[data-cell="${x},${y}"]`);
 const check = (name) => {
@@ -48,8 +39,7 @@ async function load(name) {
   assert.deepEqual((await state()).present, expected.present);
 }
 try {
-  if (renderOnly) await page.setContent(await readFile('dist/index.html', 'utf8'));
-  else await page.goto(pathToFileURL(resolve('dist/index.html')).href);
+  await openFile(page);
   await page.getByRole('heading', { name: '浩劫3.0', exact: true }).waitFor();
   await page.evaluate(() => {
     const original = URL.createObjectURL.bind(URL);
