@@ -113,6 +113,7 @@ struct Node {
     info: Info,
     key: String,
     value: Option<f64>,
+    context_ready: bool,
     agenda: Vec<Branch>,
     prefixes: IndexMap<usize, Prefix>,
     edges: Vec<Edge>,
@@ -131,6 +132,7 @@ impl Node {
             info,
             key,
             value: None,
+            context_ready: false,
             agenda: vec![branch],
             prefixes: IndexMap::new(),
             edges: vec![],
@@ -257,7 +259,7 @@ fn probabilities(logits: &[f32]) -> Result<Vec<f64>, String> {
     Ok(p)
 }
 enum Pending {
-    Encode,
+    Encode(bool),
     Decode(Branch, Vec<usize>, Arc<Options>),
 }
 
@@ -342,7 +344,8 @@ impl Search {
             let answer = reply.ok_or("缺少神经回应")?;
             let node = &mut self.nodes[self.node];
             match pending {
-                Pending::Encode => {
+                Pending::Encode(context) => {
+                    node.context_ready = context;
                     let value = *answer.values.first().ok_or("缺少真实估值")? as f64;
                     if !value.is_finite() {
                         return Err("叶估值非有限".into());
@@ -375,22 +378,24 @@ impl Search {
             let root_ply = self.nodes[0].info.ply;
             let node = &mut self.nodes[self.node];
             let id = node.info.id;
-            if node.value.is_none() {
+            let boundary =
+                node.info.ply >= root_ply + self.ply_depth as f64 || self.path.len() >= 96;
+            if node.value.is_none() || (!boundary && !node.context_ready) {
                 let bundle = host.encode(id)?;
                 if self.node == 0 {
                     self.root_bundle = Some(bundle.clone());
                 }
-                self.pending = Some(Pending::Encode);
+                self.pending = Some(Pending::Encode(!boundary));
                 return Ok(Progress::Request(Request {
                     option_count: 0,
-                    kind: 0,
+                    kind: if boundary { 2 } else { 0 },
                     context: id,
                     key: node.info.key.clone(),
                     bundle: Some(bundle),
                     options: Arc::default(),
                 }));
             }
-            if node.info.ply >= root_ply + self.ply_depth as f64 || self.path.len() >= 96 {
+            if boundary {
                 let actor = node.info.actor;
                 let value = node.value.unwrap();
                 if self.path.len() >= 96 {

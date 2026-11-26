@@ -14,12 +14,7 @@ from .storage import Weights
 GPU_KEYS = (
     "updates",
     "trained_samples",
-    "trained_teacher_positions",
-    "trained_trajectory_positions",
-    "demo_value_samples",
     "value_samples",
-    "opening_value_samples",
-    "curriculum_value_samples",
     "soft_value_samples",
     "inference_roots",
     "inference_values",
@@ -37,8 +32,10 @@ class Executor(Compute):
         self.config = config
         self.models = Path(directory) / "models"
         self.initialize_network(config.device, initial["model"])
-        self.restore_optimizer(initial["optimizer"])
-        torch.set_rng_state(initial["torch_rng"])
+        if initial["optimizer"] is not None:
+            self.restore_optimizer(initial["optimizer"])
+        if initial["torch_rng"] is not None:
+            torch.set_rng_state(initial["torch_rng"])
         if self.device.type == "cuda" and initial["cuda_rng"] is not None:
             torch.cuda.set_rng_state_all(initial["cuda_rng"])
         self.stats = {k: initial["stats"].get(k, 0) for k in GPU_KEYS if k != "loss"}
@@ -47,6 +44,8 @@ class Executor(Compute):
         self.published = initial["published"]
         self.pending_versions = initial.get("pending_versions", {})
         self.weights = Weights(self.models, initial["weights"], initial["history"])
+        if initial["optimizer"] is None:
+            self.weights.publish(self.published, self.model)
         self.queue_seconds = initial["stats"].get("inference_queue_seconds", 0.0)
         self.queued_requests = initial["stats"].get("inference_queue_requests", 0)
 
@@ -328,6 +327,19 @@ class Local:
                 else:
                     executor.update(payload["batch"])
                 result = {"stats": executor.report(), "samples": len(payload["batch"])}
+            elif op == "learning_rate":
+                for group in executor.optimizer.param_groups:
+                    group["lr"] = payload["value"]
+                result = None
+            elif op == "bootstrap":
+                from ..model import collate_states
+
+                with torch.inference_mode():
+                    model = executor.inference_model(executor.published)
+                    _, logits, _ = model.encode(
+                        *collate_states([payload["state"]], executor.device)
+                    )
+                    result = logits.softmax(-1)[0].tolist()
             elif op == "publish":
                 executor.publish(payload["version"])
                 result = None
@@ -365,14 +377,11 @@ class Local:
             elif op == "round_models":
                 from ..evaluation import load
 
-                with torch.random.fork_rng(devices=[]):
+                with torch.random.fork_rng(
+                    devices=[executor.device] if executor.device.type == "cuda" else []
+                ):
                     result = [
-                        (
-                            executor.inference_models[v]
-                            if v in executor.inference_models
-                            else load(path, executor.device)
-                        )
-                        for v, path in payload["paths"]
+                        load(path, executor.device) for _, path in payload["paths"]
                     ]
             elif op == "round_infer":
                 result = payload["runner"].infer(payload["jobs"])

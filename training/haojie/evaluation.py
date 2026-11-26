@@ -14,7 +14,7 @@ import torch
 from .model import Network, collate_states, collate_options, device_for_bf16
 from .native_pool import NativePool
 from .profiling import Profile
-from .runtime.compute import Compute
+from .runtime.compute import Inference
 from .runtime.config import Config
 from .runtime.storage import atomic_json
 
@@ -48,7 +48,11 @@ def average_recent_weights(directory, output):
     saved = torch.load(
         directory / "checkpoint.pt", map_location="cpu", weights_only=False
     )
-    Config.from_checkpoint(saved)
+    if saved.get("format") not in (
+        "haojie-classic-training-v3",
+        "haojie-classic-training-v4",
+    ):
+        Config.from_checkpoint(saved)
     latest = saved["stats"]["updates"]
     history = []
     for path in (directory / "models").glob("model-*.pt"):
@@ -198,17 +202,14 @@ def play_game(
     simulations,
     max_commands,
     progress=None,
-    depth=16,
+    depth=2,
 ):
     started = time.perf_counter()
     last_progress = started
     config = Config(
-        recipe="comparison" if "relative_policy_v1" in model._buffers else "classic",
         workers=1,
         games_per_worker=1,
-        warmup_games=0,
         simulations=simulations,
-        fast_simulations=simulations,
         depth=depth,
         temperature=0,
         max_commands=max_commands,
@@ -260,7 +261,7 @@ def play_game(
                 last_progress = time.perf_counter()
 
 
-class FrozenNetworks(Compute):
+class FrozenNetworks(Inference):
     def __init__(self, config, models, shared=False):
         self.config = config
         self.device = (
@@ -297,21 +298,13 @@ def play_frozen_pairs(
     slots = min(parallel_games, len(fixtures))
     workers = min(8, slots)
     config = Config(
-        recipe=(
-            "comparison"
-            if any("relative_policy_v1" in m._buffers for m in models)
-            else "classic"
-        ),
         device=str(device),
         workers=workers,
         games_per_worker=math.ceil(slots / workers),
         simulations=simulations,
-        fast_simulations=simulations,
         depth=depth,
         temperature=0,
         max_commands=max_commands,
-        teacher_label_interval=0,
-        reply_interval=0,
     )
 
     inference = FrozenNetworks(config, models, shared is not None)
@@ -514,7 +507,7 @@ def evaluate_round(directory, shared=None):
                         fixtures,
                         device,
                         manifest["simulations"],
-                        manifest.get("depth", 16),
+                        manifest.get("depth", 2),
                         manifest["max_commands"],
                         float("inf"),
                         progress=progress_batch,
@@ -566,7 +559,7 @@ def evaluate_round(directory, shared=None):
                         manifest["simulations"],
                         manifest["max_commands"],
                         progress,
-                        depth=manifest.get("depth", 16),
+                        depth=manifest.get("depth", 2),
                     )
                 except Exception as error:
                     result = {"winner": None, "error": str(error)}

@@ -12,7 +12,7 @@ use crate::{
 use serde_json::{Value, json};
 use std::sync::Arc;
 
-type LearningSample = (Info, Arc<Bundle>, Vec<Supervision>, i64, usize);
+type LearningSample = (Info, Arc<Bundle>, Vec<Supervision>, i64);
 
 pub enum Advanced {
     Request(Request),
@@ -28,11 +28,11 @@ pub struct Lane {
     pub(super) host: Host,
     rng: Random,
     root_rng: Option<Random>,
+    root_temperature: Option<f64>,
     root_teacher: Option<Value>,
     tree: Tree,
     search: Option<Search>,
     answer: Option<Reply>,
-    deep: bool,
     repetitions: Repetitions,
     config: Arc<Config>,
 }
@@ -41,6 +41,11 @@ impl Lane {
     pub fn new(input: &Value, config: Arc<Config>) -> Result<Self, String> {
         let game = input["game"].clone();
         let mut host = Host::new(game["seed"].as_u64().ok_or("缺少对局seed")? as u32)?;
+        if !matches!(game["opponent"].as_str(), Some("self" | "history"))
+            && !(game["evaluation"] == true && game["opponent"] == "teacher")
+        {
+            return Err("训练仅支持当前或历史模型对弈".into());
+        }
         let restored = &input["restored"];
         if !restored.is_null() {
             host.restore(&restored["environment"])?;
@@ -62,6 +67,7 @@ impl Lane {
             host,
             rng,
             root_rng: None,
+            root_temperature: restored["root_temperature"].as_f64(),
             root_teacher: None,
             tree: serde_json::from_value(
                 restored
@@ -72,7 +78,6 @@ impl Lane {
             .map_err(|e| e.to_string())?,
             search: None,
             answer: None,
-            deep: false,
             repetitions: serde_json::from_value(
                 restored
                     .get("repetitions")
@@ -102,72 +107,30 @@ impl Lane {
         self.answer = Some(answer);
     }
 
-    fn teacher_turn(&self) -> bool {
-        self.game["opponent"] == "demo"
-            || (self.game["opponent"] == "teacher"
-                && self.info.actor as u64 != self.game["learner"].as_u64().unwrap_or(1))
-    }
-
-    fn teacher_decisions(
-        &mut self,
-        command: &Command,
-        weight: f64,
-    ) -> Result<Vec<Supervision>, String> {
-        let mut decisions = vec![];
-        for (prefix, index) in self.host.trace_typed(0, command)? {
-            let front = self.host.decode_typed(0, prefix)?;
-            if front.next.len() > 1 {
-                let mut target = vec![0.; front.next.len()];
-                target[index] = 1.;
-                decisions.push(Supervision {
-                    options: front.options,
-                    target: target.into(),
-                    weight,
-                });
-            }
-        }
-        Ok(decisions)
-    }
-
     pub fn advance(&mut self) -> Result<Advanced, String> {
         let evaluation = self.game["evaluation"].as_bool().unwrap_or(false);
         if self.search.is_none() {
             self.root_rng = Some(self.rng.clone());
-            self.deep = if evaluation {
-                true
-            } else {
-                self.rng.random() < self.config.full_fraction
-            };
-            if self.teacher_turn() {
+            if evaluation
+                && self.game["opponent"] == "teacher"
+                && self.info.actor as u64 != self.game["learner"].as_u64().unwrap_or(1)
+            {
                 self.root_teacher = Some(self.host.teacher_snapshot());
-                let difficulty = self.game["difficulty"]
-                    .as_str()
-                    .unwrap_or("easy")
-                    .to_owned();
-                let command = self.host.teacher_next(&difficulty)?;
-                let sample = if self.game["opponent"] == "demo"
-                    && !evaluation
-                    && self.game["holdout"] != true
-                {
-                    let (info, bundle) = self.host.encode_typed(0, true)?;
-                    Some((info, bundle, self.teacher_decisions(&command, 1.)?, -1, 0))
-                } else {
-                    None
-                };
-                return Ok(Advanced::Record(self.commit(command, sample, None)?));
+                let command = self
+                    .host
+                    .teacher_next(self.game["difficulty"].as_str().unwrap_or("easy"))?;
+                return Ok(Advanced::Record(self.commit(command, None, None)?));
             }
             self.search = Some(Search::new(
-                if self.deep {
-                    self.config.simulations
-                } else {
-                    self.config.fast_simulations
-                },
+                self.config.simulations,
                 self.config.depth,
-                if evaluation {
-                    0.
-                } else {
-                    self.config.temperature.load()
-                },
+                *self.root_temperature.get_or_insert_with(|| {
+                    if evaluation {
+                        0.
+                    } else {
+                        self.config.temperature.load()
+                    }
+                }),
                 self.config.audit,
             ));
         }
@@ -190,7 +153,6 @@ impl Lane {
                             bundle,
                             std::mem::take(&mut result.supervision),
                             result.version,
-                            0,
                         )
                     })
                 } else {
@@ -230,7 +192,7 @@ impl Lane {
         };
         self.done = info.winner.is_some() || truncation.is_some();
         let mut arrays = vec![];
-        let sample = sample.map(|(root, bundle, decisions, version, teacher_prefixes)| {
+        let sample = sample.map(|(root, bundle, decisions, version)| {
             arrays.extend(Array::bundle(&bundle));
             let mut metadata = vec![];
             for decision in decisions {
@@ -240,7 +202,7 @@ impl Lane {
                 arrays.push(Array::floats(&decision.target,vec![count]));
                 metadata.push(json!({"options":[index,index+1,index+2],"target":index+3,"weight":decision.weight}));
             }
-            json!({"actor":root.actor,"ply":root.ply,"version":version,"bundle":[0,1,2,3,4,5],"decisions":metadata,"teacher_prefixes":teacher_prefixes})
+            json!({"actor":root.actor,"ply":root.ply,"version":version,"bundle":[0,1,2,3,4,5],"decisions":metadata})
         });
         let mut metadata = json!({"game":self.game,"info":info.value(),"command":command,
             "steps":self.steps,"done":self.done,"truncation":truncation,"sample":sample});
@@ -255,13 +217,14 @@ impl Lane {
         self.info = info;
         self.search = None;
         self.root_rng = None;
+        self.root_temperature = None;
         self.root_teacher = None;
         self.root_version = None;
         Ok(Record { metadata, arrays })
     }
 
     pub fn snapshot(&self) -> Value {
-        let teacher = if self.game["opponent"] == "demo" || self.game["opponent"] == "teacher" {
+        let teacher = if self.game["evaluation"] == true && self.game["opponent"] == "teacher" {
             self.root_teacher
                 .clone()
                 .unwrap_or_else(|| self.host.teacher_snapshot())
@@ -270,7 +233,7 @@ impl Lane {
         };
         let snapshot = json!({"game":self.game,"environment":self.host.snapshot(),"steps":self.steps,
             "rng":self.root_rng.as_ref().unwrap_or(&self.rng).snapshot(),"root_version":self.root_version,"teacher":teacher,
-            "tree":self.tree,"repetitions":self.repetitions});
+            "tree":self.tree,"repetitions":self.repetitions,"root_temperature":self.root_temperature});
         snapshot
     }
 }

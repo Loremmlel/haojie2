@@ -1,6 +1,6 @@
 # AI 与训练状态
 
-更新于 2026-11-25。普通局 v4 支持同局候选比较、逐局价值监督限额、独立公开价值读出、事前冻结参照和本机／Colab 交接。[v4 目标、运行与诊断](SELFPLAY-COMPARISON.md)
+更新于 2026-11-26。普通局训练已切换到 v5 纯自对弈，采用 WDL 网络、FP32 主权重 AdamW 与 Gumbel 连续减半。RTX 3060 Laptop 的 240 秒验收从随机权重开始，32 个在途局、4 次模拟、每局 8 条正式命令上限，共完成 420 次更新。196 局因命令上限截断，胜负保留未知。共享设备完成历史快照镜像 2 局及三档手工对手镜像 12 局。恢复时 104 组主权重与 100 组已初始化优化器状态逐张量相等，续训到 468 次更新。以下带日期条目记录当时的训练线。[v5 运行说明](../../training/README.md)
 
 - [安装、运行与恢复](../../training/README.md)
 - [训练方法、目标与历史模型池](TRAINING.md)
@@ -8,6 +8,31 @@
 - [线程、数据所有权与恢复协议](TRAINING-RUNTIME.md)
 - [Web 控制台](TRAINING-WEB.md)
 - [三档手工 AI](AI.md)、[TS/Rust 对应](RUNTIME.md)
+
+## v5 数值与数据流验收（2026-11-26）
+
+- 240 秒 CUDA 运行共下了 1,750 条正式命令，学习 6,720 个样本，含 5,239 个截断自举样本。取已有价值监督的首尾各 8 个不同更新读数，平均策略损失从 3.193 到 2.962，平均 WDL 损失从 1.09762 到 1.09581。同一固定观察位的策略交叉熵从 2.62130 到 2.62593，WDL 从 1.12425 到 1.10635。
+- 最终 LayerNorm 主权重相对初始 1 的最大变化为 0.023476，舍入后的发布权重变化为 0.023438。首块 QKV 梯度范数为 0.001364。整卡每约 3 秒采样，79 次读数的平均利用率为 35.2%，峰值 93%，占用峰值 4,397 MiB，总容量 6,144 MiB。PyTorch 分配峰值 449 MiB。
+- 另一盘真实规则自对弈的 24 条命令产生 909 个前缀候选。整盘回放占 168,334 字节，把其中的候选替换为旧 704 列 FP32 表示时为 2,627,752 字节。固定这批自对弈监督，以随机初始化学习器验证 24 次更新，策略损失从 2.10653 降到 2.10567，WDL 从 1.12154 降到 1.08023。
+- 在同一公开状态、含路径与墓地引用的候选上，3 个本机历史快照的价值、辅助输出、策略 logits 与 `5ab32df` 原模型逐项相等，覆盖带棋种投影与独立价值头的 v4 快照。续训时学习率和温度在同一进程生效，应用前后内存回放从 36,324 字节增长到 1,074,830 字节。
+
+默认 64 局并发另做 180 秒从零验收，搜索 4 次、单局命令上限 12。共走 917 条命令、更新 189 次、学习 3,024 个样本，64 个截断局提供 685 个自举样本。固定观察位在第 133 至 189 次更新之间，策略损失从 2.62608 到 2.62293，WDL 从 1.13102 到 1.09298。LayerNorm 的 BF16 发布值变化 0.015625，首块 QKV 梯度范数 0.000464。整卡 60 次读数平均 23.8%、最高 99%，显存最高 4,739 MiB。两个最终检查点的模型、主副本和动量均通过有限值检查。
+
+两轮烟雾训练中的截断局全部保留未知胜负。另从四盘历史普通局的合法临终位置启动两个冻结神经席位，重新选招并由正式裁判结束。四盘共核对当前席位的 32 次 WDL 抽样，覆盖真实胜方和负方。该检查的样本仅用于验收。240 秒那轮的两组镜像评测均在训练进程中完成。180 秒那轮的棋种投影 v4 对手也在共享设备上完成，手工评测在停机时交接并完成。
+
+同一 v5 检查点拟合自身搜索标签的定批对照中，首尾策略交叉熵均为 2.105412，WDL 从 1.08218 到 1.08008。使用随机初始化学习器的定批结果见上。这里分别记录观察点、批次均值和定批拟合。
+
+### 工程验证
+
+| 范围                | 实际命令                                                                                                                                                                                                                                          | 结果                                                                                      |
+| ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
+| 3A 模型、编码、精度 | `npm run native:build`、`python -B -m unittest training.tests.test_model -v`、`npm run native:test`                                                                                                                                               | 4 项 Python、43 项 Rust 通过                                                              |
+| 3B 搜索与挂起恢复   | `npm run native:build`、`npm run native:check`、`npm run native:test`、`python -B -m unittest training.tests.test_pipeline training.tests.test_model -v`                                                                                          | 37 项 Rust、7 项 Python 通过                                                              |
+| 3C 全量回归         | `npm run check:structure`、`npm run format:check`、`cargo fmt --manifest-path native/engine/Cargo.toml --check`、`npm run native:rules:check`、`npm run deploy:check`、`npm run native:check`、`npm run native:test`、`npm run training:validate` | 39 项 Rust 通过，差分检查覆盖 829 个普通局夹具及 3 个非法域，离线网页重新构建后逐字节一致 |
+| Python 与控制台     | `python -B -m unittest discover -s training/tests -v`、`npm run training:web:build`、`npm run training:web:check`、`npm run test:training-ui`                                                                                                     | 43 项 Python、2 项 UI 通过，控制台单文件 233,218 字节                                     |
+| v5 吞吐入口         | `python -B -m training.tests.bench_pipeline --checkpoint <v5检查点> --output <新目录> --tasks 128 --commands 1 --trials 1 --workers 4 --batch 16`                                                                                                 | 实际完成反馈录制与复跑，128 个窗口、128 个学习样本、8 次更新                              |
+
+以上 Python 命令使用仓库的 `training/.venv/Scripts/python.exe`。CUDA 验收经正式 `run` 入口启动。32 局运行参数为 `--workers 4 --games-per-worker 8 --seconds 240 --max-commands 8 --evaluation-seconds 145`，64 局运行使用默认并发及 `--seconds 180 --max-commands 12 --evaluation-seconds 115`。两者均指定 `--simulations 4 --depth 2 --batch 16 --chunk-commands 4 --history-fraction 0 --publish-updates 8 --save-seconds 0 --history-evaluation-games 0`。续训使用 `--resume --updates 48 --seconds 90 --control-stdin --save-seconds 0 --evaluation-seconds 0 --history-evaluation-games 0`，运行中将学习率改为 0.0002、温度改为 0.8。
 
 ## 通用轨迹策略审查停点（2026-11-25）
 

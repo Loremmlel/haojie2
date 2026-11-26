@@ -12,100 +12,13 @@ from ..model import (
     collate_states,
     collate_options,
     device_for_bf16,
-    wdl_target,
 )
 from ..profiling import Profile
 from ..native_pool import PackedInputs
 
 
-class Compute:
-    # 384 宽模型自对弈可同时用到二十余版；按需装载和发布共用这些槽位。
-    inference_model_limit = 32
-
-    def initialize_network(self, device, weights=None):
-        self.profile = Profile()
-        torch.set_num_threads(1)
-        torch.manual_seed(self.config.seed)
-        self.device = torch.device(device)
-        self.model = (
-            Network(dtype=torch.float32).to(self.device)
-            if weights is None
-            else Network.from_weights(weights, self.device)
-        )
-        self.master = {
-            name: torch.nn.Parameter(p.detach().to(torch.float32, copy=True))
-            for name, p in self.model.named_parameters()
-        }
-        self.model.bfloat16()
-        self.optimizer = torch.optim.AdamW(
-            self.master.values(),
-            lr=self.config.learning_rate,
-            weight_decay=0.0001,
-            fused=self.device.type == "cuda",
-        )
-
-    def activate(self):
-        device = device_for_bf16(self.config.device)
-        if device != self.device:
-            state = self.optimizer_snapshot()
-            self.initialize_network(device, self.model.state_dict())
-            self.restore_optimizer(state)
-
-    def optimizer_snapshot(self):
-        return {
-            "master": {k: v.detach() for k, v in self.master.items()},
-            "adamw": self.optimizer.state_dict(),
-        }
-
-    @torch.no_grad()
-    def restore_optimizer(self, state):
-        if state["master"].keys() != self.master.keys():
-            raise ValueError("FP32 主权重与网络结构不符")
-        for name, param in self.master.items():
-            saved = state["master"][name]
-            if saved.dtype != torch.float32 or saved.shape != param.shape:
-                raise ValueError(f"主权重精度或形状无效 {name}")
-            param.copy_(saved)
-        self.sync_compute_weights()
-        adamw = dict(state["adamw"])
-        adamw["param_groups"] = [
-            dict(g, fused=self.device.type == "cuda", lr=self.config.learning_rate)
-            for g in adamw["param_groups"]
-        ]
-        self.optimizer.load_state_dict(adamw)
-
-    @torch.no_grad()
-    def sync_compute_weights(self):
-        torch._foreach_copy_(list(self.model.parameters()), list(self.master.values()))
-
-    def inference_model(self, version):
-        if version not in self.inference_models:
-            if len(self.inference_models) >= self.inference_model_limit:
-                self.inference_models.pop(next(iter(self.inference_models)))
-            network = Network.from_weights(self.weights.get(version), self.device)
-            self.inference_models[version] = network.eval()
-            self.weights.prune(self.live_versions())
-        network = self.inference_models.pop(version)
-        self.inference_models[version] = network
-        return network
-
-    def live_versions(self):
-        return (
-            {self.published}
-            | {v for _, v in self.bindings.values()}
-            | set(self.pending_versions.values())
-        )
-
-    def prune_models(self):
-        live = self.live_versions()
-        self.weights.prune(live)
-        for version in list(self.inference_models):
-            if version not in live and version not in self.weights.history:
-                del self.inference_models[version]
-
+class Inference:
     def infer(self, jobs, *, slot=None, models=None):
-        with self.profile.stage("inference.activate"):
-            self.activate()
         with self.profile.stage("inference.group"):
             output = [None] * len(jobs)
             # 各组在同一 CUDA 流上依次提交，整轮共用一次设备到主机回传。
@@ -297,19 +210,95 @@ class Compute:
 
         return finish() if slot is None else (ready, finish)
 
+
+class Compute(Inference):
+    inference_model_limit = 3
+
+    def initialize_network(self, device, weights=None):
+        self.profile = Profile()
+        torch.set_num_threads(1)
+        torch.manual_seed(self.config.seed)
+        self.device = device_for_bf16(device)
+        self.model = (
+            Network(dtype=torch.float32).to(self.device)
+            if weights is None
+            else Network.from_weights(weights, self.device)
+        )
+        self.master = {
+            name: torch.nn.Parameter(p.detach().to(torch.float32, copy=True))
+            for name, p in self.model.named_parameters()
+        }
+        self.model.bfloat16()
+        self.optimizer = torch.optim.AdamW(
+            self.master.values(),
+            lr=self.config.learning_rate,
+            weight_decay=0.0001,
+            fused=self.device.type == "cuda",
+        )
+
+    def optimizer_snapshot(self):
+        return {
+            "master": {k: v.detach() for k, v in self.master.items()},
+            "adamw": self.optimizer.state_dict(),
+        }
+
+    @torch.no_grad()
+    def restore_optimizer(self, state):
+        if state["master"].keys() != self.master.keys():
+            raise ValueError("FP32 主权重与网络结构不符")
+        for name, param in self.master.items():
+            saved = state["master"][name]
+            if saved.dtype != torch.float32 or saved.shape != param.shape:
+                raise ValueError(f"主权重精度或形状无效 {name}")
+            param.copy_(saved)
+        self.sync_compute_weights()
+        adamw = dict(state["adamw"])
+        adamw["param_groups"] = [
+            dict(g, fused=self.device.type == "cuda", lr=self.config.learning_rate)
+            for g in adamw["param_groups"]
+        ]
+        self.optimizer.load_state_dict(adamw)
+
+    @torch.no_grad()
+    def sync_compute_weights(self):
+        torch._foreach_copy_(list(self.model.parameters()), list(self.master.values()))
+
+    def inference_model(self, version):
+        if version not in self.inference_models:
+            if len(self.inference_models) >= self.inference_model_limit:
+                self.inference_models.pop(next(iter(self.inference_models)))
+            network = Network.from_weights(self.weights.get(version), self.device)
+            self.inference_models[version] = network.eval()
+            self.weights.prune(self.live_versions())
+        network = self.inference_models.pop(version)
+        self.inference_models[version] = network
+        return network
+
+    def live_versions(self):
+        return (
+            {self.published}
+            | {v for _, v in self.bindings.values()}
+            | set(self.pending_versions.values())
+        )
+
+    def prune_models(self):
+        live = self.live_versions()
+        self.weights.prune(live)
+        for version in list(self.inference_models):
+            if version not in live and version not in self.weights.history:
+                del self.inference_models[version]
+
     def update(self, batch):
         for ready in self.update_steps(batch):
             ready.synchronize()
 
     def update_steps(self, batch):
-        with self.profile.stage("training.activate"):
-            self.activate()
         started = time.perf_counter()
         sampled = self.profile.select("training", 8, len(batch))
         cuda = sampled and self.device.type == "cuda"
         with self.profile.stage("training.prepare"):
             tensors = collate_states(
-                [b[0] for b in batch],
+                [b.state for b in batch],
                 self.device,
                 pinned=self.device.type == "cuda",
                 profile=self.profile,
@@ -317,18 +306,20 @@ class Compute:
                 cuda=cuda,
             )
             returns = torch.tensor(
-                [b[2] for b in batch], device=self.device, dtype=torch.float32
+                np.stack([b.wdl for b in batch]),
+                device=self.device,
+                dtype=torch.float32,
             )
             value_weight = torch.tensor(
-                [b[3] for b in batch], device=self.device, dtype=torch.float32
+                [b.value_weight for b in batch], device=self.device, dtype=torch.float32
             )
             auxiliary = torch.tensor(
-                np.stack([b[4] for b in batch]),
+                np.stack([b.auxiliary for b in batch]),
                 device=self.device,
                 dtype=torch.float32,
             )
             aux_mask = torch.tensor(
-                [b[5] for b in batch], device=self.device, dtype=torch.bool
+                [b.aux_valid for b in batch], device=self.device, dtype=torch.bool
             )
             self.model.train()
             self.optimizer.zero_grad(set_to_none=True)
@@ -337,13 +328,14 @@ class Compute:
             context, values, predicted_aux = self.model.encode(*tensors)
             groups = {}
             for sample, row in enumerate(batch):
-                for options, target, weight in row[1]:
+                for options, target, weight in row.decisions:
                     groups.setdefault(max(1, len(options[0])).bit_length(), []).append(
                         (sample, options, target, weight)
                     )
             policy_losses = torch.zeros(
                 len(batch), dtype=torch.float32, device=self.device
             )
+            policy_weights = torch.zeros_like(policy_losses)
             for decisions in groups.values():
                 options = collate_options(
                     [d[1] for d in decisions],
@@ -375,17 +367,13 @@ class Compute:
                 policy_losses = policy_losses.index_add(
                     0, indices, -selected_logp * weight
                 )
-            policy_loss = policy_losses.mean()
-            denominator = (
-                len(batch)
-                if self.config.comparison
-                else (value_weight > 0).sum().clamp_min(1).to(torch.float32)
-            )
+                policy_weights.index_add_(0, indices, weight)
+            policy_loss = (policy_losses / policy_weights.clamp_min(1e-12)).sum() / (
+                policy_weights > 0
+            ).sum().clamp_min(1)
             value_loss = (
-                F.cross_entropy(values, wdl_target(returns), reduction="none")
-                * value_weight
-            ).sum() / denominator
-            aux_loss = policy_loss.new_zeros(())
+                F.cross_entropy(values, returns, reduction="none") * value_weight
+            ).sum() / value_weight.sum().clamp_min(1e-12)
             aux_loss = (
                 F.smooth_l1_loss(predicted_aux, auxiliary, reduction="none").mean(-1)
                 * aux_mask
@@ -426,17 +414,8 @@ class Compute:
         with self.profile.stage("training.report_sync"):
             self.stats["updates"] += 1
             self.stats["trained_samples"] += len(batch)
-            self.stats["value_samples"] += sum(b[6] for b in batch)
-            for key in ("opening", "curriculum"):
-                name = key + "_value_samples"
-                self.stats[name] = self.stats.get(name, 0) + sum(
-                    len(b) > 10 and b[10] == key and b[6] for b in batch
-                )
-            self.stats["soft_value_samples"] += sum(b[7] for b in batch)
-            self.stats["trained_teacher_positions"] += sum(b[8] for b in batch)
-            self.stats["demo_value_samples"] = self.stats.get(
-                "demo_value_samples", 0
-            ) + sum(len(b) > 9 and b[9] for b in batch)
+            self.stats["value_samples"] += sum(b.terminal for b in batch)
+            self.stats["soft_value_samples"] += sum(b.bootstrap for b in batch)
             self.stats["loss"] = {
                 "policy": policy_value,
                 "value": value_value,

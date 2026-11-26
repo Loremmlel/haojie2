@@ -52,7 +52,6 @@ def server(controller, port):
                         200,
                         dict(
                             defaults=defaults(),
-                            comparison=defaults("comparison"),
                             fields=schema(),
                         ),
                     )

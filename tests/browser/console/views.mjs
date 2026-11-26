@@ -15,7 +15,7 @@ const schema = JSON.parse(
     [
       '-B',
       '-c',
-      'import json; from training.haojie.web.settings import defaults,schema; print(json.dumps(dict(defaults=defaults(),comparison=defaults("comparison"),fields=schema())))',
+      'import json; from training.haojie.web.settings import defaults,schema; print(json.dumps(dict(defaults=defaults(),fields=schema())))',
     ],
     { encoding: 'utf8', windowsHide: true },
   ),
@@ -48,12 +48,7 @@ let state = {
     completed: 128,
     truncated: 16,
     trained_samples: 29440,
-    teacher_labeled_positions: 318,
-    trained_teacher_positions: 951,
     phase: 'self',
-    demonstrations: 16,
-    warmup_collected: 8,
-    imitation_updates: 512,
     active_games: 64,
     queued_games: 0,
   },
@@ -151,11 +146,7 @@ try {
   });
   await page.goto('http://127.0.0.1:48765/');
   await page.locator('.trend-line').first().waitFor();
-  assert.match(await page.locator('.stage-track').innerText(), /8 \/ 8 局/);
-  assert.match(
-    await page.locator('.stage-track').innerText(),
-    /教师标注 318 个局面 · 训练抽样 951 次/,
-  );
+  assert.match(await page.locator('.stage-track').innerText(), /纯自对弈/);
   assert.match(
     await page.getByRole('region', { name: '手工 AI 对弈', exact: true }).innerText(),
     /12 \/ 12/,
@@ -189,10 +180,10 @@ try {
   });
   const changedWorkers = schema.defaults.workers === 1 ? '2' : '1';
   await page.locator('#workers').fill(changedWorkers);
-  await page.getByRole('button', { name: '保存并应用参数' }).click();
+  await page.getByRole('button', { name: '应用参数' }).click();
   await page.waitForTimeout(3000);
   assert.equal(await page.locator('#workers').inputValue(), changedWorkers);
-  assert.equal(await page.getByRole('button', { name: '保存并应用参数' }).isDisabled(), true);
+  assert.equal(await page.getByRole('button', { name: '应用参数' }).isDisabled(), true);
   await page.setViewportSize({ width: 390, height: 844 });
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
   await historical.getByText('逐局记录与镜像种子', { exact: true }).focus();
@@ -215,18 +206,10 @@ try {
     history_evaluation: null,
   };
   await page.locator('#run-name').waitFor();
-  await page.locator('#recipe').selectOption('comparison');
-  assert.equal(
-    Number(await page.locator('#learning_rate').inputValue()),
-    schema.comparison.learning_rate,
-  );
-  assert.equal(await page.locator('#reply_interval').count(), 1);
-  await page.locator('#recipe').selectOption('classic');
   assert.equal(
     Number(await page.locator('#learning_rate').inputValue()),
     schema.defaults.learning_rate,
   );
-  assert.equal(await page.locator('#reply_interval').count(), 0);
   assert.equal(await page.getByRole('button', { name: '开始训练', exact: true }).isEnabled(), true);
   assert.equal(await page.locator('.trend-line').count(), 0);
   await page.getByRole('alert').filter({ hasText: '合成评测失败' }).waitFor();

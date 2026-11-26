@@ -1,6 +1,14 @@
 """通过原生池的真实边界检验搜索的隔离、可复现性与恢复。"""
 
 import copy
+import io
+import tempfile
+import threading
+from pathlib import Path
+from unittest.mock import patch
+import torch
+from training.haojie.model import Network, ModelConfig
+from training.haojie.runtime.trainer import Trainer
 import time
 import unittest
 
@@ -39,9 +47,7 @@ def command(pool):
 
 
 class PipelineTests(unittest.TestCase):
-    config = Config(
-        workers=1, games_per_worker=1, simulations=4, fast_simulations=4, depth=2
-    )
+    config = Config(workers=1, games_per_worker=1, simulations=4, depth=2)
     game = dict(id=0, seed=713, learner=1, opponent="self", ply_limit=200)
 
     def test_public_search_ignores_hidden_rng_and_labels_have_full_support(self):
@@ -93,7 +99,7 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(actual["command"], expected["command"])
 
     def test_two_waves_own_independent_buffers(self):
-        cfg = Config(workers=2, games_per_worker=1, simulations=2, fast_simulations=2)
+        cfg = Config(workers=2, games_per_worker=1, simulations=2)
         with NativePool(cfg) as pool:
             for lane in range(2):
                 pool.assign(lane, dict(self.game, id=lane))
@@ -105,3 +111,100 @@ class PipelineTests(unittest.TestCase):
                     second.reply([feedback(second.requests[0])], [17])
                 np.testing.assert_array_equal(first.requests[0].arrays[0], copied)
                 first.reply([feedback(first.requests[0])], [17])
+
+    def test_collection_continues_during_checkpoint_write_and_stop_saves_latest(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config = Config(
+                device="cpu",
+                workers=1,
+                games_per_worker=1,
+                simulations=1,
+                save_seconds=0.1,
+                seconds=15,
+                chunk_commands=1,
+                evaluation_seconds=0,
+            )
+            trainer = Trainer(
+                directory,
+                config,
+                initial_weights=Network(ModelConfig(16, 1, 4, 2)).state_dict(),
+            )
+            writing, release = threading.Event(), threading.Event()
+            progress = []
+            writes = []
+            original = trainer.write_checkpoint
+
+            def slow_write(payload):
+                writes.append(payload["stats"]["commands"])
+                if len(writes) == 1:
+                    writing.set()
+                    if not release.wait(15):
+                        raise TimeoutError("测试没有释放检查点写入")
+                return original(payload)
+
+            def observe_progress():
+                try:
+                    if writing.wait(10):
+                        before = trainer.stats["commands"]
+                        deadline = time.monotonic() + 8
+                        while (
+                            trainer.stats["commands"] < before + 8
+                            and time.monotonic() < deadline
+                        ):
+                            time.sleep(0.01)
+                        progress.extend([before, trainer.stats["commands"]])
+                finally:
+                    trainer.stop_requested = True
+                    release.set()
+
+            observer = threading.Thread(target=observe_progress)
+            observer.start()
+            try:
+                with patch.object(trainer, "write_checkpoint", side_effect=slow_write):
+                    trainer.run()
+            finally:
+                release.set()
+                observer.join()
+            self.assertEqual(len(progress), 2)
+            self.assertGreaterEqual(progress[1] - progress[0], 8)
+            self.assertEqual(len(writes), 2)
+            saved = torch.load(Path(directory) / "checkpoint.pt", weights_only=False)
+            self.assertEqual(saved["stats"]["commands"], trainer.stats["commands"])
+            self.assertGreater(writes[1], writes[0])
+
+    def test_background_checkpoint_failure_preserves_previous_checkpoint(self):
+        with tempfile.TemporaryDirectory(prefix="训练-") as directory:
+            config = Config(
+                device="cpu",
+                workers=1,
+                games_per_worker=1,
+                simulations=1,
+                save_seconds=0.1,
+                seconds=10,
+                chunk_commands=1,
+                evaluation_seconds=0,
+            )
+            trainer = Trainer(
+                directory,
+                config,
+                initial_weights=Network(ModelConfig(16, 1, 4, 2)).state_dict(),
+            )
+            path = Path(directory) / "checkpoint.pt"
+            config.updates = 1
+            trainer.run()
+            original = torch.load(path, weights_only=False)["stats"]["commands"]
+            config.updates = 0
+            trainer = Trainer(directory, config, resume=True)
+            # Windows 非 UTF-8 终端也要完整输出中文路径和错误，不能中断故障落盘。
+            with (
+                io.TextIOWrapper(io.BytesIO(), encoding="cp1252") as output,
+                patch("sys.stdout", output),
+                patch.object(
+                    trainer, "write_checkpoint", side_effect=OSError("保存失败")
+                ),
+            ):
+                with self.assertRaisesRegex(OSError, "保存失败"):
+                    trainer.run()
+            saved = torch.load(Path(directory) / "checkpoint.pt", weights_only=False)
+            self.assertEqual(saved["stats"]["commands"], original)
+            self.assertTrue((Path(directory) / "failed-native.json").is_file())

@@ -69,7 +69,7 @@ fn run(env: &mut Line, n: usize, past: &Tree, history: &Repetitions) -> (SearchR
         {
             Progress::Done(r) => return (*r, encoded),
             Progress::Request(r) => {
-                let values = if r.kind == 0 {
+                let values = if r.kind != 1 {
                     encoded.push(r.context);
                     vec![0.75, 0., 0., 0., 0.]
                 } else {

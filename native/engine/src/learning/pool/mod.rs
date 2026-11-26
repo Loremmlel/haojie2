@@ -82,9 +82,7 @@ struct Config {
     workers: usize,
     games_per_worker: usize,
     simulations: usize,
-    fast_simulations: usize,
     depth: usize,
-    full_fraction: f64,
     temperature: Temperature,
     max_commands: u64,
     audit: bool,
@@ -97,9 +95,7 @@ impl Config {
             workers: v["workers"].as_u64().unwrap_or(4) as usize,
             games_per_worker: v["games_per_worker"].as_u64().unwrap_or(16) as usize,
             simulations: v["simulations"].as_u64().unwrap_or(64) as usize,
-            fast_simulations: v["fast_simulations"].as_u64().unwrap_or(16) as usize,
-            depth: v["depth"].as_u64().unwrap_or(16) as usize,
-            full_fraction: v["full_fraction"].as_f64().unwrap_or(0.25),
+            depth: v["depth"].as_u64().unwrap_or(2) as usize,
             temperature: Temperature(AtomicU64::new(
                 v["temperature"].as_f64().unwrap_or(1.).to_bits(),
             )),
@@ -111,7 +107,6 @@ impl Config {
             || result.games_per_worker == 0
             || result.depth == 0
             || result.max_commands == 0
-            || !(0. ..=1.).contains(&result.full_fraction)
             || result.temperature.load() < 0.
         {
             return Err("原生池配置无效".into());

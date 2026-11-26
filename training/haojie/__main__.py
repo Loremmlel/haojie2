@@ -12,22 +12,11 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True)
     run = commands.add_parser("run")
     run.add_argument("--directory", required=True)
-    run.add_argument(
-        "--forecast-reference",
-        nargs=2,
-        action="append",
-        metavar=("NAME", "WEIGHTS"),
-        help="在自然开局落子时用冻结参照同步登记胜率，可重复",
-    )
+    run.add_argument("--control-stdin", action="store_true", help=argparse.SUPPRESS)
     start = run.add_mutually_exclusive_group()
     start.add_argument("--resume", action="store_true")
     start.add_argument(
         "--init-weights", type=Path, help="在新目录只导入网络权重，优化器与进度从零开始"
-    )
-    start.add_argument(
-        "--fork-from",
-        type=Path,
-        help="从 v4 恢复点另开自对弈，继承权重及训练用局面，更新重新计数",
     )
     for field in fields(Config):
         run.add_argument(
@@ -40,7 +29,7 @@ def main():
     evaluate.add_argument("--output", required=True)
     evaluate.add_argument("--games", type=int, default=20)
     evaluate.add_argument("--simulations", type=int, default=64)
-    evaluate.add_argument("--depth", type=int, default=16)
+    evaluate.add_argument("--depth", type=int, default=2)
     evaluate.add_argument("--max-commands", type=int, default=20000)
     evaluate.add_argument("--seed", type=int, default=709901)
     evaluate.add_argument(
@@ -79,50 +68,34 @@ def main():
     if args.command == "run":
         from .runtime.trainer import Trainer
 
-        fork = None
-        if args.resume or args.fork_from:
+        if args.resume:
             import torch
 
             saved = torch.load(
-                args.fork_from or Path(args.directory) / "checkpoint.pt",
+                Path(args.directory) / "checkpoint.pt",
                 map_location="cpu",
                 weights_only=False,
             )
             config = Config.from_checkpoint(saved)
-            if args.recipe is not None and config.recipe != args.recipe:
-                raise ValueError("续训须沿用原训练方案")
             config.seconds = config.games = config.updates = 0
-            if args.fork_from:
-                if Path(args.directory).exists():
-                    raise ValueError("分支须使用尚不存在的新目录")
-                fork = saved
-                config.warmup_games = config.warmup_updates = 0
             del saved
         else:
-            config = Config.fresh(args.recipe or "classic")
+            config = Config.fresh()
         for field in fields(Config):
             value = getattr(args, field.name)
             if value is not None:
                 setattr(config, field.name, value)
-        initial = fork["model"] if fork else None
+        initial = None
         if args.init_weights:
             from .evaluation import read_weights
 
             initial = read_weights(args.init_weights)
-        trainer = Trainer(
-            args.directory, config, args.resume, initial_weights=initial, fork=fork
-        )
-        if args.forecast_reference:
-            from .evaluation import load
+        trainer = Trainer(args.directory, config, args.resume, initial_weights=initial)
+        if args.control_stdin:
+            import sys
 
-            for name, path in args.forecast_reference:
-                if (
-                    name in {"behavior", "public_only"}
-                    or name in trainer.forecast_models
-                ):
-                    raise ValueError("事前参照名称重复")
-                trainer.forecast_models[name] = load(path, "cpu").requires_grad_(False)
-        del initial, fork
+            trainer.control_input = sys.stdin
+        del initial
         trainer.run()
     elif args.command == "inspect-run":
         from .diagnostics import inspect_run

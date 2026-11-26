@@ -10,9 +10,8 @@ import numpy as np
 import torch
 
 from .evaluation import load
-from .model import Network, collate_options, collate_states
+from .model import collate_options, collate_states
 from .native import Environment
-from .runtime.config import Config
 from .runtime.storage import atomic_json
 
 
@@ -125,7 +124,7 @@ def holdout(games, models):
                     outcome=score(game["winner"], info["actor"]),
                 )
                 for name, model in models.items():
-                    record[name] = (float(model.encode(*tensors)[1].item()) + 1) / 2
+                    record[name] = (float(model.evaluate(*tensors)[1].item()) + 1) / 2
                 records.append(record)
             if records:
                 result.setdefault(game["origin"], []).append(
@@ -224,11 +223,10 @@ def inspect_run(
     saved = torch.load(
         directory / "checkpoint.pt", map_location="cpu", weights_only=False
     )
-    if not Config.from_checkpoint(saved).comparison:
+    if saved.get("format") != "haojie-classic-training-v4":
         raise ValueError("普通局面对照诊断需要 v4 恢复点")
     initial = load(baseline, "cpu")
-    initial.enable_relative_policy()
-    current = Network.from_weights(saved["model"], "cpu").eval()
+    current = load(directory / "checkpoint.pt", "cpu")
     offsets = saved.get("audit_offsets", {})
     result = dict(
         updates=saved["stats"]["updates"],

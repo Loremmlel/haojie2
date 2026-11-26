@@ -14,7 +14,7 @@ type Field = {
   integer: boolean;
   initial: boolean;
 };
-type Schema = { defaults: Config; comparison: Config; fields: Field[] };
+type Schema = { defaults: Config; fields: Field[] };
 type Snapshot = {
   run: string | null;
   state: string;
@@ -39,6 +39,7 @@ const names: Record<string, string> = {
   starting: '正在启动',
   running: '训练中',
   stopping: '保存中',
+  updating: '应用参数中',
   restarting: '应用参数中',
   saved: '已保存',
   error: '运行异常',
@@ -125,7 +126,7 @@ export default function App() {
         name?: string;
       } = {};
       try {
-        saved = JSON.parse(sessionStorage.getItem('haojie-training-draft') || '{}');
+        saved = JSON.parse(sessionStorage.getItem('haojie-training-v5-draft') || '{}');
       } catch {
         /* 损坏草稿不影响服务端训练。 */
       }
@@ -168,7 +169,7 @@ export default function App() {
     if (initialized.current) {
       try {
         sessionStorage.setItem(
-          'haojie-training-draft',
+          'haojie-training-v5-draft',
           JSON.stringify({ run: state?.run || '', draft, creating, name }),
         );
       } catch {
@@ -177,7 +178,8 @@ export default function App() {
     }
   }, [draft, creating, name, state?.run]);
 
-  const pending = busy || ['starting', 'stopping', 'restarting'].includes(state?.state || '');
+  const pending =
+    busy || ['starting', 'stopping', 'restarting', 'updating'].includes(state?.state || '');
   const baseline = creating ? schema?.defaults : state?.config;
   const changed = baseline && Object.keys(draft).some((k) => draft[k] !== baseline[k]);
   const act = async (action: string, selected?: string) => {
@@ -226,7 +228,6 @@ export default function App() {
   const recent = points.at(-1);
   const stat = state?.stats || {};
   const groups = [...new Set(schema?.fields.map((f) => f.group))];
-  const stage = stat.phase || 'collect';
 
   return (
     <div className="console-shell">
@@ -320,37 +321,12 @@ export default function App() {
       </div>
       <div className="workspace">
         <main className="monitor">
-          <div className="stage-track" aria-label="训练阶段">
-            {[
-              [
-                'collect',
-                '示范采集',
-                `${number(stat.warmup_collected ?? stat.demonstrations, 0)} / ${state?.config.warmup_games ?? 8} 局`,
-              ],
-              [
-                'imitation',
-                '模仿学习',
-                `${number(stat.imitation_updates, 0)} / ${state?.config.warmup_updates ?? schema?.defaults.warmup_updates ?? '—'} 次`,
-              ],
-              [
-                'self',
-                '自对弈',
-                stat.teacher_labeled_positions == null
-                  ? '当前 / 历史 / 手工对手'
-                  : `教师标注 ${number(stat.teacher_labeled_positions, 0)} 个局面 · 训练抽样 ${number(stat.trained_teacher_positions, 0)} 次`,
-              ],
-            ].map(([key, label, hint], i) => (
-              <div key={key} className={stage === key ? 'current' : ''}>
-                <span className="stage-symbol" aria-hidden="true">
-                  {i === 0 ? '◇' : i === 1 ? '◈' : '↔'}
-                </span>
-                <span>
-                  {label}
-                  <small>{hint}</small>
-                </span>
-                {i < 2 && <b aria-hidden="true">→</b>}
-              </div>
-            ))}
+          <div className="stage-track" aria-label="训练方式">
+            <div className="current">
+              <span>
+                纯自对弈 · v5<small>当前与历史权重对弈，WDL 价值监督</small>
+              </span>
+            </div>
           </div>
           <div className="metrics">
             <Metric
@@ -483,7 +459,7 @@ export default function App() {
         <aside className="parameters">
           <div className="parameter-title">
             <h2>训练参数</h2>
-            <span>{state?.running ? '保存后应用' : '启动配置'}</span>
+            <span>{state?.running ? '运行参数' : '启动配置'}</span>
           </div>
           <div className="concurrency">
             <span>并行对局</span>
@@ -519,68 +495,46 @@ export default function App() {
                 <small>新建独立目录，保存点不会覆盖其他训练。</small>
               </label>
             )}
-            <label className="field" htmlFor="recipe">
-              训练方案
-              <select
-                id="recipe"
-                value={draft.recipe || 'classic'}
-                disabled={!creating || pending || !schema}
-                onChange={(e) => {
-                  const old = draft.recipe === 'comparison' ? schema!.comparison : schema!.defaults;
-                  const preset =
-                    e.target.value === 'comparison' ? schema!.comparison : schema!.defaults;
-                  const custom = Object.entries(draft).filter(
-                    ([key, value]) => key !== 'recipe' && value !== old[key],
-                  );
-                  setDraft({ ...preset, ...Object.fromEntries(custom) });
-                }}
-              >
-                <option value="classic">经典自对弈 · v3</option>
-                <option value="comparison">根命令对照 · v4</option>
-              </select>
-            </label>
-            {groups
-              .filter((group) => group !== '对照训练' || draft.recipe === 'comparison')
-              .map((group, index) => (
-                <details key={group} open={index === 0} className="parameter-group">
-                  <summary>
-                    {group}
-                    <span aria-hidden="true">＋</span>
-                  </summary>
-                  <div className="fields">
-                    {schema?.fields
-                      .filter((f) => f.group === group)
-                      .map((f) => (
-                        <label className="field" key={f.key} htmlFor={f.key}>
-                          {f.label}
-                          <input
-                            id={f.key}
-                            type="number"
-                            min={f.min}
-                            max={f.max}
-                            step={f.step}
-                            value={draft[f.key] ?? ''}
-                            disabled={pending || (!creating && f.initial)}
-                            aria-describedby={`${f.key}-help`}
-                            aria-invalid={error.startsWith(f.label) || undefined}
-                            onChange={(e) =>
-                              setDraft((v) => ({
-                                ...v,
-                                [f.key]: e.target.value === '' ? '' : Number(e.target.value),
-                              }))
-                            }
-                          />
-                          <small id={`${f.key}-help`}>{f.help}</small>
-                        </label>
-                      ))}
-                  </div>
-                </details>
-              ))}
+            {groups.map((group, index) => (
+              <details key={group} open={index === 0} className="parameter-group">
+                <summary>
+                  {group}
+                  <span aria-hidden="true">＋</span>
+                </summary>
+                <div className="fields">
+                  {schema?.fields
+                    .filter((f) => f.group === group)
+                    .map((f) => (
+                      <label className="field" key={f.key} htmlFor={f.key}>
+                        {f.label}
+                        <input
+                          id={f.key}
+                          type="number"
+                          min={f.min}
+                          max={f.max}
+                          step={f.step}
+                          value={draft[f.key] ?? ''}
+                          disabled={pending || (!creating && f.initial)}
+                          aria-describedby={`${f.key}-help`}
+                          aria-invalid={error.startsWith(f.label) || undefined}
+                          onChange={(e) =>
+                            setDraft((v) => ({
+                              ...v,
+                              [f.key]: e.target.value === '' ? '' : Number(e.target.value),
+                            }))
+                          }
+                        />
+                        <small id={`${f.key}-help`}>{f.help}</small>
+                      </label>
+                    ))}
+                </div>
+              </details>
+            ))}
             <div className="parameter-footer">
               <p>
                 {state?.running
-                  ? '应用时保存并短暂重启。原有对局、回放和优化器状态继续保留。'
-                  : '配置从同一训练引擎读取，精度固定为原生 BF16。'}
+                  ? '仅学习率和温度可在线应用。其他参数将保存并重启。在途对局与优化器恢复，内存回放重新采集。'
+                  : '配置从同一训练引擎读取，主干使用 BF16，学习器使用 FP32 主权重。'}
               </p>
               {state?.running && (
                 <button
@@ -588,7 +542,7 @@ export default function App() {
                   type="submit"
                   disabled={!connected || pending || !changed}
                 >
-                  保存并应用参数
+                  应用参数
                 </button>
               )}
               <button

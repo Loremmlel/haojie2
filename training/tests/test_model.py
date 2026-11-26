@@ -22,7 +22,7 @@ from training.haojie.native import Environment
 from training.haojie.native_pool import NativePool, PackedInputs
 from training.haojie.runtime.compute import Compute
 from training.haojie.runtime.config import Config
-from training.haojie.runtime.storage import GameBuffer, Replay
+from training.haojie.runtime.storage import GameBuffer, Replay, TrainingSample
 
 
 class ModelTests(unittest.TestCase):
@@ -34,16 +34,14 @@ class ModelTests(unittest.TestCase):
             _, state = env.encode()
             _, options = env.decode(0)
         target = np.full(len(options[0]), 1 / len(options[0]), np.float32)
-        row = (
+        row = TrainingSample(
             state,
             [(options, target, 1.0)],
-            1.0,
+            np.array([1, 0, 0], np.float32),
             1.0,
             np.zeros(4, np.float32),
             True,
             True,
-            False,
-            False,
             False,
         )
 
@@ -92,22 +90,59 @@ class ModelTests(unittest.TestCase):
         frozen = Network.from_weights(a.model.state_dict(), "cpu")
         self.assertTrue(all(p.dtype == torch.bfloat16 for p in frozen.parameters()))
 
+    def test_value_pools_only_live_units_and_hands(self):
+        model = Network(ModelConfig(32, 1, 4, 2))
+        with Environment(713) as env:
+            _, (states, records, owners, _, ids, record_ids) = env.encode()
+        states = np.repeat(states[:1], 6, axis=0)
+        states[:, 14] = 1
+        states[3, 4] = 1 / 256
+        states[4, 14] = 0
+        ids = np.zeros((6, 3), np.int32)
+        ids[:, 0] = [0, 1, 2, 2, 2, 3]
+        bundle = (
+            states,
+            records,
+            owners,
+            np.zeros((6, 6, 8), np.float32),
+            ids,
+            record_ids,
+        )
+        pooled = []
+        hook = model.value[0].register_forward_pre_hook(
+            lambda _, args: pooled.append(args[0].detach())
+        )
+        try:
+            (x, _), _, _ = model.encode(*collate_states([bundle], "cpu"))
+        finally:
+            hook.remove()
+        torch.testing.assert_close(
+            pooled[0], torch.cat((x[:, 0], x[:, 2], x[:, 5]), -1)
+        )
+
     def test_real_history_is_read_only(self):
-        path = Path("artifacts/qa/bf16-relative-20261121/frozen/model-00148614.pt")
-        if not path.exists():
-            self.skipTest("本机未保存此历史快照")
-        network = evaluation.load(path, "cpu")
-        self.assertIsInstance(network, LegacyNetwork)
-        self.assertFalse(any(p.requires_grad for p in network.parameters()))
-        with self.assertRaisesRegex(ValueError, "v5"):
-            Network.from_weights(network.state_dict(), "cpu")
+        paths = [
+            Path("artifacts/qa/bf16-relative-20261121/frozen/model-00148614.pt"),
+            Path("artifacts/training/训练-20261108234645/models/model-00003072.pt"),
+            Path("artifacts/training/棋种价值续训-20261124/models/model-00000000.pt"),
+        ]
+        available = [p for p in paths if p.exists()]
+        if not available:
+            self.skipTest("本机未保存历史快照")
         with Environment(713) as env, torch.inference_mode():
             _, state = env.encode()
             _, options = env.decode(0)
-            context, v, _ = network.evaluate(*collate_states([state], "cpu"))
-            logits = network.decode(context, *collate_options([options], "cpu"))
-            self.assertTrue(torch.isfinite(v).all())
-            self.assertTrue(torch.isfinite(logits[0, : len(options[0])]).all())
+            for path in available:
+                with self.subTest(path=path):
+                    network = evaluation.load(path, "cpu")
+                    self.assertIsInstance(network, LegacyNetwork)
+                    self.assertFalse(any(p.requires_grad for p in network.parameters()))
+                    with self.assertRaisesRegex(ValueError, "v5"):
+                        Network.from_weights(network.state_dict(), "cpu")
+                    context, v, _ = network.evaluate(*collate_states([state], "cpu"))
+                    logits = network.decode(context, *collate_options([options], "cpu"))
+                    self.assertTrue(torch.isfinite(v).all())
+                    self.assertTrue(torch.isfinite(logits[0, : len(options[0])]).all())
 
     def test_replay_sparse_paths_and_integer_references(self):
         with Environment(713) as env:
@@ -128,7 +163,7 @@ class ModelTests(unittest.TestCase):
             5 * 704 * 4 // 10,
         )
         replay = Replay(games=[data])
-        restored = replay.batch(1, np.random.default_rng(1))[0][1][0][0]
+        restored = replay.batch(1, np.random.default_rng(1))[0].decisions[0][0]
         for before, after in zip(options, restored):
             np.testing.assert_array_equal(before, after)
         batch = collate_options([options, options], "cpu")
@@ -140,7 +175,6 @@ class ModelTests(unittest.TestCase):
             games_per_worker=1,
             device="cpu",
             simulations=2,
-            fast_simulations=2,
         )
         seen = set()
         with NativePool(config) as pool:

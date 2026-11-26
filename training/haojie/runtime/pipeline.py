@@ -7,15 +7,15 @@ import threading
 import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict
-
-import torch
+from dataclasses import asdict, replace
+from queue import Empty, SimpleQueue
 
 from ..native_pool import NativePool
 from ..profiling import Profile, TraceWindow
 from .gpu import Executor, Local, InferenceWaves
 from .evaluation import EvaluationSchedule, HistoryEvaluationSchedule, SharedRounds
-from .storage import GameBuffer, atomic_json, clean_storage
+from .storage import GameBuffer, atomic_json
+from .config import HOT_FIELDS
 
 
 class Coordinator:
@@ -40,6 +40,7 @@ class Coordinator:
             for worker in range(trainer.config.workers)
         ]
         self.finished = threading.Event()
+        self.hot = SimpleQueue()
         self.error = None
         self.thread_id = None
         self.profile = Profile()
@@ -48,7 +49,6 @@ class Coordinator:
             max_workers=1, thread_name_prefix="haojie-checkpoint"
         )
         self.checkpoint_future = None
-        self.terminals = deque()
         self.rounds = SharedRounds(self.local)
         self.evaluation = EvaluationSchedule(
             trainer.directory, trainer.config, self.rounds
@@ -72,9 +72,8 @@ class Coordinator:
             self.writers[lane] = GameBuffer(
                 game,
                 restored["buffer"] if restored else None,
-                comparison=self.trainer.config.comparison,
             )
-            self.pool.assign(lane, game, restored or self.trainer.start_snapshot(game))
+            self.pool.assign(lane, game, restored)
 
     def fill(self, lane):
         restored = self.pending.popleft() if self.pending else None
@@ -90,12 +89,6 @@ class Coordinator:
             trainer.stats.update(result["stats"])
             trainer.credit = max(0, trainer.credit - result["samples"])
             publish = trainer.stats["updates"] % config.publish_updates == 0
-            if trainer.phase == "imitation":
-                trainer.imitation_updates += 1
-                if trainer.imitation_updates >= config.warmup_updates:
-                    trainer.phase = "self"
-                    trainer.credit = 0
-                    publish = True
             if publish:
                 trainer.publish()
 
@@ -103,6 +96,7 @@ class Coordinator:
         trainer, config = self.trainer, self.trainer.config
         # take_records 已复制所有数组，工作线程可以继续，终局 lane 仍由协调器负责再分配。
         self.pool.ack_records([r["lane"] for r in records])
+        ended = []
         for record in records:
             lane = record["lane"]
             writer = self.writers[lane]
@@ -119,59 +113,68 @@ class Coordinator:
                     sample["actor"],
                     sample["ply"],
                     sample["version"],
-                    sample["teacher_prefixes"],
-                    keep_value=True,
                 )
-                if sample["teacher_prefixes"]:
-                    trainer.stats["teacher_labeled_positions"] += 1
             info, command = record["info"], record["command"]
             writer.transition(info, command)
             trainer.stats["commands"] += 1
-            if record.get("repetition_explored"):
-                trainer.stats["repetition_explored"] = (
-                    trainer.stats.get("repetition_explored", 0) + 1
-                )
             done = record["done"]
             if done and info["winner"] is None:
                 writer.metadata["status"] = "truncated"
                 writer.metadata["truncation"] = record["truncation"]
             if done:
-                self.terminals.append(
-                    (
-                        lane,
-                        None,
-                        {
-                            "type": "done",
-                            "game": record["game"],
-                            "winner": info["winner"],
-                            "steps": writer.metadata["steps"],
-                            "ply": info["ply"],
-                            "data": writer.data,
-                            "environment": record.get("environment"),
-                            "actor": info["actor"],
-                            "metrics": info["metrics"],
-                            "truncation": record.get("truncation"),
-                        },
+                trainer.event({"type": "data", "data": writer.flush()})
+                trainer.event(
+                    dict(
+                        type="done",
+                        game=record["game"],
+                        winner=info["winner"],
+                        data=writer.data,
+                        environment=record.get("environment"),
+                        truncation=record.get("truncation"),
                     )
                 )
+                ended.append(lane)
+                del self.active[lane]
+                del self.writers[lane]
             elif writer.metadata["steps"] % config.chunk_commands == 0:
                 trainer.event({"type": "data", "data": writer.flush()})
-        self.finish_terminals()
-
-    def finish_terminals(self, block=False):
-        ended = []
-        while self.terminals:
-            lane, future, event = self.terminals[0]
-            writer = self.writers[lane]
-            self.trainer.event({"type": "data", "data": writer.flush()})
-            self.trainer.event(event)
-            self.terminals.popleft()
-            ended.append(lane)
-            del self.active[lane]
-            del self.writers[lane]
         if ended:
             with self.profile.stage("coordinator.gpu_control_wait"):
                 self.local.call("release", lanes=ended)
+
+    def read_controls(self):
+        for line in self.trainer.control_input:
+            try:
+                self.hot.put(json.loads(line))
+            except ValueError:
+                continue
+            self.pool.wake()
+
+    def apply_controls(self):
+        try:
+            changes = self.hot.get_nowait()
+        except Empty:
+            return
+        try:
+            if not isinstance(changes, dict) or set(changes) - HOT_FIELDS:
+                raise ValueError("在线修改仅支持学习率和温度")
+            replace(self.trainer.config, **changes).validate()
+            if "learning_rate" in changes:
+                self.local.call("learning_rate", value=changes["learning_rate"])
+            if "temperature" in changes:
+                self.pool.control("temperature", value=changes["temperature"])
+            for key, value in changes.items():
+                setattr(self.trainer.config, key, value)
+            print(
+                json.dumps(
+                    dict(event="configured", config=asdict(self.trainer.config))
+                ),
+                flush=True,
+            )
+        except ValueError as error:
+            print(
+                json.dumps(dict(event="config_error", message=str(error))), flush=True
+            )
 
     def native_stats(self):
         status = self.pool.status()
@@ -198,12 +201,9 @@ class Coordinator:
     def finish_checkpoint(self, block=False):
         future = self.checkpoint_future
         if future is not None and (block or future.done()):
-            seconds, history = future.result()
+            seconds = future.result()
             self.checkpoint_future = None
             self.trainer.stats["checkpoint_write_seconds"] = seconds
-            # 后台写入期间可能新增历史模型；同时保留最新恢复点和运行中引用。
-            history.update(e["version"] for e in self.trainer.pool.entries)
-            clean_storage(self.trainer.directory, history)
 
     def save(self, background=False):
         self.finish_checkpoint(block=True)
@@ -217,7 +217,6 @@ class Coordinator:
                 self.consume(records)
             if self.pool.barrier()["ready"]:
                 break
-        self.finish_terminals(block=True)
         snapshots = {i: [] for i in range(self.trainer.config.workers)}
         for value in self.pool.snapshot():
             lane = value["lane"]
@@ -234,11 +233,7 @@ class Coordinator:
         if background:
             self.pool.resume()
         pause_seconds = time.perf_counter() - started
-        trainer.model.load_state_dict(state["model"])
-        trainer.restore_optimizer(state["optimizer"])
-        trainer.remote_torch_rng = state["torch_rng"]
-        trainer.remote_cuda_rng = state["cuda_rng"]
-        payload = trainer.checkpoint_snapshot(snapshots, state["weights"], frozen=state)
+        payload = trainer.checkpoint_snapshot(snapshots, state)
         trainer.stats["checkpoint_pause_seconds"] = pause_seconds
         payload["stats"]["checkpoint_pause_seconds"] = pause_seconds
         self.checkpoint_future = self.checkpoint_writer.submit(
@@ -263,13 +258,15 @@ class Coordinator:
                         "directory": str(trainer.directory),
                         "config": asdict(config),
                         "runtime": "native-thread-pool",
-                        **trainer.model.description(),
+                        **trainer.description,
                     },
                 ),
                 flush=True,
             )
+            if trainer.control_input is not None:
+                threading.Thread(target=self.read_controls, daemon=True).start()
             while True:
-                self.finish_terminals()
+                self.apply_controls()
                 self.finish_checkpoint()
                 self.complete_learning()
                 self.evaluate_archives()
@@ -300,15 +297,11 @@ class Coordinator:
                     if stopped:
                         break
                     last_save = time.perf_counter()
-                if trainer.phase == "self":
-                    self.evaluation.tick(self.local)
+                self.evaluation.tick(self.local)
                 for lane in self.lane_order:
                     if lane not in self.active:
                         self.fill(lane)
-                if not self.local.learning and (
-                    trainer.phase == "imitation"
-                    or (trainer.phase == "self" and trainer.credit >= config.batch)
-                ):
+                if not self.local.learning and trainer.credit >= config.batch:
                     with self.profile.stage("coordinator.replay_batch"):
                         batch = trainer.training_batch()
                     if batch:
@@ -354,21 +347,22 @@ def run(trainer):
     for key in ("profile_gpu", "profile_native", "profile_coordinator"):
         trainer.stats.pop(key, None)
     started = time.perf_counter()
-    initial = {
-        "model": trainer.model.state_dict(),
-        "optimizer": trainer.optimizer_snapshot(),
-        "torch_rng": getattr(trainer, "remote_torch_rng", torch.get_rng_state()),
-        "cuda_rng": getattr(trainer, "remote_cuda_rng", None),
-        "stats": trainer.stats,
-        "published": trainer.published,
-        "history": [e["version"] for e in trainer.pool.entries],
-        "weights": trainer.weights.snapshot(trainer.live_versions()),
-        "pending_versions": dict(trainer.pending_versions),
-    }
+    initial = trainer.initial
+    initial.update(
+        published=trainer.published,
+        history=[e["version"] for e in trainer.pool.entries],
+        stats=trainer.stats,
+        pending_versions={
+            lane["game"]["id"]: lane["root_version"]
+            for lanes in trainer.saved_workers.values()
+            for lane in lanes
+            if lane["root_version"] is not None and lane["root_version"] >= 0
+        },
+    )
     executor = Executor(trainer.directory, trainer.config, initial)
-    trainer.weights.states.clear()
-    trainer.pending_versions.clear()
-    del initial
+    trainer.description = executor.model.description()
+    trainer.stats["parameters"] = trainer.description["parameters"]
+    del trainer.initial, initial
     trace = TraceWindow(executor.profile, executor.device)
     pool = NativePool(
         trainer.config,
@@ -405,6 +399,5 @@ def run(trainer):
         thread.join()
         pool.close()
         trace.close(executor.stats)
-        trainer.weights = executor.weights
         del trainer.remote
         signal.signal(signal.SIGINT, previous)

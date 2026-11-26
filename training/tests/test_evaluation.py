@@ -124,7 +124,7 @@ class EvaluationTests(unittest.TestCase):
 
     def test_timed_pairs_preserve_real_commands_and_unfinished_results(self):
         torch.set_num_threads(1)
-        net = Network(ModelConfig(width=32), relative_policy=True).eval()
+        net = Network(ModelConfig(width=32)).eval()
         rows = [
             dict(**r, left=0, right=1, search_seed=701)
             for r in paired_games(723, 2, ("reference",))
@@ -169,7 +169,7 @@ class EvaluationTests(unittest.TestCase):
 
     def test_frozen_continuation_replays_from_the_forced_first_command(self):
         torch.set_num_threads(1)
-        net = Network(ModelConfig(width=32), relative_policy=True).eval()
+        net = Network(ModelConfig(width=32)).eval()
         row = dict(
             difficulty="self",
             pair=0,
@@ -367,11 +367,10 @@ class EvaluationTests(unittest.TestCase):
                 self.assertEqual(
                     (
                         config.simulations,
-                        config.fast_simulations,
                         config.depth,
                         config.temperature,
                     ),
-                    (2, 2, 3, 0),
+                    (2, 3, 0),
                 )
             status = read_evaluation(directory, "history-evaluations")
             self.assertEqual((status["completed"], status["total"]), (2, 2))

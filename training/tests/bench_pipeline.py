@@ -21,40 +21,32 @@ import numpy as np
 from training.tests.helpers import equal_tree
 
 
-def policy_fixture(env, number, seed):
+def starting_positions(saved):
+    import torch
+    from training.haojie.native import Environment
+    from training.haojie.evaluation import FrozenNetworks
+    from training.haojie.model import Network, collate_states
+    from training.haojie.native_pool import NativePool
+    from training.haojie.runtime.config import Config
     from training.haojie.runtime.storage import GameBuffer
 
-    info, bundle = env.encode()
-    command = env.call("teacher-next", difficulty="easy")["command"]
-    decisions = []
-    for prefix, choice in env.call("trace", command=command):
-        front, options = env.decode(0, prefix)
-        if front["count"] > 1:
-            target = np.zeros(front["count"], np.float32)
-            target[choice] = 1
-            decisions.append((options, target, 1.0))
-    writer = GameBuffer(dict(id=number, seed=seed, opponent="self"), comparison=True)
-    writer.sample(bundle, decisions, info["actor"], info["ply"], 0, keep_value=True)
-    writer.transition(env.call("apply", command=command), command)
-    return writer.flush()
-
-
-def starting_positions(saved):
-    from training.haojie.native import Environment
-
-    positions = []
-    if not saved.get("replay"):
-        # 轻量恢复点保留真实在途局面。缺少的起点从固定种子实走，准备时间不计入吞吐。
-        lanes = sorted(
-            (
-                lane
-                for group in saved.get("workers", {}).values()
-                for lane in group
-                if not lane["environment"]["state"].get("winner")
-            ),
-            key=lambda lane: lane["game"]["id"],
-        )
-        games = []
+    original = Config.from_checkpoint(saved)
+    config = Config(
+        workers=1,
+        games_per_worker=16,
+        device=original.device,
+        simulations=4,
+        max_commands=8,
+    )
+    network = Network.from_weights(saved["model"], config.device).eval()
+    runner = FrozenNetworks(config, [network])
+    lanes = sorted(
+        (lane for group in saved.get("workers", {}).values() for lane in group),
+        key=lambda x: x["game"]["id"],
+    )
+    positions, games = [], {}
+    boundaries = []
+    with NativePool(config) as pool, torch.inference_mode():
         for i in range(16):
             seed = 910001 + i
             with Environment(seed) as env:
@@ -64,59 +56,71 @@ def starting_positions(saved):
                     env.call("restore", snapshot=lane["environment"])
                     seed, step = lane["game"]["seed"], lane["steps"]
                 else:
+                    first = env.call("snapshot")
+                    rng = np.random.default_rng(seed)
                     for _ in range(8 + 2 * i):
-                        command = env.call("teacher-next", difficulty="easy")["command"]
-                        env.call("apply", command=command)
+                        prefix = 0
+                        while True:
+                            front, _ = env.decode(0, prefix)
+                            if front["leaf"]:
+                                break
+                            prefix = front["next"][int(rng.integers(front["count"]))]
+                        if (
+                            env.call("apply", command=front["command"])["winner"]
+                            is not None
+                        ):
+                            env.call("restore", snapshot=first)
+                            break
                         step += 1
-                positions.append(
-                    dict(
-                        source_game=seed,
-                        source_step=step,
-                        environment=env.call("snapshot"),
-                    )
+                initial = env.call("snapshot")
+            positions.append(
+                dict(source_game=seed, source_step=step, environment=initial)
+            )
+            game = dict(
+                id=i, seed=seed, learner=1, opponent="self", initial_metrics=[0.0] * 4
+            )
+            games[i] = GameBuffer(game)
+            pool.assign(i, game, {"environment": initial})
+        done = 0
+        steps = {}
+        while done < 16:
+            batch = pool.take_requests(16, wait_ms=2)
+            if batch:
+                with batch:
+                    for req in batch.requests:
+                        if steps.get(req.lane) != req.step:
+                            runner.contexts.pop(req.lane, None)
+                            steps[req.lane] = req.step
+                    jobs = [(0, r, r.lane) for r in batch.requests]
+                    batch.reply(runner.infer(jobs), [0] * len(jobs))
+            records = pool.take_records()
+            for r in records:
+                writer = games[r["lane"]]
+                a = r["sample"]
+                writer.sample(a["bundle"], a["decisions"], a["actor"], a["ply"], 0)
+                writer.transition(r["info"], r["command"])
+                if r["done"] and r["info"]["winner"] is None:
+                    with Environment(writer.game["seed"]) as env:
+                        env.call("restore", snapshot=r["environment"])
+                        info, state = env.encode()
+                    boundaries.append((writer, info, state))
+                done += int(r["done"])
+            pool.ack_records([r["lane"] for r in records])
+        if boundaries:
+            _, logits, _ = network.encode(
+                *collate_states([item[2] for item in boundaries], config.device)
+            )
+            for (writer, info, _), wdl in zip(boundaries, logits.softmax(-1).tolist()):
+                writer.metadata["soft_target"] = dict(
+                    actor=info["actor"],
+                    ply=info["ply"],
+                    wdl=wdl,
+                    weight=config.bootstrap_weight,
                 )
-                games.append(policy_fixture(env, i, seed))
-        if not any(len(c["policy_rows"]) for game in games for c in game["chunks"]):
-            # 恰好全为强制命令时，给固定学习工作量补一个真实可选择的起手。
-            with Environment(910001) as env:
-                for _ in range(64):
-                    game = policy_fixture(env, len(games), 910001)
-                    if len(game["chunks"][0]["policy_rows"]):
-                        games.append(game)
-                        break
-                else:
-                    raise ValueError("基准起点未产生可学习的策略决策")
-        return positions, games
-    games = saved["replay"][:4]
-    for game in games:
-        meta = game["metadata"]
-        boundaries = {
-            int(meta["steps"] * fraction) for fraction in (0.25, 0.5, 0.75, 0.9)
-        }
-        with Environment(meta["game"]["seed"]) as env:
-            step = 0
-            for command in game["commands"]:
-                result = env.call("apply", command=command)
-                if result.get("rejected"):
-                    raise RuntimeError(
-                        f"基准源轨迹重放失败: {meta['game']['id']} {step}"
-                    )
-                step += 1
-                if step in boundaries and result["winner"] is None:
-                    positions.append(
-                        {
-                            "source_game": meta["game"]["id"],
-                            "source_step": step,
-                            "ply": result["ply"],
-                            "environment": env.call("snapshot"),
-                        }
-                    )
-    if len(positions) < 16 or not any(g["chunks"] for g in games):
-        extra_positions, extra_games = starting_positions({**saved, "replay": []})
-        positions.extend(extra_positions[: 16 - len(positions)])
-        if not any(g["chunks"] for g in games):
-            games = extra_games
-    return positions, games
+    replay = [games[i].flush() for i in range(16)]
+    if not any(len(c["weights"]) for g in replay for c in g["chunks"]):
+        raise ValueError("固定基准起点未产生策略监督")
+    return positions, replay
 
 
 def write_json(path, value):
@@ -239,38 +243,6 @@ def records(count, buffered):
     return {"cases": cases, "traces": traces}
 
 
-def comparable_signature(signature):
-    """按实际送进网络的 BF16 数值以及无损候选索引比较新旧回放布局。"""
-    import torch
-    from training.haojie.model import ACTION_WIDTH
-
-    def comparable_chunk(original):
-        chunk = dict(original)
-        for name in ("states", "records", "relations"):
-            values = chunk[name]
-            if values.dtype != np.uint16:
-                chunk[name] = (
-                    torch.from_numpy(values).bfloat16().view(torch.uint16).numpy()
-                )
-        if "option_values" in chunk:
-            rows, spans = chunk["option_offsets"], chunk.pop("option_values")
-            dense = np.zeros((rows[-1], ACTION_WIDTH), np.float32)
-            for i, width in enumerate(chunk.pop("option_widths")):
-                dense[rows[i] : rows[i + 1], :width] = chunk["options"][
-                    spans[i] : spans[i + 1]
-                ].reshape(-1, width)
-            chunk["options"] = dense
-        return chunk
-
-    return {
-        **signature,
-        "cases": {
-            i: {**case, "chunks": [comparable_chunk(c) for c in case["chunks"]]}
-            for i, case in signature["cases"].items()
-        },
-    }
-
-
 def execute(args):
     import torch
     from training.haojie.runtime.config import Config
@@ -286,16 +258,12 @@ def execute(args):
     starts, replay = starting_positions(saved)
     updates = args.tasks * args.commands // args.batch
     config = Config(
-        recipe=original_config.recipe,
-        value_game_budget=original_config.value_game_budget,
-        freeze_board_value=original_config.freeze_board_value,
+        device=original_config.device,
+        simulations=original_config.simulations,
+        depth=original_config.depth,
         workers=args.workers,
         games_per_worker=64 // args.workers,
         batch=args.batch,
-        warmup_games=0,
-        teacher_fraction=0,
-        teacher_label_interval=16 if original_config.comparison else 0,
-        reply_interval=0,
         history_fraction=0,
         max_commands=args.commands,
         sample_reuse=0,
@@ -341,8 +309,8 @@ def execute(args):
         patches.enter_context(patch.object(gpu.Executor, "infer", feedback.infer))
         trainer = Trainer(directory, config, initial_weights=saved["model"])
         role("gpu")
-        trainer.restore_optimizer(copy.deepcopy(saved["optimizer"]))
-        trainer.publish()
+        trainer.initial["optimizer"] = saved["optimizer"]
+        trainer.initial["weights"] = {0: saved["model"]}
 
         class FixedReplay(Replay):
             def add(self, path):
@@ -371,6 +339,9 @@ def execute(args):
                 trainer.stop_requested = True
 
         class Stats(dict):
+            def __missing__(self, key):
+                return 0
+
             def __reduce__(self):
                 # 检查点只保存普通统计字典，采样进度回调不落盘。
                 return dict, (dict(self),)
@@ -807,9 +778,7 @@ def main():
         for label, workers, profile in ordered:
             target = root / f"{trial}-{label}"
             result = invoke(workers, target, profile)
-            signature = comparable_signature(
-                pickle.loads((target / "signature.pkl").read_bytes())
-            )
+            signature = pickle.loads((target / "signature.pkl").read_bytes())
             if reference is None:
                 reference = signature
             else:

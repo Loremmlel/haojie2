@@ -479,7 +479,16 @@ mod tests {
         }
         let outputs: Vec<Vec<f32>> = views
             .iter()
-            .map(|v| vec![0.; if v.kind == 0 { 5 } else { v.arrays[0].shape[0] }])
+            .map(|v| {
+                vec![
+                    0.;
+                    match v.kind {
+                        0 => 5,
+                        2 => 1,
+                        _ => v.arrays[0].shape[0],
+                    }
+                ]
+            })
             .collect();
         let replies: Vec<_> = views
             .iter()
@@ -523,8 +532,8 @@ mod tests {
 
     #[test]
     fn independent_lane_pause_reply_barrier_and_wake() {
-        let pool = Pool::new(json!({"workers":2,"games_per_worker":1,"simulations":0,
-            "fast_simulations":0,"full_fraction":1.,"temperature":0.,"audit":true}))
+        let pool = Pool::new(json!({"workers":2,"games_per_worker":1,"simulations":1,
+            "temperature":0.,"audit":true}))
         .unwrap();
         pool.control(json!({"op":"assign","lane":0,"game":{"id":0,"seed":713,"learner":1,"opponent":"self","ply_limit":0},
             "rng":{"bit_generator":"PCG64","state":{"state":"17","inc":"31"},"has_uint32":0,"uinteger":0},"restored":null})).unwrap();

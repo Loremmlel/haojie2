@@ -335,6 +335,7 @@ class NativePool:
         self.request_slot = 0
         if not self.handle:
             raise RuntimeError("原生线程池初始化失败")
+
     def control(self, op, **args):
         data = json.dumps(
             {"op": op, **args}, separators=(",", ":"), ensure_ascii=False

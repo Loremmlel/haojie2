@@ -51,11 +51,8 @@ try {
   await page.locator('#workers').fill('2');
   await page.locator('#games_per_worker').fill('2');
   await page.locator('#batch').fill('2');
-  await page.locator('summary').filter({ hasText: '新训练初始化' }).click();
-  await page.locator('#warmup_games').fill('0');
   await page.locator('summary').filter({ hasText: /^搜索/ }).click();
   await page.locator('#simulations').fill('4');
-  await page.locator('#fast_simulations').fill('1');
   await page.locator('summary').filter({ hasText: '保存与停止' }).click();
   await page.locator('#chunk_commands').fill('1');
   await page.locator('#seconds').fill('90');
@@ -76,7 +73,7 @@ try {
   assert.equal((await state()).run, before.run);
   await page.locator('#workers').fill('1');
   await page.locator('#games_per_worker').fill('1');
-  await page.getByRole('button', { name: '保存并应用参数' }).click();
+  await page.getByRole('button', { name: '应用参数' }).click();
   await wait(async () => {
     const s = await state();
     return s.state === 'running' && s.config.workers === 1 && s.stats.queued_games === 3;

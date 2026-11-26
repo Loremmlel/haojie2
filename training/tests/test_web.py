@@ -1,7 +1,9 @@
 """本机控制协议与配置约束；不启动训练或加载原生规则库。"""
 
 from dataclasses import asdict
+import io
 import json
+from unittest.mock import Mock, patch
 import tempfile
 import threading
 import unittest
@@ -15,38 +17,17 @@ from training.haojie.web.settings import defaults, schema, validate
 
 
 class WebTests(unittest.TestCase):
-    def test_complete_schema_and_invalid_controls(self):
-        self.assertEqual(defaults()["save_seconds"], 3600)
-        old = {**defaults(), "games_per_worker": 8, "inference_batch": 32}
-        self.assertEqual(defaults()["games_per_worker"], 32)
-        self.assertEqual(defaults()["inference_batch"], 64)
-        restored = validate({}, old)
-        self.assertEqual(restored["games_per_worker"], 8)
-        self.assertEqual(restored["inference_batch"], 32)
-        del old["evaluation_seconds"]
-        del old["teacher_label_interval"]
-        self.assertEqual(validate({}, old)["evaluation_seconds"], 7200)
-        self.assertEqual(validate({}, old)["teacher_label_interval"], 16)
+    def test_v5_fields_and_invalid_controls(self):
         self.assertEqual(
-            validate({"teacher_label_interval": 0}, old)["teacher_label_interval"], 0
+            {f["key"] for f in schema()} | {"device"}, set(asdict(Config()))
         )
-        self.assertEqual(validate({})["history_evaluation_games"], 32)
-        self.assertEqual(validate({})["replay_games"], 256)
-        self.assertEqual(validate({})["replay_mib"], 8192)
-        with self.assertRaisesRegex(ValueError, "历史测评每个对手局数须为偶数"):
-            validate({"history_evaluation_games": 3})
-        self.assertEqual(
-            {f["key"] for f in schema()} | {"device", "recipe"}, set(asdict(Config()))
-        )
-        self.assertEqual(validate({"recipe": "comparison"})["recipe"], "comparison")
-        self.assertEqual(validate({"recipe": "comparison"})["learning_rate"], 0.00006)
-        with self.assertRaisesRegex(ValueError, "原训练方案"):
-            validate({"recipe": "comparison"}, defaults())
+        self.assertEqual(validate({})["max_ply"], 200)
         for changes in (
-            {"workers": 1.5},
             {"batch": float("nan")},
             {"workers": True},
-            {"teacher_fraction": 0.8, "history_fraction": 0.8},
+            {"depth": 1},
+            {"history_evaluation_games": 3},
+            {"teacher_fraction": 0.2},
             {"workers": 128, "games_per_worker": 128},
         ):
             with self.subTest(changes=changes), self.assertRaises(ValueError):
@@ -56,6 +37,40 @@ class WebTests(unittest.TestCase):
         self.assertEqual(
             validate({"learning_rate": 0.001}, defaults())["learning_rate"], 0.001
         )
+
+    def test_hot_update_uses_child_input_while_resize_requests_save(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(
+            Controller, "_sample_loop"
+        ):
+            control = Controller(folder)
+            try:
+                control.name = "selfplay"
+                path = control.directory(control.name)
+                path.mkdir()
+                control.state = "running"
+                child = control.process = Mock()
+                child.poll.return_value = None
+                child.stdin = io.StringIO()
+                control.control(
+                    "apply",
+                    config={"learning_rate": 0.001},
+                    revision=0,
+                    session=control.session,
+                )
+                self.assertEqual(
+                    json.loads(child.stdin.getvalue()), {"learning_rate": 0.001}
+                )
+                self.assertEqual(control.state, "updating")
+                self.assertFalse((path / "STOP").exists())
+                control.state = "running"
+                control.control(
+                    "apply", config={"batch": 32}, revision=1, session=control.session
+                )
+                self.assertEqual(control.state, "restarting")
+                self.assertTrue((path / "STOP").is_file())
+            finally:
+                control.process = None
+                control.close()
 
     def test_loopback_protocol_revision_and_path_boundary(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -11,7 +11,6 @@ import numpy as np
 import torch
 
 from .runtime.config import Config
-from .runtime.storage import AUDIT_FILES
 
 
 def export_run(directory, output):
@@ -35,7 +34,7 @@ def export_run(directory, output):
             "training/haojie/web/index.html",
             "training/colab/continue.ipynb",
             "training/README.md",
-            "docs/ai/SELFPLAY-COMPARISON.md",
+            "docs/ai/TRAINING.md",
         )
     ]
     # 临时包与目标同卷。失败只清理本次新建的临时文件，先前交接包仍可用。
@@ -47,24 +46,13 @@ def export_run(directory, output):
         with zipfile.ZipFile(temporary, "w", allowZip64=True) as archive:
             with (directory / "checkpoint.pt").open("rb") as stream:
                 saved = torch.load(stream, map_location="cpu", weights_only=False)
-                config = Config.from_checkpoint(saved)
+                Config.from_checkpoint(saved)
                 stream.seek(0)
                 with archive.open("run/checkpoint.pt", "w", force_zip64=True) as dest:
                     shutil.copyfileobj(stream, dest, 1024 * 1024)
             for item in saved["pool"]:
                 name = f"models/model-{item['version']:08d}.pt"
                 archive.write(directory / name, "run/" + name)
-            for name in AUDIT_FILES:
-                path = directory / name
-                if path.is_file():
-                    with path.open("rb") as stream:
-                        size = saved.get("audit_offsets", {}).get(
-                            name, 0 if name == "search-preferences.jsonl" else -1
-                        )
-                        data = stream.read(size)
-                    archive.writestr(
-                        "run/" + name, data, compress_type=zipfile.ZIP_DEFLATED
-                    )
             for path in source:
                 archive.write(
                     path,
@@ -73,7 +61,6 @@ def export_run(directory, output):
                 )
             info = dict(
                 format=saved["format"],
-                recipe=config.recipe,
                 updates=saved["stats"]["updates"],
                 commands=saved["stats"]["commands"],
                 phase=saved["phase"],

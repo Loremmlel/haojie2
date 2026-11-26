@@ -15,6 +15,7 @@ import psutil
 
 from .settings import defaults, validate
 from ..runtime.evaluation import read_evaluation
+from ..runtime.config import HOT_FIELDS
 
 
 class Controller:
@@ -115,7 +116,7 @@ class Controller:
             if (revision, session) != (self.revision, self.session):
                 raise ValueError("运行状态已在其他页面改变，请刷新状态后重试")
             alive = self.process is not None and self.process.poll() is None
-            if self.state in ("starting", "stopping", "restarting"):
+            if self.state in ("starting", "stopping", "restarting", "updating"):
                 raise ValueError("正在处理上一操作，请等待完成")
             if action == "select":
                 if alive:
@@ -150,16 +151,28 @@ class Controller:
             elif action in ("stop", "apply"):
                 if not alive:
                     raise ValueError("当前没有运行中的训练")
-                self.restart = (
+                values = (
                     validate(config or {}, self.config) if action == "apply" else None
                 )
-                (self.directory(self.name) / "STOP").touch()
-                self.state = "restarting" if self.restart else "stopping"
-                self.message = (
-                    "正在保存，随后应用参数并继续。"
-                    if self.restart
-                    else "正在保存模型、回放和在途对局…"
-                )
+                changes = {
+                    k: v for k, v in (values or {}).items() if v != self.config[k]
+                }
+                if values is not None and set(changes) <= HOT_FIELDS:
+                    self.process.stdin.write(json.dumps(changes) + "\n")
+                    self.process.stdin.flush()
+                    self.state, self.message = (
+                        "updating",
+                        "正在更新运行中的训练参数。",
+                    )
+                else:
+                    self.restart = values
+                    (self.directory(self.name) / "STOP").touch()
+                    self.state = "restarting" if values else "stopping"
+                    self.message = (
+                        "正在保存并重启。在途棋局将继续，内存回放将重新采集。"
+                        if values
+                        else "正在保存模型、优化器和在途棋局。"
+                    )
                 self.logs.append(datetime.now().strftime("%H:%M:%S ") + self.message)
             else:
                 raise ValueError("未知操作")
@@ -178,6 +191,7 @@ class Controller:
             "run",
             "--directory",
             str(path),
+            "--control-stdin",
         ]
         if resume:
             command.append("--resume")
@@ -186,6 +200,7 @@ class Controller:
         process = subprocess.Popen(
             command,
             cwd=Path(__file__).resolve().parents[3],
+            stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
@@ -228,6 +243,16 @@ class Controller:
                         self.logs.append(
                             datetime.now().strftime("%H:%M:%S ") + self.message
                         )
+                if data.get("event") == "configured":
+                    self.config = data["config"]
+                    self.state, self.message = (
+                        "running",
+                        "参数已生效，内存回放与在途棋局继续使用。",
+                    )
+                    self.revision += 1
+                elif data.get("event") == "config_error":
+                    self.state, self.message = "running", data["message"]
+                    self.revision += 1
                 if "status" in data:
                     if self.rate_base and data["status"] == "running":
                         previous_time, previous = self.rate_base
@@ -248,6 +273,7 @@ class Controller:
                         self.logs.append(self.message)
         code = process.wait()
         process.stdout.close()
+        process.stdin.close()
         with self.lock:
             self._point({})
             config, self.restart = self.restart, None

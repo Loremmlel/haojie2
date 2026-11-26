@@ -245,9 +245,9 @@ class LegacyNetwork(nn.Module):
         def raw(s):
             return torch.cat((s[..., :11] * 256, s[..., 11:]), -1)
 
-        raw_records = raw(records)
+        raw_states, raw_records = raw(states), raw(records)
         x, v, aux = self._encode(
-            raw(states),
+            raw_states,
             mask,
             raw_records,
             record_mask,
@@ -257,7 +257,9 @@ class LegacyNetwork(nn.Module):
             relations,
         )
         # 额外元数据只用于精确还原历史评分器的实体顺序及墓地附带行。
-        entities = torch.cat((x.float(), state_ids[..., 2:3].float()), -1)
+        entities = torch.cat(
+            (x.float(), raw_states.float(), state_ids[..., 2:3].float()), -1
+        )
         local = torch.cat(
             (
                 raw_records.float(),
@@ -273,7 +275,8 @@ class LegacyNetwork(nn.Module):
 
     def decode(self, context, actions, mask, ids, paths):
         entities, records = context
-        x = entities[..., :-1].to(torch.bfloat16)
+        width = self.config.width
+        x = entities[..., :width].to(torch.bfloat16)
         refs = ids[..., 7:]
         b, k, _ = actions.shape
         raw = actions.new_zeros((b, k, ACTION_WIDTH))
@@ -305,10 +308,12 @@ class LegacyNetwork(nn.Module):
             f[paths[:, 0], 65 + 2 * paths[:, 3]] = (paths[:, 2].float() / 13).to(
                 f.dtype
             )
-        if records.shape[1]:
-            death = refs[..., 3]
-            rows = records.gather(
-                1, (-1 - death).clamp_min(0)[..., None].expand(-1, -1, 130)
-            )
-            raw[..., 576:] = rows[..., :128] * (death < 0)[..., None]
+        death = refs[..., 3]
+        descriptions = torch.cat(
+            (entities[..., width : width + 128], records[..., :128]), 1
+        )
+        raw[..., 576:] = (
+            descriptions.gather(1, positions[..., 3, None].expand(-1, -1, 128))
+            * (death != 0)[..., None]
+        )
         return self._decode(x, raw, mask, mapped[..., [0, 1, 5]]).float()

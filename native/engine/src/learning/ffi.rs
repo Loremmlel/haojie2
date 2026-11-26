@@ -282,21 +282,59 @@ impl Host {
             let ply = public.ply;
             public.serial = 0;
             public.ply = 0.;
+            let turns = [0., public.turn(1), public.turn(2)];
             public.turns.clear();
             // 时钟本身不算进展。倒计时会改变当前行动能力，保留其相对剩余量。
             let mut clocks = Vec::new();
             for u in &public.units {
-                clocks.push((u.deployed_at - ply + 2.).max(0.));
+                let now = ply + u.offset;
+                clocks.extend([
+                    (turns[u.owner] + u.offset / 2. - u.born).min(2.),
+                    f64::from(u.deployed_at == ply),
+                    f64::from(u.free_used == ply),
+                    f64::from(u.free_used == now),
+                ]);
+                for (key, clock) in [
+                    ("expiresAt", ply),
+                    ("hookReadyAt", now),
+                    ("hookExpiresAt", now),
+                    ("rerollUsedPly", ply),
+                ] {
+                    if let Some(t) = u.extra.get(key).and_then(Value::as_f64) {
+                        clocks.push((t - clock + 1.).max(0.));
+                    }
+                }
                 for effect in &u.effects {
+                    let clock = if effect.global == Some(true) {
+                        ply
+                    } else {
+                        now
+                    };
                     clocks.extend([
-                        (effect.from - ply).max(0.),
-                        (effect.until - ply + 1.).max(0.),
+                        (effect.from - clock).max(0.),
+                        (effect.until - clock + 1.).max(0.),
                     ]);
                 }
             }
             for effects in public.base_effects.values() {
                 for e in effects {
                     clocks.extend([(e.from - ply).max(0.), (e.until - ply + 1.).max(0.)]);
+                }
+            }
+            for (owner, turn) in turns.iter().enumerate().skip(1) {
+                let side = owner.to_string();
+                for (field, clock_key, now) in [
+                    ("hands", "expiresAt", *turn),
+                    ("hands", "summonedPly", ply),
+                    ("auras", "usedPly", ply),
+                ] {
+                    if let Some(rows) = public.extra.get(field).and_then(|v| v[&side].as_array()) {
+                        clocks.extend(
+                            rows.iter()
+                                .filter_map(|r| r[clock_key].as_f64())
+                                .map(|t| (t - now + 1.).max(0.)),
+                        );
+                    }
                 }
             }
             for key in ["hazards", "iceMarks"] {
@@ -634,6 +672,65 @@ pub unsafe extern "C" fn hc_close(host: *mut Host) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sparse_paths_and_grave_indices_are_independent() {
+        let host = Host::new(739).unwrap();
+        let mut s = host.positions[&0].state.fork();
+        s.deaths = (0..300)
+            .map(|i| {
+                std::rc::Rc::new(json!({"id":format!("grave-{i}"),"kind":1,"owner":1,"ply":1}))
+            })
+            .collect::<Vec<_>>()
+            .into();
+        let public = runtime::public_view(&s, runtime::viewer(&s)).unwrap();
+        let (encoded, bundle) = encoding::Compact::new(&public, &host.catalog).unwrap();
+        let mut attack = Command::new("attack");
+        attack.path = Some(vec![
+            crate::model::Point { x: 2., y: 3. },
+            crate::model::Point { x: 2., y: 4. },
+        ]);
+        let mut revive = Command::new("skill");
+        revive.death_id = Some("grave-299".into());
+        let o = encoded
+            .options(&host.catalog, &[attack, revive], 2, "target")
+            .unwrap();
+        assert_eq!(o.features.len(), 2 * encoding::ACTION_FEATURES);
+        assert_eq!(o.ids.len(), 2 * encoding::ACTION_IDS);
+        assert_eq!(&*o.paths, &[0, 2, 3, 0, 0, 2, 4, 1]);
+        assert_eq!(o.features[10], 2. / 256.);
+        let index = o.ids[encoding::ACTION_IDS + 10];
+        assert_eq!(index, -300);
+        assert_eq!(bundle.record_ids[(-index - 1) as usize * 3], 4);
+    }
+
+    #[test]
+    fn repetition_crosses_quiet_plies_but_preserves_live_hand_timers() {
+        let mut host = Host::new(739).unwrap();
+        let state = host.positions[&0].state.fork();
+        let mut later = state.fork();
+        later.ply += 2.;
+        later.serial += 2;
+        for t in later.turns.values_mut() {
+            *t += 1.;
+        }
+        host.positions
+            .insert(1, Position::new(later.fork()).unwrap());
+        assert_eq!(
+            host.repetition_key(0).unwrap(),
+            host.repetition_key(1).unwrap()
+        );
+        let mut early = state.fork();
+        let hands = json!({"1":[{"id":"c1","kind":1,"expiresAt":5}],"2":[]});
+        early.extra.insert("hands".into(), hands.clone());
+        later.extra.insert("hands".into(), hands);
+        host.positions.insert(0, Position::new(early).unwrap());
+        host.positions.insert(1, Position::new(later).unwrap());
+        assert_ne!(
+            host.repetition_key(0).unwrap(),
+            host.repetition_key(1).unwrap()
+        );
+    }
 
     #[test]
     fn actual_move_reuses_only_matching_public_subtree_and_keeps_authoritative_rng() {

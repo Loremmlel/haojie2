@@ -32,7 +32,7 @@ training/.venv/Scripts/python.exe -B -m unittest training.tests.test_training tr
 training/.venv/Scripts/python.exe -B -m unittest training.tests.test_web
 ```
 
-需要原生库时可先构建 `cargo build --locked --release --lib --manifest-path native/engine/Cargo.toml --target-dir artifacts/native-target`。这是准备训练依赖，不要求额外运行引擎测试。搜索差分从 `training/tests/reference_search.py` 读取冻结实现，浅克隆可运行完整的搜索与恢复检查。
+需要原生库时可先构建 `cargo build --locked --release --lib --manifest-path native/engine/Cargo.toml --target-dir artifacts/native-target`。这是准备训练依赖，不要求额外运行引擎测试。v5 以原生搜索属性测试和 Python 线程池测试覆盖预算、监督分布、公开信息边界、树继承及恢复。
 
 TS 单文件示例为 `node --import tsx --test tests/session/recording.test.ts`。游戏全套用 `npm run test:game`，训练图表独立用 `npm run test:training-ui`。格式检查使用仓库的 `config/prettier.json`，Python 使用 Black，Rust 使用 cargo fmt。
 
@@ -60,4 +60,4 @@ TS 单文件示例为 `node --import tsx --test tests/session/recording.test.ts`
 
 只删已有等价保护的重复、无用或恒真检查。断言较少、测试名字相似、跨语言执行相同规则，都不是单独的删除理由；跨层测试应验证该层独有的接线、资源或失败行为。
 
-U13 卡牌种类由 feedback-september17 保护，旧 Session 往返由 recording 的 79 步用例保护；实时部署归 feedback4/feedback5。优化器恢复精度归 test_training，阶段屏障和并发重分配归 test_pipeline，镜像对统计与独立评测归 test_evaluation。图鉴操作归 library 浏览器入口，图表交互归轻量 views。确定性、隐私、随机流、非法命令原子性、BF16、暂停和存储恢复均有对应保护。
+U13 卡牌种类由 feedback-september17 保护，旧 Session 往返由 recording 的 79 步用例保护；实时部署归 feedback4/feedback5。FP32 主权重与 WDL 归 test_model，目标与回放归 test_training/test_storage，搜索屏障与后台保存归 test_pipeline，镜像对统计与独立评测归 test_evaluation。图鉴操作归 library 浏览器入口，图表交互归轻量 views。确定性、隐私、随机流、非法命令原子性、BF16、暂停和存储恢复均有对应保护。
