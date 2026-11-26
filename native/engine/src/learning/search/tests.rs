@@ -46,9 +46,16 @@ impl Environment for Line {
             focus: "source",
         })
     }
-    fn transition(&mut self, id: u64, _: &Command, _: u32) -> Result<(Info, bool), String> {
-        Ok((self.info(id + 1)?, true))
+    fn transition(
+        &mut self,
+        id: u64,
+        _: &Command,
+        _: u32,
+    ) -> Result<(Info, TransitionOrigin), String> {
+        Ok((self.info(id + 1)?, TransitionOrigin::Deterministic))
     }
+    fn retain_child(&mut self, _: u64, _: &str, _: u64) {}
+    fn discard_sample(&mut self, _: u64) {}
     fn repetition(&self, id: u64) -> Result<u128, String> {
         Ok(if self.cycle {
             0
@@ -57,7 +64,12 @@ impl Environment for Line {
         })
     }
 }
-fn run(env: &mut Line, n: usize, past: &Tree, history: &Repetitions) -> (SearchResult, Vec<u64>) {
+fn run(
+    env: &mut impl Environment,
+    n: usize,
+    past: &Tree,
+    history: &Repetitions,
+) -> (SearchResult, Vec<u64>) {
     let mut search = Search::new(n, 2, 1., true);
     let mut rng = testing();
     let mut reply = None;
@@ -82,6 +94,104 @@ fn run(env: &mut Line, n: usize, past: &Tree, history: &Repetitions) -> (SearchR
             }
         }
     }
+}
+
+#[test]
+fn only_graph_nodes_outlive_terminal_cycle_and_transposition_samples() {
+    // 3、4 两条确定边和随机边 5 汇合到同一局面；6 只由随机边可达。
+    struct Samples {
+        line: Line,
+        live: HashMap<u64, u64>,
+        retained: HashMap<(u64, String), u64>,
+        next: u64,
+        shared_is_cycle: bool,
+    }
+    impl Environment for Samples {
+        fn info(&self, id: u64) -> Result<Info, String> {
+            let label = self.live[&id];
+            let mut info = self.line.info(label)?;
+            info.id = id;
+            info.winner = (label == 4).then_some(serde_json::json!(1));
+            Ok(info)
+        }
+        fn encode(&mut self, id: u64) -> Result<Arc<Bundle>, String> {
+            self.line.encode(self.live[&id])
+        }
+        fn decode(&mut self, id: u64, p: usize) -> Result<Front, String> {
+            self.line.decode(self.live[&id], p)
+        }
+        fn repetition(&self, id: u64) -> Result<u128, String> {
+            let label = self.live[&id];
+            Ok(if label == 3 || label == 1 && self.shared_is_cycle {
+                0
+            } else {
+                label.into()
+            })
+        }
+        fn transition(
+            &mut self,
+            id: u64,
+            c: &Command,
+            _: u32,
+        ) -> Result<(Info, TransitionOrigin), String> {
+            if let Some(child) = self.retained.get(&(id, serde_json::to_string(c).unwrap())) {
+                return Ok((self.info(*child)?, TransitionOrigin::Retained));
+            }
+            let (label, origin) = match (self.live[&id], c.x.unwrap() as u64) {
+                (0, 2) => (3, TransitionOrigin::Deterministic),
+                (0, 3 | 4) => (1, TransitionOrigin::Deterministic),
+                (0, 5) => (1, TransitionOrigin::Stochastic),
+                (0, 6) => (2, TransitionOrigin::Stochastic),
+                (0, 7) => (4, TransitionOrigin::Stochastic),
+                _ => (4, TransitionOrigin::Deterministic),
+            };
+            let child = self.next;
+            self.next += 1;
+            self.live.insert(child, label);
+            Ok((self.info(child)?, origin))
+        }
+        fn retain_child(&mut self, parent: u64, command: &str, child: u64) {
+            assert!(self.live.contains_key(&child));
+            self.retained.insert((parent, command.to_owned()), child);
+        }
+        fn discard_sample(&mut self, id: u64) {
+            assert_ne!(id, 0);
+            assert!(!self.retained.values().any(|v| *v == id));
+            assert!(self.live.remove(&id).is_some());
+        }
+    }
+    let mut env = Samples {
+        line: Line {
+            width: 7,
+            ply_every: 100,
+            cycle: false,
+            start: 0,
+        },
+        live: HashMap::from([(0, 0)]),
+        retained: HashMap::new(),
+        next: 1,
+        shared_is_cycle: false,
+    };
+    let (r, _) = run(&mut env, 64, &Tree::default(), &Repetitions::default());
+    assert_eq!(r.audit["visits"], 64);
+    assert!(r.audit["cycles"].as_u64().unwrap() > 0);
+    let mut labels: Vec<_> = env.live.values().copied().collect();
+    labels.sort_unstable();
+    assert_eq!(labels, [0, 1, 2]);
+    let shared = *env.live.iter().find(|&(_, &label)| label == 1).unwrap().0;
+    assert_eq!(env.retained.len(), 2);
+    for choice in [3, 4] {
+        let mut c = Command::new("end");
+        c.x = Some(f64::from(choice));
+        assert_eq!(
+            env.retained[&(0, serde_json::to_string(&c).unwrap())],
+            shared
+        );
+    }
+    // 已保留的规范节点在另一条路径上命中环时，仍由原有确定边持有。
+    env.shared_is_cycle = true;
+    run(&mut env, 64, &Tree::default(), &Repetitions::default());
+    assert_eq!(env.live[&shared], 1);
 }
 #[test]
 fn completed_q_preserves_unseen_mass_and_skips_unchanged_ancestors() {
@@ -137,6 +247,27 @@ fn completed_q_preserves_unseen_mass_and_skips_unchanged_ancestors() {
     let p = &rows[0].target;
     assert!((p.iter().sum::<f32>() - 1.).abs() < 1e-6 && p[0] > 0.2 && p[1] < 0.3 && p[2] > 0.49);
 }
+#[test]
+fn only_an_exhausted_single_command_root_skips_simulations() {
+    let mut env = Line {
+        width: 1,
+        ply_every: 1,
+        cycle: false,
+        start: 0,
+    };
+    for budget in [16, 64] {
+        let (r, encoded) = run(&mut env, budget, &Tree::default(), &Repetitions::default());
+        assert_eq!(r.audit["visits"], 0);
+        assert_eq!(r.audit["edges"][0]["visits"], 0);
+        assert_eq!(encoded, [0]);
+        assert_eq!(r.command.x, Some(1.));
+        assert!(r.bundle.is_some() && r.supervision.is_empty());
+    }
+    env.width = 2;
+    let (r, _) = run(&mut env, 1, &Tree::default(), &Repetitions::default());
+    assert_eq!(r.audit["visits"], 1);
+}
+
 #[test]
 fn halving_spends_exact_budget_and_prior_rounds_count() {
     for budget in 1..100 {

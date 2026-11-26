@@ -26,7 +26,7 @@ def feedback(req):
     return (
         np.array([0.125, 0, 0, 0, 0], np.float32)
         if req.op == "encode"
-        else np.array([0.125], np.float32)
+        else np.array([0.375], np.float32)
     )
 
 
@@ -50,8 +50,25 @@ class PipelineTests(unittest.TestCase):
     config = Config(workers=1, games_per_worker=1, simulations=4, depth=2)
     game = dict(id=0, seed=713, learner=1, opponent="self", ply_limit=200)
 
+    def test_forced_opening_keeps_root_sample_without_search_visits(self):
+        with NativePool(self.config, audit=True) as pool:
+            pool.assign(0, self.game)
+            record = command(pool)
+        self.assertEqual(record["command"], {"type": "summon", "ultimate": False})
+        self.assertEqual(record["audit"]["visits"], 0)
+        self.assertEqual(record["audit"]["max_depth"], 0)
+        self.assertEqual(record["sample"]["version"], 17)
+        self.assertEqual(record["sample"]["decisions"], [])
+
     def test_public_search_ignores_hidden_rng_and_labels_have_full_support(self):
         with Environment(713) as env:
+            # 走过强制召唤与开局，选择有真实分岔的根来核对预算和训练目标。
+            for move in [
+                {"type": "summon", "ultimate": False},
+                {"type": "summon", "ultimate": False},
+                {"type": "begin"},
+            ]:
+                self.assertFalse(env.call("apply", command=move).get("rejected"))
             snap = env.call("snapshot")
             self.assertFalse(
                 set(env.call("observe")) & {"seed", "rng", "events", "log"}
@@ -72,6 +89,7 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(a["command"], b["command"])
         self.assertEqual(a["audit"]["visits"], 4)
         self.assertGreater(a["audit"]["boundaries"] + a["audit"]["cutoffs"], 0)
+        self.assertTrue(a["sample"]["decisions"])
         for _, p, weight in a["sample"]["decisions"]:
             self.assertAlmostEqual(float(p.sum()), 1.0, places=6)
             self.assertTrue((p > 0).all() and weight > 0)
@@ -79,9 +97,14 @@ class PipelineTests(unittest.TestCase):
     def test_pause_at_neural_request_recomputes_original_root(self):
         with NativePool(self.config, audit=True) as pool:
             pool.assign(0, self.game)
-            command(pool)
+            for _ in range(3):
+                self.assertEqual(command(pool)["audit"]["visits"], 0)
+            with pool.take_requests(1, wait_ms=1000) as root:
+                self.assertEqual(root.requests[0].op, "encode")
+                root.reply([feedback(root.requests[0])], [17])
             batch = pool.take_requests(1, wait_ms=1000)
             self.assertIsNotNone(batch)
+            self.assertEqual(batch.requests[0].op, "decode")
             pool.pause()
             with batch:
                 batch.reply([feedback(r) for r in batch.requests], [17])
@@ -91,6 +114,7 @@ class PipelineTests(unittest.TestCase):
             lane = pool.snapshot()[0]
             pool.resume()
             expected = command(pool)
+            self.assertEqual(expected["audit"]["visits"], 4)
         with NativePool(self.config, audit=True) as pool:
             pool.assign(0, lane["game"], lane)
             actual = command(pool)

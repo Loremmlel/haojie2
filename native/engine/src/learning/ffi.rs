@@ -61,11 +61,20 @@ pub struct Info {
     pub key: Arc<StateKey>,
     pub metrics: [f64; 4],
 }
+
 impl Info {
     pub fn value(&self) -> Value {
         json!({"id":self.id,"actor":self.actor,"ply":self.ply,"winner":self.winner,
                "key":self.key.legacy(),"metrics":self.metrics})
     }
+}
+
+/// 两类新样本由搜索接管，命中已保留的确定子节点时只借用其位置。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TransitionOrigin {
+    Stochastic,
+    Deterministic,
+    Retained,
 }
 
 pub use encoding::{Bundle, Options};
@@ -85,7 +94,7 @@ struct Position {
     encoding: Option<encoding::Compact>,
     bundle: Option<Arc<Bundle>>,
     decoder: Option<super::decoder::Decoder>,
-    children: Vec<(Option<String>, u64)>,
+    children: BTreeMap<String, u64>,
 }
 impl Position {
     fn new(state: State) -> Result<Self, String> {
@@ -100,7 +109,7 @@ impl Position {
             encoding: None,
             bundle: None,
             decoder: None,
-            children: vec![],
+            children: BTreeMap::new(),
         })
     }
 
@@ -277,81 +286,9 @@ impl Host {
 
     pub fn repetition_key(&self, id: u64) -> Result<u128, String> {
         let p = self.positions.get(&id).ok_or("重复检测的局面不存在")?;
-        Ok(*p.repetition.get_or_init(|| {
-            let mut public = p.public.position().fork();
-            let ply = public.ply;
-            public.serial = 0;
-            public.ply = 0.;
-            let turns = [0., public.turn(1), public.turn(2)];
-            public.turns.clear();
-            // 时钟本身不算进展。倒计时会改变当前行动能力，保留其相对剩余量。
-            let mut clocks = Vec::new();
-            for u in &public.units {
-                let now = ply + u.offset;
-                clocks.extend([
-                    (turns[u.owner] + u.offset / 2. - u.born).min(2.),
-                    f64::from(u.deployed_at == ply),
-                    f64::from(u.free_used == ply),
-                    f64::from(u.free_used == now),
-                ]);
-                for (key, clock) in [
-                    ("expiresAt", ply),
-                    ("hookReadyAt", now),
-                    ("hookExpiresAt", now),
-                    ("rerollUsedPly", ply),
-                ] {
-                    if let Some(t) = u.extra.get(key).and_then(Value::as_f64) {
-                        clocks.push((t - clock + 1.).max(0.));
-                    }
-                }
-                for effect in &u.effects {
-                    let clock = if effect.global == Some(true) {
-                        ply
-                    } else {
-                        now
-                    };
-                    clocks.extend([
-                        (effect.from - clock).max(0.),
-                        (effect.until - clock + 1.).max(0.),
-                    ]);
-                }
-            }
-            for effects in public.base_effects.values() {
-                for e in effects {
-                    clocks.extend([(e.from - ply).max(0.), (e.until - ply + 1.).max(0.)]);
-                }
-            }
-            for (owner, turn) in turns.iter().enumerate().skip(1) {
-                let side = owner.to_string();
-                for (field, clock_key, now) in [
-                    ("hands", "expiresAt", *turn),
-                    ("hands", "summonedPly", ply),
-                    ("auras", "usedPly", ply),
-                ] {
-                    if let Some(rows) = public.extra.get(field).and_then(|v| v[&side].as_array()) {
-                        clocks.extend(
-                            rows.iter()
-                                .filter_map(|r| r[clock_key].as_f64())
-                                .map(|t| (t - now + 1.).max(0.)),
-                        );
-                    }
-                }
-            }
-            for key in ["hazards", "iceMarks"] {
-                if let Some(rows) = public.extra.get(key).and_then(Value::as_array) {
-                    clocks.extend(
-                        rows.iter()
-                            .filter_map(|r| r["due"].as_f64())
-                            .map(|v| (v - ply).max(0.)),
-                    );
-                }
-            }
-            let mut bytes = crate::canonical::bytes(&public);
-            for v in clocks {
-                bytes.extend_from_slice(&v.to_le_bytes());
-            }
-            StateKey::new(bytes).short
-        }))
+        Ok(*p
+            .repetition
+            .get_or_init(|| super::search::repetition_key(&p.public)))
     }
 
     pub fn restore(&mut self, snapshot: &Value) -> Result<Info, String> {
@@ -406,6 +343,13 @@ impl Host {
         if seed.is_none() && id != 0 {
             return Err(TransitionError::Rule("only root can commit".into()));
         }
+        let expected = if seed.is_none() {
+            let key =
+                serde_json::to_string(command).map_err(|e| TransitionError::Rule(e.to_string()))?;
+            position.children.get(&key).copied()
+        } else {
+            None
+        };
         let source = if let Some(seed) = seed {
             let mut public = position.public.position().fork();
             public.extra.insert("rng".into(), json!(seed));
@@ -442,8 +386,11 @@ impl Host {
             .insert(next_id, Position::new(next).map_err(TransitionError::Rule)?);
         let info = self.info_typed(next_id).map_err(TransitionError::Rule)?;
         if next_id == 0 {
-            let matched = self.positions.iter().find_map(|(&id, p)| {
-                (id != 0 && p.info.get().is_some_and(|i| i.key == info.key)).then_some(id)
+            let matched = expected.filter(|id| {
+                self.positions
+                    .get(id)
+                    .and_then(|p| p.info.get())
+                    .is_some_and(|i| i.key == info.key)
             });
             if let Some(mut cached) = matched.and_then(|id| self.positions.remove(&id)) {
                 let root = self.positions.get_mut(&0).unwrap();
@@ -458,9 +405,12 @@ impl Host {
             let mut work = vec![0];
             while let Some(id) = work.pop() {
                 if keep.insert(id)
-                    && let Some(p) = self.positions.get(&id)
+                    && let Some(p) = self.positions.get_mut(&id)
                 {
-                    work.extend(p.children.iter().map(|(_, id)| *id));
+                    // 新根接管 0 号位置，指向旧根或已下移槽号的回边下次重新结算。
+                    p.children
+                        .retain(|_, child| *child != 0 && Some(*child) != matched);
+                    work.extend(p.children.values().copied());
                 }
             }
             self.positions.retain(|id, _| keep.contains(id));
@@ -477,26 +427,33 @@ impl Host {
         id: u64,
         command: &Command,
         seed: u32,
-    ) -> Result<(Info, bool), String> {
+    ) -> Result<(Info, TransitionOrigin), String> {
         let key = serde_json::to_string(command).map_err(|e| e.to_string())?;
         let children = &self.positions.get(&id).ok_or("unknown position")?.children;
-        if let Some(info) = children.iter().find_map(|(k, child)| {
-            (k.as_deref() == Some(&key))
-                .then(|| self.positions.get(child)?.info.get())
-                .flatten()
-        }) {
-            return Ok((info.clone(), true));
+        if let Some(child) = children.get(&key) {
+            return Ok((self.info_typed(*child)?, TransitionOrigin::Retained));
         }
         let (result, random) = crate::chance::track_draws(|| self.sample(id, command, seed));
-        let next = result?;
-        if next.winner.is_none() {
-            self.positions
-                .get_mut(&id)
-                .unwrap()
-                .children
-                .push(((!random).then_some(key), next.id));
-        }
-        Ok((next, !random))
+        Ok((
+            result?,
+            if random {
+                TransitionOrigin::Stochastic
+            } else {
+                TransitionOrigin::Deterministic
+            },
+        ))
+    }
+    pub(super) fn retain_child(&mut self, parent: u64, command: &str, child: u64) {
+        debug_assert!(self.positions.contains_key(&child));
+        self.positions
+            .get_mut(&parent)
+            .unwrap()
+            .children
+            .insert(command.to_owned(), child);
+    }
+    pub(super) fn discard_sample(&mut self, id: u64) {
+        debug_assert_ne!(id, 0);
+        self.positions.remove(&id);
     }
     pub fn sample(&mut self, id: u64, command: &Command, seed: u32) -> Result<Info, String> {
         self.transition(id, command, Some(seed))
@@ -733,22 +690,139 @@ mod tests {
     }
 
     #[test]
-    fn actual_move_reuses_only_matching_public_subtree_and_keeps_authoritative_rng() {
+    fn refreshed_timers_match_across_plies_without_changing_the_public_state() {
+        let mut host = Host::new(739).unwrap();
+        let fixture = |ply: f64, turn: f64| {
+            let mut s = host.positions[&0].state.fork();
+            s.ply = ply;
+            s.turns.insert("1".into(), turn);
+            s.turns.insert("2".into(), turn);
+            let mut u = crate::resolution::template(
+                &s,
+                "4",
+                1,
+                crate::model::Point { x: 3., y: 5. },
+                "unit",
+                &host.catalog,
+            );
+            u.offset = 2.;
+            u.born = turn - 1.;
+            u.deployed_at = ply - 2.;
+            u.free_used = ply;
+            u.reserve.charge = 1.;
+            u.reserve.last_charge = ply + u.offset;
+            u.ability_charges = Some(indexmap::IndexMap::from([("4".into(), u.reserve)]));
+            u.ability_usage = Some(indexmap::IndexMap::from([(
+                "4".into(),
+                crate::model::AbilityUsage {
+                    once: false,
+                    free: ply,
+                },
+            )]));
+            for (field, time) in [
+                ("expiresAt", ply + 5.),
+                ("hookReadyAt", ply + 3.),
+                ("hookExpiresAt", ply + 7.),
+                ("rerollUsedPly", ply),
+            ] {
+                u.extra.insert(field.into(), json!(time));
+            }
+            u.extra
+                .insert("receivedDamage".into(), json!([{"ply":ply-1.,"amount":3}]));
+            let effect = crate::model::Effect {
+                kind: "freeze".into(),
+                from: ply + 2.,
+                until: ply + 4.,
+                owner: 1,
+                amount: None,
+                source_id: None,
+                global: None,
+            };
+            u.effects.push(effect.clone());
+            s.base_effects.get_mut("1").unwrap().push(effect);
+            s.pending
+                .push(crate::model::Reaction::new("reflect", &u, 3.));
+            s.units = vec![u];
+            s.extra
+                .insert("hazards".into(), json!([{"id":"h","due":ply+2.}]));
+            s.extra.insert(
+                "iceMarks".into(),
+                json!([{"id":"i","sourceId":"unit","due":ply+3.}]),
+            );
+            s.extra.insert(
+                "auras".into(),
+                json!({"1":[{"kind":"laoqian","usedPly":ply}],"2":[]}),
+            );
+            s.extra.insert("hands".into(), json!({"1":[{"id":"c","kind":1,"drawnAt":turn,"summonedPly":ply,"expiresAt":turn+2.}],"2":[]}));
+            s.deaths = std::rc::Rc::new(vec![std::rc::Rc::new(
+                json!({"id":"d","kind":1,"owner":1,"ply":ply-3.}),
+            )]);
+            s
+        };
+        let early = fixture(12., 6.);
+        let late = fixture(16., 8.);
+        let mut longer = late.fork();
+        longer.units[0].effects[0].until += 1.;
+        let mut earlier_charge = late.fork();
+        earlier_charge.units[0].reserve.last_charge -= 1.;
+        for (id, s) in [(0, early), (1, late), (2, longer), (3, earlier_charge)] {
+            host.positions.insert(id, Position::new(s).unwrap());
+        }
+        let before = crate::canonical::bytes(host.positions[&0].public.position());
+        let repeated = host.repetition_key(1).unwrap();
+        assert_eq!(host.repetition_key(0).unwrap(), repeated);
+        assert_ne!(host.repetition_key(2).unwrap(), repeated);
+        assert_ne!(host.repetition_key(3).unwrap(), repeated);
+        assert_eq!(
+            before,
+            crate::canonical::bytes(host.positions[&0].public.position())
+        );
+        assert!(host.info_typed(0).unwrap().key != host.info_typed(1).unwrap().key);
+    }
+
+    #[test]
+    fn random_reveal_drops_the_sample_even_when_the_public_result_matches() {
         let mut host = Host::new(739).unwrap();
         let summon = Command::new("summon");
-        let (_, deterministic) = host.search_transition(0, &summon, 91).unwrap();
-        assert!(!deterministic);
+        let seed = host.positions[&0].state.extra["rng"].as_u64().unwrap() as u32;
+        let (random, origin) = host.search_transition(0, &summon, seed).unwrap();
+        assert_eq!(origin, TransitionOrigin::Stochastic);
+        assert!(host.positions[&0].children.is_empty());
+        let sampled_bundle = host.encode_typed(random.id, true).unwrap().1;
+        let actual = host.apply(&summon).unwrap();
+        assert!(actual.key == random.key);
+        assert_eq!(host.positions.len(), 1);
+        assert!(!Arc::ptr_eq(
+            &sampled_bundle,
+            &host.encode_typed(0, true).unwrap().1
+        ));
+    }
+
+    #[test]
+    fn actual_move_reuses_only_matching_public_subtree_and_keeps_authoritative_rng() {
+        let mut host = Host::new(739).unwrap();
         let mut state = host.positions[&0].state.fork();
         state.phase = "play".into();
         state.summon_slots = 0.;
         host.positions.insert(0, Position::new(state).unwrap());
         let end = Command::new("end");
-        let (sample, deterministic) = host.search_transition(0, &end, 91).unwrap();
-        assert!(deterministic);
+        let (sample, origin) = host.search_transition(0, &end, 91).unwrap();
+        assert_eq!(origin, TransitionOrigin::Deterministic);
+        assert!(host.positions[&0].children.is_empty());
+        host.retain_child(0, &serde_json::to_string(&end).unwrap(), sample.id);
+        let (again, origin) = host.search_transition(0, &end, 19).unwrap();
+        assert_eq!((again.id, origin), (sample.id, TransitionOrigin::Retained));
         let cached = host.encode_typed(sample.id, true).unwrap().1;
+        let (random_grandchild, origin) = host
+            .search_transition(sample.id, &Command::new("summon"), 91)
+            .unwrap();
+        assert_eq!(origin, TransitionOrigin::Stochastic);
+        assert!(host.positions[&sample.id].children.is_empty());
         let original = host.snapshot();
         let result = host.apply(&end).unwrap();
         assert!(result.key == sample.key);
+        assert!(!host.positions.contains_key(&random_grandchild.id));
+        assert_eq!(host.positions.len(), 1);
         assert!(Arc::ptr_eq(&cached, &host.encode_typed(0, true).unwrap().1));
         assert_eq!(host.snapshot()["state"]["rng"], original["state"]["rng"]);
         host.restore(&original).unwrap();

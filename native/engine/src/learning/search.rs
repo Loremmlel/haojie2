@@ -2,12 +2,12 @@
 mod repetition;
 mod tree;
 use super::{
-    ffi::{Bundle, Front, Host, Info, Options, StateKey},
+    ffi::{Bundle, Front, Host, Info, Options, StateKey, TransitionOrigin},
     random::Random,
 };
 use crate::model::Command;
 use indexmap::IndexMap;
-pub(crate) use repetition::Repetitions;
+pub(crate) use repetition::{Repetitions, repetition_key};
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
@@ -19,7 +19,14 @@ pub(crate) trait Environment {
     fn info(&self, id: u64) -> Result<Info, String>;
     fn encode(&mut self, id: u64) -> Result<Arc<Bundle>, String>;
     fn decode(&mut self, id: u64, p: usize) -> Result<Front, String>;
-    fn transition(&mut self, id: u64, c: &Command, seed: u32) -> Result<(Info, bool), String>;
+    fn transition(
+        &mut self,
+        id: u64,
+        c: &Command,
+        seed: u32,
+    ) -> Result<(Info, TransitionOrigin), String>;
+    fn retain_child(&mut self, parent: u64, command: &str, child: u64);
+    fn discard_sample(&mut self, id: u64);
     fn repetition(&self, id: u64) -> Result<u128, String>;
 }
 impl Environment for Host {
@@ -32,8 +39,19 @@ impl Environment for Host {
     fn decode(&mut self, id: u64, p: usize) -> Result<Front, String> {
         self.decode_typed(id, p)
     }
-    fn transition(&mut self, id: u64, c: &Command, seed: u32) -> Result<(Info, bool), String> {
+    fn transition(
+        &mut self,
+        id: u64,
+        c: &Command,
+        seed: u32,
+    ) -> Result<(Info, TransitionOrigin), String> {
         self.search_transition(id, c, seed)
+    }
+    fn retain_child(&mut self, parent: u64, command: &str, child: u64) {
+        self.retain_child(parent, command, child);
+    }
+    fn discard_sample(&mut self, id: u64) {
+        self.discard_sample(id);
     }
     fn repetition(&self, id: u64) -> Result<u128, String> {
         self.repetition_key(id)
@@ -84,13 +102,18 @@ struct Prefix {
     prior: Vec<f64>,
     reach: f64,
 }
+#[derive(Clone, Copy)]
+enum Child {
+    Node(usize),
+    Terminal { actor: usize, value: f64 },
+}
 struct Edge {
     command: Command,
     key: String,
     paths: Vec<Branch>,
     stats: Stats,
     repeats: bool,
-    cached: Option<Info>,
+    cached: Option<Child>,
 }
 impl Edge {
     fn prior(&self) -> f64 {
@@ -469,6 +492,9 @@ impl Search {
                 return Err("非终局没有完整合法命令".into());
             }
             let choice = if self.node == 0 {
+                if node.agenda.is_empty() && node.edges.len() == 1 {
+                    return Ok(self.finish(0, vec![], past, reuse));
+                }
                 let plan = self
                     .plan
                     .get_or_insert_with(|| Halving::new(node.edges.len(), self.budget));
@@ -476,70 +502,120 @@ impl Search {
                     Some(i) => i,
                     None => {
                         let i = plan.winner();
-                        let tree = self.updated_tree(past, reuse);
-                        let root = &self.nodes[0];
-                        let audit = if self.audit {
-                            serde_json::json!({"visits":self.completed,"max_depth":self.max_depth,"boundaries":self.boundaries,"cutoffs":self.cutoffs,"cycles":self.cycles,"inherited":self.inherited,
-                            "edges":root.edges.iter().map(|e|serde_json::json!({"command":e.command,"prior":e.prior(),"visits":e.stats.visits,"total":e.stats.total,"repeat":e.repeats})).collect::<Vec<_>>()})
-                        } else {
-                            serde_json::Value::Null
-                        };
-                        return Ok(Progress::Done(Box::new(SearchResult {
-                            info: root.info.clone(),
-                            command: root.edges[i].command.clone(),
-                            bundle: self.root_bundle.take(),
-                            supervision: root.targets(),
-                            version: self.version,
-                            tree,
-                            audit,
-                        })));
+                        let supervision = node.targets();
+                        return Ok(self.finish(i, supervision, past, reuse));
                     }
                 }
             } else {
                 node.select()
             };
-            self.seen.insert(host.repetition(id)?);
-            let edge = &mut node.edges[choice];
-            let next = if let Some(cached) = &edge.cached {
-                cached.clone()
-            } else {
-                let (next, certain) = host.transition(id, &edge.command, rng.simulation_seed())?;
-                if certain {
-                    edge.stats.child = Some(format!("{:032x}", next.key.short));
-                    edge.cached = Some(next.clone());
-                }
-                next
-            };
-            self.path.push((self.node, choice));
-            if let Some(w) = &next.winner {
-                let v = if w == "draw" {
-                    0.
-                } else if w.as_u64() == Some(next.actor as u64) {
-                    1.
-                } else {
-                    -1.
-                };
-                self.backup(next.actor, v);
-                continue;
-            }
-            let key = host.repetition(next.id)?;
-            if self.node == 0 && history.contains(key) {
-                edge.repeats = true;
-            }
-            if self.seen.contains(&key) {
-                self.cycles += 1;
-                self.backup(next.actor, 0.);
-                continue;
-            }
-            self.node = if let Some(&n) = self.graph.get(&next.key) {
-                n
-            } else {
-                let n = self.nodes.len();
-                self.graph.insert(next.key.clone(), n);
-                self.nodes.push(Node::new(next, noise, rng));
-                n
-            };
+            self.descend(host, rng, history, choice)?;
         }
+    }
+
+    fn descend(
+        &mut self,
+        host: &mut impl Environment,
+        rng: &mut Random,
+        history: &Repetitions,
+        choice: usize,
+    ) -> Result<(), String> {
+        let parent = self.node;
+        let id = self.nodes[parent].info.id;
+        self.seen.insert(host.repetition(id)?);
+        self.path.push((parent, choice));
+        let edge = &self.nodes[parent].edges[choice];
+        let (next, origin) = match edge.cached {
+            Some(Child::Terminal { actor, value }) => {
+                self.backup(actor, value);
+                return Ok(());
+            }
+            Some(Child::Node(n)) => (self.nodes[n].info.clone(), TransitionOrigin::Retained),
+            None => host.transition(id, &edge.command, rng.simulation_seed())?,
+        };
+        let fresh = origin != TransitionOrigin::Retained;
+        if let Some(winner) = &next.winner {
+            let actor = next.actor;
+            let value = if winner == "draw" {
+                0.
+            } else if winner.as_u64() == Some(actor as u64) {
+                1.
+            } else {
+                -1.
+            };
+            if fresh {
+                host.discard_sample(next.id);
+            }
+            if origin == TransitionOrigin::Deterministic {
+                self.nodes[parent].edges[choice].cached = Some(Child::Terminal { actor, value });
+            }
+            self.backup(actor, value);
+            return Ok(());
+        }
+        let key = host.repetition(next.id)?;
+        if parent == 0 && history.contains(key) {
+            self.nodes[parent].edges[choice].repeats = true;
+        }
+        if self.seen.contains(&key) {
+            if fresh {
+                host.discard_sample(next.id);
+            }
+            self.cycles += 1;
+            self.backup(next.actor, 0.);
+            return Ok(());
+        }
+        if let Some(Child::Node(n)) = self.nodes[parent].edges[choice].cached {
+            self.node = n;
+            return Ok(());
+        }
+        let child = if let Some(&n) = self.graph.get(&next.key) {
+            if fresh && next.id != self.nodes[n].info.id {
+                host.discard_sample(next.id);
+            }
+            n
+        } else {
+            let n = self.nodes.len();
+            self.graph.insert(next.key.clone(), n);
+            self.nodes.push(Node::new(next, self.temperature > 0., rng));
+            n
+        };
+        if origin != TransitionOrigin::Stochastic {
+            let child_id = self.nodes[child].info.id;
+            let child_key = self.nodes[child].key.clone();
+            let edge = &mut self.nodes[parent].edges[choice];
+            // 转置边只引用已入图的规范节点，抽样副本在上面就已释放。
+            host.retain_child(id, &edge.key, child_id);
+            edge.stats.child = Some(child_key);
+            edge.cached = Some(Child::Node(child));
+        }
+        self.node = child;
+        Ok(())
+    }
+
+    fn finish(
+        &mut self,
+        choice: usize,
+        supervision: Vec<Supervision>,
+        past: &Tree,
+        reuse: bool,
+    ) -> Progress {
+        let tree = self.updated_tree(past, reuse);
+        let root = &self.nodes[0];
+        let audit = if self.audit {
+            serde_json::json!({"visits":self.completed,"max_depth":self.max_depth,"boundaries":self.boundaries,"cutoffs":self.cutoffs,"cycles":self.cycles,"inherited":self.inherited,
+                "edges":root.edges.iter().map(|e|serde_json::json!({"command":e.command,"prior":e.prior(),"visits":e.stats.visits,"total":e.stats.total,"repeat":e.repeats})).collect::<Vec<_>>()})
+        } else {
+            serde_json::Value::Null
+        };
+        Progress::Done(Box::new(SearchResult {
+            info: root.info.clone(),
+            command: root.edges[choice].command.clone(),
+            bundle: self.root_bundle.take(),
+            supervision,
+            version: self.version,
+            tree,
+            audit,
+        }))
     }
     fn updated_tree(&self, past: &Tree, reuse: bool) -> Tree {
         let mut tree = if reuse { past.clone() } else { Tree::default() };
