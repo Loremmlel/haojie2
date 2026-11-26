@@ -1,11 +1,16 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { decoderFrontier } from '../../src/ai/classic/decoder';
+import { add, fixture } from '../helpers';
+import { classicRelations } from '../../src/ai/classic/relations';
+import { selectableAttackRoutes } from '../../src/engine/core/geometry';
+import { asTarget } from '../../src/engine/core/state';
+import { decoderFrontier, decoderTree } from '../../src/ai/classic/decoder';
 import { observe } from '../../src/ai/observation';
+import { combatFixtures } from '../../scripts/native/engine/fixtures/combat';
 import { preparationFixtures } from '../../scripts/native/engine/fixtures/preparation';
 import { fixtures } from '../../scripts/native/engine/fixtures/movement';
 import { applyCommand, inspectCommand } from '../../src/engine/commands/game';
-import type { Command } from '../../src/engine/types';
+import type { Command, Kind } from '../../src/engine/types';
 
 test('冲撞解码排除随机免疫后无处落脚的命令，保留有余步的冲撞', () => {
   for (const moves of [1, 2]) {
@@ -43,4 +48,86 @@ test('同一改判来源可以选择任意一张当回合手牌', () => {
     assert.ok(action >= 0);
     assert.deepEqual(decoderFrontier(observation, [source, action]).command, command);
   }
+});
+
+test('普通攻击只有自动表示，击退和正面护甲保留全部不同来向', () => {
+  for (const [kind, target, silenced, directional] of [
+    [9, 13, false, false],
+    ['u20', 13, false, true],
+    ['u20', 13, true, false],
+    [9, 24, false, true],
+    [9, 24, true, false],
+  ] as const) {
+    const s = fixture(),
+      u = add(s, kind, 1, 4, 6),
+      v = add(s, target, 2, 5, 7);
+    (target === 24 ? v : u).silenced = silenced;
+    const choices = decoderTree(observe(s)).flatMap((n) =>
+      n.command?.type === 'attack' && n.command.unitId === u.id && n.command.targetId === v.id
+        ? [n.command.direction]
+        : [],
+    );
+    const routes = selectableAttackRoutes(s, u, asTarget(v)).map((r) => r.direction);
+    if (directional) assert.ok(routes.length > 1);
+    assert.deepEqual(choices, directional ? routes : [undefined]);
+  }
+});
+
+test('关系攻击资格与正式预检一致，涵盖治疗、反击、蓄力和基地', () => {
+  function check(kind: Kind, target: Kind, owner: 1 | 2, charge: number, expected: boolean) {
+    const s = fixture(),
+      u = add(s, kind, 1, 5, 2),
+      v = add(s, target, owner, 5, 3);
+    u.readyCharge = u.charge = charge;
+    u.chargeType = 'attack';
+    const { entities, relations } = classicRelations(observe(s));
+    for (const [column, id] of [
+      [1, 'base-1'],
+      [4, v.id],
+    ] as const) {
+      const legal =
+        inspectCommand(s, { type: 'attack', unitId: u.id, targetId: id }).status !== 'invalid';
+      assert.equal(
+        relations[(3 * entities + column) * 8 + 7],
+        Number(legal),
+        String(kind) + '/' + id,
+      );
+      if (id === v.id) assert.equal(legal, expected);
+      if (id === 'base-1') {
+        assert.equal(relations[(3 * entities + column) * 8 + 4], 1);
+        assert.equal(legal, false);
+      }
+    }
+  }
+  check(2, 13, 1, 0, true);
+  check(9, 13, 1, 0, false);
+  check(9, 16, 1, 0, true);
+  check(9, '17p', 2, 0, true);
+  check(9, 'slayer', 2, 0, true);
+  check(4, 13, 2, 1, false);
+  check(4, 13, 2, 2, true);
+  check('u21', 13, 1, 0, true);
+});
+
+test('重叠占位保留独立的原地命中，u28 仍可提交逐格路径', () => {
+  const s = fixture(),
+    victim = add(s, 13, 2, 4, 6),
+    source = add(s, 'u20', 1, 4, 6);
+  source.size = 2;
+  const commands = decoderTree(observe(s)).flatMap((f) =>
+    f.command?.type === 'attack' &&
+    f.command.unitId === source.id &&
+    f.command.targetId === victim.id
+      ? [f.command]
+      : [],
+  );
+  assert.equal(commands.filter((c) => !c.direction).length, 1);
+  assert.ok(commands.some((c) => c.direction));
+  const { job } = combatFixtures().find((f) => f.name === 'cannon-piercing-fixed')!;
+  assert.ok(
+    decoderTree(observe(job.state)).some(
+      (f) =>
+        f.command?.path && JSON.stringify(f.command.path) === JSON.stringify(job.command?.path),
+    ),
+  );
 });

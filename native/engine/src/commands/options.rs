@@ -1,9 +1,10 @@
 //! 引擎命令说明，对应 TS commands/options；只表达规则资格与参数域。
 use crate::inspection::Queries;
-use crate::model::{Catalog, Command, Failure, Point, State, Unit, Winner, extra_number};
+use crate::model::{AbilityUsage, Catalog, Command, Failure, Point, State, Unit, Winner};
 use crate::movement::{charge_kind, reserve};
 use crate::preparation::kind;
 use crate::stats::Stats;
+use crate::{abilities, combat};
 use serde_json::{Value, json};
 use std::borrow::Cow;
 use std::rc::Rc;
@@ -196,23 +197,9 @@ pub(crate) fn allowed(
         return Ok(true);
     };
     let stats = queries.attributes(s, u, catalog);
-    let ability = c.ability.clone().unwrap_or(u.kind.clone());
-    let r = reserve(u, &ability, catalog);
-    let borrowed = ability != u.kind;
-    let usage = u
-        .ability_usage
-        .as_ref()
-        .and_then(|m| m.get(ability.key_ref().as_ref()));
-    let once = if borrowed {
-        usage.is_some_and(|v| v.once)
-    } else {
-        u.once_used
-    };
-    let free = if borrowed {
-        usage.map(|v| v.free).unwrap_or(-1.0)
-    } else {
-        u.free_used
-    };
+    let ability = c.ability.as_ref().unwrap_or(&u.kind);
+    let r = reserve(u, ability, catalog);
+    let usage = AbilityUsage::of(u, ability);
     if (u.owner != s.active && id != "giant")
         || stats.frozen
         || stats.stunned
@@ -221,10 +208,7 @@ pub(crate) fn allowed(
         return Ok(false);
     }
     if command == "attack" {
-        return Ok(stats.remaining != 0.0
-            && !(u.has("4")
-                && !u.silenced
-                && reserve(u, &crate::model::Kind::Number(4), catalog).ready_charge < 2.0));
+        return Ok(combat::attacks_left(&stats) && combat::cannon_ready(u, catalog));
     }
     if !a.free
         && ((u.mode != "none" && !(command == "move" && u.mode == "move"))
@@ -234,31 +218,28 @@ pub(crate) fn allowed(
     }
     if command == "move"
         && u.mode == "none"
-        && charge_kind(u, catalog).is_some_and(|k| reserve(u, &k, catalog).ready_charge < 1.0)
+        && charge_kind(u, catalog)
+            .is_some_and(|k| !crate::movement::move_charge_available(reserve(u, &k, catalog)))
     {
         return Ok(false);
     }
-    if id == "dash" && (r.ready_charge < 2.0 || u.hp <= 10.0) {
+    if id == "dash" && (!abilities::dash_charge_available(r) || abilities::dash_cost(u).is_err()) {
         return Ok(false);
     }
-    if id == "cross" && (r.ready_charge < 1.0 || once) {
+    if id == "cross" && !abilities::cross_available(r, usage.once) {
         return Ok(false);
     }
-    if id == "siphon"
-        && (free == s.ply || s.siphons.iter().filter(|l| l.source_id == u.id).count() >= 3)
+    if id == "siphon" && (!usage.free_at(s.ply) || !abilities::siphon_slot_available(s, u)) {
+        return Ok(false);
+    }
+    if a.free
+        && (!usage.free_at(s.ply + u.offset)
+            || (id == "giant" && abilities::giant_once(usage.once).is_err()))
     {
-        return Ok(false);
-    }
-    if a.free && (free == s.ply + u.offset || (id == "giant" && once)) {
         return Ok(false);
     }
     if id == "superhook"
-        && !(u
-            .extra
-            .get("hookReadyAt")
-            .and_then(Value::as_f64)
-            .is_some_and(|v| v <= s.ply + u.offset)
-            && extra_number(u, "hookExpiresAt") > s.ply + u.offset)
+        && !abilities::superhook_window(s, u, u.extra.get("hookReadyAt").and_then(Value::as_f64))
     {
         return Ok(false);
     }

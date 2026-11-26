@@ -4,6 +4,9 @@ import type { SelectionStep } from '../../engine/commands/options';
 import {
   ALL_CELLS,
   targets,
+  targetById,
+  directionSensitive,
+  equal,
   cells,
   neighbors,
   validAttackRoute,
@@ -23,6 +26,11 @@ export function commandDomain(observation: Observation) {
     actor = decisionOwner(observation);
   const inspect = createClassicCommandInspector(observation, actor);
   const actions = classicActions(s, actor, inspect);
+  function needsDirection(command: Command) {
+    const unit = s.units.find((u) => u.id === command.unitId);
+    const target = targetById(s, command.targetId);
+    return !!(unit && target && directionSensitive(unit, target));
+  }
   function expand(
     command: Command,
     action: ClassicAction,
@@ -87,17 +95,25 @@ export function commandDomain(observation: Observation) {
           add({ ...command, [step.kind]: value });
         break;
       case 'direction': {
-        add(command);
         const unit = s.units.find((u) => u.id === command.unitId),
-          target = targets(s).find((t) => t.id === command.targetId);
-        if (unit && target)
-          for (const direction of inspect.attacks.directions(
-            unit,
-            target,
-            getStats(s, unit).range,
-            piercing(unit),
-          ))
-            add({ ...command, direction });
+          target = targetById(s, command.targetId);
+        if (unit && target) {
+          const stats = getStats(s, unit);
+          const side = target.unit ? allegiance(s, target.unit) : target.owner;
+          const pierce =
+            piercing(unit) && side !== unit.owner && stats.attack >= 0 && command.mode !== 'heal';
+          const routes = inspect.attacks.routes(unit, target, stats.range, pierce);
+          const auto = inspect.attacks.path(unit, target, stats.range, undefined, pierce);
+          // 部分占位重叠时，原地命中可与所有显式来向不同。
+          if (
+            auto &&
+            !routes.some(
+              (r) => r.path.length === auto.length && r.path.every((p, i) => equal(p, auto[i])),
+            )
+          )
+            add(command);
+          for (const { direction } of routes) add({ ...command, direction });
+        }
         break;
       }
       case 'path': {
@@ -117,5 +133,5 @@ export function commandDomain(observation: Observation) {
       ? values.filter(([c]) => inspect(c).status !== 'invalid')
       : values;
   }
-  return { actions, inspect, expand };
+  return { actions, inspect, expand, needsDirection };
 }

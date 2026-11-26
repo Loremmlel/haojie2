@@ -565,13 +565,7 @@ pub fn expand(
                             .as_deref()
                             .and_then(|id| geometry::find_target(s, id))
                             .map(|t| {
-                                if u.piercing() && !u.weapon("u28")
-                                    || !(u.piercing()
-                                        || u.has("u20") && !u.silenced
-                                        || t.unit
-                                            .as_ref()
-                                            .is_some_and(|v| v.has("24") && !v.silenced))
-                                {
+                                if !geometry::direction_sensitive(u, &t) {
                                     return vec![];
                                 }
                                 let range = stats_for(s, u, c).range;

@@ -72,7 +72,9 @@ class ModelTests(unittest.TestCase):
         b = learner()
         b.restore_optimizer(copy.deepcopy(a.optimizer_snapshot()))
         for _ in range(2):
+            rng = torch.get_rng_state()
             a.update([row])
+            torch.set_rng_state(rng)
             b.update([row])
         for key in a.master:
             self.assertTrue(torch.equal(a.master[key], b.master[key]))
@@ -89,6 +91,68 @@ class ModelTests(unittest.TestCase):
         self.assertTrue(torch.equal(p, before * 0.999))
         frozen = Network.from_weights(a.model.state_dict(), "cpu")
         self.assertTrue(all(p.dtype == torch.bfloat16 for p in frozen.parameters()))
+
+    def test_slot_roles_mask_counts_dropout_and_old_v5(self):
+        net = Network(ModelConfig(32, 1, 4, 2)).eval()
+        frozen = Network.from_weights(net.state_dict(), "cpu")
+        self.assertFalse(frozen.training)
+        pooled = torch.ones(12, 96, dtype=torch.bfloat16)
+        self.assertTrue(torch.equal(frozen.value(pooled), frozen.value(pooled)))
+        frozen.train()
+        self.assertFalse(torch.equal(frozen.value(pooled), frozen.value(pooled)))
+        self.assertEqual(frozen.value(pooled).dtype, torch.float32)
+        with torch.no_grad():
+            for i, weight in enumerate(net.slot_roles.weight):
+                weight.fill_(i + 1)
+        old = {k: v for k, v in net.state_dict().items() if k != "slot_roles.weight"}
+        legacy = Network.from_weights(old, "cpu")
+        self.assertIsNone(legacy.slot_roles)
+        entities = torch.tensor([100, 2, 6], dtype=torch.bfloat16)[
+            None, :, None
+        ].expand(-1, -1, 32)
+        records = torch.tensor([4, 8], dtype=entities.dtype)[None, :, None].expand(
+            -1, -1, 32
+        )
+        ids = torch.zeros(1, 6, 22, dtype=torch.long)
+        ids[0, 0, 9:11] = torch.tensor([1, 2])
+        ids[0, 1, 9:11] = torch.tensor([2, 1])
+        ids[0, 2, 13:15] = torch.tensor([1, -1])
+        ids[0, 3, 13:15] = torch.tensor([-1, 1])
+        ids[0, 4, 13] = -2
+        for network, expected in [
+            (net, [7, 5, 15, 15, 40, 0]),
+            (legacy, [8, 8, 6, 6, 8, 0]),
+        ]:
+            seen = []
+            hook = network.policy[0].register_forward_pre_hook(
+                lambda _, args: seen.append(args[0])
+            )
+            try:
+                network.decode(
+                    (entities, records),
+                    torch.zeros(1, 6, 11, dtype=torch.bfloat16),
+                    torch.ones(1, 6, dtype=torch.bool),
+                    ids,
+                    torch.empty(0, 4, dtype=torch.long),
+                )
+            finally:
+                hook.remove()
+            selected = seen[0][0, :, 3 * 32 : 4 * 32]
+            self.assertEqual(selected[:, 0].tolist(), expected)
+            if network is net:
+                selected.sum().backward()
+                self.assertTrue((net.slot_roles.weight.grad[[0, 1, 4]] != 0).all())
+                self.assertEqual(net.slot_roles.weight.grad[6].abs().sum().item(), 0)
+
+        learner = Compute()
+        learner.config = Config(device="cpu")
+        learner.initialize_network("cpu", old)
+        snapshot = copy.deepcopy(learner.optimizer_snapshot())
+        del snapshot["master"]["slot_roles.weight"]
+        snapshot["adamw"]["param_groups"][0]["params"].pop()
+        learner.restore_optimizer(snapshot)
+        self.assertTrue(torch.equal(learner.model.norm.weight, old["norm.weight"]))
+        self.assertIsNotNone(learner.model.slot_roles)
 
     def test_value_pools_only_live_units_and_hands(self):
         model = Network(ModelConfig(32, 1, 4, 2))

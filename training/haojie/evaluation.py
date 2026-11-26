@@ -34,50 +34,74 @@ def read_weights(path):
 def load(path, device):
     weights = read_weights(path)
     if "architecture_v5" in weights:
-        return Network.from_weights(weights, device).eval()
+        return Network.from_weights(weights, device)
     from .legacy_model import LegacyNetwork
 
     return LegacyNetwork.from_weights(weights, device)
 
 
-def average_recent_weights(directory, output):
-    """用保存点与此前最近三个历史版本生成单个冻结评测权重。"""
+def average_recent_weights(directory, output, count=4):
+    """平均当前保存点及此前不同步数的历史权重。"""
     directory, output = Path(directory), Path(output)
     if output.exists():
         raise FileExistsError("平均版权重需要新的文件名")
     saved = torch.load(
         directory / "checkpoint.pt", map_location="cpu", weights_only=False
     )
-    if saved.get("format") not in (
+    legacy = saved.get("format") in (
         "haojie-classic-training-v3",
         "haojie-classic-training-v4",
-    ):
+    )
+    if not legacy:
         Config.from_checkpoint(saved)
+    if type(count) is not int or count < 1 or (legacy and count != 4):
+        raise ValueError("v5 平均份数须为正整数，旧版使用四份权重")
     latest = saved["stats"]["updates"]
-    history = []
-    for path in (directory / "models").glob("model-*.pt"):
+    history = {}
+    for path in sorted((directory / "models").glob("model-*.pt")):
         version = path.stem.removeprefix("model-")
         if version.isdigit() and int(version) < latest:
-            history.append((int(version), path))
-    history = sorted(history)[-3:]
-    if len(history) != 3:
-        raise ValueError("平均四份权重需要当前保存点之前的三个历史版本")
-    weights = [read_weights(path) for _, path in history] + [saved["model"]]
+            history.setdefault(int(version), path)
+    versions = [*sorted(history), latest][-count:]
+    if len(versions) != count:
+        raise ValueError(f"平均 {count} 份权重需要此前 {count - 1} 个历史版本")
+    current = saved["model"]
     del saved
-    if any(w.keys() != weights[-1].keys() for w in weights[:-1]):
-        raise ValueError("所选历史版本的模型结构不同")
-    result = {}
-    for name, current in weights[-1].items():
-        first, second, third = (w[name] for w in weights[:-1])
-        if current.is_floating_point() and name != "material_value_projection":
-            # 成对在 BF16 中取平均，与清晨实打使用的冻结权重完全对应。
-            earlier = first * 0.5 + second * 0.5
-            later = third * 0.5 + current * 0.5
-            result[name] = earlier * 0.5 + later * 0.5
-        else:
-            if not all(torch.equal(t, current) for t in (first, second, third)):
-                raise ValueError("所选历史版本的模型标记或冻结投影不同")
-            result[name] = current
+
+    def snapshots():
+        for version in versions:
+            weights = current if version == latest else read_weights(history[version])
+            if weights.keys() != current.keys():
+                raise ValueError("所选历史版本的模型结构不同")
+            for name, value in weights.items():
+                target = current[name]
+                if value.shape != target.shape or value.dtype != target.dtype:
+                    raise ValueError(f"历史权重形状或精度不同 {name}")
+                if (
+                    not value.is_floating_point() or name == "material_value_projection"
+                ) and not torch.equal(value, target):
+                    raise ValueError("所选历史版本的模型标记或冻结投影不同")
+            yield weights
+
+    result = dict(current)
+    if legacy:
+        first, second, third, _ = snapshots()
+        for name, value in current.items():
+            if value.is_floating_point() and name != "material_value_projection":
+                # 旧评测按原来的 BF16 配对顺序舍入。
+                earlier = first[name] * 0.5 + second[name] * 0.5
+                later = third[name] * 0.5 + value * 0.5
+                result[name] = earlier * 0.5 + later * 0.5
+    else:
+        totals = {
+            k: torch.zeros_like(v, dtype=torch.float32)
+            for k, v in current.items()
+            if v.is_floating_point()
+        }
+        for weights in snapshots():
+            for name, total in totals.items():
+                total.add_(weights[name])
+        result.update({k: v.div_(count).bfloat16() for k, v in totals.items()})
     output.parent.mkdir(parents=True, exist_ok=True)
     destination = output.open("xb")
     try:
@@ -86,7 +110,7 @@ def average_recent_weights(directory, output):
     except BaseException:
         output.unlink(missing_ok=True)
         raise
-    return [v for v, _ in history] + [latest]
+    return versions
 
 
 def infer(network, request, device, contexts):
@@ -204,6 +228,9 @@ def play_game(
     progress=None,
     depth=2,
 ):
+    model.eval()
+    if other is not None:
+        other.eval()
     started = time.perf_counter()
     last_progress = started
     config = Config(
@@ -268,7 +295,8 @@ class FrozenNetworks(Inference):
             torch.device(config.device) if shared else device_for_bf16(config.device)
         )
         self.profile = Profile()
-        self.contexts, self.stats, self.models = {}, Counter(), models
+        self.contexts, self.stats = {}, Counter()
+        self.models = [model.eval() for model in models]
 
     def inference_model(self, version):
         return self.models[version]

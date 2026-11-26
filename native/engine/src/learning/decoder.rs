@@ -87,7 +87,11 @@ impl Decoder {
                 if !a.chosen.is_empty() {
                     result.push(Step::new("chosen"));
                 }
-                if a.command.kind == "attack" && a.command.path.is_none() {
+                if a.command.kind == "attack"
+                    && a.command.path.is_none()
+                    && (a.command.target_id.is_none()
+                        || super::parameters::needs_direction(s, &a.command))
+                {
                     result.push(Step::new("direction"));
                 }
                 result
@@ -104,6 +108,24 @@ impl Decoder {
                 children: None,
             }],
         })
+    }
+    fn child_parameter(
+        &self,
+        s: &State,
+        p: Parameter,
+        memo: usize,
+        repeat: bool,
+        c: &Command,
+    ) -> Parameter {
+        let mut child = p.child(memo, repeat);
+        if self.steps[p.action]
+            .get(child.offset)
+            .is_some_and(|step| step.kind == "direction")
+            && !super::parameters::needs_direction(s, c)
+        {
+            child.offset += 1;
+        }
+        child
     }
     fn branches(
         &mut self,
@@ -158,7 +180,12 @@ impl Decoder {
             let (first, choices) = self.branches(s, catalog, p, c)?;
             let mut found = false;
             for (i, (next, repeat)) in choices.iter().enumerate() {
-                if self.completable(s, catalog, p.child(first + i, *repeat), next)? {
+                if self.completable(
+                    s,
+                    catalog,
+                    self.child_parameter(s, p, first + i, *repeat, next),
+                    next,
+                )? {
                     found = true;
                     break;
                 }
@@ -260,7 +287,7 @@ impl Decoder {
                 Stage::Parameters(p) => {
                     let (first, choices) = self.branches(s, catalog, p, &node.command)?;
                     for (i, (next, repeat)) in choices.iter().enumerate() {
-                        let child = p.child(first + i, *repeat);
+                        let child = self.child_parameter(s, p, first + i, *repeat, next);
                         if self.completable(s, catalog, child, next)? {
                             let stage = if child.offset == self.steps[p.action].len() {
                                 Stage::Leaf
@@ -359,13 +386,39 @@ impl Decoder {
             }
             Ok(false)
         }
+        // 历史诊断按已执行命令回查前缀，也接受早期记录里的等价来向。
+        let mut canonical = command.clone();
+        if command.kind == "attack" && command.path.is_none() {
+            if super::parameters::needs_direction(s, command) {
+                if command.direction.is_none() {
+                    canonical.direction = super::parameters::attack_directions(
+                        s,
+                        command,
+                        catalog,
+                        &mut self.queries,
+                    )
+                    .1
+                    .map(std::borrow::Cow::Borrowed);
+                }
+            } else if command.direction.is_some()
+                && options::inspect(
+                    s,
+                    crate::runtime::viewer(s),
+                    command,
+                    catalog,
+                    &mut self.queries,
+                )? != "invalid"
+            {
+                canonical.direction = None;
+            }
+        }
         let mut path = vec![];
         if !visit(
             self,
             s,
             catalog,
             0,
-            &serde_json::to_value(command).map_err(|e| e.to_string())?,
+            &serde_json::to_value(&canonical).map_err(|e| e.to_string())?,
             &mut path,
         )? {
             return Err("legal teacher command absent from decoder".into());
@@ -378,6 +431,86 @@ impl Decoder {
 mod tests {
     use super::*;
     use crate::model::Point;
+
+    #[test]
+    fn attacks_have_one_representation_per_selectable_direction() {
+        let catalog = crate::catalog::embedded().unwrap();
+        for (kind, victim, silence, sensitive) in [
+            ("9", "13", false, false),
+            ("u20", "13", false, true),
+            ("u20", "13", true, false),
+            ("9", "24", false, true),
+            ("9", "24", true, false),
+        ] {
+            let mut s = crate::runtime::create(73, false, &catalog).unwrap();
+            s.phase = "play".into();
+            s.summon_slots = 0.0;
+            s.ply = 5.0;
+            s.turns[1] = 3.0;
+            let mut u = crate::resolution::template(
+                &s,
+                kind,
+                1,
+                Point { x: 4., y: 6. },
+                "source",
+                &catalog,
+            );
+            let mut v = crate::resolution::template(
+                &s,
+                victim,
+                2,
+                Point { x: 5., y: 7. },
+                "victim",
+                &catalog,
+            );
+            u.born = 0.;
+            v.born = 0.;
+            if victim == "24" {
+                v.silenced = silence;
+            } else {
+                u.silenced = silence;
+            }
+            s.units = vec![u, v].into();
+            let mut d = Decoder::new(&s, &catalog).unwrap();
+            let mut queue = vec![0];
+            let mut directions = vec![];
+            while let Some(prefix) = queue.pop() {
+                let front = d.front(&s, &catalog, prefix).unwrap();
+                queue.extend(front.children.into_iter().rev());
+                if let Some(c) = front.command
+                    && c.kind == "attack"
+                    && c.target_id.as_deref() == Some("victim")
+                {
+                    directions.push(c.direction);
+                }
+            }
+            let mut historical = Command::new("attack");
+            historical.unit_id = Some(Rc::from("source"));
+            historical.target_id = Some(Rc::from("victim"));
+            if !sensitive {
+                historical.direction = Some("down".into());
+            }
+            assert!(d.trace(&s, &catalog, &historical).is_ok());
+            if sensitive {
+                let u = s.unit("source").unwrap();
+                let t = crate::geometry::find_target(&s, "victim").unwrap();
+                let range = crate::stats::stats(&s, u, &catalog).range;
+                let expected = Queries::default()
+                    .attacks
+                    .directions(&s, u, &t, range, false);
+                assert!(expected.len() > 1);
+                assert_eq!(
+                    directions
+                        .iter()
+                        .map(|d| d.as_deref().unwrap())
+                        .collect::<Vec<_>>(),
+                    expected
+                );
+            } else {
+                assert_eq!(directions, [None]);
+            }
+        }
+    }
 
     #[test]
     fn rush_decoder_checks_every_random_immunity_outcome() {

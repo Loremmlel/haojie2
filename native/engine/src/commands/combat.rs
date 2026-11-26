@@ -33,6 +33,12 @@ pub fn healing_attack(u: &Unit, catalog: &Catalog) -> bool {
         || catalog.traits.signed(u)
         || (!u.silenced && u.any(&["2", "u21", "s14"]))
 }
+pub fn cannon_ready(u: &Unit, catalog: &Catalog) -> bool {
+    !u.has("4") || u.silenced || reserve(u, &Kind::Number(4), catalog).ready(2.0)
+}
+pub fn attacks_left(computed: &Stats) -> bool {
+    computed.remaining > 0.0
+}
 fn prepare(
     s: &State,
     u: &Unit,
@@ -113,10 +119,7 @@ fn prepare(
             )?;
         }
         ensure(
-            o.no_pierce
-                || !u.has("4")
-                || u.silenced
-                || reserve(u, &Kind::Number(4), catalog).ready_charge >= 2.0,
+            o.no_pierce || cannon_ready(u, catalog),
             "定炮回合开始至少有2层蓄力才可开炮。",
         )?;
         ensure(
@@ -803,7 +806,7 @@ fn choose_attack(mut u: Unit, computed: &Stats) -> Result<Unit, Failure> {
         u.moves = 0.0;
     }
     // 与 TS chooseMode 同式：模式重置不改变剩余攻击是否为正，无须重算整份属性。
-    ensure(computed.remaining > 0.0, "本次攻击操作次数已用完。")?;
+    ensure(attacks_left(computed), "本次攻击操作次数已用完。")?;
     Ok(u)
 }
 /// 只投影攻击者的本次操作，并保留 TS chooseMode 原时点的只读属性。

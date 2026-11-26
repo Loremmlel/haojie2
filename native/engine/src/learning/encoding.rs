@@ -1,7 +1,7 @@
 //! 普通局实体行与完整命令行；公开状态之外的数据不得进入网络缓冲。
 use super::timing::{self, Phase};
 use crate::{
-    model::{Catalog, Command, State},
+    model::{Catalog, Command, State, Winner},
     options::{array, text},
 };
 use serde_json::Value;
@@ -514,10 +514,34 @@ impl Compact {
             .iter()
             .filter_map(|u| (!known.insert(u.id.as_str())).then_some(u.id.as_str()))
             .collect::<std::collections::HashSet<_>>();
+        let can_act = public.version == 2
+            && !public.winner.is_some_and(Winner::terminal)
+            && public.pending.is_empty()
+            && public.phase == "play"
+            && public.summon_slots != -1.0
+            && public.summon_offer.is_none()
+            && crate::movement::transit(public, catalog).is_none();
+        let top: Vec<bool> = targets
+            .iter()
+            .map(|t| {
+                t.as_ref()
+                    .is_some_and(|t| crate::geometry::top_target(public, t, catalog))
+            })
+            .collect();
         for i in 0..n {
-            let range = units[i]
+            let attributes = units[i]
                 .as_ref()
-                .map(|u| queries.attributes(public, u, catalog).range);
+                .map(|u| queries.attributes(public, u, catalog));
+            let ready = can_act
+                && units[i]
+                    .as_ref()
+                    .zip(attributes.as_ref())
+                    .is_some_and(|(u, stats)| {
+                        u.owner == state.viewer
+                            && u.side() == public.active
+                            && crate::combat::attacks_left(stats)
+                            && crate::combat::cannon_ready(u, catalog)
+                    });
             let occupied = std::cell::OnceCell::new();
             let empty = std::cell::OnceCell::new();
             for j in 0..columns {
@@ -539,7 +563,8 @@ impl Compact {
                         })
                         .fold(f64::INFINITY, f64::min);
                     row[2] = (distance / 22.) as f32;
-                    if let (Some(unit), Some(range)) = (&units[i], range) {
+                    if let (Some(unit), Some(stats)) = (&units[i], &attributes) {
+                        let range = stats.range;
                         row[3] = (range / 100.) as f32;
                         if i != j && distance <= range {
                             // 基地及同 ID 的异位反应快照需按目标排除整枚实体，沿用精确路径。
@@ -583,23 +608,47 @@ impl Compact {
                                         .is_some()
                                     },
                             ) as f32;
-                            if !public.pending.is_empty()
-                                || public.phase != "play"
-                                || public
-                                    .unit(&unit.id)
-                                    .is_none_or(|v| v.owner != state.viewer)
-                            {
-                                continue;
+                            if ready {
+                                let ally =
+                                    to.unit.as_ref().map_or(to.owner, |v| v.side()) == unit.owner;
+                                let healing = stats.attack < 0.0
+                                    || (ally && crate::combat::healing_attack(unit, catalog));
+                                if (to.unit.is_none() && (healing || ally))
+                                    || (ally
+                                        && !healing
+                                        && to.unit.as_ref().is_some_and(|v| {
+                                            !catalog.traits.friendly(unit, v, catalog)
+                                        }))
+                                    || (to.id == unit.id && !healing)
+                                    || !(top[j]
+                                        || (to.id == unit.id && healing)
+                                        || (unit.piercing()
+                                            && to.unit.as_ref().is_some_and(|v| {
+                                                catalog.by_kind(&v.kind).landmark.is_some()
+                                            })))
+                                    || (!unit.silenced
+                                        && unit.has("9")
+                                        && unit.attacked.contains(&to.id))
+                                {
+                                    continue;
+                                }
+                                let legal = if unit.piercing() && (ally || healing) {
+                                    queries
+                                        .attacks
+                                        .path(public, unit, to, range, None, false)
+                                        .is_some()
+                                } else if unit.piercing() && !unit.weapon("u28") {
+                                    from.footprint_iter().any(|p| {
+                                        to.footprint_iter().any(|q| {
+                                            (p.x == q.x || p.y == q.y)
+                                                && crate::geometry::distance(p, q) <= range
+                                        })
+                                    })
+                                } else {
+                                    reachable
+                                };
+                                row[7] = u8::from(legal) as f32;
                             }
-                            let mut command = Command::new("attack");
-                            command.unit_id = Some(std::rc::Rc::from(unit.id.as_str()));
-                            command.target_id = Some(std::rc::Rc::from(to.id.as_str()));
-                            row[7] = u8::from(options_available(
-                                public,
-                                &command,
-                                catalog,
-                                &mut queries,
-                            )?) as f32;
                         }
                     }
                 }
@@ -718,12 +767,4 @@ impl Compact {
             paths: paths.into(),
         })
     }
-}
-fn options_available(
-    s: &State,
-    c: &Command,
-    catalog: &Catalog,
-    queries: &mut crate::inspection::Queries,
-) -> Result<bool, String> {
-    Ok(crate::options::inspect(s, crate::runtime::viewer(s), c, catalog, queries)? != "invalid")
 }

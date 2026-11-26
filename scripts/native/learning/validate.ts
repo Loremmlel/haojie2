@@ -7,7 +7,7 @@ import { combatFixtures } from '../engine/fixtures/combat';
 import { completeFixtures } from '../engine/fixtures/phases';
 import { preparationFixtures } from '../engine/fixtures/preparation';
 import { observe, decisionOwner } from '../../../src/ai/observation';
-import { decoderFrontier } from '../../../src/ai/classic/decoder';
+import { decoderFrontier, decoderTree } from '../../../src/ai/classic/decoder';
 import { classicRelations } from '../../../src/ai/classic/relations';
 import { imagined, positionKey, planKey } from '../../../src/ai/observation';
 import { explainEvaluation } from '../../../src/ai/evaluation/evaluate';
@@ -23,6 +23,7 @@ const { values, positionals } = parseArgs({
     evaluation: { type: 'boolean' },
     candidates: { type: 'boolean' },
     case: { type: 'string' },
+    'baseline-relations': { type: 'string' },
   },
   allowPositionals: true,
 });
@@ -37,7 +38,12 @@ const executable =
     process.platform === 'win32' ? 'haojie-engine.exe' : 'haojie-engine',
   );
 const native = await nativeClient(executable);
-let checked = 0,
+const baseline = values['baseline-relations']
+  ? await nativeClient(values['baseline-relations'])
+  : undefined;
+let prefixes = 0,
+  relationValues = 0,
+  checked = 0,
   invalidDomains = 0;
 try {
   for (const { name, job } of [
@@ -86,26 +92,23 @@ try {
       continue;
     }
     if (checks.has('decoder')) {
-      for (const last of [false, true]) {
-        const path: number[] = [];
-        for (let depth = 0; depth < 260; depth++) {
-          const left = decoderFrontier(observation, path);
-          const right = await native.request({ op: 'classic-decode', observation, path });
-          assert.deepEqual(right, left, `${name} decoder ${path}`);
-          if (left.leaf) break;
-          if (!left.choices?.length) throw new Error(`${name}: empty decoder`);
-          path.push(last ? left.choices.length - 1 : 0);
-        }
-      }
+      const tree = decoderTree(observation);
+      const nativeTree = await native.request({ op: 'classic-decode', observation, tree: true });
+      assert.equal(nativeTree.length, tree.length, name);
+      tree.forEach((front, i) =>
+        assert.deepEqual(nativeTree[i], front, `${name} decoder prefix ${i}`),
+      );
+      prefixes += tree.length;
       const left = classicRelations(observation),
         right = await native.request({ op: 'classic-relations', observation });
       assert.equal(right.entities, left.entities, `${name}: compact entities`);
       assert.equal(right.relations.length, left.relations.length);
-      for (let i = 0; i < left.relations.length; i++)
-        assert.ok(
-          Math.abs(left.relations[i] - right.relations[i]) < 1e-6,
-          `${name}: geometry ${i} TS=${left.relations[i]} Rust=${right.relations[i]}`,
-        );
+      assert.deepEqual(right.relations.map(Math.fround), left.relations, name);
+      if (baseline) {
+        const old = await baseline.request({ op: 'classic-relations', observation });
+        assert.deepEqual(right, old, name);
+      }
+      relationValues += left.relations.length;
     }
     if (checks.has('search')) {
       const keys = await native.request({ op: 'classic-keys', observation });
@@ -155,7 +158,16 @@ try {
     checked++;
   }
   assert.ok(checked + invalidDomains > 0, '没有匹配的普通局夹具');
-  console.log(JSON.stringify({ checks: [...checks], classicFixtures: checked, invalidDomains }));
+  console.log(
+    JSON.stringify({
+      checks: [...checks],
+      classicFixtures: checked,
+      invalidDomains,
+      prefixes,
+      relationValues,
+    }),
+  );
 } finally {
   native.close();
+  baseline?.close();
 }

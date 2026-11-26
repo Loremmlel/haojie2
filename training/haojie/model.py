@@ -1,5 +1,6 @@
 """实体主干只前向一次；局部记录池、几何注意力和条件参数头共享状态表示。"""
 
+from collections import OrderedDict
 from contextlib import nullcontext
 from dataclasses import asdict, dataclass
 import numpy as np
@@ -83,12 +84,22 @@ def masked_mean(values, mask):
 
 class Network(nn.Module):
     @classmethod
-    def from_weights(cls, weights, device):
+    def from_weights(cls, weights, device, *, upgrade_slots=False):
         if "architecture_v5" not in weights:
             raise ValueError("当前训练只接受 v5 权重，历史权重可用于独立评测")
-        model = cls(ModelConfig(*weights["architecture_v5"].tolist())).to(device)
+        # 加载冻结棋手不消耗学习器的 Dropout 随机流。
+        with torch.random.fork_rng(devices=[]):
+            model = cls(ModelConfig(*weights["architecture_v5"].tolist())).to(device)
+        if "slot_roles.weight" not in weights:
+            if upgrade_slots:
+                weights = {
+                    **weights,
+                    "slot_roles.weight": model.slot_roles.weight.detach(),
+                }
+            else:
+                model.slot_roles = None
         model.load_state_dict(weights)
-        return model
+        return model.eval()
 
     def __init__(self, config=None, *, dtype=torch.bfloat16):
         super().__init__()
@@ -111,7 +122,14 @@ class Network(nn.Module):
         )
         self.norm = nn.LayerNorm(d)
         self.value = nn.Sequential(
-            nn.Linear(d * 3, 128), nn.GELU(), ScalarLinear(128, 3)
+            OrderedDict(
+                [
+                    ("0", nn.Linear(d * 3, 128)),
+                    ("1", nn.GELU()),
+                    ("dropout", nn.Dropout(0.1)),
+                    ("2", ScalarLinear(128, 3)),
+                ]
+            )
         )
         self.auxiliary = nn.Sequential(nn.Linear(d, 64), nn.GELU(), ScalarLinear(64, 4))
         self.action = nn.Linear(ACTION_FEATURES, d)
@@ -122,6 +140,14 @@ class Network(nn.Module):
         self.path = nn.Sequential(nn.Linear(3, 32), nn.GELU(), nn.Linear(32, d))
         self.policy = nn.Sequential(
             nn.Linear(d * 5, d), nn.GELU(), ScalarLinear(d, 1, bias=False)
+        )
+        # 追加在已有参数之后，早期 v5 的 AdamW 参数序号仍然有效。
+        self.slot_roles = nn.Embedding(7, d)
+        nn.init.normal_(self.slot_roles.weight, mean=1.0, std=0.1)
+        self.register_buffer(
+            "aux_roles",
+            torch.tensor([0, 1, 2, 3, 4, 4, 4, 5, 5, 5, 6, 6, 6]),
+            persistent=False,
         )
         self.to(dtype=dtype)
 
@@ -186,13 +212,26 @@ class Network(nn.Module):
         entities, records = context
         b, k, _ = actions.shape
         d = entities.shape[-1]
-        table = torch.cat((entities, records), 1)
         refs = ids[..., 7:]
-        positions = torch.where(refs < 0, entities.shape[1] - 1 - refs, refs)
+        # 实体从零递增，局部记录从负一递减，拼成同一段连续下标。
+        if records.shape[1]:
+            table = torch.cat((records.flip(1), entities), 1)
+            positions = refs + records.shape[1]
+        else:
+            table, positions = entities, refs
         tokens = table.gather(
             1, positions.flatten(1)[..., None].expand(-1, -1, d)
         ).reshape(b, k, -1, d)
-        selected = (tokens[:, :, 2:] * (refs[:, :, 2:] != 0)[..., None]).sum(2)
+        valid = refs[..., 2:] != 0
+        auxiliary = tokens[:, :, 2:]
+        if self.slot_roles is None:
+            selected = (auxiliary * valid[..., None]).sum(2)
+        else:
+            # 单槽分别学习各特征的权重，同一材料列表内保持排列不变。
+            auxiliary.masked_fill_(~valid[..., None], 0)
+            auxiliary.mul_(self.slot_roles(self.aux_roles))
+            counts = valid.sum(-1, keepdim=True, dtype=actions.dtype).clamp_min_(1)
+            selected = auxiliary.sum(2) / counts
         a = self.action(actions) + self.categories(
             ids[..., :7] + self.category_offsets
         ).sum(2)

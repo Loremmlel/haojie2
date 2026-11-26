@@ -4,7 +4,10 @@ use crate::geometry::{
     PlacementQuery, PointAttackQuery, Target, attack_path, can_place, find_target, movement_path,
     point_target, ring, square, targets, top_target,
 };
-use crate::model::{Catalog, Command, Failure, Point, State, Unit, ensure, extra_number, number};
+use crate::model::{
+    AbilityUsage, Catalog, Charge, Command, Failure, Point, State, Unit, ensure, extra_number,
+    number,
+};
 use crate::movement::{actor, choose_skill, finish, reserve};
 use crate::resolution::{Resolution, add_effect, deploy_unit, template};
 use crate::shrines::point;
@@ -400,17 +403,35 @@ pub fn prepare_inspection(
         point_query: None,
     })
 }
+pub fn dash_charge_available(r: Charge) -> bool {
+    r.ready(2.0)
+}
+pub fn dash_cost(u: &Unit) -> Result<(), Failure> {
+    ensure(u.hp > 10.0, "突袭扣10血后必须存活。")
+}
+pub fn giant_once(used: bool) -> Result<(), Failure> {
+    ensure(!used, "巨大化一生只能用一次。")
+}
+pub fn cross_available(charge: Charge, once_used: bool) -> bool {
+    !once_used && charge.ready(1.0)
+}
+pub fn siphon_slot_available(s: &State, u: &Unit) -> bool {
+    s.siphons.iter().filter(|l| l.source_id == u.id).count() < 3
+}
+pub fn superhook_window(s: &State, u: &Unit, ready: Option<f64>) -> bool {
+    let now = s.ply + u.offset;
+    ready.is_some_and(|start| start <= now) && extra_number(u, "hookExpiresAt") > now
+}
 fn project_resources(s: &mut State, raw: &Unit, k: &crate::model::Kind, catalog: &Catalog) {
     if *k == raw.kind {
         return;
     }
     let r = reserve(raw, k, catalog);
-    let key = k.key_ref();
+    let usage = AbilityUsage::of(raw, k);
     let u = s.unit_mut(&raw.id).unwrap();
     u.reserve = r;
-    let usage = raw.ability_usage.as_ref().and_then(|v| v.get(key.as_ref()));
-    u.once_used = usage.is_some_and(|v| v.once);
-    u.free_used = usage.map(|v| v.free).unwrap_or(-1.0);
+    u.once_used = usage.once;
+    u.free_used = usage.free;
 }
 pub fn skill(
     s: &mut State,
@@ -524,7 +545,7 @@ fn begin_skill(
     )?;
     if k == "u14" {
         ensure(
-            extra_number(&u, "freeUsed") != s.ply,
+            AbilityUsage::of(&u, &u.kind).free_at(s.ply),
             "本回合已经使用虹吸。",
         )?;
     }
@@ -532,7 +553,7 @@ fn begin_skill(
         choose_skill(s, &u.id, catalog)?;
     } else {
         ensure(
-            extra_number(&u, "freeUsed") != s.ply + u.offset,
+            AbilityUsage::of(&u, &u.kind).free_at(s.ply + u.offset),
             "本回合免费技能已使用。",
         )?;
     }
@@ -619,10 +640,10 @@ fn resolve_skill(
         }
         "21" => {
             ensure(
-                extra_number(&u, "readyCharge") >= 2.0 && u.reserve.charge_type.as_str() == "skill",
+                dash_charge_available(u.reserve) && u.reserve.charge_type.as_str() == "skill",
                 "回合开始需要已经持有两层技能蓄力。",
             )?;
-            ensure(u.hp > 10.0, "突袭扣10血后必须存活。")?;
+            dash_cost(&u)?;
             let to = point(c)?;
             let t = target(s, c.target_id.as_deref())?;
             let route = movement_path(s, &u, to, 6.0, false, catalog)
@@ -655,8 +676,7 @@ fn resolve_skill(
         }
         "u6" => {
             ensure(
-                !u.once_used
-                    && extra_number(&u, "readyCharge") >= 1.0
+                cross_available(u.reserve, u.once_used)
                     && u.reserve.charge_type.as_str() == "skill",
                 "十字浩劫需要前一回合蓄力，且一生只能发动一次。",
             )?;
@@ -695,7 +715,7 @@ fn resolve_skill(
             extra(s, &u.id, "readyCharge", json!(0));
         }
         "u7" => {
-            ensure(!u.once_used, "巨大化一生只能用一次。")?;
+            giant_once(u.once_used)?;
             let v = unit(s, c.target_id.as_deref())?;
             let at = if c.x.is_none() && c.y.is_none() {
                 v.at()
@@ -753,10 +773,7 @@ fn resolve_skill(
                     && attack_path(s, &u, &b, range, None, false).is_some(),
                 "虹吸两个目标均须在射程内。",
             )?;
-            ensure(
-                s.siphons.iter().filter(|l| l.source_id == u.id).count() < 3,
-                "最多存在3条虹吸。",
-            )?;
+            ensure(siphon_slot_available(s, &u), "最多存在3条虹吸。")?;
             ensure(
                 (a.owner == u.owner || top_target(s, &a, catalog))
                     && (b.owner == u.owner || top_target(s, &b, catalog)),
@@ -800,9 +817,7 @@ fn resolve_skill(
         }
         "u23" => {
             ensure(
-                u.extra.contains_key("hookReadyAt")
-                    && extra_number(&u, "hookReadyAt") <= s.ply + u.offset
-                    && extra_number(&u, "hookExpiresAt") > s.ply + u.offset,
+                superhook_window(s, &u, u.extra.get("hookReadyAt").map(number)),
                 "仅击杀后的下个己方回合可使用超级钩子。",
             )?;
             let t = enemy(s, &u, c.target_id.as_deref(), range, true, catalog)?;

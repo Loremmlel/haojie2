@@ -220,7 +220,10 @@ class Compute(Inference):
         self.model = (
             Network(dtype=torch.float32).to(self.device)
             if weights is None
-            else Network.from_weights(weights, self.device)
+            else Network.from_weights(weights, self.device, upgrade_slots=True)
+        )
+        self.upgrading_slots = (
+            weights is not None and "slot_roles.weight" not in weights
         )
         self.master = {
             name: torch.nn.Parameter(p.detach().to(torch.float32, copy=True))
@@ -242,10 +245,12 @@ class Compute(Inference):
 
     @torch.no_grad()
     def restore_optimizer(self, state):
-        if state["master"].keys() != self.master.keys():
+        missing = self.master.keys() - state["master"].keys()
+        upgrade = self.upgrading_slots and missing == {"slot_roles.weight"}
+        if (missing and not upgrade) or state["master"].keys() - self.master.keys():
             raise ValueError("FP32 主权重与网络结构不符")
-        for name, param in self.master.items():
-            saved = state["master"][name]
+        for name, saved in state["master"].items():
+            param = self.master[name]
             if saved.dtype != torch.float32 or saved.shape != param.shape:
                 raise ValueError(f"主权重精度或形状无效 {name}")
             param.copy_(saved)
@@ -255,6 +260,9 @@ class Compute(Inference):
             dict(g, fused=self.device.type == "cuda", lr=self.config.learning_rate)
             for g in adamw["param_groups"]
         ]
+        if upgrade:
+            (group,) = adamw["param_groups"]
+            group["params"] = [*group["params"], len(self.master) - 1]
         self.optimizer.load_state_dict(adamw)
 
     @torch.no_grad()

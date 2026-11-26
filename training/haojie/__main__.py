@@ -47,10 +47,13 @@ def main():
     export.add_argument("--directory", required=True)
     export.add_argument("--output", required=True)
     average = commands.add_parser(
-        "average-weights", help="在 CPU 上平均最近四份权重，生成冻结评测候选"
+        "average-weights", help="在 CPU 上平均最近多份权重，生成冻结评测候选"
     )
     average.add_argument("--directory", required=True)
     average.add_argument("--output", required=True)
+    average.add_argument(
+        "--count", type=int, default=4, help="包含当前保存点的总份数，旧版固定为 4"
+    )
     inspect = commands.add_parser(
         "inspect-run", help="同一留出集的价值误差、普通策略分歧及配对续走"
     )
@@ -113,7 +116,9 @@ def main():
     elif args.command == "average-weights":
         from .evaluation import average_recent_weights
 
-        print(average_recent_weights(args.directory, args.output), flush=True)
+        print(
+            average_recent_weights(args.directory, args.output, args.count), flush=True
+        )
     elif args.command == "export-run":
         import json
         from .transfer import export_run

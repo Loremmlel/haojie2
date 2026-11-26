@@ -6,8 +6,8 @@ import type { Command } from '../../engine/types';
 import type { Observation } from '../types';
 
 /** Rust 分层解码的同算法参考；各参数选择不改变实际局面。 */
-export function decoderFrontier(observation: Observation, path: number[]) {
-  const { actions, inspect, expand } = commandDomain(observation);
+function decoder(observation: Observation) {
+  const { actions, inspect, expand, needsDirection } = commandDomain(observation);
   const steps = actions.map(
     (a) =>
       [
@@ -16,7 +16,9 @@ export function decoderFrontier(observation: Observation, path: number[]) {
           : []),
         ...a.steps,
         ...(a.chosenKinds?.length ? [{ kind: 'chosen' as const }] : []),
-        ...(a.command.type === 'attack' && !a.command.path
+        ...(a.command.type === 'attack' &&
+        !a.command.path &&
+        (!a.command.targetId || needsDirection(a.command))
           ? [{ kind: 'direction' as const, label: '' }]
           : []),
       ] satisfies Step[],
@@ -29,6 +31,10 @@ export function decoderFrontier(observation: Observation, path: number[]) {
     offset?: number;
     depth?: number;
   };
+  function nextOffset(a: number, offset: number, c: Command, repeat: boolean) {
+    const next = offset + Number(!repeat);
+    return next + Number(steps[a][next]?.kind === 'direction' && !needsDirection(c));
+  }
   function possible(a: number, c: Command, offset: number, depth: number): boolean {
     if (depth > 256) throw new Error('命令参数深度超出规则表示');
     if (offset === steps[a].length) {
@@ -41,7 +47,7 @@ export function decoderFrontier(observation: Observation, path: number[]) {
       return status !== 'invalid';
     }
     return expand(c, actions[a], steps[a][offset], offset + 1 === steps[a].length).some(
-      ([next, repeat]) => possible(a, next, offset + Number(!repeat), depth + 1),
+      ([next, repeat]) => possible(a, next, nextOffset(a, offset, next, repeat), depth + 1),
     );
   }
   function children(node: Node): Node[] {
@@ -78,31 +84,56 @@ export function decoderFrontier(observation: Observation, path: number[]) {
       offset = node.offset!,
       depth = node.depth!;
     return expand(node.command, actions[a], steps[a][offset], offset + 1 === steps[a].length)
-      .map(([c, repeat]) => ({
-        command: c,
-        stage: offset + Number(!repeat) === steps[a].length ? 3 : 2,
-        action: a,
-        offset: offset + Number(!repeat),
-        depth: depth + 1,
-      }))
+      .map(([c, repeat]) => {
+        const next = nextOffset(a, offset, c, repeat);
+        return {
+          command: c,
+          stage: next === steps[a].length ? 3 : 2,
+          action: a,
+          offset: next,
+          depth: depth + 1,
+        };
+      })
       .filter((n) => possible(a, n.command, n.offset, n.depth));
   }
-  let node: Node = { command: { type: '' } as unknown as Command, stage: 0 };
+  const root: Node = { command: { type: '' } as unknown as Command, stage: 0 };
+  function describe(node: Node, next: Node[]) {
+    const step = node.stage === 2 ? steps[node.action!][node.offset!] : undefined;
+    const focus =
+      node.stage === 0
+        ? 'source'
+        : step
+          ? step.kind === 'target'
+            ? (step.field ?? 'targetId')
+            : step.kind
+          : 'action';
+    return node.stage === 3
+      ? { leaf: true, command: node.command }
+      : { leaf: false, stage: node.stage, focus, choices: next.map((n) => n.command) };
+  }
+  return { root, children, describe };
+}
+
+export function decoderFrontier(observation: Observation, path: number[]) {
+  const { root, children, describe } = decoder(observation);
+  let node = root;
   for (const index of path) {
     const next = children(node)[index];
     if (!next) throw new Error('无效解码前缀');
     node = next;
   }
-  const step = node.stage === 2 ? steps[node.action!][node.offset!] : undefined;
-  const focus =
-    node.stage === 0
-      ? 'source'
-      : step
-        ? step.kind === 'target'
-          ? (step.field ?? 'targetId')
-          : step.kind
-        : 'action';
-  return node.stage === 3
-    ? { leaf: true, command: node.command }
-    : { leaf: false, stage: node.stage, focus, choices: children(node).map((n) => n.command) };
+  return describe(node, children(node));
+}
+
+/** 对同一个观察逐层展开，用于逐前缀的双端差分。 */
+export function decoderTree(observation: Observation) {
+  const { root, children, describe } = decoder(observation);
+  const queue = [root];
+  const tree = [];
+  for (let i = 0; i < queue.length; i++) {
+    const next = children(queue[i]);
+    queue.push(...next);
+    tree.push(describe(queue[i], next));
+  }
+  return tree;
 }

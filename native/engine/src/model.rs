@@ -182,6 +182,12 @@ pub struct Charge {
     pub last_charge: f64,
 }
 
+impl Charge {
+    pub fn ready(self, layers: f64) -> bool {
+        self.ready_charge >= layers
+    }
+}
+
 /// 能力附表在协议入口严格读取；运行期间只使用小型类型化记录。
 fn read_charges<'de, D: serde::Deserializer<'de>>(
     d: D,
@@ -216,6 +222,27 @@ fn read_charges<'de, D: serde::Deserializer<'de>>(
 pub struct AbilityUsage {
     pub once: bool,
     pub free: f64,
+}
+impl AbilityUsage {
+    pub fn of(u: &Unit, kind: &Kind) -> Self {
+        if kind == &u.kind {
+            return Self {
+                once: u.once_used,
+                free: u.free_used,
+            };
+        }
+        u.ability_usage
+            .as_ref()
+            .and_then(|m| m.get(kind.key_ref().as_ref()))
+            .copied()
+            .unwrap_or(Self {
+                once: false,
+                free: -1.0,
+            })
+    }
+    pub fn free_at(self, ply: f64) -> bool {
+        self.free != ply
+    }
 }
 
 #[derive(Clone, Deserialize, Serialize, PartialEq)]

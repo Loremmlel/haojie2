@@ -1,4 +1,4 @@
-import { classicPosition, createClassicCommandInspector } from './options';
+import { classicPosition } from './options';
 import { decisionOwner } from '../observation';
 import {
   basePoint,
@@ -7,8 +7,11 @@ import {
   createAttackQuery,
   createPointAttackQuery,
   attackPath,
+  topTarget,
 } from '../../engine/core/geometry';
-import { getStats, piercing } from '../../engine/core/state';
+import { canAttackFriend, hasTrait, isLandmark, chargeFor } from '../../engine/core/traits';
+import { transitUnit } from '../../engine/commands/movement';
+import { getStats, piercing, hasWeapon, allegiance, healingAttack } from '../../engine/core/state';
 import type { Observation } from '../types';
 import type { Player, Target } from '../../engine/types';
 
@@ -40,7 +43,15 @@ export function classicRelations(observation: Observation) {
     })),
   ];
   const attacks = createAttackQuery(s),
-    inspect = createClassicCommandInspector(observation, viewer),
+    canAct =
+      s.version === 2 &&
+      !s.winner &&
+      !s.pending.length &&
+      s.phase === 'play' &&
+      s.summonSlots !== -1 &&
+      !s.summonOffer &&
+      !transitUnit(s),
+    top = entries.map((entry) => entry.target && topTarget(s, entry.target)),
     open = { ...s, units: [] };
   const relations: number[] = [];
   const live = new Map(s.units.map((u) => [u.id, u]));
@@ -56,7 +67,15 @@ export function classicRelations(observation: Observation) {
   );
   for (let i = 0; i < entries.length; i++) {
     const source = entries[i].target?.unit;
-    const range = source ? getStats(s, source).range : 0;
+    const stats = source && getStats(s, source);
+    const range = stats?.range ?? 0;
+    const ready =
+      canAct &&
+      source &&
+      source.owner === viewer &&
+      allegiance(s, source) === s.active &&
+      stats!.remaining > 0 &&
+      (!hasTrait(source, 4) || source.silenced || chargeFor(source, 4).readyCharge >= 2);
     let occupied: ReturnType<typeof createPointAttackQuery> | undefined;
     let empty: ReturnType<typeof createPointAttackQuery> | undefined;
     for (let j = 0; j < entries.length; j++) {
@@ -98,12 +117,31 @@ export function classicRelations(observation: Observation) {
                   ? cells(to.unit!).some((p) => openField().has(p))
                   : attackPath(open, u, to, range, undefined, piercing(u)) !== null),
             );
-            row[7] = Number(
-              !s.pending.length &&
-                s.phase === 'play' &&
-                live.get(u.id)?.owner === viewer &&
-                inspect({ type: 'attack', unitId: u.id, targetId: to.id }).status !== 'invalid',
-            );
+            if (ready) {
+              const ally = (to.unit ? allegiance(s, to.unit) : to.owner) === u.owner;
+              const healing = stats!.attack < 0 || (ally && healingAttack(u));
+              const excluded =
+                (!to.unit && (healing || ally)) ||
+                (ally && !healing && to.unit && !canAttackFriend(u, to.unit)) ||
+                (to.id === u.id && !healing) ||
+                (!(to.id === u.id && healing) &&
+                  !top[j] &&
+                  !(piercing(u) && to.unit && isLandmark(to.unit))) ||
+                (!u.silenced && hasTrait(u, 9) && u.attacked.includes(to.id));
+              if (!excluded) {
+                if (piercing(u) && (ally || healing)) {
+                  row[7] = Number(attacks.path(u, to, range, undefined, false) !== null);
+                } else if (piercing(u) && !hasWeapon(u, 'u28')) {
+                  row[7] = Number(
+                    cells(u).some((p) =>
+                      (to.unit ? cells(to.unit) : [to]).some(
+                        (q) => (p.x === q.x || p.y === q.y) && distance(p, q) <= range,
+                      ),
+                    ),
+                  );
+                } else row[7] = Number(reachable);
+              }
+            }
           }
         }
       }

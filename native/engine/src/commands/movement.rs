@@ -18,6 +18,9 @@ pub struct MoveSource {
     field: std::cell::OnceCell<crate::geometry::MovementField>,
 }
 
+pub fn move_charge_available(r: crate::model::Charge) -> bool {
+    r.ready(1.0)
+}
 pub fn charge_kind(u: &Unit, catalog: &Catalog) -> Option<Kind> {
     u.native_and_traits()
         .find(|k| {
@@ -273,7 +276,7 @@ pub fn move_source(s: &State, u: Unit, catalog: &Catalog) -> Result<MoveSource, 
     let charge = charge_kind(&u, catalog);
     let ready = charge.as_ref().is_some_and(|k| {
         let r = reserve(&u, k, catalog);
-        r.ready_charge >= 1.0 && r.charge_type.as_str() == "move"
+        move_charge_available(r) && r.charge_type.as_str() == "move"
     });
     let mut moves = if starting { 0.0 } else { u.moves };
     if u.runner() {

@@ -184,6 +184,12 @@ pub fn frontal(path: &[Point], owner: usize) -> bool {
             path[path.len() - 1].y > path[path.len() - 2].y
         }
 }
+pub fn direction_sensitive(u: &Unit, t: &Target) -> bool {
+    (!u.piercing() || u.weapon("u28"))
+        && (u.piercing()
+            || (u.has("u20") && !u.silenced)
+            || t.unit.as_ref().is_some_and(|v| v.has("24") && !v.silenced))
+}
 pub fn top_target(s: &State, t: &Target, catalog: &Catalog) -> bool {
     let Some(u) = &t.unit else {
         return true;

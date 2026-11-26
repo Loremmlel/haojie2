@@ -214,6 +214,18 @@ fn handle(
             let catalog = catalog.as_ref().ok_or("initialize first")?;
             let state = crate::options::position(&request["observation"])?;
             let mut decoder = crate::learning::decoder::Decoder::new(&state, catalog)?;
+            if request["tree"] == true {
+                let mut tree = Vec::new();
+                let mut count = 1;
+                while tree.len() < count {
+                    let mut front = decoder.choices(&state, catalog, tree.len())?;
+                    if let Some(next) = front.as_object_mut().unwrap().remove("next") {
+                        count += next.as_array().unwrap().len();
+                    }
+                    tree.push(front);
+                }
+                return Ok(Value::Array(tree));
+            }
             let mut prefix = 0;
             for index in request["path"].as_array().unwrap_or(&vec![]) {
                 let front = decoder.choices(&state, catalog, prefix)?;

@@ -122,9 +122,43 @@ class EvaluationTests(unittest.TestCase):
             with self.assertRaises(FileExistsError):
                 average_recent_weights(root, out)
 
+    def test_v5_average_counts_and_single_bf16_rounding(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "models").mkdir()
+            weights = Network(ModelConfig(32, 1, 4, 2)).state_dict()
+            values = [0.5, 1.0, 1.0078125, 1.0078125, 1.0078125]
+            for step, value in enumerate(values, 1):
+                weights["norm.weight"].fill_(value)
+                torch.save(weights, root / "models" / f"model-{step:08}.pt")
+            torch.save(
+                dict(
+                    format="haojie-selfplay-training-v5",
+                    config={},
+                    stats={"updates": 5},
+                    model=weights,
+                ),
+                root / "checkpoint.pt",
+            )
+            for count in (1, 2, 3, 4, 5):
+                out = root / f"avg-{count}.pt"
+                self.assertEqual(
+                    average_recent_weights(root, out, count), list(range(6 - count, 6))
+                )
+                got = torch.load(out, weights_only=True)
+                expected = torch.tensor(values[-count:]).mean().bfloat16().item()
+                self.assertEqual(got["norm.weight"][0].item(), expected)
+                self.assertTrue(
+                    torch.equal(got["architecture_v5"], weights["architecture_v5"])
+                )
+                self.assertFalse(Network.from_weights(got, "cpu").training)
+            for invalid in (0, 6):
+                with self.assertRaises(ValueError):
+                    average_recent_weights(root, root / "unused.pt", invalid)
+
     def test_timed_pairs_preserve_real_commands_and_unfinished_results(self):
         torch.set_num_threads(1)
-        net = Network(ModelConfig(width=32)).eval()
+        net = Network(ModelConfig(width=32))
         rows = [
             dict(**r, left=0, right=1, search_seed=701)
             for r in paired_games(723, 2, ("reference",))
@@ -159,6 +193,7 @@ class EvaluationTests(unittest.TestCase):
                 for command in r["commands"]:
                     self.assertFalse(env.call("apply", command=command).get("rejected"))
                 self.assertEqual(env.call("info")["ply"], r["ply"])
+        self.assertFalse(net.training)
         stopped = list(play_frozen_pairs([net, net], rows, "cpu", 8, 4, 100, 1e-8))
         self.assertTrue(
             all(

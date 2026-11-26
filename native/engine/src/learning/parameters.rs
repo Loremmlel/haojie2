@@ -7,6 +7,53 @@ use crate::{
 use std::borrow::Cow;
 use std::rc::Rc;
 
+pub(super) fn needs_direction(s: &State, c: &Command) -> bool {
+    c.unit_id
+        .as_deref()
+        .and_then(|id| s.unit(id))
+        .zip(
+            c.target_id
+                .as_deref()
+                .and_then(|id| geometry::find_target(s, id)),
+        )
+        .is_some_and(|(u, t)| geometry::direction_sensitive(u, &t))
+}
+
+/// 同一路径只保留显式方向；重叠格上的原地命中可以没有等价来向。
+pub(super) fn attack_directions(
+    s: &State,
+    c: &Command,
+    catalog: &Catalog,
+    queries: &mut Queries,
+) -> (Vec<Option<&'static str>>, Option<&'static str>) {
+    let Some(u) = c.unit_id.as_deref().and_then(|id| s.unit(id)) else {
+        return (vec![], None);
+    };
+    let Some(t) = c
+        .target_id
+        .as_deref()
+        .and_then(|id| geometry::find_target(s, id))
+    else {
+        return (vec![], None);
+    };
+    let stats = queries.attributes(s, u, catalog);
+    let side = t.unit.as_ref().map_or(t.owner, |v| v.side());
+    let pierce =
+        u.piercing() && side != u.owner && stats.attack >= 0.0 && c.mode.as_deref() != Some("heal");
+    let routes = queries.attacks.routes(s, u, &t, stats.range, pierce);
+    let auto = queries.attacks.path(s, u, &t, stats.range, None, pierce);
+    let equivalent = routes
+        .iter()
+        .find(|r| Some(&r.path) == auto.as_ref())
+        .map(|r| r.direction);
+    let mut choices = Vec::new();
+    if auto.is_some() && equivalent.is_none() {
+        choices.push(None);
+    }
+    choices.extend(routes.iter().map(|r| Some(r.direction)));
+    (choices, equivalent)
+}
+
 /// 枚举一个参数的规则域；最后参数执行完整预检，随机边界仍保留。
 pub(super) fn expand(
     s: &State,
@@ -136,22 +183,10 @@ pub(super) fn expand(
             }
         }
         "direction" => {
-            values.push((c.clone(), false));
-            if let (Some(u), Some(target)) = (
-                c.unit_id.as_deref().and_then(|id| s.unit(id)),
-                c.target_id
-                    .as_deref()
-                    .and_then(|id| geometry::find_target(s, id)),
-            ) {
-                let range = queries.attributes(s, u, catalog).range;
-                for direction in queries
-                    .attacks
-                    .directions(s, u, &target, range, u.piercing())
-                {
-                    let mut next = c.clone();
-                    next.direction = Some(Cow::Borrowed(direction));
-                    values.push((next, false));
-                }
+            for dir in attack_directions(s, c, catalog, queries).0 {
+                let mut next = c.clone();
+                next.direction = dir.map(Cow::Borrowed);
+                values.push((next, false));
             }
         }
         "path" => {

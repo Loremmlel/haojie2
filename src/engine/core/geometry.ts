@@ -611,16 +611,16 @@ function attackSearch(
   return result;
 }
 /** 方向敏感能力在界面与 AI 中共用同一有界候选集合。 */
-export function selectableAttackRoutes(s: GamePosition, u: Unit, t: Target): AttackRoute[] {
-  if (piercing(u) && !hasWeapon(u, 'u28')) return [];
-  if (
-    !(
-      piercing(u) ||
+export function directionSensitive(u: Unit, t: Target): boolean {
+  return (
+    (!piercing(u) || hasWeapon(u, 'u28')) &&
+    (piercing(u) ||
       (hasTrait(u, 'u20') && !u.silenced) ||
-      (t.unit && hasTrait(t.unit, 24) && !t.unit.silenced)
-    )
-  )
-    return [];
+      !!(t.unit && hasTrait(t.unit, 24) && !t.unit.silenced))
+  );
+}
+export function selectableAttackRoutes(s: GamePosition, u: Unit, t: Target): AttackRoute[] {
+  if (!directionSensitive(u, t)) return [];
   return attackRoutes(s, u, t, getStats(s, u).range, piercing(u));
 }
 

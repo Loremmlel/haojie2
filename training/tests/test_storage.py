@@ -154,4 +154,8 @@ class StorageTests(unittest.TestCase):
             self.assertEqual(info["format"], b["format"])
             with zipfile.ZipFile(archive) as z:
                 self.assertIn("run/checkpoint.pt", z.namelist())
+                self.assertEqual(
+                    z.read("rust-toolchain.toml"),
+                    Path("rust-toolchain.toml").read_bytes(),
+                )
                 self.assertIn("training/haojie/legacy_model.py", z.namelist())
