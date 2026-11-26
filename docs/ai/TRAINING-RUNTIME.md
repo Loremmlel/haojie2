@@ -28,7 +28,7 @@ Rust 工作线程各自拥有棋局、模拟 PCG64 与搜索树。默认 8×8 �
 
 CUDA Events 对 encode/decode 每 32 批、训练每 8 批抽样，只 query 已完成事件，不增加逐段 synchronize。流区间可能含主机提交间隙，按 stream_elapsed_seconds 单列。原生诊断另含出队原因、锁/条件变量等待、队列年龄和批量；GPU 记录分组与实际/padding 元素数。
 
-`HAOJIE_TRACE=<路径>` 在 GPU 循环第 64–95 次采集 32 个完整循环，`HAOJIE_TRACE_START_SECONDS` 可改用延迟开始。trace 和开始/结束计数独立落盘，用于区分 kernel、copy、同步及提交 API，含 profiler 开销的运行不进入吞吐对照。外部 CPU/GPU 采样与命令见[运行说明](../../training/README.md#验证和性能)。
+`HAOJIE_TRACE=<路径>` 在 GPU 循环第 64–95 次采集 32 个完整循环，`HAOJIE_TRACE_START_SECONDS` 可改用延迟开始。trace 和开始/结束计数独立落盘，用于区分 kernel、copy、同步及提交 API，含 profiler 开销的运行不进入吞吐对照。外部 CPU/GPU 采样与命令见[运行说明](../../training/README.md#验证与基准)。
 
 ### 2026-11-25 固定工作量实测
 
