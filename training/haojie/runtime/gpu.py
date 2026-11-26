@@ -124,7 +124,7 @@ class Executor(Compute):
 
         return {
             "model": cpu(self.model.state_dict()),
-            "optimizer": cpu(self.optimizer.state_dict()),
+            "optimizer": cpu(self.optimizer_snapshot()),
             "torch_rng": torch.get_rng_state(),
             "cuda_rng": (
                 torch.cuda.get_rng_state_all() if self.device.type == "cuda" else None

@@ -963,7 +963,7 @@ class Trainer(Compute):
             "imitation_updates": self.imitation_updates,
             "calibration": self.calibration.snapshot(),
             "model": self.model.state_dict(),
-            "optimizer": self.optimizer.state_dict(),
+            "optimizer": self.optimizer_snapshot(),
             "rng": self.rng.bit_generator.state,
             "torch_rng": getattr(self, "remote_torch_rng", torch.get_rng_state()),
             "cuda_rng": (

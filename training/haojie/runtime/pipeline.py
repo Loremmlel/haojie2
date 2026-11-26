@@ -483,7 +483,7 @@ def run(trainer):
     started = time.perf_counter()
     initial = {
         "model": trainer.model.state_dict(),
-        "optimizer": trainer.optimizer.state_dict(),
+        "optimizer": trainer.optimizer_snapshot(),
         "torch_rng": getattr(trainer, "remote_torch_rng", torch.get_rng_state()),
         "cuda_rng": getattr(trainer, "remote_cuda_rng", None),
         "stats": trainer.stats,

@@ -68,11 +68,11 @@ impl Info {
     }
 }
 
-pub use encoding::Bundle;
+pub use encoding::{Bundle, Options};
 pub struct Front {
     pub command: Option<Command>,
     pub next: Vec<usize>,
-    pub options: Arc<[f32]>,
+    pub options: Arc<Options>,
     pub stage: usize,
     pub focus: &'static str,
 }
@@ -236,7 +236,7 @@ impl Host {
             return Ok(Front {
                 command: Some(command),
                 next: vec![],
-                options: Arc::from([]),
+                options: Arc::default(),
                 stage: front.stage,
                 focus: front.focus,
             });
@@ -545,13 +545,14 @@ impl Host {
             "encode" => {
                 let (info, bundle) = self.encode_typed(id, true)?;
                 self.tensor.clear();
-                for array in [
-                    &bundle.states,
-                    &bundle.records,
-                    &bundle.owners,
-                    &bundle.relations,
-                ] {
-                    self.tensor.extend_from_slice(array);
+                self.tensor.extend_from_slice(&bundle.states);
+                self.tensor.extend_from_slice(&bundle.records);
+                self.tensor
+                    .extend(bundle.owners.iter().map(|&v| f32::from_bits(v as u32)));
+                self.tensor.extend_from_slice(&bundle.relations);
+                for ids in [&bundle.state_ids, &bundle.record_ids] {
+                    self.tensor
+                        .extend(ids.iter().map(|&v| f32::from_bits(v as u32)));
                 }
                 let mut info = info.value();
                 info["entities"] = json!(bundle.states.len() / encoding::STATE_WIDTH);
@@ -565,7 +566,11 @@ impl Host {
                 if let Some(command) = front.command {
                     Ok(json!({"leaf":true,"command":command}))
                 } else {
-                    self.tensor = front.options.to_vec();
+                    self.tensor = front.options.features.to_vec();
+                    for ids in [&front.options.ids, &front.options.paths] {
+                        self.tensor
+                            .extend(ids.iter().map(|&v| f32::from_bits(v as u32)));
+                    }
                     Ok(
                         json!({"leaf":false,"next":front.next,"count":front.next.len(),"floats":self.tensor.len(),"stage":front.stage,"focus":front.focus}),
                     )

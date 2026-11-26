@@ -7,10 +7,15 @@ import numpy as np
 import torch
 from torch.nn import functional as F
 
-from ..model import Network, collate_states, collate_options, device_for_bf16
+from ..model import (
+    Network,
+    collate_states,
+    collate_options,
+    device_for_bf16,
+    wdl_target,
+)
 from ..profiling import Profile
 from ..native_pool import PackedInputs
-from .optimizer import CompensatedAdamW
 
 
 class Compute:
@@ -23,58 +28,55 @@ class Compute:
         torch.manual_seed(self.config.seed)
         self.device = torch.device(device)
         self.model = (
-            Network(relative_policy=self.config.comparison).to(self.device)
+            Network(dtype=torch.float32).to(self.device)
             if weights is None
             else Network.from_weights(weights, self.device)
         )
-        if self.config.comparison:
-            self.model.enable_relative_policy()
-            if self.config.value_game_budget:
-                self.model.enable_per_game_value()
-            elif "per_game_value_v1" in self.model._buffers:
-                raise ValueError("逐局价值权重需要正的 value_game_budget")
-            if self.config.freeze_board_value:
-                if not hasattr(self.model, "board_value"):
-                    raise ValueError("所载入的棋手缺少独立棋盘价值头")
-                self.model.board_value.requires_grad_(False)
-            self.optimizer = CompensatedAdamW(
-                self.model.parameters(), self.config.learning_rate, 0.0001
-            )
-            return
-        if "relative_policy_v1" in self.model._buffers:
-            raise ValueError("相对打分权重须用于 comparison 训练")
+        self.master = {
+            name: torch.nn.Parameter(p.detach().to(torch.float32, copy=True))
+            for name, p in self.model.named_parameters()
+        }
+        self.model.bfloat16()
         self.optimizer = torch.optim.AdamW(
-            self.model.parameters(),
+            self.master.values(),
             lr=self.config.learning_rate,
             weight_decay=0.0001,
-            foreach=False,
+            fused=self.device.type == "cuda",
         )
-        for parameter in self.model.parameters():
-            # 更新次数使用整数；参数和两组动量均保留 BF16。
-            self.optimizer.state[parameter] = {
-                "step": torch.tensor(0, dtype=torch.int64),
-                "exp_avg": torch.zeros_like(parameter),
-                "exp_avg_sq": torch.zeros_like(parameter),
-            }
 
     def activate(self):
         device = device_for_bf16(self.config.device)
-        if device == self.device:
-            return
-        self.model.to(device)
-        for state in self.optimizer.state.values():
-            for key, value in state.items():
-                if key != "step":
-                    state[key] = value.to(device)
-        self.device = device
+        if device != self.device:
+            state = self.optimizer_snapshot()
+            self.initialize_network(device, self.model.state_dict())
+            self.restore_optimizer(state)
 
+    def optimizer_snapshot(self):
+        return {
+            "master": {k: v.detach() for k, v in self.master.items()},
+            "adamw": self.optimizer.state_dict(),
+        }
+
+    @torch.no_grad()
     def restore_optimizer(self, state):
-        self.optimizer.load_state_dict(state)
-        if not self.config.comparison:
-            for group in self.optimizer.param_groups:
-                group["foreach"] = False
-        for value in self.optimizer.state.values():
-            value["step"] = value["step"].to(device="cpu", dtype=torch.int64)
+        if state["master"].keys() != self.master.keys():
+            raise ValueError("FP32 主权重与网络结构不符")
+        for name, param in self.master.items():
+            saved = state["master"][name]
+            if saved.dtype != torch.float32 or saved.shape != param.shape:
+                raise ValueError(f"主权重精度或形状无效 {name}")
+            param.copy_(saved)
+        self.sync_compute_weights()
+        adamw = dict(state["adamw"])
+        adamw["param_groups"] = [
+            dict(g, fused=self.device.type == "cuda", lr=self.config.learning_rate)
+            for g in adamw["param_groups"]
+        ]
+        self.optimizer.load_state_dict(adamw)
+
+    @torch.no_grad()
+    def sync_compute_weights(self):
+        torch._foreach_copy_(list(self.model.parameters()), list(self.master.values()))
 
     def inference_model(self, version):
         if version not in self.inference_models:
@@ -174,7 +176,7 @@ class Compute:
                     native = self.device.type == "cuda" and hasattr(
                         jobs[selection[0]][1], "_batch"
                     )
-                    if native and (op != "value" or hasattr(model, "board_value")):
+                    if native:
                         if not hasattr(self, "packed_inputs"):
                             self.packed_inputs = PackedInputs(self.device)
                         with self.profile.stage("inference." + op + ".native_pack"):
@@ -195,26 +197,25 @@ class Compute:
                         with self.profile.stage(
                             "inference.encode.network_submit", cuda=cuda
                         ):
-                            context, values, aux = model.encode(*tensors)
+                            context, values, aux = model.evaluate(*tensors)
                         with self.profile.stage(
                             "inference.encode.pack_submit", cuda=cuda
                         ):
-                            packed_tensor = torch.cat((values[:, None], aux), 1).view(
-                                torch.uint16
-                            )
+                            packed_tensor = torch.cat((values[:, None], aux), 1)
                         with self.profile.stage(
                             "inference.encode.scatter_cache", cuda=cuda
                         ):
                             for row, i in enumerate(selection):
                                 _, request, owner = jobs[i]
                                 cache = self.contexts.setdefault(owner, {})
-                                cache[request.context, version] = context[
-                                    row, : len(request.arrays[0])
-                                ].clone()
+                                cache[request.context, version] = tuple(
+                                    t[row, : len(rows)].clone()
+                                    for t, rows in zip(context, request.arrays[:2])
+                                )
                         self.stats["inference_roots"] += len(selection)
                     elif op == "value":
                         values = (
-                            model.board_score(*native_tensors)
+                            model.evaluate(*native_tensors)[1]
                             if native_tensors is not None
                             else model.leaf_value(
                                 [jobs[i][1].arrays for i in selection],
@@ -222,7 +223,7 @@ class Compute:
                                 pinned=self.device.type == "cuda",
                             )
                         )
-                        packed_tensor = values[:, None].view(torch.uint16)
+                        packed_tensor = values[:, None]
                         self.stats["inference_values"] += len(selection)
                     else:
                         with self.profile.stage(
@@ -232,11 +233,12 @@ class Compute:
                                 self.contexts[jobs[i][2]][(jobs[i][1].context, version)]
                                 for i in selection
                             ]
-                            context = torch.nn.utils.rnn.pad_sequence(
-                                contexts, batch_first=True
+                            context = tuple(
+                                torch.nn.utils.rnn.pad_sequence(parts, batch_first=True)
+                                for parts in zip(*contexts)
                             )
                         tensors = native_tensors or collate_options(
-                            [jobs[i][1].arrays[0] for i in selection],
+                            [jobs[i][1].arrays for i in selection],
                             self.device,
                             pinned=self.device.type == "cuda",
                             profile=self.profile,
@@ -246,9 +248,7 @@ class Compute:
                         with self.profile.stage(
                             "inference.decode.network_submit", cuda=cuda
                         ):
-                            packed_tensor = model.decode(context, *tensors).view(
-                                torch.uint16
-                            )
+                            packed_tensor = model.decode(context, *tensors)
                         self.stats["inference_decodes"] += len(selection)
                     parts.append(packed_tensor.reshape(-1))
                     layouts.append((selection, packed_tensor.shape[1], op))
@@ -266,7 +266,7 @@ class Compute:
                         host = self.outputs[slot]
                         if host is None or host.numel() < values.numel():
                             host = self.outputs[slot] = torch.empty(
-                                values.numel(), dtype=torch.uint16, pin_memory=True
+                                values.numel(), dtype=torch.float32, pin_memory=True
                             )
                         host = host[: values.numel()]
                         host.copy_(values, non_blocking=True)
@@ -317,31 +317,32 @@ class Compute:
                 cuda=cuda,
             )
             returns = torch.tensor(
-                [b[2] for b in batch], device=self.device, dtype=torch.bfloat16
+                [b[2] for b in batch], device=self.device, dtype=torch.float32
             )
             value_weight = torch.tensor(
-                [b[3] for b in batch], device=self.device, dtype=torch.bfloat16
+                [b[3] for b in batch], device=self.device, dtype=torch.float32
             )
             auxiliary = torch.tensor(
                 np.stack([b[4] for b in batch]),
                 device=self.device,
-                dtype=torch.bfloat16,
+                dtype=torch.float32,
             )
             aux_mask = torch.tensor(
                 [b[5] for b in batch], device=self.device, dtype=torch.bool
             )
             self.model.train()
             self.optimizer.zero_grad(set_to_none=True)
+            self.model.zero_grad(set_to_none=True)
         with self.profile.stage("training.forward_loss", cuda=cuda):
             context, values, predicted_aux = self.model.encode(*tensors)
             groups = {}
             for sample, row in enumerate(batch):
                 for options, target, weight in row[1]:
-                    groups.setdefault(max(1, len(options)).bit_length(), []).append(
+                    groups.setdefault(max(1, len(options[0])).bit_length(), []).append(
                         (sample, options, target, weight)
                     )
             policy_losses = torch.zeros(
-                len(batch), dtype=torch.bfloat16, device=self.device
+                len(batch), dtype=torch.float32, device=self.device
             )
             feedback = [r[11] if len(r) > 11 else None for r in batch]
             terminal_indices = [i for i, f in enumerate(feedback) if f is not None]
@@ -362,15 +363,17 @@ class Compute:
                 # 访问分布先在主机拼齐，避免每个条件前缀单独回等 CUDA。
                 pinned = self.device.type == "cuda"
                 host_target = torch.zeros(
-                    options[1].shape, dtype=torch.bfloat16, pin_memory=pinned
+                    options[1].shape, dtype=torch.float32, pin_memory=pinned
                 )
                 for i, d in enumerate(decisions):
                     host_target[i, : len(d[2])].copy_(torch.from_numpy(d[2]))
                 target = host_target.to(self.device, non_blocking=pinned)
                 weight = torch.tensor(
-                    [d[3] for d in decisions], dtype=torch.bfloat16, device=self.device
+                    [d[3] for d in decisions], dtype=torch.float32, device=self.device
                 )
-                logits = self.model.decode(context.index_select(0, indices), *options)
+                logits = self.model.decode(
+                    tuple(t.index_select(0, indices) for t in context), *options
+                )
                 logp = F.log_softmax(logits, -1).masked_fill(~options[1], 0)
                 selected_logp = (target * logp).sum(-1)
                 if terminal_indices:
@@ -409,10 +412,11 @@ class Compute:
             denominator = (
                 len(batch)
                 if self.config.comparison
-                else (value_weight > 0).sum().clamp_min(1).to(torch.bfloat16)
+                else (value_weight > 0).sum().clamp_min(1).to(torch.float32)
             )
             value_loss = (
-                (values - returns).square() * value_weight
+                F.cross_entropy(values, wdl_target(returns), reduction="none")
+                * value_weight
             ).sum() / denominator
             aux_loss = policy_loss.new_zeros(())
             if not self.config.trajectory_fraction:
@@ -421,30 +425,16 @@ class Compute:
                         -1
                     )
                     * aux_mask
-                ).sum() / aux_mask.sum().clamp_min(1).to(torch.bfloat16)
+                ).sum() / aux_mask.sum().clamp_min(1).to(torch.float32)
             loss = policy_loss + value_loss + 0.1 * aux_loss
-            if self.config.value_game_budget and not hasattr(self.model, "board_value"):
-                # 共享主干残差在真终局少时约束幅度；独立读出只用已知胜负学习。
-                support = (
-                    self.stats.get("opening_value_samples", 0)
-                    / self.config.value_game_budget
-                )
-                prior = self.model.public_value_logit(
-                    tensors[0], tensors[1], tensors[5]
-                ).tanh()
-                prior_loss = (values - prior).square().mean() / (
-                    len(batch) * (1 + support / 32)
-                )
-                loss = loss + prior_loss
         self.profile.collect()
         with self.profile.stage("training.backward", cuda=cuda):
             loss.backward()
-            if hasattr(self.model, "board_value") and not any(row[3] for row in batch):
-                # 纯策略批次也跳过这个参数的 AdamW 动量和衰减。
-                self.model.board_value.weight.grad = None
+            for master, p in zip(self.master.values(), self.model.parameters()):
+                master.grad = p.grad.float() if p.grad is not None else None
         with self.profile.stage("training.clip_grad", cuda=cuda):
             norm = torch.nn.utils.clip_grad_norm_(
-                self.model.parameters(), 1.0, error_if_nonfinite=False
+                self.master.values(), 1.0, error_if_nonfinite=False
             )
         scalars = torch.stack(
             (
@@ -466,6 +456,7 @@ class Compute:
             raise FloatingPointError("非有限损失或梯度")
         with self.profile.stage("training.optimizer", cuda=cuda):
             self.optimizer.step()
+            self.sync_compute_weights()
         if self.device.type == "cuda":
             yield torch.cuda.current_stream(self.device).record_event()
         with self.profile.stage("training.report_sync"):

@@ -22,13 +22,22 @@ from .runtime.storage import atomic_json
 def read_weights(path):
     saved = torch.load(path, map_location="cpu", weights_only=False)
     if "format" in saved:
-        Config.from_checkpoint(saved)
+        if saved["format"] not in (
+            "haojie-classic-training-v3",
+            "haojie-classic-training-v4",
+        ):
+            Config.from_checkpoint(saved)
         return saved["model"]
     return saved
 
 
 def load(path, device):
-    return Network.from_weights(read_weights(path), device).eval()
+    weights = read_weights(path)
+    if "architecture_v5" in weights:
+        return Network.from_weights(weights, device).eval()
+    from .legacy_model import LegacyNetwork
+
+    return LegacyNetwork.from_weights(weights, device)
 
 
 def average_recent_weights(directory, output):
@@ -79,7 +88,7 @@ def average_recent_weights(directory, output):
 def infer(network, request, device, contexts):
     with torch.inference_mode():
         if request.op == "encode":
-            context, value, aux = network.encode(
+            context, value, aux = network.evaluate(
                 *collate_states([request.arrays], device)
             )
             contexts[request.context] = context
@@ -88,9 +97,9 @@ def infer(network, request, device, contexts):
             output = network.leaf_value([request.arrays], device)
         else:
             output = network.decode(
-                contexts[request.context], *collate_options([request.arrays[0]], device)
-            )[0]
-        return output.view(torch.uint16).cpu().numpy()
+                contexts[request.context], *collate_options([request.arrays], device)
+            )[0, : len(request.arrays[0])]
+        return output.float().cpu().numpy()
 
 
 def paired_games(seed, games=4, difficulties=("easy", "medium", "hard")):

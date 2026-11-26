@@ -8,7 +8,8 @@ from pathlib import Path
 import numpy as np
 
 STATE_WIDTH = 128
-OPTION_WIDTH = 704
+ACTION_FEATURES = 11
+ACTION_IDS = 22
 RELATION_WIDTH = 8
 _library = None
 
@@ -66,22 +67,27 @@ class Environment:
         first = n * STATE_WIDTH
         second = first + m * STATE_WIDTH
         third = second + m
+        geom = third + n * n * RELATION_WIDTH
         return info, (
             data[:first].reshape(n, STATE_WIDTH),
             data[first:second].reshape(m, STATE_WIDTH),
-            data[second:third],
-            data[third:].reshape(n, n, RELATION_WIDTH),
+            data[second:third].view(np.int32),
+            data[third:geom].reshape(n, n, RELATION_WIDTH),
+            data[geom : geom + n * 3].view(np.int32).reshape(n, 3),
+            data[geom + n * 3 :].view(np.int32).reshape(m, 3),
         )
 
     def decode(self, position, prefix=0):
         front = self.call("decode", id=position, prefix=prefix)
+        if front["leaf"]:
+            return front, None
+        n = front["count"]
+        data = self.tensor(front["floats"])
+        i, j = n * ACTION_FEATURES, n * (ACTION_FEATURES + ACTION_IDS)
         return front, (
-            None
-            if front["leaf"]
-            else self.tensor(front["floats"]).reshape(
-                front["count"],
-                front["floats"] // front["count"] if front["count"] else 48,
-            )
+            data[:i].reshape(n, ACTION_FEATURES),
+            data[i:j].view(np.int32).reshape(n, ACTION_IDS),
+            data[j:].view(np.int32).reshape(-1, 4),
         )
 
     def close(self):

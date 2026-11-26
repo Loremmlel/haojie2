@@ -423,15 +423,13 @@ pub(super) fn targets(root: &Node, note: &Evidence) -> Vec<Supervision> {
         let step = (0.25 + note.advantage.abs()).min(0.75);
         let after = (1. - step) * before + step * f64::from(note.advantage > 0.);
         let data = branch.options.as_ref().unwrap();
-        let width = data.len() / branch.next.len();
-        let options = [
-            &data[i * width..(i + 1) * width],
-            &data[j * width..(j + 1) * width],
-        ]
-        .concat();
+        let mut target = branch.prior.iter().map(|&v| v as f32).collect::<Vec<_>>();
+        let mass = target[i] + target[j];
+        target[i] = (1. - after) as f32 * mass;
+        target[j] = after as f32 * mass;
         return vec![Supervision {
-            options: options.into(),
-            target: vec![(1. - after) as f32, after as f32].into(),
+            options: data.clone(),
+            target: target.into(),
             weight: 1.,
         }];
     }
@@ -488,17 +486,12 @@ mod tests {
             metrics: [0.; 4],
         });
         for (id, prior) in [(0, vec![0.01, 0.99]), (1, vec![0.2, 0.3, 0.5])] {
-            let options = prior
-                .iter()
-                .enumerate()
-                .flat_map(|(i, _)| vec![i as f32; crate::learning::encoding::OPTION_WIDTH])
-                .collect::<Vec<_>>();
             let n = prior.len();
             root.prefixes.insert(
                 id,
                 Prefix {
                     next: (0..n).collect(),
-                    options: Some(options.into()),
+                    options: Some(Default::default()),
                     prior,
                     proposal: None,
                     remaining: vec![1.; n],
@@ -542,11 +535,8 @@ mod tests {
         assert!(note.taught && note.preferred == 1);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].weight, 1.);
-        assert_eq!(rows[0].target.len(), 2);
-        assert!(rows[0].target[1] > 0.75);
-        let size = crate::learning::encoding::OPTION_WIDTH;
-        assert_eq!(rows[0].options.len(), 2 * size);
-        assert_eq!(rows[0].options[0], 0.);
-        assert_eq!(rows[0].options[size], b[1].1 as f32);
+        assert_eq!(rows[0].target.len(), 3);
+        let chosen = b[1].1;
+        assert!(rows[0].target[chosen] > root.prefixes[&1].prior[chosen] as f32);
     }
 }

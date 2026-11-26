@@ -103,19 +103,12 @@ class Config:
 
     @property
     def checkpoint_format(self):
-        return (
-            "haojie-classic-training-v4"
-            if self.comparison
-            else "haojie-classic-training-v3"
-        )
+        return "haojie-selfplay-training-v5"
 
     @classmethod
     def from_checkpoint(cls, saved):
-        if saved.get("format") not in (
-            "haojie-classic-training-v3",
-            "haojie-classic-training-v4",
-        ):
-            raise ValueError("只接受 v3 或 v4 普通局训练恢复点")
+        if saved.get("format") != "haojie-selfplay-training-v5":
+            raise ValueError("纯自对弈续训需要 v5 检查点，历史模型可用于独立评测")
         config = cls(**saved["config"])
         if saved.get("format") != config.checkpoint_format:
             raise ValueError("恢复点格式与训练方案不匹配")

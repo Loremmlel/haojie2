@@ -126,7 +126,7 @@ HaojieGame保持本地协议；HaojieOnlineGame只消费PlayerView和宿主回�
 
 见`docs/feedback/FEEDBACK-2026-09-23.md`。部署行改为当前局面实时判定，覆盖此前回合开始快照要求；共用`deploymentRows`，旧存档的deployRows不能授权落子。小屋排除普通20死亡，王城不受影响；普通20反伤20且保持原50%分界。墓地通过allegiance统一视为中立，不能重铸，保留来源owner兼容存档。AI可在原预算内比较移动开行后部署，不以行权奖励代替安全评估。当前CLI回放`docs/playtests/current/cli-feedback5-20260923.jsonl`；9月21日counter-freeze旧回放固定`b49223f9f8f3e8beb55199b963afbd4bf2020126`，不改历史指纹。
 
-当前训练与推理全部原生 BF16：参数、梯度、优化器动量及神经网络浮点张量使用 BF16，索引和更新计数保留整数；不使用 FP32 主权重或 autocast 混合精度。训练只考虑 classic，设计见 `docs/ai/TRAINING.md`，实际状态见 `docs/ai/STATUS.md`。规则、公开信息与 TS/Rust 对应保持一致；缺少真实终局的记录不补胜负。
+纯自对弈 v5 主干的前反向矩阵乘和推理发布权重采用 BF16。学习器保留 FP32 主权重与两组 FP32 AdamW 动量，CUDA 使用融合 AdamW，CPU 使用标准 AdamW。policy、WDL value 与 auxiliary 最后一层的输出以及损失、梯度范数归约使用 FP32；检查点同时保存 BF16 网络与完整 FP32 学习状态。索引独立使用整数。训练只考虑普通局，历史 v3/v4 权重只读评测。规则、公开信息与 TS/Rust 对应保持一致；缺少真实终局的记录不补胜负。
 
 ## 增量存档（2026-09-23）
 

@@ -4,7 +4,7 @@ mod lane;
 mod packing;
 
 use crate::learning::{
-    ffi::Bundle,
+    ffi::{Bundle, Options},
     search::{Reply, Request},
     timing::{self, Phase},
 };
@@ -23,31 +23,50 @@ use std::{
 };
 
 #[derive(Clone)]
+enum Values {
+    Floats(Arc<[f32]>),
+    Integers(Arc<[i32]>),
+}
+
+#[derive(Clone)]
 pub struct Array {
-    values: Arc<[f32]>,
+    values: Values,
     shape: Vec<usize>,
 }
 impl Array {
-    fn bundle(bundle: &Bundle) -> Vec<Self> {
-        let n = bundle.states.len() / 128;
-        let m = bundle.owners.len();
+    fn floats(v: &Arc<[f32]>, shape: Vec<usize>) -> Self {
+        Self {
+            values: Values::Floats(v.clone()),
+            shape,
+        }
+    }
+    fn ints(v: &Arc<[i32]>, shape: Vec<usize>) -> Self {
+        Self {
+            values: Values::Integers(v.clone()),
+            shape,
+        }
+    }
+    fn bundle(b: &Bundle) -> Vec<Self> {
+        let n = b.states.len() / 128;
+        let m = b.owners.len();
         vec![
-            Self {
-                values: bundle.states.clone(),
-                shape: vec![n, 128],
-            },
-            Self {
-                values: bundle.records.clone(),
-                shape: vec![m, 128],
-            },
-            Self {
-                values: bundle.owners.clone(),
-                shape: vec![m],
-            },
-            Self {
-                values: bundle.relations.clone(),
-                shape: vec![n, bundle.relation_shape[0], bundle.relation_shape[1]],
-            },
+            Self::floats(&b.states, vec![n, 128]),
+            Self::floats(&b.records, vec![m, 128]),
+            Self::ints(&b.owners, vec![m]),
+            Self::floats(
+                &b.relations,
+                vec![n, b.relation_shape[0], b.relation_shape[1]],
+            ),
+            Self::ints(&b.state_ids, vec![n, 3]),
+            Self::ints(&b.record_ids, vec![m, 3]),
+        ]
+    }
+    fn options(o: &Options, n: usize) -> Vec<Self> {
+        use crate::learning::encoding::{ACTION_FEATURES, ACTION_IDS};
+        vec![
+            Self::floats(&o.features, vec![n, ACTION_FEATURES]),
+            Self::ints(&o.ids, vec![n, ACTION_IDS]),
+            Self::ints(&o.paths, vec![o.paths.len() / 4, 4]),
         ]
     }
 }
@@ -168,13 +187,7 @@ impl RequestEnvelope {
         if let Some(bundle) = &self.request.bundle {
             Array::bundle(bundle)
         } else {
-            vec![Array {
-                values: self.request.options.clone(),
-                shape: vec![
-                    self.request.option_count,
-                    self.request.options.len() / self.request.option_count,
-                ],
-            }]
+            Array::options(&self.request.options, self.request.option_count)
         }
     }
 }
@@ -778,9 +791,11 @@ impl Pool {
                     *index = json!(index.as_u64().unwrap() as usize + offset);
                 }
                 for decision in sample["decisions"].as_array_mut().unwrap() {
-                    for key in ["options", "target"] {
-                        decision[key] = json!(decision[key].as_u64().unwrap() as usize + offset);
+                    for index in decision["options"].as_array_mut().unwrap() {
+                        *index = json!(index.as_u64().unwrap() as usize + offset);
                     }
+                    decision["target"] =
+                        json!(decision["target"].as_u64().unwrap() as usize + offset);
                 }
             }
             held.arrays.extend(record.arrays);

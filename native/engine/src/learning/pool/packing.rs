@@ -34,7 +34,7 @@ pub unsafe extern "C" fn hc_pool_pack(
     count: usize,
     n: usize,
     m: usize,
-    width: usize,
+    _width: usize,
     buffers: *mut Buffer,
     length: usize,
 ) -> i32 {
@@ -43,6 +43,7 @@ pub unsafe extern "C" fn hc_pool_pack(
         let indices = unsafe { std::slice::from_raw_parts(indices, count) };
         let out = unsafe { std::slice::from_raw_parts_mut(buffers, length) };
         let requests = pool.request_batch().lock().unwrap();
+        let mut path_offset = 0;
         for (i, &slot) in indices.iter().enumerate() {
             let req = &requests.get(slot).ok_or("无效请求槽")?.request;
             if let Some(bundle) = &req.bundle {
@@ -51,75 +52,69 @@ pub unsafe extern "C" fn hc_pool_pack(
                 if size > n {
                     return Err("实体拼批过短".into());
                 }
-                if req.kind == 2 {
-                    if length != 4 || width != 49 {
-                        return Err("棋盘读出布局无效".into());
+                if length != 8 || records > m || bundle.relation_shape != [size, 8] {
+                    return Err("实体编码拼批布局无效".into());
+                }
+                for (buf, mask, ids, source, categories, max, rows) in [
+                    (0, 1, 5, &bundle.states, &bundle.state_ids, n, size),
+                    (2, 3, 6, &bundle.records, &bundle.record_ids, m, records),
+                ] {
+                    bf16(source, out[buf].row::<u16>(i, max * 128)?);
+                    out[mask].row::<u8>(i, max)?[..rows].fill(1);
+                    for (dst, &v) in out[ids]
+                        .row::<i64>(i, max * 3)?
+                        .iter_mut()
+                        .zip(categories.iter())
+                    {
+                        *dst = i64::from(v);
                     }
-                    let dst = out[0].row::<u16>(i, n * 49)?;
-                    for (j, row) in bundle.states.as_chunks::<128>().0.iter().enumerate() {
-                        bf16(&row[..49], &mut dst[j * 49..]);
-                    }
-                    out[1].row::<u8>(i, n)?[..size].fill(1);
-                    let ids = out[2].row::<i64>(i, n * 2)?;
-                    for (j, row) in bundle.states.as_chunks::<128>().0.iter().enumerate() {
-                        ids[j * 2] = row[0] as i64;
-                        ids[j * 2 + 1] = row[1] as i64;
-                    }
-                    let dst = out[3].row::<u16>(i, n * 12)?;
-                    let [cols, ch] = bundle.relation_shape;
-                    for j in 0..size {
-                        for k in 0..3 {
-                            bf16(
-                                &bundle.relations[(j * cols + k) * ch..(j * cols + k) * ch + 4],
-                                &mut dst[(j * 3 + k) * 4..],
-                            );
-                        }
-                    }
-                } else {
-                    if length != 8 || records > m || bundle.relation_shape != [size, 8] {
-                        return Err("实体编码拼批布局无效".into());
-                    }
-                    for (buf, mask, ids, source, max, rows) in [
-                        (0, 1, 5, &bundle.states, n, size),
-                        (2, 3, 6, &bundle.records, m, records),
-                    ] {
-                        bf16(source, out[buf].row::<u16>(i, max * 128)?);
-                        out[mask].row::<u8>(i, max)?[..rows].fill(1);
-                        let indexes = out[ids].row::<i64>(i, max * 2)?;
-                        for (j, row) in source.as_chunks::<128>().0.iter().enumerate() {
-                            indexes[j * 2] = row[0] as i64;
-                            indexes[j * 2 + 1] = row[1] as i64;
-                        }
-                    }
-                    let owners = out[4].row::<i64>(i, m)?;
-                    for (v, to) in bundle.owners.iter().zip(owners) {
-                        *to = *v as i64;
-                    }
-                    let dst = out[7].row::<u16>(i, n * n * 8)?;
-                    for (j, row) in bundle.relations.chunks_exact(size * 8).enumerate() {
-                        bf16(row, &mut dst[j * n * 8..]);
-                    }
+                }
+                for (dst, &v) in out[4]
+                    .row::<i64>(i, m)?
+                    .iter_mut()
+                    .zip(bundle.owners.iter())
+                {
+                    *dst = i64::from(v);
+                }
+                let dst = out[7].row::<u16>(i, n * n * 8)?;
+                for (j, row) in bundle.relations.chunks_exact(size * 8).enumerate() {
+                    bf16(row, &mut dst[j * n * 8..]);
                 }
             } else {
+                use crate::learning::encoding::{ACTION_FEATURES, ACTION_IDS};
                 let size = req.option_count;
-                if length != 3 || size == 0 || size > n {
+                if length != 4
+                    || size == 0
+                    || size > n
+                    || req.options.features.len() != size * ACTION_FEATURES
+                    || req.options.ids.len() != size * ACTION_IDS
+                {
                     return Err("候选拼批布局无效".into());
                 }
-                let source_width = req.options.len() / size;
-                if source_width > width || source_width < 43 {
-                    return Err("候选列数无效".into());
-                }
                 out[1].row::<u8>(i, n)?[..size].fill(1);
-                let (front, rest) = out.split_at_mut(2);
-                let dest = front[0].row::<u16>(i, n * width)?;
-                let ids = rest[0].row::<i64>(i, n * 3)?;
-                for (j, row) in req.options.chunks_exact(source_width).enumerate() {
-                    bf16(row, &mut dest[j * width..]);
-                    ids[j * 3..j * 3 + 3].copy_from_slice(&[
-                        row[1] as i64,
-                        row[2] as i64,
-                        row[42] as i64,
+                bf16(
+                    &req.options.features,
+                    out[0].row::<u16>(i, n * ACTION_FEATURES)?,
+                );
+                for (dst, &v) in out[2]
+                    .row::<i64>(i, n * ACTION_IDS)?
+                    .iter_mut()
+                    .zip(req.options.ids.iter())
+                {
+                    *dst = i64::from(v);
+                }
+                let paths = out[3].row::<i64>(0, m * 4)?;
+                for point in req.options.paths.as_chunks::<4>().0 {
+                    let dst = paths
+                        .get_mut(path_offset..path_offset + 4)
+                        .ok_or("路径拼批过短")?;
+                    dst.copy_from_slice(&[
+                        (i * n) as i64 + i64::from(point[0]),
+                        i64::from(point[1]),
+                        i64::from(point[2]),
+                        i64::from(point[3]),
                     ]);
+                    path_offset += 4;
                 }
             }
         }

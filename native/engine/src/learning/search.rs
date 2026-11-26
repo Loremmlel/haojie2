@@ -2,7 +2,7 @@
 mod comparison;
 mod repetition;
 use super::{
-    ffi::{Bundle, Front, Host, Info, StateKey},
+    ffi::{Bundle, Front, Host, Info, Options, StateKey},
     random::Random,
     timing::{self, Phase},
 };
@@ -86,7 +86,7 @@ mod tests {
         fn front(next: Vec<usize>) -> Front {
             Front {
                 command: None,
-                options: vec![0.0; next.len() * 704].into(),
+                options: Arc::default(),
                 next,
                 stage: 0,
                 focus: "source",
@@ -113,8 +113,10 @@ mod tests {
                 self.info(id)?,
                 Arc::new(Bundle {
                     states: vec![0.0; 3 * 128].into(),
-                    records: Arc::from([]),
-                    owners: Arc::from([]),
+                    records: Arc::default(),
+                    owners: Arc::default(),
+                    state_ids: Arc::default(),
+                    record_ids: Arc::default(),
                     relations: vec![0.0; 3 * 3 * 8].into(),
                     relation_shape: [3, 8],
                 }),
@@ -133,7 +135,7 @@ mod tests {
             Ok(Front {
                 command: Some(command),
                 next: vec![],
-                options: Arc::from([]),
+                options: Arc::default(),
                 stage: 2,
                 focus: "target",
             })
@@ -621,7 +623,7 @@ pub struct Request {
     pub context: u64,
     pub key: Arc<StateKey>,
     pub bundle: Option<Arc<Bundle>>,
-    pub options: Arc<[f32]>,
+    pub options: Arc<Options>,
 }
 pub struct Reply {
     pub values: Vec<f32>,
@@ -640,7 +642,7 @@ pub struct EdgeResult {
 }
 #[derive(Clone)]
 pub struct Supervision {
-    pub options: Arc<[f32]>,
+    pub options: Arc<Options>,
     pub target: Arc<[f32]>,
     pub weight: f64,
 }
@@ -659,7 +661,7 @@ pub struct SearchResult {
 
 struct Prefix {
     next: Vec<usize>,
-    options: Option<Arc<[f32]>>,
+    options: Option<Arc<Options>>,
     prior: Vec<f64>,
     proposal: Option<Vec<f64>>,
     remaining: Vec<f64>,
@@ -705,7 +707,7 @@ impl Node {
         &self,
         kind: u32,
         bundle: Option<Arc<Bundle>>,
-        options: Arc<[f32]>,
+        options: Arc<Options>,
         option_count: usize,
     ) -> Request {
         Request {
@@ -755,7 +757,7 @@ enum Pending {
         node: usize,
         prefix: usize,
         next: Vec<usize>,
-        options: Option<Arc<[f32]>>,
+        options: Option<Arc<Options>>,
     },
 }
 
@@ -953,7 +955,7 @@ impl Search {
         node: usize,
         prefix: usize,
         next: Vec<usize>,
-        options: Option<Arc<[f32]>>,
+        options: Option<Arc<Options>>,
         logits: Option<&[f32]>,
         rng: &mut Random,
     ) -> Result<(), String> {
@@ -1190,7 +1192,7 @@ impl Search {
             return Ok(Progress::Request(self.nodes[0].request(
                 0,
                 Some(bundle),
-                Arc::from([]),
+                Arc::default(),
                 0,
             )));
         }
@@ -1234,7 +1236,7 @@ impl Search {
                                 context: info.id,
                                 key: info.key,
                                 bundle: Some(bundle),
-                                options: Arc::from([]),
+                                options: Arc::default(),
                             }));
                         }
                     }
@@ -1260,7 +1262,7 @@ impl Search {
                     return Ok(Progress::Request(self.nodes[node].request(
                         2,
                         Some(bundle),
-                        Arc::from([]),
+                        Arc::default(),
                         0,
                     )));
                 }
@@ -1362,7 +1364,7 @@ impl Search {
                             return Ok(Progress::Request(self.nodes[node].request(
                                 0,
                                 Some(bundle),
-                                Arc::from([]),
+                                Arc::default(),
                                 0,
                             )));
                         }
@@ -1489,7 +1491,7 @@ impl Search {
                             context: result.id,
                             key: result.key,
                             bundle: Some(bundle),
-                            options: Arc::from([]),
+                            options: Arc::default(),
                         }));
                     }
                     continue;
@@ -1625,7 +1627,7 @@ impl Search {
                 return Ok(Progress::Request(self.nodes[child].request(
                     if self.lazy_value { 2 } else { 0 },
                     Some(bundle),
-                    Arc::from([]),
+                    Arc::default(),
                     0,
                 )));
             }

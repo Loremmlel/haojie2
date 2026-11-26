@@ -22,7 +22,7 @@ class Request:
 
 
 def search_values(bits):
-    return (np.asarray(bits, dtype=np.uint32) << 16).view(np.float32)
+    return np.asarray(bits, dtype=np.float32)
 
 
 def rng_transport(state, to_native):
@@ -36,7 +36,8 @@ def rng_transport(state, to_native):
 
 class ArrayView(C.Structure):
     _fields_ = [
-        ("data", C.POINTER(C.c_float)),
+        ("data", C.c_void_p),
+        ("integer", C.c_size_t),
         ("length", C.c_size_t),
         ("ndim", C.c_size_t),
         ("shape", C.c_size_t * 3),
@@ -44,13 +45,11 @@ class ArrayView(C.Structure):
 
     def array(self, copy_array=False):
         shape = tuple(self.shape[: self.ndim])
+        kind = C.c_int32 if self.integer else C.c_float
         value = (
-            np.frombuffer(
-                (C.c_float * self.length).from_address(C.addressof(self.data.contents)),
-                dtype=np.float32,
-            )
+            np.ctypeslib.as_array((kind * self.length).from_address(self.data))
             if self.length
-            else np.empty(0, np.float32)
+            else np.empty(0, np.int32 if self.integer else np.float32)
         )
         value = value.reshape(shape)
         if copy_array:
@@ -71,14 +70,14 @@ class RequestView(C.Structure):
         ("array_count", C.c_uint32),
         ("key", C.c_void_p),
         ("key_len", C.c_size_t),
-        ("arrays", ArrayView * 4),
+        ("arrays", ArrayView * 6),
     ]
 
 
 class ReplyView(C.Structure):
     _fields_ = [
         ("id", C.c_uint64),
-        ("data", C.POINTER(C.c_uint16)),
+        ("data", C.POINTER(C.c_float)),
         ("length", C.c_size_t),
         ("version", C.c_int64),
     ]
@@ -117,31 +116,27 @@ class PackedInputs:
         b = len(requests)
         op = requests[0].op
         n = max(len(r.arrays[0]) for r in requests)
-        if self.stream is not None:
-            n = (n + 7) // 8 * 8
+        n = (n + 7) // 8 * 8
         m = w = 0
         bf, mask, ids = torch.bfloat16, torch.bool, torch.int64
         if op == "decode":
-            w = max(r.arrays[0].shape[1] for r in requests)
-            layout = [(bf, (b, n, w)), (mask, (b, n)), (ids, (b, n, 3))]
-        elif op == "value":
-            w = 49
+            m = sum(len(r.arrays[2]) for r in requests)
             layout = [
-                (bf, (b, n, w)),
+                (bf, (b, n, 11)),
                 (mask, (b, n)),
-                (ids, (b, n, 2)),
-                (bf, (b, n, 3, 4)),
+                (ids, (b, n, 22)),
+                (ids, (m, 4)),
             ]
         else:
-            m = max(len(r.arrays[1]) for r in requests)
+            m = (max(len(r.arrays[1]) for r in requests) + 7) // 8 * 8
             layout = [
                 (bf, (b, n, 128)),
                 (mask, (b, n)),
                 (bf, (b, m, 128)),
                 (mask, (b, m)),
                 (ids, (b, m)),
-                (ids, (b, n, 2)),
-                (ids, (b, m, 2)),
+                (ids, (b, n, 3)),
+                (ids, (b, m, 3)),
                 (bf, (b, n, n, 8)),
             ]
         spans = []
@@ -248,14 +243,14 @@ class RequestBatch:
         if len(outputs) != len(self.requests) or len(versions) != len(outputs):
             raise ValueError("神经回复数量与请求不一致")
         buffers = [
-            np.ascontiguousarray(value, dtype=np.uint16).reshape(-1)
+            np.ascontiguousarray(value, dtype=np.float32).reshape(-1)
             for value in outputs
         ]
         views = (ReplyView * len(buffers))(
             *[
                 ReplyView(
                     request.id,
-                    value.ctypes.data_as(C.POINTER(C.c_uint16)),
+                    value.ctypes.data_as(C.POINTER(C.c_float)),
                     value.size,
                     version,
                 )
@@ -457,7 +452,11 @@ class NativePool:
                 if sample:
                     sample["bundle"] = tuple(array(i) for i in sample["bundle"])
                     sample["decisions"] = [
-                        (array(d["options"]), array(d["target"]), d["weight"])
+                        (
+                            tuple(array(i) for i in d["options"]),
+                            array(d["target"]),
+                            d["weight"],
+                        )
                         for d in sample["decisions"]
                     ]
                 audit = record.get("audit")

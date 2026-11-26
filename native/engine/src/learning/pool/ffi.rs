@@ -10,7 +10,8 @@ use std::{
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct CArray {
-    data: *const f32,
+    data: *const std::ffi::c_void,
+    integer: usize,
     len: usize,
     ndim: usize,
     shape: [usize; 3],
@@ -19,6 +20,7 @@ impl Default for CArray {
     fn default() -> Self {
         Self {
             data: ptr::null(),
+            integer: 0,
             len: 0,
             ndim: 0,
             shape: [0; 3],
@@ -29,9 +31,14 @@ impl CArray {
     fn from_array(array: &Array) -> Self {
         let mut shape = [0; 3];
         shape[..array.shape.len()].copy_from_slice(&array.shape);
+        let (data, len, integer) = match &array.values {
+            super::Values::Floats(v) => (v.as_ptr().cast(), v.len(), 0),
+            super::Values::Integers(v) => (v.as_ptr().cast(), v.len(), 1),
+        };
         Self {
-            data: array.values.as_ptr(),
-            len: array.values.len(),
+            data,
+            len,
+            integer,
             ndim: array.shape.len(),
             shape,
         }
@@ -50,13 +57,13 @@ pub struct RequestView {
     array_count: u32,
     key: *const u8,
     key_len: usize,
-    arrays: [CArray; 4],
+    arrays: [CArray; 6],
 }
 
 #[repr(C)]
 pub struct ReplyView {
     id: u64,
-    data: *const u16,
+    data: *const f32,
     len: usize,
     version: i64,
 }
@@ -198,7 +205,7 @@ pub unsafe extern "C" fn hc_pool_select_requests(pool: *const Pool, slot: usize)
 
 fn request_view(item: &super::RequestEnvelope, include_key: bool) -> RequestView {
     let values = item.arrays();
-    let mut arrays = [CArray::default(); 4];
+    let mut arrays = [CArray::default(); 6];
     for (view, value) in arrays.iter_mut().zip(&values) {
         *view = CArray::from_array(value);
     }
@@ -275,7 +282,7 @@ pub unsafe extern "C" fn hc_pool_request_views(
     })
 }
 /// # Safety
-/// 输入 BF16 数组在调用期间有效；每个 id 必须来自尚未回应的当前批次。
+/// 输入 FP32 数组在调用期间有效；每个 id 必须来自尚未回应的当前批次。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hc_pool_reply(
     pool: *const Pool,
@@ -315,10 +322,8 @@ pub unsafe extern "C" fn hc_pool_reply(
             if response.len != expected {
                 return Err("神经输出长度不匹配".into());
             }
-            let values = unsafe { std::slice::from_raw_parts(response.data, response.len) }
-                .iter()
-                .map(|v| f32::from_bits((*v as u32) << 16))
-                .collect();
+            let values =
+                unsafe { std::slice::from_raw_parts(response.data, response.len) }.to_vec();
             let (worker, local) = pool.destination(item.lane)?;
             work[worker].push((
                 local,
@@ -472,9 +477,9 @@ mod tests {
             );
             views.push(unsafe { view.assume_init() });
         }
-        let outputs: Vec<Vec<u16>> = views
+        let outputs: Vec<Vec<f32>> = views
             .iter()
-            .map(|v| vec![0; if v.kind == 0 { 5 } else { v.arrays[0].shape[0] }])
+            .map(|v| vec![0.; if v.kind == 0 { 5 } else { v.arrays[0].shape[0] }])
             .collect();
         let replies: Vec<_> = views
             .iter()

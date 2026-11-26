@@ -366,12 +366,11 @@ impl Lane {
             for decision in decisions {
                 let index = arrays.len();
                 let count = decision.target.len();
-                let width = decision.options.len()/count;
-                arrays.push(Array { values: decision.options, shape: vec![count, width] });
-                arrays.push(Array { values: decision.target, shape: vec![count] });
-                metadata.push(json!({"options":index,"target":index+1,"weight":decision.weight}));
+                arrays.extend(Array::options(&decision.options,count));
+                arrays.push(Array::floats(&decision.target,vec![count]));
+                metadata.push(json!({"options":[index,index+1,index+2],"target":index+3,"weight":decision.weight}));
             }
-            json!({"actor":root.actor,"ply":root.ply,"version":version,"bundle":[0,1,2,3],"decisions":metadata,"teacher_prefixes":teacher_prefixes})
+            json!({"actor":root.actor,"ply":root.ply,"version":version,"bundle":[0,1,2,3,4,5],"decisions":metadata,"teacher_prefixes":teacher_prefixes})
         });
         let mut metadata = json!({"game":self.game,"info":info.value(),"command":command,
             "steps":self.steps,"done":self.done,"truncation":truncation,"sample":sample});

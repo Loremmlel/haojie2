@@ -8,7 +8,8 @@ use serde_json::Value;
 use std::{collections::HashMap, sync::Arc};
 
 pub const STATE_WIDTH: usize = 128;
-pub const ACTION_WIDTH: usize = 576;
+pub const ACTION_FEATURES: usize = 11;
+pub const ACTION_IDS: usize = 22;
 const UNIT_EXTRA: &[(usize, &str)] = &[
     (25, "rerollUsedPly"),
     (29, "extraOperations"),
@@ -386,89 +387,29 @@ fn detailed(
     Ok((e.rows, e.indices))
 }
 
-fn command_rows(
-    catalog: &Catalog,
-    commands: &[Command],
-    indices: &HashMap<String, usize>,
-    width: usize,
-) -> Result<Vec<f32>, String> {
-    let kind = |k: &crate::model::Kind| {
-        catalog
-            .keys()
-            .position(|v| *v == k.key_ref())
-            .map_or(0., |i| (i + 1) as f32)
-    };
-    let mut actions = vec![0.; commands.len() * width];
-    let index = |id: Option<&str>| id.and_then(|id| indices.get(id)).copied().unwrap_or(0) as f32;
-    for (c, row) in commands.iter().zip(actions.chunks_exact_mut(width)) {
-        row[0] = category(&c.kind, COMMANDS);
-        row[1] = index(c.unit_id.as_deref().or(c.card_id.as_deref()));
-        row[2] = index(c.target_id.as_deref());
-        row[3] = index(c.card_id.as_deref());
-        row[4] = index(c.death_id.as_deref());
-        row[5] = index(c.second_id.as_deref());
-        row[6] = c.ability.as_ref().map_or(0., kind);
-        row[7] = catalog
-            .recipes
-            .iter()
-            .position(|r| r["id"].as_str() == c.recipe_id.as_deref())
-            .map_or(0., |i| (i + 1) as f32);
-        row[8] = category(c.mode.as_deref().unwrap_or(""), MODES);
-        row[9] = category(
-            c.direction.as_deref().unwrap_or(""),
-            &["up", "down", "left", "right"],
-        );
-        row[10] = c.charge.map_or(-1., |v| f32::from(u8::from(v)));
-        row[11] = c.ultimate.map_or(-1., |v| f32::from(u8::from(v)));
-        row[12] = c.chosen_kind.as_ref().map_or(0., kind);
-        for (field, ids) in [
-            (16, c.material_ids.as_deref()),
-            (20, c.card_ids.as_deref()),
-            (24, c.sacrifice_ids.as_deref()),
-        ] {
-            if let Some(ids) = ids {
-                if ids.len() > 3 {
-                    return Err("classic command list exceeds three".into());
-                }
-                for (i, id) in ids.iter().enumerate() {
-                    row[field + i] = index(Some(id)) / 256.;
-                }
-            }
-        }
-        for (i, n) in [c.x, c.y, c.row, c.column].into_iter().enumerate() {
-            if let Some(n) = n {
-                row[32 + i] = n as f32 / 13.;
-                row[36 + i] = 1.;
-            }
-        }
-        if let Some(path) = &c.path {
-            if path.len() > 256 {
-                return Err("path exceeds rule limit".into());
-            }
-            row[40] = path.len() as f32 / 256.;
-            for (i, p) in path.iter().enumerate() {
-                row[64 + i * 2] = p.x as f32 / 9.;
-                row[65 + i * 2] = p.y as f32 / 13.;
-            }
-        }
-    }
-    Ok(actions)
+pub const RELATION_WIDTH: usize = 8;
+
+#[derive(Default)]
+pub struct Options {
+    pub features: Arc<[f32]>,
+    pub ids: Arc<[i32]>,
+    // 每个实际路径点携带候选号、坐标和路径顺序。
+    pub paths: Arc<[i32]>,
 }
 
-pub const RELATION_WIDTH: usize = 8;
-pub const OPTION_WIDTH: usize = ACTION_WIDTH + STATE_WIDTH;
 pub struct Bundle {
     pub states: Arc<[f32]>,
     pub records: Arc<[f32]>,
-    pub owners: Arc<[f32]>,
+    pub owners: Arc<[i32]>,
+    pub state_ids: Arc<[i32]>,
+    pub record_ids: Arc<[i32]>,
     pub relations: Arc<[f32]>,
     pub relation_shape: [usize; 2],
 }
 
 pub struct Compact {
     indices: HashMap<String, usize>,
-    raw: Vec<[f32; STATE_WIDTH]>,
-    mapping: Vec<usize>,
+    mapping: Vec<i32>,
 }
 impl Compact {
     pub fn new(
@@ -507,19 +448,27 @@ impl Compact {
         }
         let mut mapping = vec![0; raw.len()];
         for (i, r) in entities.iter().enumerate() {
-            mapping[*r] = i;
+            mapping[*r] = i as i32;
         }
         let mut records = vec![];
         let mut owners = vec![];
+        let mut record_ids = vec![];
+        let scaled = |mut row: Row| {
+            for v in &mut row[..11] {
+                *v /= 256.;
+            }
+            row
+        };
         if !board_only {
             for (i, row) in raw.iter().enumerate() {
                 if i == 0 || matches!(row[0], 1. | 2. | 3.) {
                     continue;
                 }
                 let owner = identities.get(&(row[4] as usize)).copied().unwrap_or(0);
-                mapping[i] = owner;
-                records.extend_from_slice(row);
-                owners.push(owner as f32);
+                mapping[i] = -(owners.len() as i32) - 1;
+                records.extend_from_slice(&scaled(*row));
+                record_ids.extend([row[0] as i32, row[1] as i32, i as i32]);
+                owners.push(owner as i32);
             }
         }
         let geometry_scope = timing::scope(Phase::Geometry);
@@ -664,20 +613,18 @@ impl Compact {
         }
         drop(geometry_scope);
         let bundle = Bundle {
-            states: entities.iter().flat_map(|i| raw[*i]).collect(),
+            states: entities.iter().flat_map(|i| scaled(raw[*i])).collect(),
+            state_ids: entities
+                .iter()
+                .flat_map(|&i| [raw[i][0] as i32, raw[i][1] as i32, i as i32])
+                .collect(),
+            record_ids: record_ids.into(),
             records: records.into(),
             owners: owners.into(),
             relations: relations.into(),
             relation_shape: [columns, channels],
         };
-        Ok((
-            Self {
-                indices,
-                raw,
-                mapping,
-            },
-            bundle,
-        ))
+        Ok((Self { indices, mapping }, bundle))
     }
     pub fn options(
         &self,
@@ -685,59 +632,97 @@ impl Compact {
         commands: &[Command],
         stage: usize,
         focus: &str,
-    ) -> Result<Vec<f32>, String> {
+    ) -> Result<Options, String> {
         let _scope = timing::scope(Phase::OptionEncoding);
-        let width = commands
-            .iter()
-            .map(|c| {
-                if c.death_id
-                    .as_ref()
-                    .is_some_and(|id| self.indices.contains_key(id))
-                {
-                    OPTION_WIDTH
-                } else {
-                    c.path
-                        .as_ref()
-                        .filter(|p| !p.is_empty())
-                        .map_or(48, |p| (64 + 2 * p.len().min(256)).next_multiple_of(8))
+        let index = |id: Option<&str>| {
+            id.and_then(|s| self.indices.get(s))
+                .map_or(0, |&i| self.mapping[i])
+        };
+        let kind = |k: &crate::model::Kind| {
+            catalog
+                .keys()
+                .position(|v| *v == k.key_ref())
+                .map_or(0, |i| i as i32 + 1)
+        };
+        let mut features = Vec::with_capacity(commands.len() * ACTION_FEATURES);
+        let mut ids = Vec::with_capacity(commands.len() * ACTION_IDS);
+        let mut paths = vec![];
+        for (j, c) in commands.iter().enumerate() {
+            let mut f = [0.; ACTION_FEATURES];
+            f[0] = c.charge.map_or(-1., |v| f32::from(u8::from(v)));
+            f[1] = c.ultimate.map_or(-1., |v| f32::from(u8::from(v)));
+            for (i, coord) in [c.x, c.y, c.row, c.column].into_iter().enumerate() {
+                if let Some(v) = coord {
+                    f[2 + i] = v as f32 / 13.;
+                    f[6 + i] = 1.;
                 }
-            })
-            .max()
-            .unwrap_or(48);
-        let mut result = command_rows(catalog, commands, &self.indices, width)?;
-        for (command, row) in commands.iter().zip(result.chunks_exact_mut(width)) {
-            for cell in &mut row[1..=5] {
-                *cell = self.mapping[*cell as usize] as f32;
             }
-            row[41] = stage as f32;
+            if let Some(path) = &c.path {
+                if path.len() > 256 {
+                    return Err("路径超出规则上限".into());
+                }
+                f[10] = path.len() as f32 / 256.;
+                for (step, p) in path.iter().enumerate() {
+                    paths.extend([j as i32, p.x as i32, p.y as i32, step as i32]);
+                }
+            }
+            features.extend(f);
+            let source = c.unit_id.as_deref().or(c.card_id.as_deref());
             let selected = match focus {
-                "source" => command.unit_id.as_deref().or(command.card_id.as_deref()),
-                "material" => command
+                "source" => source,
+                "material" => c
                     .material_ids
                     .as_ref()
                     .and_then(|v| v.last())
                     .map(String::as_str),
-                "sacrificeIds" => command
+                "sacrificeIds" => c
                     .sacrifice_ids
                     .as_ref()
                     .and_then(|v| v.last())
                     .map(String::as_str),
-                "secondId" => command.second_id.as_deref(),
-                _ => command.target_id.as_deref(),
+                "secondId" => c.second_id.as_deref(),
+                _ => c.target_id.as_deref(),
             };
-            row[42] = selected
-                .and_then(|id| self.indices.get(id))
-                .map_or(0., |id| self.mapping[*id] as f32);
-            // 被压入实体记录池的死亡对象仍在参数评分时提供完整描述。
-            if let Some(id) = command
-                .death_id
-                .as_ref()
-                .and_then(|id| self.indices.get(id))
-            {
-                row[ACTION_WIDTH..].copy_from_slice(&self.raw[*id]);
+            ids.extend([
+                category(&c.kind, COMMANDS) as i32,
+                c.ability.as_ref().map_or(0, kind),
+                catalog
+                    .recipes
+                    .iter()
+                    .position(|r| r["id"].as_str() == c.recipe_id.as_deref())
+                    .map_or(0, |i| i as i32 + 1),
+                category(c.mode.as_deref().unwrap_or(""), MODES) as i32,
+                category(
+                    c.direction.as_deref().unwrap_or(""),
+                    &["up", "down", "left", "right"],
+                ) as i32,
+                c.chosen_kind.as_ref().map_or(0, kind),
+                stage as i32,
+                index(source),
+                index(c.target_id.as_deref()),
+                index(c.card_id.as_deref()),
+                index(c.death_id.as_deref()),
+                index(c.second_id.as_deref()),
+                index(selected),
+            ]);
+            for group in [&c.material_ids, &c.card_ids, &c.sacrifice_ids] {
+                let mut refs = [0; 3];
+                if let Some(list) = group {
+                    if list.len() > 3 {
+                        return Err("命令引用超过三项".into());
+                    }
+                    for (to, id) in refs.iter_mut().zip(list) {
+                        *to = index(Some(id));
+                    }
+                }
+                ids.extend(refs);
             }
         }
-        Ok(result)
+        Ok(Options {
+            features: features.into(),
+            ids: ids.into(),
+            paths: paths.into(),
+        })
     }
 }
 fn options_available(

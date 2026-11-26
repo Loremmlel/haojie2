@@ -174,7 +174,7 @@ class GameBuffer:
                 teacher_prefixes,
                 feedback,
             ) = zip(*self.samples)
-            states, records, owners, relations = zip(*bundles)
+            states, records, owners, relations, entity_ids, record_ids = zip(*bundles)
 
             def offsets(arrays):
                 return np.cumsum([0] + [len(a) for a in arrays])
@@ -190,17 +190,28 @@ class GameBuffer:
                 relations=bf16_bits(
                     np.concatenate([r.reshape(-1, 8) for r in relations])
                 ),
+                state_ids=np.concatenate(entity_ids),
+                record_ids=np.concatenate(record_ids),
                 state_offsets=offsets(states),
                 record_offsets=offsets(records),
                 relation_offsets=np.cumsum([0] + [len(s) ** 2 for s in states]),
                 decision_offsets=offsets(decisions),
-                option_offsets=offsets(options),
-                option_widths=np.asarray([a.shape[1] for a in options], np.int16),
-                option_values=np.cumsum([0] + [a.size for a in options]),
+                option_offsets=offsets([o[0] for o in options]),
+                path_offsets=offsets([o[2] for o in options]),
                 options=(
-                    np.concatenate([a.ravel() for a in options])
+                    bf16_bits(np.concatenate([o[0] for o in options]))
                     if options
-                    else np.empty(0, np.float32)
+                    else np.empty((0, 11), np.uint16)
+                ),
+                option_ids=(
+                    np.concatenate([o[1] for o in options])
+                    if options
+                    else np.empty((0, 22), np.int32)
+                ),
+                paths=(
+                    np.concatenate([o[2] for o in options])
+                    if options
+                    else np.empty((0, 4), np.int32)
                 ),
                 targets=np.concatenate(targets) if targets else np.empty(0, np.float32),
                 weights=np.asarray(weights),
@@ -339,15 +350,15 @@ class Replay:
                 replay_float(segment("relations", "relation_offsets")).reshape(
                     len(states), len(states), 8
                 ),
+                segment("state_ids", "state_offsets"),
+                segment("record_ids", "record_offsets"),
             )
             decisions = [
                 (
                     (
-                        segment("options", "option_values", d).reshape(
-                            -1, data["option_widths"][d]
-                        )
-                        if "option_values" in data
-                        else segment("options", "option_offsets", d)
+                        replay_float(segment("options", "option_offsets", d)),
+                        segment("option_ids", "option_offsets", d),
+                        segment("paths", "path_offsets", d),
                     ),
                     segment("targets", "option_offsets", d),
                     float(data["weights"][d]),
