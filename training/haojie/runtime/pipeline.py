@@ -157,10 +157,11 @@ class Coordinator:
             return
         try:
             if not isinstance(changes, dict) or set(changes) - HOT_FIELDS:
-                raise ValueError("在线修改仅支持学习率和温度")
+                raise ValueError("在线修改支持学习率、温度和冻结推理模型上限")
             replace(self.trainer.config, **changes).validate()
-            if "learning_rate" in changes:
-                self.local.call("learning_rate", value=changes["learning_rate"])
+            for key in ("learning_rate", "inference_model_limit"):
+                if key in changes:
+                    self.local.call(key, value=changes[key])
             if "temperature" in changes:
                 self.pool.control("temperature", value=changes["temperature"])
             for key, value in changes.items():

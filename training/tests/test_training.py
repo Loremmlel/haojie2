@@ -138,6 +138,8 @@ class TrainingTests(unittest.TestCase):
         config = Config(device="cpu")
         self.assertEqual(config.workers * config.games_per_worker, 64)
         self.assertEqual(config.max_ply, 200)
+        self.assertEqual(config.inference_model_limit, 6)
+        config.inference_model_limit = 2
         with tempfile.TemporaryDirectory() as tmp:
             t = Trainer(
                 tmp,
@@ -149,7 +151,13 @@ class TrainingTests(unittest.TestCase):
             ex = Executor(tmp, config, initial)
             root = dict(root=(1, 0), model="current")
             self.assertEqual(ex.resolve(0, root), 0)
+            ex.resolve(1, dict(root=(2, 0), model="0"))
             ex.publish(1)
             self.assertEqual(ex.resolve(0, root), 0)
             self.assertEqual(ex.resolve(0, dict(root=(1, 1), model="current")), 1)
+            ex.inference_model(0)
+            ex.publish(2)
+            self.assertEqual(list(ex.inference_models), [0, 2])
+            ex.inference_model(1)
+            self.assertEqual(list(ex.inference_models), [2, 1])
             self.assertEqual({t.game()["opponent"] for _ in range(100)}, {"self"})

@@ -81,9 +81,9 @@ class Executor(Compute):
     def publish(self, version):
         self.published = version
         self.weights.publish(version, self.model)
+        self.inference_models.pop(version, None)
+        self.trim_inference_models(self.config.inference_model_limit - 1)
         self.inference_models[version] = copy.deepcopy(self.model).eval()
-        while len(self.inference_models) > self.inference_model_limit:
-            self.inference_models.pop(next(iter(self.inference_models)))
         self.prune_models()
 
     def report(self):
@@ -327,6 +327,10 @@ class Local:
                 else:
                     executor.update(payload["batch"])
                 result = {"stats": executor.report(), "samples": len(payload["batch"])}
+            elif op == "inference_model_limit":
+                executor.trim_inference_models(payload["value"])
+                executor.config.inference_model_limit = payload["value"]
+                result = None
             elif op == "learning_rate":
                 for group in executor.optimizer.param_groups:
                     group["lr"] = payload["value"]

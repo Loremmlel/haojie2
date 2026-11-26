@@ -212,8 +212,6 @@ class Inference:
 
 
 class Compute(Inference):
-    inference_model_limit = 3
-
     def initialize_network(self, device, weights=None):
         self.profile = Profile()
         torch.set_num_threads(1)
@@ -263,10 +261,13 @@ class Compute(Inference):
     def sync_compute_weights(self):
         torch._foreach_copy_(list(self.model.parameters()), list(self.master.values()))
 
+    def trim_inference_models(self, limit):
+        while len(self.inference_models) > limit:
+            self.inference_models.pop(next(iter(self.inference_models)))
+
     def inference_model(self, version):
         if version not in self.inference_models:
-            if len(self.inference_models) >= self.inference_model_limit:
-                self.inference_models.pop(next(iter(self.inference_models)))
+            self.trim_inference_models(self.config.inference_model_limit - 1)
             network = Network.from_weights(self.weights.get(version), self.device)
             self.inference_models[version] = network.eval()
             self.weights.prune(self.live_versions())

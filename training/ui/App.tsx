@@ -533,7 +533,7 @@ export default function App() {
             <div className="parameter-footer">
               <p>
                 {state?.running
-                  ? '仅学习率和温度可在线应用。其他参数将保存并重启。在途对局与优化器恢复，内存回放重新采集。'
+                  ? '学习率、温度和冻结推理模型上限可在线应用。其他参数将保存并重启。在途对局与优化器恢复，内存回放重新采集。'
                   : '配置从同一训练引擎读取，主干使用 BF16，学习器使用 FP32 主权重。'}
               </p>
               {state?.running && (

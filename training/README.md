@@ -30,7 +30,7 @@ training/.venv/Scripts/python.exe -B -m training.haojie run --directory artifact
 training/.venv/Scripts/python.exe -B -m training.haojie web --port 8765
 ```
 
-控制台监听本机 8765 端口。学习率、温度可在线应用。线程数、批量、搜索预算等变更会保存并重启，在途棋局继续，内存回放重新采集。Ctrl+C 或运行目录中的 `STOP` 会请求正常保存。命令行续训前移除本次创建的 `STOP`。
+控制台监听本机 8765 端口。学习率、温度和冻结推理模型上限可在线应用。上限默认 6，命令行可用 `--inference-model-limit 8`。线程数、批量、搜索预算等变更会保存并重启，在途棋局继续，内存回放重新采集。Ctrl+C 或运行目录中的 `STOP` 会请求正常保存。命令行续训前移除本次创建的 `STOP`。
 
 默认 8 个线程、每线程 8 局、16 次模拟、深度 2 个单方回合。`--workers`、`--games-per-worker`、`--simulations`、`--depth` 分别调整这四项。学习批量默认为 16，推理微批上限为 64。每 16 次更新发布，当前席位在新的搜索根使用最新发布版本。预设 20% 历史模型对局，其余为当前模型自对弈。默认上限为 200 ply 与 20,000 条正式命令。
 

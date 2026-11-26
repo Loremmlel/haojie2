@@ -24,7 +24,7 @@ def cpu_limit():
 
 
 CHECKPOINT_FORMAT = "haojie-selfplay-training-v5"
-HOT_FIELDS = frozenset({"learning_rate", "temperature"})
+HOT_FIELDS = frozenset({"learning_rate", "temperature", "inference_model_limit"})
 
 
 @dataclass
@@ -35,6 +35,7 @@ class Config:
     depth: int = 2
     batch: int = 16
     inference_batch: int = 64
+    inference_model_limit: int = 6
     sample_reuse: float = 4
     publish_updates: int = 16
     history_games: int = 64
@@ -87,6 +88,7 @@ class Config:
             "simulations",
             "batch",
             "inference_batch",
+            "inference_model_limit",
             "publish_updates",
             "history_games",
             "replay_games",

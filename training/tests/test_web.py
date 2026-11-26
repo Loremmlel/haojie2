@@ -25,6 +25,7 @@ class WebTests(unittest.TestCase):
         for changes in (
             {"batch": float("nan")},
             {"workers": True},
+            {"inference_model_limit": 0},
             {"depth": 1},
             {"history_evaluation_games": 3},
             {"teacher_fraction": 0.2},
@@ -34,9 +35,8 @@ class WebTests(unittest.TestCase):
                 validate(changes)
         with self.assertRaisesRegex(ValueError, "仅能在新建"):
             validate({"seed": 99}, defaults())
-        self.assertEqual(
-            validate({"learning_rate": 0.001}, defaults())["learning_rate"], 0.001
-        )
+        self.assertEqual(validate({})["inference_model_limit"], 6)
+        self.assertEqual(validate({"inference_model_limit": 8})["inference_model_limit"], 8)
 
     def test_hot_update_uses_child_input_while_resize_requests_save(self):
         with tempfile.TemporaryDirectory() as folder, patch.object(
@@ -53,12 +53,13 @@ class WebTests(unittest.TestCase):
                 child.stdin = io.StringIO()
                 control.control(
                     "apply",
-                    config={"learning_rate": 0.001},
+                    config={"learning_rate": 0.001, "inference_model_limit": 8},
                     revision=0,
                     session=control.session,
                 )
                 self.assertEqual(
-                    json.loads(child.stdin.getvalue()), {"learning_rate": 0.001}
+                    json.loads(child.stdin.getvalue()),
+                    {"learning_rate": 0.001, "inference_model_limit": 8},
                 )
                 self.assertEqual(control.state, "updating")
                 self.assertFalse((path / "STOP").exists())
