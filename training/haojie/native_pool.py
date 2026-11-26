@@ -281,7 +281,7 @@ class RequestBatch:
 
 
 class NativePool:
-    def __init__(self, config, audit=False, *, lazy_value=False, record_window=1):
+    def __init__(self, config, audit=False, *, record_window=1):
         self.lib = library()
         self.lock = threading.Lock()
         signatures = {
@@ -329,31 +329,12 @@ class NativePool:
             function = getattr(self.lib, "hc_pool_" + name)
             function.argtypes, function.restype = args, result
         values = asdict(config) if not isinstance(config, dict) else dict(config)
-        values.update(audit=audit, lazy_value=lazy_value, record_window=record_window)
+        values.update(audit=audit, record_window=record_window)
         data = json.dumps(values, separators=(",", ":")).encode()
         self.handle = self.lib.hc_pool_new(data, len(data))
         self.request_slot = 0
         if not self.handle:
             raise RuntimeError("原生线程池初始化失败")
-        if values.get("turn_pairs") or values.get("trajectory_fraction"):
-            try:
-                actual = self.status()
-                expected = dict(
-                    turn_pairs=values["turn_pairs"],
-                    turn_screen=values.get("turn_screen", 0),
-                    turn_candidates=values.get("turn_candidates", 4),
-                    trajectory_fraction=values.get("trajectory_fraction", 0),
-                )
-                if values.get("prefix_pair_fraction"):
-                    expected["prefix_pair_fraction"] = values["prefix_pair_fraction"]
-                if any(actual.get(name) != wanted for name, wanted in expected.items()):
-                    raise RuntimeError(
-                        "本机原生库未启用指定跨回合搜索设置，请重新构建训练库"
-                    )
-            except BaseException:
-                self.close()
-                raise
-
     def control(self, op, **args):
         data = json.dumps(
             {"op": op, **args}, separators=(",", ":"), ensure_ascii=False

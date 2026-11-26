@@ -71,6 +71,12 @@ impl Array {
     }
 }
 
+struct Temperature(AtomicU64);
+impl Temperature {
+    fn load(&self) -> f64 {
+        f64::from_bits(self.0.load(Ordering::Relaxed))
+    }
+}
 struct Config {
     record_window: usize,
     workers: usize,
@@ -79,19 +85,9 @@ struct Config {
     fast_simulations: usize,
     depth: usize,
     full_fraction: f64,
-    temperature: f64,
-    teacher_label_interval: u64,
+    temperature: Temperature,
     max_commands: u64,
     audit: bool,
-    comparison: bool,
-    reply_interval: u64,
-    confirm_reversals: bool,
-    turn_pairs: usize,
-    turn_screen: f64,
-    turn_candidates: usize,
-    trajectory_fraction: f64,
-    prefix_pair_fraction: f64,
-    lazy_value: bool,
     profile: bool,
 }
 impl Config {
@@ -104,30 +100,19 @@ impl Config {
             fast_simulations: v["fast_simulations"].as_u64().unwrap_or(16) as usize,
             depth: v["depth"].as_u64().unwrap_or(16) as usize,
             full_fraction: v["full_fraction"].as_f64().unwrap_or(0.25),
-            temperature: v["temperature"].as_f64().unwrap_or(1.),
-            teacher_label_interval: v["teacher_label_interval"].as_u64().unwrap_or(16),
+            temperature: Temperature(AtomicU64::new(
+                v["temperature"].as_f64().unwrap_or(1.).to_bits(),
+            )),
             max_commands: v["max_commands"].as_u64().unwrap_or(20000),
             audit: v["audit"].as_bool().unwrap_or(false),
-            comparison: v["recipe"] == "comparison",
-            reply_interval: v["reply_interval"].as_u64().unwrap_or(256),
-            confirm_reversals: v["confirm_reversals"] == 1,
-            turn_pairs: v["turn_pairs"].as_u64().unwrap_or(0) as usize,
-            turn_screen: v["turn_screen"].as_f64().unwrap_or(0.),
-            turn_candidates: v["turn_candidates"].as_u64().unwrap_or(4) as usize,
-            trajectory_fraction: v["trajectory_fraction"].as_f64().unwrap_or(0.),
-            prefix_pair_fraction: v["prefix_pair_fraction"].as_f64().unwrap_or(0.),
-            lazy_value: v["lazy_value"] == true,
             profile: std::env::var("HAOJIE_PROFILE").is_ok_and(|v| v == "1"),
         };
-        if !(0. ..=1.).contains(&result.trajectory_fraction)
-            || !(0. ..=1.).contains(&result.prefix_pair_fraction)
-            || !(2..=64).contains(&result.turn_candidates)
-            || result.workers == 0
+        if result.workers == 0
             || result.games_per_worker == 0
             || result.depth == 0
             || result.max_commands == 0
             || !(0. ..=1.).contains(&result.full_fraction)
-            || result.temperature < 0.
+            || result.temperature.load() < 0.
         {
             return Err("原生池配置无效".into());
         }
@@ -582,6 +567,17 @@ impl Pool {
                     json!({"lanes":groups.into_iter().flat_map(|v| v.as_array().unwrap().clone()).collect::<Vec<_>>()}),
                 )
             }
+            "temperature" => {
+                let v = value["value"]
+                    .as_f64()
+                    .filter(|v| v.is_finite() && *v >= 0.)
+                    .ok_or("无效搜索温度")?;
+                self.config
+                    .temperature
+                    .0
+                    .store(v.to_bits(), Ordering::Relaxed);
+                Ok(json!(true))
+            }
             "status" | "barrier" => {
                 let (error, batching) = {
                     let queues = self.shared.queues.lock().unwrap_or_else(|e| e.into_inner());
@@ -597,7 +593,6 @@ impl Pool {
                 let groups = self.inspect(false)?;
                 Ok(
                     json!({"error":error,"ready":groups.iter().all(|g|g["ready"]==true),
-                    "turn_pairs":self.config.turn_pairs,"turn_screen":self.config.turn_screen,"turn_candidates":self.config.turn_candidates,"trajectory_fraction":self.config.trajectory_fraction,"prefix_pair_fraction":self.config.prefix_pair_fraction,
                     "active":groups.iter().map(|g|g["active"].as_u64().unwrap()).sum::<u64>(),
                     "pending_requests":groups.iter().map(|g|g["pending_requests"].as_u64().unwrap()).sum::<u64>(),
                     "pending_records":groups.iter().map(|g|g["pending_records"].as_u64().unwrap()).sum::<u64>(),

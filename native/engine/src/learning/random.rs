@@ -1,5 +1,4 @@
-//! 与已保存 PCG64、NumPy 的有界抽样和 Dirichlet(0.3) 对应，全程由所属 Rust 线程执行。
-mod ziggurat;
+//! 与已保存 PCG64、NumPy 的有界抽样 对应，全程由所属 Rust 线程执行。
 use serde_json::{Value, json};
 
 #[cfg(test)]
@@ -35,30 +34,11 @@ mod tests {
     }
 
     #[test]
-    fn numpy_bounded_gamma_and_shifted_exp_vectors() {
+    fn numpy_bounded_seed_vectors() {
         let mut r = testing();
         assert_eq!(
             std::array::from_fn::<_, 5, _>(|_| r.simulation_seed()),
             [66316749, 2930678937, 2546691363, 231159515, 3904498326]
-        );
-        let expected = [
-            0.001971830335662823,
-            0.3095710380623145,
-            0.0076195219705048325,
-            0.5540701505280655,
-            0.005084312580269966,
-            0.0032284644772420826,
-            0.11845468204594009,
-        ];
-        for (v, w) in r.dirichlet(7).into_iter().zip(expected) {
-            assert!((v - w).abs() < 1e-14);
-        }
-        assert_eq!(r.state, 7319938573329922607306772083434381644);
-        assert_eq!(
-            [0., -0.0625, -0.5, -1., -2., -7., -88., -100.].map(|x| exp_shifted(x).to_bits()),
-            [
-                1065353216, 1064336736, 1058751896, 1052531377, 1040880981, 980355932, 4320708, 27
-            ]
         );
     }
 
@@ -77,31 +57,6 @@ mod tests {
     }
 }
 
-// 负 logits 的指数按 NumPy AVX2/FMA 的 Cody–Waite 约化与有理多项式舍入。
-pub fn exp_shifted(x: f32) -> f32 {
-    if x <= -103.97208 {
-        return 0.;
-    }
-    let k = (x * std::f32::consts::LOG2_E).round_ties_even();
-    let reduced = k.mul_add(-0.0000014286068, k.mul_add(-0.69314575, x));
-    let numerator = [0.006757897, 0.05114512, 0.24736154, 0.7257665, 1.0]
-        .into_iter()
-        .fold(0.0005082763_f32, |p, c| p.mul_add(reduced, c));
-    let denominator = 0.021595094_f32
-        .mul_add(reduced, -0.27423355)
-        .mul_add(reduced, 1.);
-    let poly = numerator / denominator;
-    let exponent = k as i32;
-    let normal = f32::from_bits(
-        poly.to_bits()
-            .wrapping_add((exponent.max(-125) as u32) << 23),
-    );
-    if exponent < -125 {
-        normal / (1_u32 << (-125 - exponent)) as f32
-    } else {
-        normal
-    }
-}
 #[derive(Clone)]
 pub struct Random {
     state: u128,
@@ -174,49 +129,6 @@ impl Random {
                 return (product >> 32) as u32 + 1;
             }
         }
-    }
-
-    fn exponential(&mut self) -> f64 {
-        loop {
-            let bits = self.next_u64() >> 3;
-            let layer = bits as u8 as usize;
-            let mantissa = bits >> 8;
-            let x = mantissa as f64 * ziggurat::WIDTH[layer];
-            if mantissa < ziggurat::LIMIT[layer] {
-                return x;
-            }
-            if layer == 0 {
-                return 7.69711747013105 - (-self.random()).ln_1p();
-            }
-            let low = ziggurat::DENSITY[layer];
-            if (ziggurat::DENSITY[layer - 1] - low) * self.random() + low < (-x).exp() {
-                return x;
-            }
-        }
-    }
-    fn gamma_noise(&mut self) -> f64 {
-        loop {
-            let u = self.random();
-            let v = self.exponential();
-            let (base, limit) = if u <= 0.7 {
-                (u, v)
-            } else {
-                let y = -((1. - u) / 0.3).ln();
-                (0.7 + 0.3 * y, v + y)
-            };
-            let x = base.powf(1. / 0.3);
-            if x <= limit {
-                return x;
-            }
-        }
-    }
-    pub fn dirichlet(&mut self, length: usize) -> Vec<f64> {
-        let mut result: Vec<_> = (0..length).map(|_| self.gamma_noise()).collect();
-        let inverse = 1. / result.iter().sum::<f64>();
-        for v in &mut result {
-            *v *= inverse;
-        }
-        result
     }
 
     pub fn choice(&mut self, probabilities: &[f64]) -> Result<usize, String> {

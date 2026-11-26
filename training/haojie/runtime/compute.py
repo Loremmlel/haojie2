@@ -344,10 +344,6 @@ class Compute:
             policy_losses = torch.zeros(
                 len(batch), dtype=torch.float32, device=self.device
             )
-            feedback = [r[11] if len(r) > 11 else None for r in batch]
-            terminal_indices = [i for i, f in enumerate(feedback) if f is not None]
-            if terminal_indices:
-                trajectory_logp = torch.zeros_like(policy_losses)
             for decisions in groups.values():
                 options = collate_options(
                     [d[1] for d in decisions],
@@ -376,38 +372,9 @@ class Compute:
                 )
                 logp = F.log_softmax(logits, -1).masked_fill(~options[1], 0)
                 selected_logp = (target * logp).sum(-1)
-                if terminal_indices:
-                    mix = weight.new_tensor(
-                        [
-                            feedback[d[0]][2] if feedback[d[0]] is not None else 0.0
-                            for d in decisions
-                        ]
-                    )
-                    # 当时按同一混合分布逐前缀抽样。完整路径的对数概率是各层之和。
-                    legal_count = options[1].sum(-1).to(mix.dtype)
-                    probability = (1 - mix) * selected_logp.exp() + mix / legal_count
-                    trajectory_logp = trajectory_logp.index_add(
-                        0, indices, probability.clamp_min(1e-30).log() * (mix > 0)
-                    )
-                    weight = weight * (mix == 0)
                 policy_losses = policy_losses.index_add(
                     0, indices, -selected_logp * weight
                 )
-            if terminal_indices:
-                idx = torch.tensor(terminal_indices, device=self.device)
-                old = policy_losses.new_tensor(
-                    [feedback[i][0] for i in terminal_indices]
-                )
-                advantage = policy_losses.new_tensor(
-                    [feedback[i][1] for i in terminal_indices]
-                )
-                ratio = (
-                    (trajectory_logp.index_select(0, idx) - old).clamp(-16, 16).exp()
-                )
-                surrogate = torch.minimum(
-                    ratio * advantage, ratio.clamp(0.8, 1.2) * advantage
-                )
-                policy_losses = policy_losses.index_add(0, idx, -surrogate)
             policy_loss = policy_losses.mean()
             denominator = (
                 len(batch)
@@ -419,13 +386,10 @@ class Compute:
                 * value_weight
             ).sum() / denominator
             aux_loss = policy_loss.new_zeros(())
-            if not self.config.trajectory_fraction:
-                aux_loss = (
-                    F.smooth_l1_loss(predicted_aux, auxiliary, reduction="none").mean(
-                        -1
-                    )
-                    * aux_mask
-                ).sum() / aux_mask.sum().clamp_min(1).to(torch.float32)
+            aux_loss = (
+                F.smooth_l1_loss(predicted_aux, auxiliary, reduction="none").mean(-1)
+                * aux_mask
+            ).sum() / aux_mask.sum().clamp_min(1).to(torch.float32)
             loss = policy_loss + value_loss + 0.1 * aux_loss
         self.profile.collect()
         with self.profile.stage("training.backward", cuda=cuda):
@@ -462,10 +426,6 @@ class Compute:
         with self.profile.stage("training.report_sync"):
             self.stats["updates"] += 1
             self.stats["trained_samples"] += len(batch)
-            if terminal_indices:
-                self.stats["trained_trajectory_positions"] = self.stats.get(
-                    "trained_trajectory_positions", 0
-                ) + len(terminal_indices)
             self.stats["value_samples"] += sum(b[6] for b in batch)
             for key in ("opening", "curriculum"):
                 name = key + "_value_samples"

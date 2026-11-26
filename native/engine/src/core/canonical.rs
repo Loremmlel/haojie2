@@ -2,6 +2,7 @@
 //! flatten 扩展的同名键仍覆盖固定字段，缺失与 null、-0 与 0 的旧语义不变。
 use crate::model::*;
 use serde_json::Value;
+#[cfg(test)]
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, rc::Rc};
 
@@ -13,6 +14,7 @@ pub fn bytes(value: &impl Canonical) -> Vec<u8> {
     value.write(&mut out);
     out
 }
+#[cfg(test)]
 pub fn hash(value: &impl Canonical) -> String {
     format!("{:x}", Sha256::digest(bytes(value)))
 }

@@ -79,7 +79,6 @@ struct Encoder<'a> {
     rows: Vec<Row>,
     identities: HashMap<String, usize>,
     indices: HashMap<String, usize>,
-    board_only: bool,
 }
 
 impl Encoder<'_> {
@@ -117,9 +116,6 @@ impl Encoder<'_> {
         row
     }
     fn push(&mut self, row: Row, id: &str) {
-        if self.board_only && !matches!(row[0], 1. | 2. | 3.) {
-            return;
-        }
         if !id.is_empty() {
             self.indices.entry(id.to_owned()).or_insert(self.rows.len());
         }
@@ -159,9 +155,6 @@ impl Encoder<'_> {
     fn effect(&mut self, effect: &crate::model::Effect, parent: &str, order: usize) {
         let mut row = self.row(5., Some(effect.owner), "", parent, order);
         row[5] = self.reference(effect.source_id.as_deref().unwrap_or(""));
-        if self.board_only {
-            return;
-        }
         for (i, v) in [
             Some(effect.from),
             Some(effect.until),
@@ -277,14 +270,12 @@ impl Encoder<'_> {
 fn detailed(
     view: &crate::runtime::PublicPosition,
     catalog: &Catalog,
-    board_only: bool,
 ) -> Result<(Vec<Row>, HashMap<String, usize>), String> {
     let s = view.position();
     let viewer = view.viewer;
     let mut e = Encoder {
         catalog,
         viewer,
-        board_only,
         rows: vec![[0.; STATE_WIDTH]],
         identities: HashMap::new(),
         indices: HashMap::new(),
@@ -416,24 +407,9 @@ impl Compact {
         state: &crate::runtime::PublicPosition,
         catalog: &Catalog,
     ) -> Result<(Self, Bundle), String> {
-        Self::build(state, catalog, false)
-    }
-
-    pub fn board_bundle(
-        state: &crate::runtime::PublicPosition,
-        catalog: &Catalog,
-    ) -> Result<Bundle, String> {
-        Self::build(state, catalog, true).map(|(_, bundle)| bundle)
-    }
-
-    fn build(
-        state: &crate::runtime::PublicPosition,
-        catalog: &Catalog,
-        board_only: bool,
-    ) -> Result<(Self, Bundle), String> {
         let _scope = timing::scope(Phase::StateEncoding);
         let public = state.position();
-        let (raw, indices) = detailed(state, catalog, board_only)?;
+        let (raw, indices) = detailed(state, catalog)?;
         let entities: Vec<_> = raw
             .iter()
             .enumerate()
@@ -459,7 +435,7 @@ impl Compact {
             }
             row
         };
-        if !board_only {
+        {
             for (i, row) in raw.iter().enumerate() {
                 if i == 0 || matches!(row[0], 1. | 2. | 3.) {
                     continue;
@@ -506,12 +482,7 @@ impl Compact {
             }
         }
         let n = entities.len();
-        // 棋盘价值只读取到前两座基地的距离和射程，直接省去其余实体对及攻击合法域计算。
-        let [columns, channels] = if board_only {
-            [3, 4]
-        } else {
-            [n, RELATION_WIDTH]
-        };
+        let (columns, channels) = (n, RELATION_WIDTH);
         let mut relations = vec![0.; n * columns * channels];
         let mut queries = crate::inspection::Queries::default();
         let mut known = std::collections::HashSet::new();
@@ -529,7 +500,7 @@ impl Compact {
             for j in 0..columns {
                 let row =
                     &mut relations[(i * columns + j) * channels..(i * columns + j + 1) * channels];
-                if !board_only {
+                {
                     row[6] = u8::from(
                         raw[entities[i]][2] != 0. && raw[entities[i]][2] == raw[entities[j]][2],
                     ) as f32;
@@ -547,7 +518,7 @@ impl Compact {
                     row[2] = (distance / 22.) as f32;
                     if let (Some(unit), Some(range)) = (&units[i], range) {
                         row[3] = (range / 100.) as f32;
-                        if !board_only && i != j && distance <= range {
+                        if i != j && distance <= range {
                             // 基地及同 ID 的异位反应快照需按目标排除整枚实体，沿用精确路径。
                             let ordinary = to.unit.as_ref().is_some_and(|target| {
                                 !duplicate.contains(target.id.as_str())

@@ -199,10 +199,6 @@ def play_game(
     max_commands,
     progress=None,
     depth=16,
-    turn_pairs=0,
-    turn_screen=0,
-    turn_candidates=4,
-    prefix_pair_fraction=0,
 ):
     started = time.perf_counter()
     last_progress = started
@@ -218,19 +214,9 @@ def play_game(
         max_commands=max_commands,
         device=str(device),
         evaluation_seconds=0,
-        turn_pairs=turn_pairs,
-        turn_screen=turn_screen,
-        turn_candidates=turn_candidates,
-        prefix_pair_fraction=prefix_pair_fraction,
     )
-    if turn_pairs or turn_screen or prefix_pair_fraction:
-        config.validate()
-    with NativePool(
-        config,
-        lazy_value=bool(turn_pairs)
-        and hasattr(model, "board_value")
-        and (other is None or hasattr(other, "board_value")),
-    ) as pool:
+
+    with NativePool(config) as pool:
         pool.assign(
             0,
             game,
@@ -299,10 +285,6 @@ def play_frozen_pairs(
     observe_position=None,
     parallel_games=16,
     start_position=None,
-    turn_pairs=0,
-    turn_screen=0,
-    turn_candidates=4,
-    prefix_pair_fraction=0,
     shared=None,
 ):
     """并行推进固定镜像局。同一公开局面的两边共用预算，截止时逐局保留棋谱与未知结果。"""
@@ -330,21 +312,13 @@ def play_frozen_pairs(
         max_commands=max_commands,
         teacher_label_interval=0,
         reply_interval=0,
-        turn_pairs=turn_pairs,
-        turn_screen=turn_screen,
-        turn_candidates=turn_candidates,
-        prefix_pair_fraction=prefix_pair_fraction,
     )
-    if turn_pairs or turn_screen or prefix_pair_fraction:
-        config.validate()
+
     inference = FrozenNetworks(config, models, shared is not None)
     active, steps, done = {}, {}, 0
     start = last_progress = time.monotonic()
     deadline = start + seconds
-    with NativePool(
-        config,
-        lazy_value=bool(turn_pairs) and all(hasattr(m, "board_value") for m in models),
-    ) as pool:
+    with NativePool(config) as pool:
 
         def fill(lane):
             if not waiting:
@@ -647,10 +621,6 @@ def evaluate(args):
             args.depth,
             args.max_commands,
             seconds or float("inf"),
-            turn_pairs=getattr(args, "turn_pairs", 0),
-            turn_screen=getattr(args, "turn_screen", 0),
-            turn_candidates=getattr(args, "turn_candidates", 4),
-            prefix_pair_fraction=getattr(args, "prefix_pair_fraction", 0),
         )
     else:
         matches = (
@@ -664,10 +634,6 @@ def evaluate(args):
                     args.simulations,
                     args.max_commands,
                     depth=args.depth,
-                    turn_pairs=getattr(args, "turn_pairs", 0),
-                    turn_screen=getattr(args, "turn_screen", 0),
-                    turn_candidates=getattr(args, "turn_candidates", 4),
-                    prefix_pair_fraction=getattr(args, "prefix_pair_fraction", 0),
                 ),
             )
             for number, row in enumerate(rows)
@@ -690,10 +656,6 @@ def evaluate(args):
                 **result,
                 "simulations": args.simulations,
                 "depth": args.depth,
-                "turn_pairs": getattr(args, "turn_pairs", 0),
-                "turn_screen": getattr(args, "turn_screen", 0),
-                "turn_candidates": getattr(args, "turn_candidates", 4),
-                "prefix_pair_fraction": getattr(args, "prefix_pair_fraction", 0),
                 "checkpoint": str(frozen),
                 "source_checkpoint": args.checkpoint,
                 "opponent": args.opponent if scripted else str(frozen_other),

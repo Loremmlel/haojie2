@@ -41,14 +41,6 @@ def main():
     evaluate.add_argument("--games", type=int, default=20)
     evaluate.add_argument("--simulations", type=int, default=64)
     evaluate.add_argument("--depth", type=int, default=16)
-    evaluate.add_argument("--turn-candidates", type=int, default=4)
-    evaluate.add_argument("--prefix-pair-fraction", type=float, default=0)
-    evaluate.add_argument(
-        "--turn-pairs", type=int, default=0, help="冻结策略跨回合续走的共同情景对数"
-    )
-    evaluate.add_argument(
-        "--turn-screen", type=float, default=0, help="跨回合搜索的首步候选筛选阈值"
-    )
     evaluate.add_argument("--max-commands", type=int, default=20000)
     evaluate.add_argument("--seed", type=int, default=709901)
     evaluate.add_argument(

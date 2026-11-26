@@ -568,58 +568,6 @@ fn at_turn_end(ctx: &mut Context, s: &State, node: &Node) -> Result<Option<Node>
     }))
 }
 
-/// 训练用的稀疏反事实回应。只接收公开局面，复用困难档的回合补完器；未到共同边界就弃样。
-pub(crate) fn training_reply_boundary(
-    public: State,
-    command: &Command,
-    side: usize,
-    scenario_seed: u32,
-    catalog: &Catalog,
-) -> Result<Option<State>, String> {
-    if public.phase != "play" || public.active != side || !public.pending.is_empty() {
-        return Ok(None);
-    }
-    let public = SearchState::new(public);
-    let limit = 480;
-    let mut ctx = Context {
-        keys: Keys::new(&Value::Null),
-        catalog,
-        count: 0,
-        candidates: 0,
-        sampled: 0,
-        replies: 0,
-        depth: 1,
-        max: limit,
-        stop_at: limit,
-        side,
-        difficulty: Difficulty::Hard,
-        cache: HashMap::new(),
-        scenario_seed,
-    };
-    let key = format!("training-reply:{scenario_seed}");
-    let d = ctx.simulate(&public, command, 18, 4, 0, Some(&key))?;
-    let Some(mut selected) = d.outcomes.last() else {
-        return Ok(None);
-    };
-    let mut draw = (f64::from(scenario_seed) + 0.5) / 4294967296.;
-    for outcome in &d.outcomes {
-        draw -= outcome.weight;
-        if draw <= 0. {
-            selected = outcome;
-            break;
-        }
-    }
-    let mut state = Rc::clone(&selected.state);
-    if !terminal(&state) && state.active == side {
-        state = rollout(&mut ctx, &state, side, 0)?;
-    }
-    if !terminal(&state) && state.active != side {
-        state = rollout(&mut ctx, &state, state.active, 0)?;
-    }
-    Ok((terminal(&state)
-        || (state.active == side && state.ply >= public.ply + 2. && state.pending.is_empty()))
-    .then(|| state.fork()))
-}
 fn reconsider(ctx: &mut Context, s: &State, nodes: &[Node]) -> Result<(Vec<Node>, usize), String> {
     let Some(end) = nodes
         .iter()

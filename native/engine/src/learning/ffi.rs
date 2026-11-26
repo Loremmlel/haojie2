@@ -81,6 +81,7 @@ struct Position {
     state: State,
     public: runtime::PublicPosition,
     info: OnceCell<Info>,
+    repetition: OnceCell<u128>,
     encoding: Option<encoding::Compact>,
     bundle: Option<Arc<Bundle>>,
     decoder: Option<super::decoder::Decoder>,
@@ -95,6 +96,7 @@ impl Position {
             state,
             public,
             info: OnceCell::new(),
+            repetition: OnceCell::new(),
             encoding: None,
             bundle: None,
             decoder: None,
@@ -206,16 +208,6 @@ impl Host {
         Ok((self.info_typed(id)?, bundle))
     }
 
-    pub fn discard_sample(&mut self, id: u64) {
-        debug_assert_ne!(id, 0);
-        self.positions.remove(&id);
-    }
-
-    pub fn board_bundle(&self, id: u64) -> Result<Arc<Bundle>, String> {
-        let p = self.positions.get(&id).ok_or("unknown position")?;
-        encoding::Compact::board_bundle(&p.public, &self.catalog).map(Arc::new)
-    }
-
     pub fn decode_typed(&mut self, id: u64, prefix: usize) -> Result<Front, String> {
         let _scope = timing::scope(Phase::HostDecode);
         let p = self.positions.get_mut(&id).ok_or("unknown position")?;
@@ -283,81 +275,45 @@ impl Host {
                "state":self.positions[&0].state})
     }
 
-    pub fn board_turn(&self) -> bool {
-        let state = &self.positions[&0].state;
-        state.phase == "play" && state.pending.is_empty()
-    }
-
-    pub fn own_turn(&self) -> bool {
-        self.positions[&0].state.pending.is_empty()
-    }
-
-    pub fn repetition_key(&self, id: u64) -> Result<String, String> {
-        let state = &self.positions.get(&id).ok_or("重复检测的局面不存在")?.state;
-        let mut public = runtime::public_view(state, runtime::viewer(state))?.into_position();
-        // 只去掉随命令递增的流水号，伤害、资源、行动方和未决公开事实都参与比较。
-        public.serial = 0;
-        Ok(crate::canonical::hash(&public))
-    }
-
-    pub fn certain_root_win(&self, command: &Command, actor: usize) -> Result<bool, String> {
-        // 正式 RNG 留在权威环境。只有完整枚举的非空概率树能证明这条命令必胜。
-        let view = runtime::public_view(&self.positions[&0].state, actor)?.into_position();
-        let d = crate::ai::distribution::distribution(
-            &view,
-            command,
-            64,
-            None,
-            &crate::ai::keys::Keys::new(&Value::Null),
-            &self.catalog,
-        )?;
-        Ok(!d.sampled
-            && !d.outcomes.is_empty()
-            && d.outcomes
-                .iter()
-                .all(|o| o.state.extra.get("winner").and_then(Value::as_u64) == Some(actor as u64)))
-    }
-
-    pub fn reply_boundary(
-        &mut self,
-        command: &Command,
-        actor: usize,
-        seed: u32,
-        board_only: bool,
-    ) -> Result<Option<super::search::Boundary>, String> {
-        let public = runtime::public_view(&self.positions[&0].state, actor)?.into_position();
-        let Some(state) = crate::ai::search::training_reply_boundary(
-            public,
-            command,
-            actor,
-            seed,
-            &self.catalog,
-        )?
-        else {
-            return Ok(None);
-        };
-        if let Some(winner) = state.extra.get("winner").filter(|w| !w.is_null()) {
-            let v = if winner == "draw" {
-                0.
-            } else if winner.as_u64() == Some(actor as u64) {
-                1.
-            } else {
-                -1.
-            };
-            return Ok(Some(super::search::Boundary::Terminal(v)));
-        }
-        let id = self.next;
-        self.next += 1;
-        self.positions.insert(id, Position::new(state)?);
-        let result = if board_only {
-            self.info_typed(id)
-                .and_then(|info| self.board_bundle(id).map(|bundle| (info, bundle)))
-        } else {
-            self.encode_typed(id, false)
-        };
-        self.discard_sample(id);
-        let (info, bundle) = result?;
-        Ok(Some(super::search::Boundary::Position(info, bundle)))
+    pub fn repetition_key(&self, id: u64) -> Result<u128, String> {
+        let p = self.positions.get(&id).ok_or("重复检测的局面不存在")?;
+        Ok(*p.repetition.get_or_init(|| {
+            let mut public = p.public.position().fork();
+            let ply = public.ply;
+            public.serial = 0;
+            public.ply = 0.;
+            public.turns.clear();
+            // 时钟本身不算进展。倒计时会改变当前行动能力，保留其相对剩余量。
+            let mut clocks = Vec::new();
+            for u in &public.units {
+                clocks.push((u.deployed_at - ply + 2.).max(0.));
+                for effect in &u.effects {
+                    clocks.extend([
+                        (effect.from - ply).max(0.),
+                        (effect.until - ply + 1.).max(0.),
+                    ]);
+                }
+            }
+            for effects in public.base_effects.values() {
+                for e in effects {
+                    clocks.extend([(e.from - ply).max(0.), (e.until - ply + 1.).max(0.)]);
+                }
+            }
+            for key in ["hazards", "iceMarks"] {
+                if let Some(rows) = public.extra.get(key).and_then(Value::as_array) {
+                    clocks.extend(
+                        rows.iter()
+                            .filter_map(|r| r["due"].as_f64())
+                            .map(|v| (v - ply).max(0.)),
+                    );
+                }
+            }
+            let mut bytes = crate::canonical::bytes(&public);
+            for v in clocks {
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            StateKey::new(bytes).short
+        }))
     }
 
     pub fn restore(&mut self, snapshot: &Value) -> Result<Info, String> {
@@ -393,13 +349,6 @@ impl Host {
     }
     pub fn teacher_snapshot(&self) -> Value {
         self.teacher.clone()
-    }
-    /// 只问当前公开局面；不读取或推进同局手工对手的行动计划。
-    pub fn teacher_advice(&mut self, difficulty: &str) -> Result<Command, String> {
-        let opponent_plan = std::mem::take(&mut self.teacher);
-        let advice = self.teacher_next(difficulty);
-        self.teacher = opponent_plan;
-        advice
     }
     pub fn teacher_restore(&mut self, value: &Value) {
         self.teacher = value.clone();
@@ -707,43 +656,5 @@ mod tests {
         assert_eq!(host.snapshot()["state"]["rng"], original["state"]["rng"]);
         host.restore(&original).unwrap();
         assert!(host.positions[&0].encoding.is_none());
-    }
-
-    #[test]
-    fn compact_leaf_matches_the_public_encoder_geometry() {
-        let mut host = Host::new(739).unwrap();
-        let mut state = host.positions[&0].state.fork();
-        state.active = 1;
-        state.phase = "play".into();
-        state.ply = 5.;
-        state.summon_slots = 0.;
-        state.turns.insert("1".into(), 3.);
-        state.turns.insert("2".into(), 2.);
-        let mut unit = crate::resolution::template(
-            &state,
-            "26",
-            1,
-            crate::model::Point { x: 5., y: 12. },
-            "attacker",
-            &host.catalog,
-        );
-        unit.born = 0.;
-        unit.shots = 1.;
-        state.units = vec![unit];
-        host.positions.insert(0, Position::new(state).unwrap());
-        host.decode_typed(0, 0).unwrap();
-        let full = host.encode_typed(0, true).unwrap().1;
-        let leaf = host.board_bundle(0).unwrap();
-        assert_eq!(leaf.states, full.states);
-        assert!(leaf.records.is_empty() && leaf.owners.is_empty());
-        assert_eq!(leaf.relation_shape, [3, 4]);
-        let n = full.states.len() / encoding::STATE_WIDTH;
-        for i in 0..n {
-            for base in 0..3 {
-                let old = (i * n + base) * encoding::RELATION_WIDTH;
-                let new = (i * 3 + base) * 4;
-                assert_eq!(leaf.relations[new..new + 4], full.relations[old..old + 4]);
-            }
-        }
     }
 }

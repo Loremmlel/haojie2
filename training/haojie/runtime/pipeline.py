@@ -16,7 +16,6 @@ from ..profiling import Profile, TraceWindow
 from .gpu import Executor, Local, InferenceWaves
 from .evaluation import EvaluationSchedule, HistoryEvaluationSchedule, SharedRounds
 from .storage import GameBuffer, atomic_json, clean_storage
-from .targets import finish_trajectory
 
 
 class Coordinator:
@@ -49,9 +48,6 @@ class Coordinator:
             max_workers=1, thread_name_prefix="haojie-checkpoint"
         )
         self.checkpoint_future = None
-        self.trajectory_worker = ThreadPoolExecutor(
-            max_workers=1, thread_name_prefix="haojie-terminal"
-        )
         self.terminals = deque()
         self.rounds = SharedRounds(self.local)
         self.evaluation = EvaluationSchedule(
@@ -110,88 +106,6 @@ class Coordinator:
         for record in records:
             lane = record["lane"]
             writer = self.writers[lane]
-            comparison = record.get("comparison")
-            if (
-                comparison
-                and "root_value" in comparison
-                and comparison["board_turn"]
-                and not comparison["saw_root_terminal"]
-                and writer.game["opponent"] == "self"
-                and not (config.audit_openings and record["done"])
-            ):
-                # 每阶段第一道普通根先记预测，游戏结束后才结算；行为值直接复用已有神经前向。
-                ply = comparison["ply"]
-                stage = "early" if ply <= 10 else "middle" if ply <= 40 else "late"
-                forecasts = writer.data.setdefault("forecasts", {})
-                marks = [(forecasts, stage)]
-                board = hasattr(trainer.model, "board_value")
-                if board and 25 <= ply <= 40 and "start_id" not in writer.game:
-                    checks = writer.data.setdefault("middle_checks", {})
-                    marks.append((checks, "ply25" if ply < 35 else "ply35"))
-                for collection, name in marks:
-                    if name in collection:
-                        continue
-                    position = collection[name] = dict(
-                        ply=ply,
-                        step=writer.metadata["steps"],
-                        actor=comparison["actor"],
-                        version=comparison["version"],
-                        probability=(1 + comparison["root_value"]) / 2,
-                    )
-                    if (
-                        trainer.forecast_models or board
-                    ) and "start_id" not in writer.game:
-                        position["references"] = trainer.reference_forecast(
-                            writer, record, position
-                        )
-                    if config.audit_openings and "start_id" not in writer.game:
-                        trainer.audit_prediction(writer.game, name, position)
-                if config.confirm_reversals or config.turn_pairs:
-                    trainer.audit_confirmation(comparison, writer)
-            if comparison and record.get("sample"):
-                trainer.record_comparison(record, writer)
-            anchor = writer.data.pop("next_anchor", None)
-            if (
-                anchor
-                and record.get("sample")
-                and record["sample"]["decisions"]
-                and len(trainer.anchors) < 128
-            ):
-                trainer.anchors.append(
-                    {"environment": anchor, "command": record["command"]}
-                )
-            if "start_environment" in record:
-                if writer.game.get("holdout"):
-                    writer.data.setdefault("value_positions", []).append(
-                        record["start_environment"]
-                    )
-                else:
-                    key = f"{writer.game['id']}/{record['steps']}"
-                    writer.data["last_value_position"] = record["start_environment"]
-                    trainer.starts[key] = {
-                        "environment": record["start_environment"],
-                        "metrics": record["info"]["metrics"],
-                    }
-                    if writer.game["opponent"] == "demo":
-                        writer.data["next_anchor"] = record["start_environment"]
-                    if len(trainer.starts) > 96:
-                        del trainer.starts[next(iter(trainer.starts))]
-            if "value_environment" in record:
-                writer.data["last_value_position"] = record["value_environment"]
-            milestones = (
-                (64, 256, 768, 1536, 3072, 6144)
-                if config.value_game_budget
-                else (64, 256)
-            )
-            if (
-                record["steps"] in milestones
-                and writer.game["opponent"] == "self"
-                and not writer.game.get("holdout")
-                and ("start_environment" in record or "value_environment" in record)
-            ):
-                writer.data.setdefault("value_prefixes", {})[str(record["steps"])] = (
-                    writer.data["last_value_position"]
-                )
             if (
                 writer.game["id"] != record["game"]["id"]
                 or record["steps"] != writer.metadata["steps"] + 1
@@ -206,7 +120,7 @@ class Coordinator:
                     sample["ply"],
                     sample["version"],
                     sample["teacher_prefixes"],
-                    keep_value=comparison is not None and not config.value_game_budget,
+                    keep_value=True,
                 )
                 if sample["teacher_prefixes"]:
                     trainer.stats["teacher_labeled_positions"] += 1
@@ -217,35 +131,15 @@ class Coordinator:
                 trainer.stats["repetition_explored"] = (
                     trainer.stats.get("repetition_explored", 0) + 1
                 )
-            if "trajectory" in record:
-                writer.data.setdefault("trajectory_steps", []).append(
-                    (record["steps"] - 1, record["trajectory"])
-                )
-                trainer.stats["trajectory_choices"] = (
-                    trainer.stats.get("trajectory_choices", 0) + 1
-                )
             done = record["done"]
             if done and info["winner"] is None:
                 writer.metadata["status"] = "truncated"
                 writer.metadata["truncation"] = record["truncation"]
             if done:
-                marks = writer.data.pop("trajectory_steps", [])
-                future = None
-                if marks and info["winner"] is not None:
-                    # 回放池可能正引用已有片段。工作线程只拥有本次待提交样本和独立的输出片段。
-                    partial = GameBuffer(writer.game, comparison=writer.comparison)
-                    partial.samples, writer.samples = writer.samples, []
-                    partial.data.update(
-                        commands=writer.data["commands"], trajectory_steps=marks
-                    )
-                    partial.metadata["steps"] = writer.metadata["steps"]
-                    future = self.trajectory_worker.submit(
-                        self.settle, partial, info["winner"]
-                    )
                 self.terminals.append(
                     (
                         lane,
-                        future,
+                        None,
                         {
                             "type": "done",
                             "game": record["game"],
@@ -264,31 +158,11 @@ class Coordinator:
                 trainer.event({"type": "data", "data": writer.flush()})
         self.finish_terminals()
 
-    @staticmethod
-    def settle(partial, winner):
-        count = finish_trajectory(partial, winner)
-        return count, partial.flush()
-
     def finish_terminals(self, block=False):
         ended = []
         while self.terminals:
             lane, future, event = self.terminals[0]
-            if future is not None and not block and not future.done():
-                break
             writer = self.writers[lane]
-            if future is not None:
-                count, extra = future.result()
-                writer.data["chunks"].extend(extra["chunks"])
-                writer.data["bytes"] += extra["bytes"]
-                writer.data["terminal_policy"] = extra["terminal_policy"]
-                for field in ("samples", "policy_samples"):
-                    if field in extra["metadata"]:
-                        writer.metadata[field] = (
-                            writer.metadata.get(field, 0) + extra["metadata"][field]
-                        )
-                self.trainer.stats["terminal_policy_positions"] = (
-                    self.trainer.stats.get("terminal_policy_positions", 0) + count
-                )
             self.trainer.event({"type": "data", "data": writer.flush()})
             self.trainer.event(event)
             self.terminals.popleft()
@@ -470,7 +344,6 @@ class Coordinator:
                 if self.error is None:
                     self.error = error
             finally:
-                self.trajectory_worker.shutdown(wait=True)
                 self.checkpoint_writer.shutdown(wait=True)
                 self.finished.set()
                 self.pool.wake()
@@ -500,9 +373,6 @@ def run(trainer):
     pool = NativePool(
         trainer.config,
         record_window=2,
-        lazy_value=bool(
-            trainer.config.turn_pairs and hasattr(trainer.model, "board_value")
-        ),
     )
     previous = signal.signal(
         signal.SIGINT, lambda *_: setattr(trainer, "stop_requested", True)

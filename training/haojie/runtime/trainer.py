@@ -12,7 +12,7 @@ import torch
 
 from ..native_pool import Request, search_values
 from ..native import Environment
-from .targets import Calibration, finish_trajectory
+from .targets import Calibration
 from ..opponents import Opponents
 from .storage import (
     CheckpointPickle,
@@ -171,37 +171,6 @@ class Trainer(Compute):
             self.replay = Replay(
                 config.replay_games, saved["replay"], config.replay_mib * 1024**2
             )
-            if config.trajectory_fraction:
-                settled = saved.get("terminal_trajectories")
-                journal = self.directory / "opening-games.jsonl"
-                if (
-                    settled is None
-                    and journal.is_file()
-                    and "opening-games.jsonl" in saved.get("audit_offsets", {})
-                ):
-                    with journal.open("rb") as stream:
-                        settled = deque(
-                            (
-                                r
-                                for line in stream
-                                if (r := json.loads(line)).get("terminal_policy")
-                            ),
-                            maxlen=16,
-                        )
-                for r in settled or ():
-                    game = dict(
-                        id=r["game"], seed=r["seed"], opponent="self", holdout=False
-                    )
-                    buffer = GameBuffer(game, comparison=True)
-                    buffer.data["commands"] = r["commands"]
-                    buffer.data["trajectory_steps"] = [
-                        (n["step"], n) for n in r["terminal_policy"]
-                    ]
-                    buffer.metadata.update(
-                        status="terminal", steps=len(r["commands"]), winner=r["winner"]
-                    )
-                    finish_trajectory(buffer, r["winner"])
-                    self.replay.add(buffer.flush())
             self.weights = Weights(
                 self.models, saved["weights"], (e["version"] for e in self.pool.entries)
             )
@@ -547,7 +516,6 @@ class Trainer(Compute):
             demo_values=self.config.comparison and self.phase == "imitation",
             comparison=self.config.comparison,
             policy_only=bool(budget and self.phase == "self"),
-            trajectory=bool(self.config.trajectory_fraction),
         )
         if rows and anchor:
             index = int(self.rng.integers(len(self.anchors)))
@@ -994,19 +962,6 @@ class Trainer(Compute):
             payload["anchors"] = self.anchors
             payload["outcome_anchors"] = self.outcome_anchors
             payload["audit_offsets"] = audit_offsets(self.directory)
-            if self.config.trajectory_fraction:
-                # 保存命令与行为概率，恢复时由裁判重建张量。已结算的标签不再赚取更新额度。
-                payload["terminal_trajectories"] = [
-                    dict(
-                        game=g["metadata"]["game"]["id"],
-                        seed=g["metadata"]["game"]["seed"],
-                        winner=g["metadata"]["winner"],
-                        commands=g["commands"],
-                        terminal_policy=g["terminal_policy"],
-                    )
-                    for g in self.replay.games
-                    if g.get("terminal_policy") and g["metadata"]["winner"] is not None
-                ][-16:]
         # 固定模型、优化器和小型状态；周期保存不清空正在使用的内存题库。
         if frozen is None:
             return copy.deepcopy(payload)
