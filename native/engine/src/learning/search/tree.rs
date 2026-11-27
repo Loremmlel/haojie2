@@ -25,13 +25,14 @@ pub(crate) struct Tree {
     pub(super) nodes: BTreeMap<String, BTreeMap<String, Stats>>,
 }
 impl Tree {
-    pub fn descend(&mut self, command: &str, actual: String) {
+    pub fn descend(&mut self, command: &str, actual: String, same_ply: bool) {
         let child = self
             .nodes
             .get(&self.root)
             .and_then(|edges| edges.get(command))
             .and_then(|s| s.child.as_ref());
-        if child != Some(&actual) {
+        // 跨回合后两 ply 的估值边界前移，旧访问数与 Q 不再属于当前视野。
+        if !same_ply || child != Some(&actual) {
             self.nodes.clear();
         } else {
             let mut keep = HashSet::new();

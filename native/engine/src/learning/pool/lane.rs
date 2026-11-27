@@ -178,7 +178,11 @@ impl Lane {
         self.repetitions.push(self.host.repetition_key(0)?);
         let info = self.host.apply(&command)?;
         let key = serde_json::to_string(&command).map_err(|e| e.to_string())?;
-        self.tree.descend(&key, format!("{:032x}", info.key.short));
+        self.tree.descend(
+            &key,
+            format!("{:032x}", info.key.short),
+            self.info.ply == info.ply,
+        );
         self.steps += 1;
         let limit = self.game["ply_limit"].as_u64().unwrap_or(0);
         let truncation = if info.winner.is_some() {
@@ -235,5 +239,72 @@ impl Lane {
             "rng":self.root_rng.as_ref().unwrap_or(&self.rng).snapshot(),"root_version":self.root_version,"teacher":teacher,
             "tree":self.tree,"repetitions":self.repetitions,"root_temperature":self.root_temperature});
         snapshot
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::learning::{ffi::TransitionOrigin, random::testing};
+
+    #[test]
+    fn commit_keeps_same_ply_stats_and_cached_successors_across_plies() {
+        let game = json!({"seed": 19, "opponent": "self"});
+        let mut lane = Lane::new(
+            &json!({"game": game, "rng": testing().snapshot()}),
+            Arc::new(Config::read(&json!({})).unwrap()),
+        )
+        .unwrap();
+        let mut env = lane.host.snapshot();
+        env["state"]["summonSlots"] = json!(0);
+        // 对手回合的合成窗口提供一条跨回合后仍可命中的确定性后继。
+        env["state"]["hands"]["2"] =
+            json!(["c1", "c2", "c3"].map(|id| json!({"id": id, "kind": "u28"})));
+        lane.info = lane.host.restore(&env).unwrap();
+        let ply = lane.info.ply;
+        let mut parent = 0;
+        let mut key = format!("{:032x}", lane.info.key.short);
+        let mut tree = json!({"root": key, "version": 17, "nodes": {}});
+        let [begin, end, skip] = ["begin", "end", "skip-synthesis"].map(Command::new);
+        let [
+            (play_key, _, _),
+            (next_key, _, next_encoding),
+            (_, skip_id, _),
+        ] = [&begin, &end, &skip].map(|command| {
+            let cmd = serde_json::to_string(command).unwrap();
+            let (child, origin) = lane.host.search_transition(parent, command, 91).unwrap();
+            assert_eq!(origin, TransitionOrigin::Deterministic);
+            let next = format!("{:032x}", child.key.short);
+            tree["nodes"][&key][&cmd] = json!({"visits": 3, "total": 1.5, "child": next});
+            lane.host.retain_child(parent, &cmd, child.id);
+            key.clone_from(&next);
+            parent = child.id;
+            (
+                next,
+                child.id,
+                lane.host.encode_typed(child.id, true).unwrap().1,
+            )
+        });
+        lane.tree = serde_json::from_value(tree).unwrap();
+
+        lane.commit(begin, None, None).unwrap();
+        assert_eq!(lane.info.ply, ply);
+        let saved = serde_json::to_value(&lane.tree).unwrap();
+        let end_key = serde_json::to_string(&end).unwrap();
+        assert_eq!(saved["nodes"][&play_key][&end_key]["visits"], 3);
+
+        lane.commit(end, None, None).unwrap();
+        assert_eq!(lane.info.ply, ply + 1.);
+        assert_eq!(
+            serde_json::to_value(&lane.tree).unwrap(),
+            json!({"root": next_key, "version": 17, "nodes": {}})
+        );
+        assert!(Arc::ptr_eq(
+            &next_encoding,
+            &lane.host.encode_typed(0, true).unwrap().1
+        ));
+        let (child, origin) = lane.host.search_transition(0, &skip, 27).unwrap();
+        assert_eq!((child.id, origin), (skip_id, TransitionOrigin::Retained));
+        assert_eq!(lane.host.snapshot()["state"]["rng"], env["state"]["rng"]);
     }
 }

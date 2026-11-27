@@ -94,13 +94,12 @@ pub struct SearchResult {
 struct Branch {
     prefix: usize,
     path: Vec<(usize, usize)>,
-    prior: f64,
+    log_prior: f64,
     score: f64,
 }
 struct Prefix {
     options: Arc<Options>,
     prior: Vec<f64>,
-    reach: f64,
 }
 #[derive(Clone, Copy)]
 enum Child {
@@ -116,16 +115,34 @@ struct Edge {
     cached: Option<Child>,
 }
 impl Edge {
-    fn prior(&self) -> f64 {
-        self.paths.iter().map(|b| b.prior).sum()
+    fn log_prior(&self) -> f64 {
+        self.paths
+            .iter()
+            .map(|b| b.log_prior)
+            .reduce(log_add_exp)
+            .unwrap()
     }
-    fn rank(&self, value: f64, temperature: f64) -> f64 {
-        let logp = self.prior().ln();
-        let score = logp + temperature * (self.paths[0].score - logp) + 4. * self.stats.q(value);
-        if value > 0. && self.repeats {
-            score - 100.
+    fn prior(&self) -> f64 {
+        self.log_prior().exp()
+    }
+    fn rank(&self, completion: f64, temperature: f64, winning: bool) -> f64 {
+        let logp = self.log_prior();
+        let prior_score = if temperature <= 0. {
+            logp
         } else {
-            score
+            // 竞赛队列首先弹出的别名得分最高。
+            let first = self.paths[0].score;
+            if !logp.is_finite() || !first.is_finite() || !temperature.is_finite() {
+                return f64::NEG_INFINITY;
+            }
+            (temperature - 1.).mul_add(first - logp, first)
+        };
+        let penalty = if winning && self.repeats { 100. } else { 0. };
+        let rank = prior_score + 4. * self.stats.q(completion) - penalty;
+        if rank.is_finite() {
+            rank
+        } else {
+            f64::NEG_INFINITY
         }
     }
 }
@@ -148,7 +165,7 @@ impl Node {
         let branch = Branch {
             prefix: 0,
             path: vec![],
-            prior: 1.,
+            log_prior: 0.,
             score: if noise { -exponential(rng).ln() } else { 0. },
         };
         Self {
@@ -180,56 +197,73 @@ impl Node {
         branch: Branch,
         next: Vec<usize>,
         options: Arc<Options>,
-        prior: Vec<f64>,
+        log_probs: Vec<f64>,
         noise: bool,
         rng: &mut Random,
     ) -> Result<(), String> {
         // 指数竞赛的最早到达者继承父到达时间，其余时钟用无记忆性继续。
-        let first = if noise {
+        let prior: Vec<_> = log_probs.iter().map(|p| p.exp()).collect();
+        let first = if prior.len() == 1 {
+            Some(0)
+        } else if noise {
             Some(rng.choice(&prior)?)
         } else {
             None
         };
-        for (i, &p) in prior.iter().enumerate() {
-            let joint = branch.prior * p;
+        for (i, conditional) in log_probs.into_iter().enumerate() {
+            let log_prior = branch.log_prior + conditional;
             let score = match first {
-                None => joint.ln(),
+                None => log_prior,
                 Some(w) if w == i => branch.score,
-                Some(_) => -((-branch.score).exp() + exponential(rng) / joint).ln(),
+                Some(_) => -log_add_exp(-branch.score, exponential(rng).ln() - log_prior),
             };
             let mut path = branch.path.clone();
             path.push((branch.prefix, i));
             self.agenda.push(Branch {
                 prefix: next[i],
                 path,
-                prior: joint,
+                log_prior,
                 score,
             });
         }
-        self.prefixes.insert(
-            branch.prefix,
-            Prefix {
-                options,
-                prior,
-                reach: branch.prior,
-            },
-        );
+        self.prefixes
+            .insert(branch.prefix, Prefix { options, prior });
         Ok(())
     }
-    fn targets(&self) -> Vec<Supervision> {
+    fn mixed_value(&self) -> f64 {
         let value = self.value.unwrap();
+        let visited = || self.edges.iter().filter(|e| e.stats.visits > 0);
+        let mass: f64 = visited().map(Edge::prior).sum();
+        if mass == 0. {
+            return value;
+        }
+        // 先归一化已访问先验，避免用访问数直接除以极小质量时溢出。
+        let mean: f64 = visited()
+            .map(|e| (e.prior() / mass) * e.stats.q(value))
+            .sum();
+        let visits = self.visits as f64;
+        (value + visits * mean) / (1. + visits)
+    }
+    fn targets(&self, completion: f64) -> Vec<Supervision> {
         let mut delta: IndexMap<usize, Vec<f64>> = IndexMap::new();
-        // 基线是所有合法完整命令的先验乘 exp(4V)。只需回投已访问叶相对基线的增量。
+        // 所有合法命令以混合完成值为基线，只回投实测叶相对基线的增量。
         for edge in &self.edges {
-            let gain = (4. * (edge.stats.q(value) - value)).exp_m1();
+            let gain = (4. * (edge.stats.q(completion) - completion)).exp_m1();
             for path in &edge.paths {
-                for &(p, i) in &path.path {
+                // 先按原路径顺序登记标签，再从叶向根累乘条件质量，深前缀无需相除。
+                for &(p, _) in &path.path {
                     let prefix = &self.prefixes[&p];
                     if prefix.prior.len() > 1 {
                         delta
                             .entry(p)
-                            .or_insert_with(|| vec![0.; prefix.prior.len()])[i] +=
-                            path.prior * gain / prefix.reach;
+                            .or_insert_with(|| vec![0.; prefix.prior.len()]);
+                    }
+                }
+                let mut change = gain;
+                for &(p, i) in path.path.iter().rev() {
+                    change *= self.prefixes[&p].prior[i];
+                    if let Some(row) = delta.get_mut(&p) {
+                        row[i] += change;
                     }
                 }
             }
@@ -242,7 +276,7 @@ impl Node {
                     .prior
                     .iter()
                     .zip(d)
-                    .map(|(base, d)| (base + d).max(1e-30))
+                    .map(|(base, d)| (base + d).max(0.))
                     .collect();
                 let sum: f64 = mass.iter().sum();
                 let target: Vec<_> = mass.iter().map(|x| (x / sum) as f32).collect();
@@ -266,20 +300,23 @@ fn best(n: usize, score: impl Fn(usize) -> f64) -> usize {
 fn exponential(rng: &mut Random) -> f64 {
     -rng.random().clamp(f64::MIN_POSITIVE, 1.).ln()
 }
-fn probabilities(logits: &[f32]) -> Result<Vec<f64>, String> {
+fn log_add_exp(a: f64, b: f64) -> f64 {
+    if a == b {
+        return a + std::f64::consts::LN_2;
+    }
+    a.max(b) + (-(a - b).abs()).exp().ln_1p()
+}
+fn log_softmax(logits: &[f32]) -> Result<Vec<f64>, String> {
     if logits.is_empty() || logits.iter().any(|v| !v.is_finite()) {
         return Err("条件策略输出无效".into());
     }
     let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
-    let mut p: Vec<_> = logits
-        .iter()
-        .map(|v| (f64::from(*v) - max).exp().max(1e-30))
-        .collect();
-    let sum: f64 = p.iter().sum();
-    for v in &mut p {
-        *v /= sum;
+    let mut shifted: Vec<_> = logits.iter().map(|&v| f64::from(v) - max).collect();
+    let normalizer = shifted.iter().map(|v| v.exp()).sum::<f64>().ln();
+    for v in &mut shifted {
+        *v -= normalizer;
     }
-    Ok(p)
+    Ok(shifted)
 }
 enum Pending {
     Encode(bool),
@@ -301,7 +338,10 @@ pub struct Search {
     version: i64,
     completed: usize,
     max_depth: usize,
+    depth_sum: usize,
+    root_return_sum: f64,
     inherited: usize,
+    inherited_edges: usize,
     cycles: usize,
     boundaries: usize,
     cutoffs: usize,
@@ -324,7 +364,10 @@ impl Search {
             version: -1,
             completed: 0,
             max_depth: 0,
+            depth_sum: 0,
+            root_return_sum: 0.,
             inherited: 0,
+            inherited_edges: 0,
             cycles: 0,
             boundaries: 0,
             cutoffs: 0,
@@ -344,6 +387,10 @@ impl Search {
             parent.edges[e].stats.visits += 1;
         }
         self.node = 0;
+        if self.audit {
+            self.depth_sum += self.path.len();
+            self.root_return_sum += value;
+        }
         self.path.clear();
         self.seen.clear();
         self.completed += 1;
@@ -386,7 +433,7 @@ impl Search {
                         branch,
                         next,
                         options,
-                        probabilities(&answer.values)?,
+                        log_softmax(&answer.values)?,
                         noise,
                         rng,
                     )?;
@@ -454,6 +501,9 @@ impl Search {
                         };
                         node.visits += stats.visits;
                         self.inherited += stats.visits as usize;
+                        if self.audit && stats.visits > 0 {
+                            self.inherited_edges += 1;
+                        }
                         node.edges.push(Edge {
                             command,
                             key,
@@ -464,13 +514,7 @@ impl Search {
                         });
                     }
                 } else if front.next.len() == 1 {
-                    let forced_score = branch.score;
-                    node.branch(branch, front.next, front.options, vec![1.], false, rng)?;
-                    // 唯一条件后继继承整条路径的竞赛优先级。
-                    if noise {
-                        let last = node.agenda.last_mut().unwrap();
-                        last.score = forced_score;
-                    }
+                    node.branch(branch, front.next, front.options, vec![0.], false, rng)?;
                 } else {
                     if front.next.is_empty() {
                         return Err("合法前缀没有后继".into());
@@ -498,11 +542,14 @@ impl Search {
                 let plan = self
                     .plan
                     .get_or_insert_with(|| Halving::new(node.edges.len(), self.budget));
-                match plan.next(|i| node.edges[i].rank(node.value.unwrap(), self.temperature)) {
+                let completion = node.mixed_value();
+                // 重复惩罚沿用网络对当前根的胜势判断。
+                let winning = node.value.unwrap() > 0.;
+                match plan.next(|i| node.edges[i].rank(completion, self.temperature, winning)) {
                     Some(i) => i,
                     None => {
                         let i = plan.winner();
-                        let supervision = node.targets();
+                        let supervision = node.targets(completion);
                         return Ok(self.finish(i, supervision, past, reuse));
                     }
                 }
@@ -602,8 +649,17 @@ impl Search {
         let tree = self.updated_tree(past, reuse);
         let root = &self.nodes[0];
         let audit = if self.audit {
-            serde_json::json!({"visits":self.completed,"max_depth":self.max_depth,"boundaries":self.boundaries,"cutoffs":self.cutoffs,"cycles":self.cycles,"inherited":self.inherited,
-                "edges":root.edges.iter().map(|e|serde_json::json!({"command":e.command,"prior":e.prior(),"visits":e.stats.visits,"total":e.stats.total,"repeat":e.repeats})).collect::<Vec<_>>()})
+            serde_json::json!({
+                "visits": self.completed, "depth_sum": self.depth_sum, "max_depth": self.max_depth,
+                "root_value": root.value, "root_return_sum": self.root_return_sum,
+                "completed_value": root.mixed_value(),
+                "boundaries": self.boundaries, "cutoffs": self.cutoffs, "cycles": self.cycles,
+                "inherited": self.inherited, "inherited_edges": self.inherited_edges,
+                "edges": root.edges.iter().map(|e| serde_json::json!({
+                    "command": e.command, "prior": e.prior(), "visits": e.stats.visits,
+                    "total": e.stats.total, "repeat": e.repeats
+                })).collect::<Vec<_>>()
+            })
         } else {
             serde_json::Value::Null
         };

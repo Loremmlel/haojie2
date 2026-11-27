@@ -70,7 +70,15 @@ fn run(
     past: &Tree,
     history: &Repetitions,
 ) -> (SearchResult, Vec<u64>) {
-    let mut search = Search::new(n, 2, 1., true);
+    drive(&mut Search::new(n, 2, 1., true), env, past, history)
+}
+
+fn drive(
+    search: &mut Search,
+    env: &mut impl Environment,
+    past: &Tree,
+    history: &Repetitions,
+) -> (SearchResult, Vec<u64>) {
     let mut rng = testing();
     let mut reply = None;
     let mut encoded = vec![];
@@ -92,6 +100,34 @@ fn run(
                     version: 17,
                 });
             }
+        }
+    }
+}
+
+#[test]
+fn temperature_controls_prefix_races_at_the_root_and_internal_nodes() {
+    let mut env = Line {
+        width: 4,
+        ply_every: 2,
+        cycle: false,
+        start: 0,
+    };
+    for temperature in [0., 1.] {
+        let mut search = Search::new(16, 2, temperature, true);
+        drive(
+            &mut search,
+            &mut env,
+            &Tree::default(),
+            &Repetitions::default(),
+        );
+        assert!(search.nodes[1].edges.len() > 1);
+        for node in &search.nodes {
+            let perturbed = node
+                .agenda
+                .iter()
+                .chain(node.edges.iter().flat_map(|e| &e.paths))
+                .any(|path| path.score != path.log_prior);
+            assert_eq!(perturbed, temperature > 0.);
         }
     }
 }
@@ -208,7 +244,6 @@ fn completed_q_preserves_unseen_mass_and_skips_unchanged_ancestors() {
         Prefix {
             options: Arc::default(),
             prior: vec![0.2, 0.8],
-            reach: 1.,
         },
     );
     n.prefixes.insert(
@@ -216,7 +251,6 @@ fn completed_q_preserves_unseen_mass_and_skips_unchanged_ancestors() {
         Prefix {
             options: Arc::default(),
             prior: vec![0.2, 0.3, 0.5],
-            reach: 0.2,
         },
     );
     for (i, q) in [
@@ -231,7 +265,7 @@ fn completed_q_preserves_unseen_mass_and_skips_unchanged_ancestors() {
             paths: vec![Branch {
                 prefix: 3 + i,
                 path: vec![(0, 0), (1, i)],
-                prior: 0.2 * n.prefixes[&1].prior[i],
+                log_prior: (0.2 * n.prefixes[&1].prior[i]).ln(),
                 score: 0.,
             }],
             stats: Stats {
@@ -241,12 +275,75 @@ fn completed_q_preserves_unseen_mass_and_skips_unchanged_ancestors() {
             },
         });
     }
-    let rows = n.targets();
+    let rows = n.targets(0.);
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].weight, 1.);
     let p = &rows[0].target;
     assert!((p.iter().sum::<f32>() - 1.).abs() < 1e-6 && p[0] > 0.2 && p[1] < 0.3 && p[2] > 0.49);
 }
+#[test]
+fn mixed_value_weights_aliases_and_preserves_unvisited_conditional_mass() {
+    let env = Line {
+        width: 5,
+        ply_every: 1,
+        cycle: false,
+        start: 0,
+    };
+    let mut node = Node::new(env.info(0).unwrap(), false, &mut testing());
+    node.value = Some(0.1);
+    assert_eq!(node.mixed_value(), 0.1);
+    let prior = [0.1_f64, 0.2, 0.2, 0.1, 0.4];
+    node.prefixes.insert(
+        0,
+        Prefix {
+            options: Arc::default(),
+            prior: prior.to_vec(),
+        },
+    );
+    // 前两个别名归入同一命令，第四项已展开但未访问，第五项还在合法域中。
+    for (options, visits, total) in [(vec![0, 1], 2, 1.), (vec![2], 1, -1.), (vec![3], 0, 0.)] {
+        let paths = options
+            .into_iter()
+            .map(|i| Branch {
+                prefix: i + 1,
+                path: vec![(0, i)],
+                log_prior: prior[i].ln(),
+                score: prior[i].ln(),
+            })
+            .collect();
+        node.edges.push(Edge {
+            command: Command::new("end"),
+            key: String::new(),
+            paths,
+            stats: Stats {
+                visits,
+                total,
+                child: None,
+            },
+            repeats: true,
+            cached: None,
+        });
+        node.visits += visits;
+    }
+    let mixed = node.mixed_value();
+    assert!((mixed + 0.05).abs() < 1e-12);
+    let unvisited = &node.edges[2];
+    let rank = unvisited.rank(mixed, 0., node.value.unwrap() > 0.);
+    assert!((rank - (prior[3].ln() + 4. * mixed - 100.)).abs() < 1e-12);
+    let w = [0.5, 0.5, -1., mixed, mixed].map(|q| (4. * q).exp());
+    let normalizer: f64 = prior.iter().zip(w).map(|(p, w)| p * w).sum();
+    let target = &node.targets(mixed)[0].target;
+    for (i, p) in target.iter().enumerate() {
+        assert!((f64::from(*p) - prior[i] * w[i] / normalizer).abs() < 1e-6);
+    }
+    for edge in &mut node.edges[..2] {
+        for branch in &mut edge.paths {
+            branch.log_prior = -1000.;
+        }
+    }
+    assert_eq!(node.mixed_value(), 0.1);
+}
+
 #[test]
 fn only_an_exhausted_single_command_root_skips_simulations() {
     let mut env = Line {
@@ -266,6 +363,171 @@ fn only_an_exhausted_single_command_root_skips_simulations() {
     env.width = 2;
     let (r, _) = run(&mut env, 1, &Tree::default(), &Repetitions::default());
     assert_eq!(r.audit["visits"], 1);
+}
+
+#[test]
+fn ordinary_log_races_match_linear_arrivals_and_pcg_consumption() {
+    let env = Line {
+        width: 3,
+        ply_every: 1,
+        cycle: false,
+        start: 0,
+    };
+    let mut rng = testing();
+    let mut node = Node::new(env.info(0).unwrap(), false, &mut rng);
+    let mut parent = node.agenda.pop().unwrap();
+    parent.log_prior = 0.125_f64.ln();
+    parent.score = -2_f64.ln();
+    let prior = [0.25_f64, 0.5, 0.25];
+    let mut reference = rng.clone();
+    let first = reference.choice(&prior).unwrap();
+    node.branch(
+        parent,
+        vec![1, 2, 3],
+        Arc::default(),
+        prior.map(f64::ln).to_vec(),
+        true,
+        &mut rng,
+    )
+    .unwrap();
+    for (i, branch) in node.agenda.iter().enumerate() {
+        let time = if i == first {
+            2.
+        } else {
+            2. + exponential(&mut reference) / (0.125 * prior[i])
+        };
+        assert!((branch.score + time.ln()).abs() < 1e-12);
+    }
+    let forced = node.agenda.pop().unwrap();
+    let score = forced.score;
+    node.branch(forced, vec![4], Arc::default(), vec![0.], true, &mut rng)
+        .unwrap();
+    assert_eq!(node.agenda.last().unwrap().score, score);
+    assert_eq!(rng.snapshot(), reference.snapshot());
+}
+
+#[test]
+fn deep_prefix_races_and_conditional_targets_survive_linear_underflow() {
+    assert_eq!(
+        log_softmax(&[f32::MAX, f32::MAX]).unwrap(),
+        vec![-std::f64::consts::LN_2; 2]
+    );
+    assert_eq!(log_softmax(&[0., -10_000.]).unwrap()[1], -10_000.);
+    let rare = log_softmax(&[0., (1e-30_f64).ln() as f32]).unwrap();
+    let env = Line {
+        width: 2,
+        ply_every: 1,
+        cycle: false,
+        start: 0,
+    };
+    for noise in [false, true] {
+        let mut rng = testing();
+        let mut node = Node::new(env.info(0).unwrap(), noise, &mut rng);
+        node.value = Some(0.);
+        let mut branch = node.agenda.pop().unwrap();
+        for level in 1..=15 {
+            node.branch(
+                branch,
+                vec![100 + level, level],
+                Arc::default(),
+                rare.clone(),
+                noise,
+                &mut rng,
+            )
+            .unwrap();
+            branch = node.agenda.pop().unwrap();
+            assert!(branch.score.is_finite());
+            node.agenda.clear();
+        }
+        assert_eq!(branch.log_prior.exp(), 0.);
+        assert!((branch.log_prior - 15. * rare[1]).abs() < 1e-10);
+        let last = branch.prefix;
+        node.branch(
+            branch,
+            vec![80, 81],
+            Arc::default(),
+            vec![0.25_f64.ln(), 0.75_f64.ln()],
+            noise,
+            &mut rng,
+        )
+        .unwrap();
+        assert!(node.agenda.iter().all(|b| b.score.is_finite()));
+        let path = node.agenda.remove(0);
+        node.edges.push(Edge {
+            command: Command::new("end"),
+            key: String::new(),
+            paths: vec![path],
+            stats: Stats {
+                visits: 1,
+                total: 0.5,
+                child: None,
+            },
+            repeats: false,
+            cached: None,
+        });
+        let labels = node.targets(0.);
+        let label = labels
+            .iter()
+            .find(|s| Arc::ptr_eq(&s.options, &node.prefixes[&last].options))
+            .unwrap();
+        let mass = 0.25 * 2_f64.exp();
+        assert!((f64::from(label.target[0]) - mass / (mass + 0.75)).abs() < 1e-6);
+        assert!((label.target.iter().sum::<f32>() - 1.).abs() < 1e-6);
+    }
+}
+
+#[test]
+fn aliases_rank_by_joint_log_mass_at_zero_temperature_and_never_sort_nan_first() {
+    let edge = |scores: &[(f64, f64)]| Edge {
+        command: Command::new("end"),
+        key: String::new(),
+        stats: Stats::default(),
+        cached: None,
+        repeats: false,
+        paths: scores
+            .iter()
+            .map(|&(log_prior, score)| Branch {
+                prefix: 0,
+                path: vec![],
+                log_prior,
+                score,
+            })
+            .collect(),
+    };
+    let alias = edge(&[(-1000., -1001.), (-1000., -1005.)]);
+    assert_eq!(alias.prior(), 0.);
+    assert!((alias.log_prior() - (-1000. + std::f64::consts::LN_2)).abs() < 1e-12);
+    assert_eq!(alias.rank(0., 1., false), -1001.);
+    let ordinary = edge(&[(0.25_f64.ln(), -1.), (0.125_f64.ln(), -2.)]);
+    assert!((ordinary.prior() - 0.375).abs() < 1e-12);
+    let expected = 0.75 * 0.375_f64.ln() - 0.25;
+    assert!((ordinary.rank(0., 0.25, false) - expected).abs() < 1e-12);
+    let edges = [
+        edge(&[(f64::NEG_INFINITY, f64::NEG_INFINITY)]),
+        edge(&[(-999.8, -998.)]),
+        alias,
+    ];
+    for (temperature, winner) in [(0., 2), (-1., 2), (1., 1)] {
+        let mut plan = Halving::new(edges.len(), 8);
+        while plan
+            .next(|i| edges[i].rank(0., temperature, false))
+            .is_some()
+        {}
+        assert_eq!(plan.winner(), winner);
+        assert!(
+            edges
+                .iter()
+                .all(|e| !e.rank(0., temperature, false).is_nan())
+        );
+    }
+    let unusable_noise = edge(&[(-3., f64::NEG_INFINITY)]);
+    assert_eq!(unusable_noise.rank(0., 0., false), -3.);
+    assert_eq!(unusable_noise.rank(0., 1., false), f64::NEG_INFINITY);
+    assert_eq!(
+        edge(&[(-3., f64::NAN)]).rank(0., 1., false),
+        f64::NEG_INFINITY
+    );
+    assert_eq!(edge(&[(-3., -3.)]).rank(0., f64::MAX, false), -3.);
 }
 
 #[test]
@@ -294,6 +556,8 @@ fn boundary_fuse_and_cycle_values_are_real() {
     let (r, positions) = run(&mut env, 2, &Tree::default(), &Repetitions::default());
     assert!(positions.contains(&96));
     assert_eq!(r.audit["cutoffs"], 2);
+    assert_eq!(r.audit["depth_sum"], 192);
+    assert_eq!(r.audit["root_return_sum"], 1.5);
     assert_eq!(r.audit["edges"][0]["total"], 0.75);
     env.cycle = true;
     let (r, _) = run(&mut env, 2, &Tree::default(), &Repetitions::default());
@@ -323,13 +587,18 @@ fn reroot_retains_q_only_for_matching_deterministic_child_and_version() {
     let command = serde_json::to_string(&r.command).unwrap();
     let mut past = r.tree;
     env.start = 1;
-    past.descend(&command, format!("{:032x}", env.info(0).unwrap().key.short));
+    past.descend(
+        &command,
+        format!("{:032x}", env.info(0).unwrap().key.short),
+        true,
+    );
     let (r, _) = run(&mut env, 8, &past, &history);
     assert!(r.audit["inherited"].as_u64().unwrap() > 0);
+    assert!(r.audit["inherited_edges"].as_u64().unwrap() > 0);
     past.version = 9;
     let (fresh, _) = run(&mut env, 8, &past, &history);
     assert_eq!(fresh.audit["inherited"], 0);
-    past.descend(&command, "新揭示".into());
+    past.descend(&command, "新揭示".into(), true);
     assert!(past.nodes.is_empty());
     assert_eq!(fresh.audit, run(&mut env, 8, &past, &history).0.audit);
 }
@@ -352,7 +621,7 @@ fn advantageous_root_penalizes_repeated_successor_and_fpu_uses_visited_prior() {
             paths: vec![Branch {
                 prefix: i,
                 path: vec![],
-                prior: p,
+                log_prior: p.ln(),
                 score: p.ln(),
             }],
             cached: None,
@@ -364,8 +633,8 @@ fn advantageous_root_penalizes_repeated_successor_and_fpu_uses_visited_prior() {
             },
         });
     }
-    assert!(n.edges[0].rank(0.8, 0.) < n.edges[1].rank(0.8, 0.));
-    assert!(n.edges[0].rank(-0.8, 0.) > n.edges[1].rank(-0.8, 0.));
+    assert!(n.edges[0].rank(0.8, 0., true) < n.edges[1].rank(0.8, 0., true));
+    assert!(n.edges[0].rank(-0.8, 0., false) > n.edges[1].rank(-0.8, 0., false));
     assert_eq!(n.select(), 1);
     n.value = Some(-0.8);
     assert_eq!(n.select(), 0);
