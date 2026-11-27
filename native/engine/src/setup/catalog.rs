@@ -27,14 +27,10 @@ pub fn from_request(mut request: Value) -> Result<Catalog, String> {
     if request["protocol"] != PROTOCOL || request["ruleset"] != RULESET {
         return Err("protocol/ruleset mismatch".into());
     }
-    let printed: Vec<Value> =
-        serde_json::from_value(request["catalog"].clone()).map_err(|e| e.to_string())?;
     let definitions: Vec<Definition> =
         serde_json::from_value(request["catalog"].take()).map_err(|e| e.to_string())?;
     let mut entries = BTreeMap::new();
-    for (mut d, p) in definitions.into_iter().zip(&printed) {
-        d.printed_mage = p.get("mage").and_then(Value::as_bool);
-        d.printed_aura = p.get("aura").and_then(Value::as_bool);
+    for d in definitions {
         if entries.insert(d.id.key(), std::rc::Rc::new(d)).is_some() {
             return Err("duplicate catalog kind".into());
         }
@@ -44,12 +40,8 @@ pub fn from_request(mut request: Value) -> Result<Catalog, String> {
     }
     let combat = serde_json::from_value(request["combat"].take())
         .map_err(|e| format!("invalid combat rules: {e}"))?;
-    let flags = if let Some(flags) = request.get_mut("traits") {
-        flags.take()
-    } else {
-        serde_json::from_slice::<Value>(RULES).map_err(|e| e.to_string())?["traits"].take()
-    };
-    let traits = serde_json::from_value(flags).map_err(|e| format!("invalid trait rules: {e}"))?;
+    let traits = serde_json::from_value(request["traits"].take())
+        .map_err(|e| format!("invalid trait rules: {e}"))?;
     let pools: BTreeMap<String, Vec<model::Kind>> =
         serde_json::from_value(request["summonPools"].take()).map_err(|e| e.to_string())?;
     for name in ["normal", "ultimate", "shrine"] {

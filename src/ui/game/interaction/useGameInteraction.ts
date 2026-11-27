@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import type { ActionSpec, Command, GamePosition, Player, Point } from '../../../engine';
+import type { ActionSpec, Command, GamePosition, Point } from '../../../engine';
 import {
   actionError,
   allPieces,
@@ -26,7 +26,6 @@ export interface InteractionSource {
   ownsReaction: boolean;
   canChooseHand: boolean;
   canChooseCustomSummon: boolean;
-  handPlayer?: Player;
   beforeSelection?: () => void;
   /** 仅受控更新使未完成选点失效；本地连招保留原语义。 */
   revision?: number;
@@ -43,7 +42,7 @@ export function useGameInteraction(source: InteractionSource) {
   const [choiceCommand, setChoiceCommand] = useState<Command | null>(null);
   const revision = useRef(source.revision);
   const s = source.state;
-  const hand = s.hands[source.handPlayer ?? s.active];
+  const hand = s.hands[s.active];
   const unit = allPieces(s).find((u) => u.id === selectedId);
   const card = hand.find((c) => c.id === cardId);
   const reaction = s.pending[0];
@@ -133,7 +132,7 @@ export function useGameInteraction(source: InteractionSource) {
     const api = latest.current,
       state = api.current();
     if (state.pending.length || !api.canChooseHand) return;
-    const c = state.hands[api.handPlayer ?? state.active].find((v) => v.id === id);
+    const c = state.hands[state.active].find((v) => v.id === id);
     if (!c) return;
     setCardId(id);
     setSelectedId(null);

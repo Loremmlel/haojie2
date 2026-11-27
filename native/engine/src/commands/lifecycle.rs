@@ -1,20 +1,12 @@
 //! 实际回合与个人时钟分别推进。结束效果保留反应队列，清空后才切换玩家。
 use crate::damage::{Source, alive, area_damage, damage, freeze, heal, kill};
-use crate::geometry::{PlacementQuery, Target, covers, empty_for, find_target, targets};
+use crate::geometry::{PlacementQuery, Target, all_cells, covers, empty_for, find_target, targets};
 use crate::model::{Catalog, Failure, Point, State, Unit, ensure, number};
 use crate::preparation::{hand, hand_mut};
 use crate::resolution::{Resolution, faction, reset_unit, template};
 use crate::stats::prune_siphons;
 use serde_json::json;
 
-pub fn all_cells() -> impl Iterator<Item = Point> {
-    (1..=13).flat_map(|y| {
-        (1..=9).map(move |x| Point {
-            x: x as f64,
-            y: y as f64,
-        })
-    })
-}
 pub fn stored(catalog: &Catalog, k: &str) -> bool {
     let d = &catalog[k];
     d.spell.is_some() || d.weapon.is_some() || d.aura || d.tier == "shrine"

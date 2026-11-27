@@ -279,11 +279,7 @@ mod tests {
             lane.host.retain_child(parent, &cmd, child.id);
             key.clone_from(&next);
             parent = child.id;
-            (
-                next,
-                child.id,
-                lane.host.encode_typed(child.id, true).unwrap().1,
-            )
+            (next, child.id, lane.host.encode_typed(child.id).unwrap().1)
         });
         lane.tree = serde_json::from_value(tree).unwrap();
 
@@ -301,7 +297,7 @@ mod tests {
         );
         assert!(Arc::ptr_eq(
             &next_encoding,
-            &lane.host.encode_typed(0, true).unwrap().1
+            &lane.host.encode_typed(0).unwrap().1
         ));
         let (child, origin) = lane.host.search_transition(0, &skip, 27).unwrap();
         assert_eq!((child.id, origin), (skip_id, TransitionOrigin::Retained));

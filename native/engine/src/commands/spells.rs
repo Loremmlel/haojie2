@@ -31,7 +31,7 @@ pub fn cast(
             });
             if k == "8" || k == "u9" {
                 facts["area"] = json!(
-                    crate::lifecycle::all_cells()
+                    crate::geometry::all_cells()
                         .filter(|p| hits(&k, c, *p))
                         .collect::<Vec<_>>()
                 );

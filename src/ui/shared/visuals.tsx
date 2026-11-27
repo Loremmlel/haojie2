@@ -3,7 +3,6 @@ import type { Kind, Player } from '../../engine';
 import { definition } from '../../engine';
 const paths: Record<string, string> = {
   sword: 'M14 3h7v7L9 22l-7-7L14 3Zm0 0 7 7M3 13l8 8M3 21l3-3',
-  shield: 'M12 3 3 7v5c0 5 9 10 9 10s9-5 9-10V7l-9-4Zm0 5v9m-4-5h8',
   heart:
     'M20.8 4.6a5.5 5.5 0 0 0-7.8 0L12 5.7l-1.1-1.1a5.5 5.5 0 0 0-7.8 7.8L12 21l8.8-8.6a5.5 5.5 0 0 0 0-7.8Z',
   target: 'M21 12a9 9 0 1 1-9-9m0 4a5 5 0 1 0 5 5M12 12l9-9m-5 0h5v5',
@@ -24,18 +23,10 @@ const paths: Record<string, string> = {
   clock: 'M12 7v5l3 2M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0Z',
   check: 'm4 12 5 5L20 6',
 };
-export function Icon({
-  name,
-  size = 18,
-  className = '',
-}: {
-  name: string;
-  size?: number;
-  className?: string;
-}) {
+export function Icon({ name, size = 18 }: { name: string; size?: number }) {
   return (
     <svg
-      className={`icon ${className}`}
+      className="icon"
       width={size}
       height={size}
       viewBox="0 0 24 24"

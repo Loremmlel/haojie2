@@ -60,7 +60,7 @@ function slotUnit(s: GamePosition, slot?: EntitySlot) {
   const u = slot ? (slot.landmark ? s.landmarks?.[slot.index] : s.units[slot.index]) : undefined;
   return u?.id === slot?.id ? u : undefined;
 }
-export function entityHandle(s: GamePosition, id: string): EntityHandle | undefined {
+function entityHandle(s: GamePosition, id: string): EntityHandle | undefined {
   let t = table(s),
     h = t?.identities.get(id);
   if (t && (h === undefined || !slotUnit(s, t.slots[h]))) {
@@ -70,15 +70,6 @@ export function entityHandle(s: GamePosition, id: string): EntityHandle | undefi
     h = t?.identities.get(id);
   }
   return h !== undefined && slotUnit(s, t?.slots[h]) ? h : undefined;
-}
-export function entityAt(s: GamePosition, handle: EntityHandle): Unit | undefined {
-  let t = table(s),
-    u = slotUnit(s, t?.slots[handle]);
-  if (t && !u) {
-    t = table(s, true);
-    u = slotUnit(s, t?.slots[handle]);
-  }
-  return u;
 }
 export function pieceById(s: GamePosition, id: string | undefined): Unit | undefined {
   if (id === undefined) return;
@@ -214,9 +205,4 @@ export function forkRuntimePosition<S extends GamePosition>(source: S): S {
   result.units = source.units.map(copyUnit);
   if (source.landmarks) result.landmarks = source.landmarks.map(copyUnit);
   return register(result, table(source));
-}
-
-/** 公开根只登记公开实体，不保留完整状态、随机源或运行器引用。 */
-export function registerPublicPosition<S extends GamePosition>(s: S, source?: GamePosition): S {
-  return tables.has(s) ? s : register(s, source ? table(source) : undefined);
 }

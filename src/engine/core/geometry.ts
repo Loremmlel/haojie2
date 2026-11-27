@@ -4,8 +4,7 @@ import { definition } from '../catalog';
 import { pieceById } from '../runtime/position';
 import { allegiance, getStats, passive, piercing, hasWeapon } from './state';
 import type { AttackDirection, GamePosition, Player, Point, Target, Unit } from '../types';
-export const WIDTH = 9,
-  HEIGHT = 13;
+export const WIDTH = 9;
 export const ALL_CELLS: Point[] = Array.from({ length: 117 }, (_, i) => ({
   x: (i % 9) + 1,
   y: Math.floor(i / 9) + 1,
@@ -355,13 +354,6 @@ export function inSquare(u: Unit, p: Point, radius = 5) {
   return inside(p) && Math.abs(p.x - u.x) <= radius && Math.abs(p.y - u.y) <= radius;
 }
 
-/** 最后一步行进方向，供战斗、预览和 AI 共用。 */
-export function pathDirection(path: Point[]): AttackDirection | undefined {
-  if (path.length < 2) return undefined;
-  const a = path.at(-2)!,
-    b = path.at(-1)!;
-  return b.y < a.y ? 'up' : b.y > a.y ? 'down' : b.x < a.x ? 'left' : 'right';
-}
 export interface AttackRoute {
   direction: AttackDirection;
   path: Point[];

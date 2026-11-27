@@ -3,7 +3,6 @@
 import time
 import math
 
-import numpy as np
 import torch
 from torch.nn import functional as F
 
@@ -117,20 +116,11 @@ class Inference:
                             pinned=self.device.type == "cuda",
                             profile=self.profile,
                             scope="inference.state",
-                            cuda=cuda,
                         )
                         with self.profile.stage(
                             "inference.state.network_submit", cuda=cuda
                         ):
-                            graphs = getattr(self, "state_graphs", None)
-                            replay = (
-                                graphs.evaluate(tensors, roots)
-                                if graphs is not None and version == self.published
-                                else None
-                            )
-                            context, values, aux = (
-                                model.evaluate(*tensors) if replay is None else replay
-                            )
+                            context, values, aux = model.evaluate(*tensors)
                         with self.profile.stage(
                             "inference.state.pack_submit", cuda=cuda
                         ):
@@ -173,9 +163,6 @@ class Inference:
                             [jobs[i][1].arrays for i in selection],
                             self.device,
                             pinned=self.device.type == "cuda",
-                            profile=self.profile,
-                            scope="inference.decode",
-                            cuda=cuda,
                         )
                         with self.profile.stage(
                             "inference.decode.network_submit", cuda=cuda
@@ -352,7 +339,6 @@ class Compute(Inference):
                 pinned=self.device.type == "cuda",
                 profile=self.profile,
                 scope="training.prepare.states",
-                cuda=cuda,
             )
             pinned = self.device.type == "cuda"
             # WDL、价值权重、辅助目标与有效位一次上传，CPU 路径复用同一布局。
@@ -390,9 +376,6 @@ class Compute(Inference):
                     [d[1] for d in decisions],
                     self.device,
                     pinned=self.device.type == "cuda",
-                    profile=self.profile,
-                    scope="training.forward_loss.options",
-                    cuda=cuda,
                 )
                 indices = torch.tensor(
                     [d[0] for d in decisions], dtype=torch.long, pin_memory=pinned

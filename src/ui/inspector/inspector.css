@@ -141,7 +141,6 @@
     letter-spacing: 1px;
     order: 1;
   }
-  .hj-game .inspector .status-tags,
   .hj-game .inspector .charge-meter {
     display: none;
   }
@@ -214,15 +213,6 @@
     display: block !important;
     font-size: 8px;
     margin-top: 6px;
-  }
-  .hj-game .inspector .status-tags {
-    display: flex !important;
-    gap: 3px;
-    margin-top: 5px;
-  }
-  .hj-game .inspector .status-tags span {
-    font-size: 7px;
-    padding: 1px 3px;
   }
   .hj-game .inspector {
     position: relative;

@@ -293,14 +293,7 @@ export function kill(
       const target = targets(s).find((t) =>
         source.base ? t.id === `base-${source.base}` : t.id === source.unit?.id && t.id !== u.id,
       );
-      if (target)
-        damage(
-          s,
-          target,
-          20,
-          { owner: u.owner, unit: snap, kind: 'reflect', retaliated: true },
-          ctx,
-        );
+      if (target) damage(s, target, 20, { owner: u.owner, unit: snap, kind: 'reflect' }, ctx);
     }
   }
   for (const hut of [...s.units])
@@ -455,7 +448,7 @@ export function damage(
         s,
         origin,
         loss * COMBAT_RULES.slayerReflectRate,
-        { owner: snap.owner, unit: snap, kind: 'reflect', retaliated: true },
+        { owner: snap.owner, unit: snap, kind: 'reflect' },
         ctx,
       );
   }
@@ -516,7 +509,7 @@ export function freeze(s: GamePosition, t: Target, source: Source, ctx: Resoluti
     text: '冰冻 · 无法行动',
   });
 }
-export function burn(s: GamePosition, t: Target, source: Source, ctx: Resolution) {
+function burn(s: GamePosition, t: Target, source: Source, ctx: Resolution) {
   if (!t.unit || !alive(s, t.unit) || protectedEffect(s, t, source, ctx)) return;
   t.unit.effects = t.unit.effects.filter((e) => e.type !== 'burn');
   addEffect(s, t.unit, 'burn', source.owner!, 0, 12, 5, source.unit?.id);

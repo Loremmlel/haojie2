@@ -187,8 +187,7 @@ fn handle(
             let d = crate::ai::settings::Difficulty::parse(
                 request["difficulty"].as_str().unwrap_or("easy"),
             )?;
-            let groups =
-                crate::ai::candidates::groups(&state, d, request["lean"] == true, catalog)?;
+            let groups = crate::ai::candidates::groups(&state, d, false, catalog)?;
             Ok(json!(groups.into_iter().map(|mut g|{let commands=g.commands(&state,catalog).to_vec();json!({"family":g.family,"keep":g.keep,"priority":g.priority,"commands":commands})}).collect::<Vec<_>>()))
         }
         "classic-evaluate" => {
@@ -259,11 +258,7 @@ fn handle(
             if !["classic", "shrine"].contains(&rules) {
                 return Err("unknown rules mode".into());
             }
-            let mut state = runtime::create(seed as i64 as u32, rules == "shrine", catalog)?;
-            if request["clearHistory"] == true {
-                state.events.clear();
-                state.log = Default::default();
-            }
+            let state = runtime::create(seed as i64 as u32, rules == "shrine", catalog)?;
             let observation = runtime::observe(&state, runtime::viewer(&state))?;
             resident.state = Some(state);
             resident.revision += 1;

@@ -27,7 +27,7 @@ import { withRandomSource, type RandomSource } from '../core/random';
 import { synthesize } from '../setup/synthesis';
 import { normalizeLegacyGuards } from '../core/protection';
 import { clonePosition } from '../core/clone';
-import { forkPosition, commitPosition, createPositionFork } from '../core/branch';
+import { forkPosition, createPositionFork } from '../core/branch';
 import { definition } from '../catalog';
 import {
   chargeAction,
@@ -342,7 +342,7 @@ function transition<S extends GamePosition>(
   let s = previous;
   const prepared = preview ? prepareInspection(s, c, queries) : false;
   if (prepared === true) return previous;
-  s = queries ? (queries.fork() as S) : forkPosition(previous, !preview);
+  s = queries ? (queries.fork() as S) : forkPosition(previous);
   normalizeLegacyGuards(s);
   s.events = [];
   const next = withRandomSource(s, randomSource, () => {
@@ -492,12 +492,11 @@ function transition<S extends GamePosition>(
   });
   // 正式成功结果导出独立纯数据；预检和失败都丢弃分支，与 Rust 一致。
   if (preview) return next;
-  const committed = commitPosition(next);
   return exportSnapshot
     ? isRuntimePosition(previous)
-      ? clonePosition(committed)
-      : exportOwnedPosition(committed)
-    : committed;
+      ? clonePosition(next)
+      : exportOwnedPosition(next)
+    : next;
 }
 function hasRandomState(s: GamePosition): s is GameState {
   return 'seed' in s && typeof s.seed === 'number' && 'rng' in s && typeof s.rng === 'number';

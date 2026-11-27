@@ -42,18 +42,6 @@
 .hj-game .ultimate-summon:hover:not(:disabled) {
   background: linear-gradient(115deg, #ecd797, #fff3d2, #e8d49a);
 }
-.hj-game .craft-button {
-  width: 100%;
-  margin-top: 13px;
-  border-radius: 8px;
-  border: 1px solid #d1a65b;
-  font-size: 10px;
-  min-height: 41px;
-  background: linear-gradient(130deg, #f6e6bc, #eac08f);
-  color: #8a542b;
-  line-height: 1.6;
-  padding: 7px !important;
-}
 @container haojie (max-width: 820px) {
   .hj-game .summon-controls {
     display: grid;
@@ -75,10 +63,6 @@
   }
   .hj-game .summon-controls strong {
     font-size: 14px;
-  }
-  .hj-game .craft-button {
-    min-height: 35px;
-    font-size: 10px;
   }
 }
 

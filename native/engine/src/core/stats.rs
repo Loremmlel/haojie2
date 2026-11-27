@@ -1,19 +1,14 @@
 use crate::geometry::{Target, attack_path, cell_iter};
 use crate::model::{Catalog, Kind, State, Unit, extra_number};
 use crate::movement::{mobility, reserve};
-use serde::Serialize;
-use std::borrow::Cow;
 
-#[derive(Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone)]
 pub struct Stats {
     pub attack: f64,
     pub range: f64,
     pub actions: f64,
     pub remaining: f64,
-    #[serde(rename = "move")]
     pub movement: f64,
-    pub mode: Cow<'static, str>,
     pub operation_limit: f64,
     pub operations_left: f64,
     pub frozen: bool,
@@ -146,7 +141,6 @@ pub fn stats(s: &State, u: &Unit, catalog: &Catalog) -> Stats {
         actions: actions.max(0.0),
         remaining,
         movement,
-        mode: Cow::Borrowed(u.mode.as_str()),
         operation_limit: mobility.limit,
         operations_left: left,
         frozen,

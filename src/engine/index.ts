@@ -28,14 +28,11 @@ export {
   now,
   passive,
   age,
-  storageRemaining,
 } from './core/state';
 export {
   WIDTH,
-  HEIGHT,
   ALL_CELLS,
   cells,
-  occupant,
   occupants,
   targetAt,
   targets,
@@ -49,7 +46,6 @@ export {
   expansionAnchors,
   validAttackRoute,
   piercingTargets,
-  pathDirection,
   other,
   basePoint,
 } from './core/geometry';

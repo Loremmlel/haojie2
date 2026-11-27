@@ -41,7 +41,7 @@ export class RuleError extends Error {
 let inspectionDepth = 0;
 let presentationDepth = 0;
 /** 同步训练步保留原始规则事件与序号，只省略稍后会被清空的展示事实和日志。 */
-export function withoutRulePresentation<T>(fn: () => T): T {
+function withoutRulePresentation<T>(fn: () => T): T {
   presentationDepth++;
   try {
     return withoutEventFacts(fn);
@@ -336,7 +336,6 @@ export function getStats(s: GamePosition, u: Unit): Stats {
     actions: Math.max(0, actions),
     remaining: availableAttack,
     move,
-    mode: u.mode,
     operationLimit,
     operationsLeft,
     frozen,
@@ -432,7 +431,4 @@ export function addEffect(
     ...(sourceId === undefined ? {} : { sourceId }),
     ...(global ? { global: true } : {}),
   });
-}
-export function storageRemaining(s: GamePosition, c: Card) {
-  return c.expiresAt === undefined ? null : c.expiresAt - s.turns[s.active];
 }

@@ -14,13 +14,18 @@ import {
   dispatch,
   getStats,
   parseSession,
-  pathDirection,
   redo,
   template,
   undo,
   unitActions,
 } from '../../src/engine';
-import type { AttackDirection, Command, Source } from '../../src/engine';
+import type { AttackDirection, Command, Point, Source } from '../../src/engine';
+const pathDirection = (path: Point[]): AttackDirection | undefined => {
+  if (path.length < 2) return undefined;
+  const a = path.at(-2)!,
+    b = path.at(-1)!;
+  return b.y < a.y ? 'up' : b.y > a.y ? 'down' : b.x < a.x ? 'left' : 'right';
+};
 import { damage, resolution } from '../../src/engine/commands/combat';
 import { withRandomSource } from '../../src/engine/core/random';
 import {

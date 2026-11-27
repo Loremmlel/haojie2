@@ -31,7 +31,7 @@ import {
   template,
 } from '../core/state';
 import type { GamePosition, Player, Source, Unit } from '../types';
-export function processIceMarks(s: GamePosition, ctx: Resolution, only?: Unit) {
+function processIceMarks(s: GamePosition, ctx: Resolution, only?: Unit) {
   for (const mark of [...s.iceMarks]) {
     if (only && mark.sourceId !== only.id) continue;
     const u = s.units.find((v) => v.id === mark.sourceId);

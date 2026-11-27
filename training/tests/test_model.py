@@ -2,7 +2,8 @@
 
 from collections import Counter
 import copy
-from pathlib import Path
+from dataclasses import dataclass
+from functools import cached_property
 import unittest
 from unittest.mock import Mock, patch
 
@@ -10,69 +11,36 @@ import numpy as np
 import torch
 
 from training.haojie import evaluation
-from training.haojie.legacy_model import LegacyNetwork, V5Network, v5_layout
+from training.haojie.legacy_model import V5Network, v5_layout
 from training.haojie.model import (
     ModelConfig,
     Network,
     collate_states,
     collate_options,
     expectation,
-    wdl_target,
 )
 from training.haojie.native import Environment
-from training.haojie.native_pool import NativePool, PackedInputs, Request
+from training.haojie.native_pool import NativePool, PackedInputs
 from training.haojie.runtime.compute import Compute
 from training.haojie.runtime.config import Config
 from training.haojie.runtime.gpu import Local
-from training.haojie.runtime.state_graph import StateGraphs
 from training.haojie.runtime.storage import GameBuffer, Replay, TrainingSample
+
+
+@dataclass
+class FakeRequest:
+    op: str
+    context: object
+    arrays: tuple
+
+    @cached_property
+    def sizes(self):
+        return tuple(len(a) for a in self.arrays[:3])
 
 
 class ModelTests(unittest.TestCase):
     def setUp(self):
         torch.set_num_threads(1)
-
-    @unittest.skipUnless(
-        torch.cuda.is_available()
-        and torch.cuda.is_bf16_supported(including_emulation=False),
-        "需要原生 BF16 CUDA",
-    )
-    @torch.inference_mode()
-    def test_active_graph_outputs_survive_another_stream_and_publication(self):
-        model = Network(ModelConfig(32, 1, 4, 2)).cuda().eval()
-        graphs = StateGraphs(model, [(2, 8, 8)])
-        static = graphs.buckets[2, 8, 8][0]
-        streams = [torch.cuda.Stream() for _ in range(2)]
-        addresses = [p.data_ptr() for p in graphs.model.parameters()]
-        saved = []
-        for version in range(2):
-            if version:
-                model.auxiliary[-1].bias.add_(0.5)
-                graphs.publish(model)
-            for roots, stream in enumerate(streams):
-                inputs = [torch.zeros_like(t) for t in static]
-                inputs[1].fill_(True)
-                inputs[3].fill_(True)
-                inputs[0].normal_()
-                inputs[2].normal_()
-                inputs[4].copy_(torch.arange(8, device="cuda"))
-                stream.wait_stream(torch.cuda.current_stream())
-                with torch.cuda.stream(stream):
-                    for t in inputs:
-                        t.record_stream(stream)
-                    ctx, v, a = graphs.evaluate(inputs, roots)
-                    ref, rv, ra = model.evaluate(*inputs)
-                    saved.append(
-                        ((*ctx, v, a), (*(t[:roots] for t in ref), rv, ra[:roots]))
-                    )
-            for stream in streams:
-                torch.cuda.current_stream().wait_stream(stream)
-        self.assertEqual(addresses, [p.data_ptr() for p in graphs.model.parameters()])
-        self.assertIsNone(graphs.evaluate([t[:1] for t in static], 1))
-        self.assertEqual(graphs.hits, 4)
-        for got, expected in saved:
-            for a, b in zip(got, expected, strict=True):
-                torch.testing.assert_close(a, b, atol=0, rtol=0)
 
     def test_mixed_state_batch_preserves_reply_order_lengths_and_encode_cache(self):
         with Environment(713) as env:
@@ -85,15 +53,11 @@ class ModelTests(unittest.TestCase):
         ex.model.eval()
         ex.profile.enabled = True
         ex.published = 8
-        ex.state_graphs = Mock()
-        ex.state_graphs.evaluate.side_effect = AssertionError(
-            "历史版本必须使用自己的权重"
-        )
         ex.stats, ex.contexts, ex.current_encodings = Counter(), {}, {}
         requests = [
-            Request("value", 1, a),
-            Request("encode", 2, b),
-            Request("value", 3, b),
+            FakeRequest("value", 1, a),
+            FakeRequest("encode", 2, b),
+            FakeRequest("value", 3, b),
         ]
         for i, req in enumerate(requests):
             req.token = (i, 0)
@@ -186,9 +150,9 @@ class ModelTests(unittest.TestCase):
         x, logits, aux = a.model.encode(*collate_states([state], "cpu"))
         self.assertEqual((logits.dtype, aux.dtype), (torch.float32, torch.float32))
         torch.testing.assert_close(expectation(logits), -expectation(logits.flip([-1])))
-        z = torch.tensor([1.0, 0.0, -1.0, 0.25])
-        torch.testing.assert_close(wdl_target(-z), wdl_target(z).flip([-1]))
-        torch.nn.functional.cross_entropy(logits, wdl_target(z[:1])).backward()
+        torch.nn.functional.cross_entropy(
+            logits, torch.tensor([[1.0, 0.0, 0.0]])
+        ).backward()
         self.assertGreater(a.model.blocks[0].qkv.weight.grad.abs().sum().item(), 0)
         self.assertEqual(x[0].dtype, torch.bfloat16)
         a.update([row])
@@ -351,23 +315,18 @@ class ModelTests(unittest.TestCase):
             ):
                 torch.testing.assert_close(restored, expected, rtol=0, atol=0)
             options = collate_options([choices], "cpu")
-            cfg = ModelConfig(32, 1, 4, 2)
-            board = LegacyNetwork(cfg, relative_policy=True)
-            board.enable_material_value(torch.randn(6, 136))
-            board.board_value.weight.fill_(0.2)
-            for net in (LegacyNetwork(cfg), board, V5Network(cfg)):
-                net.eval()
-                with patch(
-                    "training.haojie.legacy_model.v5_layout",
-                    side_effect=lambda s, r, g: (s, r, g),
-                ):
-                    before, v, aux = net.evaluate(*old_inputs)
-                after, new_v, new_aux = net.evaluate(*inputs)
-                for a, b in zip(
-                    (*before, v, aux, net.decode(before, *options)),
-                    (*after, new_v, new_aux, net.decode(after, *options)),
-                ):
-                    torch.testing.assert_close(a, b, rtol=0, atol=0)
+            net = V5Network(ModelConfig(32, 1, 4, 2)).eval()
+            with patch(
+                "training.haojie.legacy_model.v5_layout",
+                side_effect=lambda s, r, g: (s, r, g),
+            ):
+                before, v, aux = net.evaluate(*old_inputs)
+            after, new_v, new_aux = net.evaluate(*inputs)
+            for a, b in zip(
+                (*before, v, aux, net.decode(before, *options)),
+                (*after, new_v, new_aux, net.decode(after, *options)),
+            ):
+                torch.testing.assert_close(a, b, rtol=0, atol=0)
 
     def test_record_counts_and_gradients_match_separate_bf16_reductions(self):
         net = Network(ModelConfig(16, 1, 4, 2))
@@ -440,29 +399,19 @@ class ModelTests(unittest.TestCase):
             pooled[0], torch.cat((x[:, 0], x[:, 2], x[:, 5]), -1)
         )
 
-    def test_real_history_is_read_only(self):
-        paths = [
-            Path("artifacts/qa/bf16-relative-20261121/frozen/model-00148614.pt"),
-            Path("artifacts/training/训练-20261108234645/models/model-00003072.pt"),
-            Path("artifacts/training/棋种价值续训-20261124/models/model-00000000.pt"),
-        ]
-        available = [p for p in paths if p.exists()]
-        if not available:
-            self.skipTest("本机未保存历史快照")
+    def test_v5_is_read_only_and_rejects_v3_v4(self):
+        net = V5Network(ModelConfig(32, 1, 4, 2))
+        frozen = V5Network.from_weights(net.state_dict(), "cpu")
+        self.assertFalse(any(p.requires_grad for p in frozen.parameters()))
+        with self.assertRaisesRegex(ValueError, "v6"):
+            Network.from_weights(frozen.state_dict(), "cpu")
         with Environment(713) as env, torch.inference_mode():
             _, state = env.encode()
             _, options = env.decode(0)
-            for path in available:
-                with self.subTest(path=path):
-                    network = evaluation.load(path, "cpu")
-                    self.assertIsInstance(network, LegacyNetwork)
-                    self.assertFalse(any(p.requires_grad for p in network.parameters()))
-                    with self.assertRaisesRegex(ValueError, "v6"):
-                        Network.from_weights(network.state_dict(), "cpu")
-                    context, v, _ = network.evaluate(*collate_states([state], "cpu"))
-                    logits = network.decode(context, *collate_options([options], "cpu"))
-                    self.assertTrue(torch.isfinite(v).all())
-                    self.assertTrue(torch.isfinite(logits[0, : len(options[0])]).all())
+            context, v, _ = frozen.evaluate(*collate_states([state], "cpu"))
+            logits = frozen.decode(context, *collate_options([options], "cpu"))
+            self.assertTrue(torch.isfinite(v).all())
+            self.assertTrue(torch.isfinite(logits[0, : len(options[0])]).all())
 
     def test_replay_sparse_paths_and_integer_references(self):
         with Environment(713) as env:
@@ -477,7 +426,7 @@ class ModelTests(unittest.TestCase):
             np.array([[2, 1, 2, 0], [2, 2, 2, 1]], np.int32),
         )
         game = GameBuffer(dict(id=1, opponent="self"))
-        game.sample(state, [(options, np.full(5, 0.2, np.float32), 1.0)], 1, 1, 0)
+        game.sample(state, [(options, np.full(5, 0.2, np.float32), 1.0)], 1, 1)
         data = game.flush()
         chunk = data["chunks"][0]
         self.assertLess(

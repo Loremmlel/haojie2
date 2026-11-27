@@ -328,6 +328,7 @@ impl Decoder {
                    "focus":front.focus, "choices":front.commands})
         })
     }
+    #[cfg(test)]
     pub fn trace(
         &mut self,
         s: &State,

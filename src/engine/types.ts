@@ -290,7 +290,6 @@ export interface Stats {
   operationsLeft: number;
   frozen: boolean;
   stunned: boolean;
-  mode: Mode;
 }
 export interface Target extends Point {
   id: string;
@@ -303,7 +302,6 @@ export interface Source {
   unit?: Unit;
   kind: 'attack' | 'spell' | 'skill' | 'status' | 'collision' | 'reflect' | 'sacrifice' | 'expire';
   path?: Point[];
-  retaliated?: boolean;
   creditFriendly?: boolean;
   ignoreHead?: boolean;
   modified?: boolean;

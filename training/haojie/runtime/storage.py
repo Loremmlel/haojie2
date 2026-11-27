@@ -84,7 +84,6 @@ class GameBuffer:
             if previous is not None
             else {
                 "chunks": [],
-                "commands": [],
                 "bytes": 0,
                 "credited": 0,
                 "metadata": {
@@ -102,15 +101,12 @@ class GameBuffer:
         if self.metadata.get("format") != self.format:
             raise ValueError("轨迹格式不兼容，请新建训练目录")
 
-    def sample(self, bundle, decisions, actor, ply, version):
-        self.samples.append(
-            (bundle, decisions, actor, ply, version, self.metadata["steps"])
-        )
+    def sample(self, bundle, decisions, actor, ply):
+        self.samples.append((bundle, decisions, actor, ply, self.metadata["steps"]))
 
-    def transition(self, info, command):
+    def transition(self, info):
         self.metadata["steps"] += 1
         self.metadata["timeline"].append([info["ply"], *info["metrics"]])
-        self.data["commands"].append(command)
         self.metadata["winner"] = info["winner"]
         self.metadata["status"] = (
             "terminal" if info["winner"] is not None else "running"
@@ -118,7 +114,7 @@ class GameBuffer:
 
     def flush(self):
         if self.samples:
-            bundles, decisions, actors, plies, versions, steps = zip(*self.samples)
+            bundles, decisions, actors, plies, steps = zip(*self.samples)
             states, records, owners, relations, entity_ids, record_ids = zip(*bundles)
 
             def offsets(arrays):
@@ -162,7 +158,6 @@ class GameBuffer:
                 weights=np.asarray(weights),
                 actors=np.asarray(actors),
                 plies=np.asarray(plies),
-                versions=np.asarray(versions),
                 steps=np.asarray(steps),
                 # 同一步可先在途、再按终局抽样。去重位随片段释放，无需常驻全局位置表。
                 sampled_sources=np.zeros(len(steps), np.uint8),
@@ -283,11 +278,7 @@ class Replay:
             future = timeline[index] if index < len(timeline) else None
             aux = np.zeros(4, np.float32)
             if future:
-                current = (
-                    timeline[step - 1][1:]
-                    if step
-                    else meta["game"].get("initial_metrics", [0.0] * 4)
-                )
+                current = timeline[step - 1][1:] if step else [0.0] * 4
                 aux[:] = (np.asarray(future[1:]) - current) * (1 if actor == 1 else -1)
             sample = TrainingSample(
                 state,

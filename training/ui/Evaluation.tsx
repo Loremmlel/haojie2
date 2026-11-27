@@ -99,7 +99,7 @@ export function Evaluation({
         {history
           ? `每次历史归档对比基线与上一版 · 每个对手 ${status?.games ?? games} 局`
           : interval
-            ? `自对弈阶段每 ${Number((interval / 60).toFixed(2))} 分钟一轮`
+            ? `训练启动后每 ${Number((interval / 60).toFixed(2))} 分钟一轮`
             : '不再启动新一轮'}{' '}
         {history ? ' · 按归档顺序逐轮执行' : ' · 三档各 4 局 · 独立运行，上一轮结束后才启动下一轮'}
       </p>
@@ -205,7 +205,7 @@ export function Evaluation({
         <p>
           {history
             ? '首个训练后版本保存为基线，下一次历史归档后开始对比。'
-            : '启动训练并进入自对弈后开始计时。'}
+            : '训练启动后按配置间隔计时。'}
           每轮冻结权重，镜像对共享种子并交换先后手。
         </p>
       )}

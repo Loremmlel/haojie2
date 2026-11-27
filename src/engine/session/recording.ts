@@ -26,7 +26,7 @@ export interface RecordedSave {
 }
 
 /** 忽略对象字段顺序和未序列化的 undefined，比较全部规则、随机及表现字段。 */
-export function stateText(value: unknown): string {
+function stateText(value: unknown): string {
   return JSON.stringify(value, (_key, item) =>
     item && typeof item === 'object' && !Array.isArray(item)
       ? Object.fromEntries(

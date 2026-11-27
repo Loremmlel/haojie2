@@ -23,7 +23,6 @@ import { allegiance, asTarget, passive, template } from '../../engine/core/state
 import type { Card, GameState, Player, Point, Unit } from '../../engine/types';
 import { actionWindow, hitDistance, occupantsAt, statsFor } from './spatial';
 import { baseThreat, incoming, markFollowUp, payloadOpportunity, readyAttack } from './threats';
-export { baseThreat } from './threats';
 /** 可调的策略估值，不是规则属性或概率；必须留在 AI 层。 */
 const passives: Partial<Record<Unit['kind'], number>> = {
   2: 16,
@@ -150,7 +149,7 @@ export function unitValue(
     if (e.type === 'mark') value -= 5 * 0.9 * markFollowUp(s, asTarget(u), e.owner, e.until);
   return value;
 }
-export function cardValue(s: GameState, c: Card, owner: Player): number {
+function cardValue(s: GameState, c: Card, owner: Player): number {
   const d = definition(c.kind);
   if (d.aura) return (auraValue[c.kind] ?? 50) * 0.75;
   if (d.tier === 'shrine' && d.weapon !== undefined) return shrinePrior(c.kind) * 0.6;
@@ -176,7 +175,7 @@ export function cardValue(s: GameState, c: Card, owner: Player): number {
   return (values[c.kind] ?? 20) * Math.min(1, 0.4 + Math.max(0, remaining - 1) * 0.17);
 }
 /** 人头购买的是未来抽牌的升级机会，不是额外一整个单位。囤积价值应饱和，不能为保留16人头而放弃八次有用升级。 */
-export function headValue(heads: number): number {
+function headValue(heads: number): number {
   return (
     Math.min(2, heads) * 3 +
     Math.min(2, Math.max(0, heads - 2)) * 2 +

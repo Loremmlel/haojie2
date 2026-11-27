@@ -3,7 +3,7 @@ import type { CSSProperties, ReactNode } from 'react';
 import { definition } from '../../../engine';
 import { MOVE_MS, type Cue } from './plan';
 
-export const routePath = (route: Cue['route']) =>
+const routePath = (route: Cue['route']) =>
   route.map((p, i) => `${i ? 'L' : 'M'}${p.x} ${p.y}`).join(' ');
 const at = (p: Cue['to']) => `translate(${p.x} ${p.y})`;
 
@@ -161,7 +161,7 @@ function Area({ cue }: { cue: Cue }) {
             }
           >
             <rect x="-48" y="-48" width="96" height="96" rx="4" className="vfx-area-wash" />
-            {k === 'storm' || k === 'burn' ? (
+            {k === 'storm' ? (
               <>
                 <path
                   className="vfx-flame"

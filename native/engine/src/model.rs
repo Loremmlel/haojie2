@@ -73,10 +73,6 @@ pub struct Point {
 
 #[derive(Deserialize)]
 pub struct Definition {
-    #[serde(skip)]
-    pub printed_mage: Option<bool>,
-    #[serde(skip)]
-    pub printed_aura: Option<bool>,
     pub id: Kind,
     pub name: String,
     pub tier: String,
@@ -638,11 +634,7 @@ pub fn number(v: &Value) -> f64 {
 }
 pub fn extra_number(u: &Unit, key: &str) -> f64 {
     match key {
-        "charge" => return u.reserve.charge,
-        "readyCharge" => return u.reserve.ready_charge,
-        "lastCharge" => return u.reserve.last_charge,
         "deployedAt" => return u.deployed_at,
-        "upgrades" => return u.upgrades,
         "kills" => return u.kills,
         "attackBonus" => return u.attack_bonus,
         "rangeBonus" => return u.range_bonus,

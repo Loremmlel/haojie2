@@ -55,8 +55,6 @@ pub struct RequestView {
     model: i64,
     kind: u32,
     array_count: u32,
-    key: *const u8,
-    key_len: usize,
     arrays: [CArray; 6],
 }
 
@@ -177,26 +175,12 @@ pub unsafe extern "C" fn hc_pool_take_slot(
     })
 }
 
-/// # Safety
-/// 槽中的数组在显式释放之前有效。
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn hc_pool_request_count(pool: *const Pool, slot: usize) -> usize {
-    checked(unsafe { pool_ref(pool) }, usize::MAX, |pool| {
-        Ok(pool.request_batch(slot)?.lock().unwrap().len())
-    })
-}
-
-fn request_view(item: &super::RequestEnvelope, include_key: bool) -> RequestView {
+fn request_view(item: &super::RequestEnvelope) -> RequestView {
     let values = item.arrays();
     let mut arrays = [CArray::default(); 6];
     for (view, value) in arrays.iter_mut().zip(&values) {
         *view = CArray::from_array(value);
     }
-    let key = if include_key {
-        item.request.key.legacy()
-    } else {
-        ""
-    };
     RequestView {
         id: item.id,
         lane: item.lane as u64,
@@ -206,27 +190,8 @@ fn request_view(item: &super::RequestEnvelope, include_key: bool) -> RequestView
         model: item.model,
         kind: item.request.kind,
         array_count: values.len() as u32,
-        key: key.as_ptr(),
-        key_len: key.len(),
         arrays,
     }
-}
-/// # Safety
-/// out 可写，所有借用数组在当前批次释放前有效。
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn hc_pool_request_view(
-    pool: *const Pool,
-    slot: usize,
-    index: usize,
-    out: *mut RequestView,
-) -> i32 {
-    checked(unsafe { pool_ref(pool) }, 0, |pool| {
-        let held = pool.request_batch(slot)?.lock().unwrap();
-        let item = held.get(index).ok_or("请求批次索引越界")?;
-        span(out, 1)?;
-        unsafe { out.write(request_view(item, true)) };
-        Ok(1)
-    })
 }
 /// # Safety
 /// out 必须容纳 count 个视图，批量读取省去逐条加锁、FFI 和诊断用 SHA。
@@ -255,7 +220,7 @@ pub unsafe extern "C" fn hc_pool_request_views(
         for (i, item) in held.iter().enumerate() {
             let key = item.request.key.short;
             let view = BatchView {
-                request: request_view(item, false),
+                request: request_view(item),
                 token: [key as u64, (key >> 64) as u64],
                 retained: item.retained.as_ptr(),
                 retained_len: item.retained.len(),
@@ -476,20 +441,21 @@ mod tests {
                     .unwrap()["error"]
                     .is_string()
             );
-            assert_eq!(hc_pool_request_count(&pool, 2), usize::MAX);
+            assert_eq!(hc_pool_request_views(&pool, 2, ptr::null_mut(), 0), 0);
         }
     }
-    fn respond(pool: &Pool, version: i64) {
-        let count = unsafe { hc_pool_request_count(pool, 0) };
-        let mut views = vec![];
-        for i in 0..count {
-            let mut view = std::mem::MaybeUninit::uninit();
-            assert_eq!(
-                unsafe { hc_pool_request_view(pool, 0, i, view.as_mut_ptr()) },
-                1
-            );
-            views.push(unsafe { view.assume_init() });
-        }
+    fn respond(pool: &Pool, count: usize, version: i64) {
+        let mut views: Vec<_> = (0..count)
+            .map(|_| std::mem::MaybeUninit::<BatchView>::uninit())
+            .collect();
+        assert_eq!(
+            unsafe { hc_pool_request_views(pool, 0, views.as_mut_ptr().cast(), count) },
+            1
+        );
+        let views: Vec<RequestView> = views
+            .into_iter()
+            .map(|v| unsafe { v.assume_init() }.request)
+            .collect();
         let outputs: Vec<Vec<f32>> = views
             .iter()
             .map(|v| {
@@ -551,22 +517,22 @@ mod tests {
         pool.control(json!({"op":"assign","lane":0,"game":{"id":0,"seed":713,"learner":1,"opponent":"self","ply_limit":0},
             "rng":{"bit_generator":"PCG64","state":{"state":"17","inc":"31"},"has_uint32":0,"uinteger":0},"restored":null})).unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
+        let first_count = loop {
             assert!(Instant::now() < deadline, "正常初始局面未进入神经决策");
             let requests = unsafe { hc_pool_take_slot(&pool, 0, 8, 2, -1, 0) };
             assert_ne!(requests, usize::MAX);
             if requests > 0 {
-                break;
+                break requests;
             }
             unsafe { hc_pool_release_requests(&pool, 0) };
             acknowledge(&pool);
-        }
+        };
         pool.control(json!({"op":"pause"})).unwrap();
         assert_eq!(
             pool.control(json!({"op":"barrier"})).unwrap()["ready"],
             false
         );
-        respond(&pool, 7);
+        respond(&pool, first_count, 7);
         assert_eq!(
             pool.control(json!({"op":"barrier"})).unwrap()["ready"],
             true
@@ -589,7 +555,7 @@ mod tests {
             let requests = unsafe { hc_pool_take_slot(&pool, 0, 8, 2, -1, 0) };
             assert_ne!(requests, usize::MAX);
             if requests > 0 {
-                respond(&pool, 7);
+                respond(&pool, requests, 7);
             } else {
                 unsafe { hc_pool_release_requests(&pool, 0) };
             }

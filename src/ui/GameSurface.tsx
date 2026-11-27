@@ -42,7 +42,7 @@ export function GameSurface({
   const { state } = game;
   const busy = local ? local.computer.busy : !!online?.blocked;
   return (
-    <div ref={game.scope} className="hj-game v2-game" style={playerStyle(game.controller)}>
+    <div ref={game.scope} className="hj-game" style={playerStyle(game.controller)}>
       <UnitReferenceProvider state={state} onOpenChange={local?.setReferenceOpen}>
         <GameHeader
           sound={game.sound}

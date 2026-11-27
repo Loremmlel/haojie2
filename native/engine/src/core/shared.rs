@@ -1,11 +1,13 @@
 //! 状态分支共享扩展映射，写入先分离映射，再分离实际修改字段的 JSON 子树。
 //! 与 TS forkPosition 对应；不可变键共享，普通 Clone 的值仍独立，保持原 Map 的序列化和键操作顺序。
-use indexmap::{IndexMap, map::Entry};
+use indexmap::IndexMap;
+#[cfg(test)]
+use indexmap::map::Entry;
 use rustc_hash::FxBuildHasher;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, ser::SerializeMap};
 use serde_json::{Map, Value};
 use std::{
-    ops::{Deref, DerefMut, Index},
+    ops::{Deref, DerefMut},
     rc::Rc,
 };
 
@@ -49,6 +51,7 @@ impl ValueMap {
         Self(Rc::clone(&self.0))
     }
     /// 白名单视图只共享选中的字段；没有指回完整权威映射的指针。
+    #[cfg(test)]
     pub fn select(&self, keys: &[&str]) -> Self {
         Self(Rc::new(
             keys.iter()
@@ -60,12 +63,10 @@ impl ValueMap {
                 .collect(),
         ))
     }
-    pub fn get(&self, key: &str) -> Option<&Value> {
-        self.0.get(key).map(Rc::as_ref)
-    }
     pub fn iter(&self) -> impl Iterator<Item = (&str, &Value)> {
         self.0.iter().map(|(k, v)| (k.as_ref(), v.as_ref()))
     }
+    #[cfg(test)]
     pub fn get_mut(&mut self, key: &str) -> Option<&mut Value> {
         if !self.0.contains_key(key) {
             return None;
@@ -75,33 +76,32 @@ impl ValueMap {
     pub fn contains_key(&self, key: &str) -> bool {
         self.0.contains_key(key)
     }
+    #[cfg(test)]
     pub fn insert(&mut self, key: String, value: Value) {
         Rc::make_mut(&mut self.0).insert(key.into(), Rc::new(value));
     }
+    #[cfg(test)]
     pub fn remove(&mut self, key: &str) {
         if self.0.contains_key(key) {
             Rc::make_mut(&mut self.0).shift_remove(key);
         }
     }
+    #[cfg(test)]
     pub fn entry(&mut self, key: impl Into<String>) -> ValueEntry<'_> {
         let key: String = key.into();
         ValueEntry(Rc::make_mut(&mut self.0).entry(key.into()))
     }
 }
 
+#[cfg(test)]
 pub struct ValueEntry<'a>(Entry<'a, Rc<str>, Rc<Value>>);
+#[cfg(test)]
 impl<'a> ValueEntry<'a> {
     pub fn or_insert_with(self, value: impl FnOnce() -> Value) -> &'a mut Value {
         Rc::make_mut(self.0.or_insert_with(|| Rc::new(value())))
     }
 }
 
-impl Index<&str> for ValueMap {
-    type Output = Value;
-    fn index(&self, key: &str) -> &Value {
-        self.get(key).expect("入口已校验扩展字段")
-    }
-}
 impl<'de> Deserialize<'de> for ValueMap {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let map = Map::<String, Value>::deserialize(deserializer)?;

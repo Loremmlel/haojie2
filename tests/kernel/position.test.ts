@@ -12,10 +12,9 @@ import {
 import {
   importRuntimePosition,
   forkRuntimePosition,
-  entityAt,
-  entityHandle,
+  pieceById,
 } from '../../src/engine/runtime/position';
-import { publicPositionView, observe } from '../../src/ai/observation';
+import { observe } from '../../src/ai/observation';
 import { createPlacementQuery, movementPath, ALL_CELLS } from '../../src/engine/core/geometry';
 import { allPieces } from '../../src/engine/core/traits';
 import type { GameState } from '../../src/engine/types';
@@ -30,25 +29,22 @@ const outcome = (fn: () => GameState) => {
   }
 };
 
-test('实体句柄跨分支、同长度替换、删除与重排均指向当前实体', () => {
+test('运行分支实体表跨分支、同长度替换、删除与重排均指向当前实体', () => {
   const source = cases.find((c) => c.job.state.units.length >= 3)!.job.state;
   const s = importRuntimePosition(source),
     [a, b, c] = s.units;
-  const handles = [a, b, c].map((u) => entityHandle(s, u.id)!);
   const next = forkRuntimePosition(s);
   next.units[0] = { ...next.units[0], hp: next.units[0].hp + 5 };
-  assert.equal(entityAt(next, handles[0])!.hp, a.hp + 5);
-  assert.equal(entityAt(s, handles[0])!.hp, a.hp);
+  assert.equal(pieceById(next, a.id)!.hp, a.hp + 5);
+  assert.equal(pieceById(s, a.id)!.hp, a.hp);
   next.units.splice(0, 1, { ...next.units[0], id: 'kernel-replacement' });
-  assert.equal(entityHandle(next, 'absent'), undefined);
-  assert.equal(entityHandle(next, 'kernel-replacement') === undefined, false);
-  assert.equal(entityAt(next, handles[0]), undefined);
-  const replacement = entityHandle(next, 'kernel-replacement')!;
-  assert.notEqual(replacement, handles[0]);
+  assert.equal(pieceById(next, 'absent'), undefined);
+  assert.equal(pieceById(next, a.id), undefined);
+  assert.equal(pieceById(next, 'kernel-replacement')!.id, 'kernel-replacement');
   next.units.reverse();
-  assert.equal(entityAt(next, handles[1])!.id, b.id);
-  assert.equal(entityAt(next, replacement)!.id, 'kernel-replacement');
-  assert.equal(entityAt(s, handles[2]), c);
+  assert.equal(pieceById(next, b.id)!.id, b.id);
+  assert.equal(pieceById(next, 'kernel-replacement')!.id, 'kernel-replacement');
+  assert.equal(pieceById(s, c.id), c);
 });
 
 test('新运行分支在全部规则夹具保留成功、失败原子性和公开观察', () => {
@@ -69,12 +65,8 @@ test('新运行分支在全部规则夹具保留成功、失败原子性和公�
     assert.deepEqual(plain(job.state), original, name);
     for (const actor of [1, 2] as const) {
       const exported = observe(runtime, actor);
-      const view = publicPositionView(runtime, actor);
-      assert.deepEqual(plain(view), plain(exported), name);
-      assert.ok(!('rng' in view) && !('seed' in view) && !('log' in view));
-      assert.throws(() => {
-        view.bases[1] = 0;
-      }, TypeError);
+      assert.deepEqual(plain(exported), plain(observe(job.state, actor)), name);
+      assert.ok(!('rng' in exported) && !('seed' in exported) && !('log' in exported));
     }
     assert.deepEqual(plain(runtime), before, name);
   }

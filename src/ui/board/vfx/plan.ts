@@ -51,7 +51,6 @@ export interface Cue {
   stage?: GameEvent['stage'];
   amount?: number;
   numberSlot?: number;
-  label?: string;
   start: number;
   impact: number;
   end: number;
@@ -158,7 +157,6 @@ function make(e: GameEvent, kind: Family, start: number, id: string): Cue | unde
     ability: e.ability,
     stage: e.stage,
     amount: e.amount,
-    label: e.text,
     start,
     impact,
     end: impact + (kind === 'hook' && movement ? MOVE_MS : 0) + 650,

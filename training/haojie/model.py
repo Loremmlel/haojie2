@@ -74,10 +74,6 @@ def expectation(logits):
     return probabilities[:, 0] - probabilities[:, 2]
 
 
-def wdl_target(value):
-    return torch.stack((value.clamp_min(0), 1 - value.abs(), (-value).clamp_min(0)), -1)
-
-
 def masked_mean(values, mask):
     return (values * mask[..., None]).sum(1) / mask.sum(1, keepdim=True).clamp_min(1)
 
@@ -311,9 +307,7 @@ def _aligned(size):
     return ((int(size) + 7) // 8) * 8
 
 
-def collate_states(
-    items, device, pinned=False, profile=None, scope="states", cuda=False
-):
+def collate_states(items, device, pinned=False, profile=None, scope="states"):
     with profile.stage(scope + ".collate_cpu") if profile else nullcontext():
         b = len(items)
         ns = np.array([len(item[0]) for item in items])
@@ -350,9 +344,7 @@ def collate_states(
     )
 
 
-def collate_options(
-    items, device, pinned=False, profile=None, scope="options", cuda=False
-):
+def collate_options(items, device, pinned=False):
     sizes = np.array([len(item[0]) for item in items])
     k = _aligned(sizes.max())
     dtype = (

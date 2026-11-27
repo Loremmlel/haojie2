@@ -263,7 +263,6 @@ class Controller:
                             for key, counter in (
                                 ("cps", "commands"),
                                 ("sps", "trained_samples"),
-                                ("ups", "updates"),
                             )
                         }
                     self.rate_base = (now, data)
@@ -324,7 +323,7 @@ class Controller:
                 result = subprocess.run(
                     [
                         "nvidia-smi",
-                        "--query-gpu=utilization.gpu,memory.used,memory.total",
+                        "--query-gpu=utilization.gpu,memory.used",
                         "--format=csv,noheader,nounits",
                         "-i",
                         "0",
@@ -334,10 +333,10 @@ class Controller:
                     timeout=3,
                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 )
-                gpu, used, total = [
+                gpu, used = [
                     float(v.strip()) for v in result.stdout.strip().split(",")
                 ]
-                resources.update(gpu=gpu, vram=used / 1024, vram_total=total / 1024)
+                resources.update(gpu=gpu, vram=used / 1024)
             except (OSError, ValueError, subprocess.TimeoutExpired):
                 pass
             with self.lock:

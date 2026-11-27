@@ -174,9 +174,6 @@
   background: #b4d3bb99;
   box-shadow: inset 0 0 0 1px #5d978888 !important;
 }
-.hj-game .cell.picked-cell {
-  box-shadow: inset 0 0 0 3px #b28a49 !important;
-}
 .hj-game .frontier {
   position: absolute;
   left: 0;
@@ -202,19 +199,6 @@
   letter-spacing: 4px;
   padding: 0 6px;
   white-space: nowrap;
-}
-.hj-game .dash-ghost {
-  position: absolute;
-  width: 11.111%;
-  height: 7.6923%;
-  z-index: 8;
-  color: var(--gold);
-  border: 2px dashed var(--gold);
-  background: #dfcda755;
-  display: grid;
-  place-items: center;
-  border-radius: 10px;
-  pointer-events: none;
 }
 .hj-game .board-legend {
   display: flex;

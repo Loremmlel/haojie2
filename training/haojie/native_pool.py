@@ -3,7 +3,6 @@
 import ctypes as C
 from contextlib import nullcontext
 from dataclasses import asdict, dataclass
-from functools import cached_property
 import json
 import threading
 import math
@@ -14,26 +13,11 @@ import numpy as np
 from .native import library
 
 
-@dataclass
-class Request:
-    op: str
-    context: object
-    arrays: tuple
-
-    @cached_property
-    def sizes(self):
-        return tuple(len(a) for a in self.arrays[:3])
-
-
-def search_values(bits):
-    return np.asarray(bits, dtype=np.float32)
-
-
 def rng_transport(state, to_native):
     def convert(v):
         if to_native:
             return [v & ((1 << 64) - 1), v >> 64]
-        return (v[1] << 64) | v[0] if isinstance(v, list) else int(v)
+        return (v[1] << 64) | v[0]
 
     return {**state, "state": {k: convert(v) for k, v in state["state"].items()}}
 
@@ -72,8 +56,6 @@ class RequestView(C.Structure):
         ("model", C.c_int64),
         ("kind", C.c_uint32),
         ("array_count", C.c_uint32),
-        ("key", C.c_void_p),
-        ("key_len", C.c_size_t),
         ("arrays", ArrayView * 6),
     ]
 
@@ -121,7 +103,7 @@ class PackedInputs:
         op = requests[0].op
         n = max(r.sizes[0] for r in requests)
         n = (n + 7) // 8 * 8
-        m = w = 0
+        m = 0
         bf, mask, ids = torch.bfloat16, torch.bool, torch.int64
         if op == "decode":
             m = sum(r.sizes[2] for r in requests)
@@ -176,7 +158,7 @@ class PackedInputs:
         pool = batch.pool
         pool.check(
             pool.lib.hc_pool_pack(
-                pool.handle, batch.slot, indices, b, n, m, w, buffers, len(buffers)
+                pool.handle, batch.slot, indices, b, n, m, buffers, len(buffers)
             )
         )
         if self.stream is None:
@@ -225,18 +207,6 @@ class PoolRequest:
             view = batch.views[self._index].request
             self._arrays = tuple(a.array() for a in view.arrays[: view.array_count])
         return self._arrays
-
-    @cached_property
-    def key(self):
-        batch = self.batch()
-        pool = batch.pool
-        view = RequestView()
-        pool.check(
-            pool.lib.hc_pool_request_view(
-                pool.handle, batch.slot, self._index, C.byref(view)
-            )
-        )
-        return C.string_at(view.key, view.key_len).decode()
 
 
 class RequestBatch:
@@ -323,11 +293,6 @@ class NativePool:
                 [C.c_void_p, C.c_size_t, C.c_size_t, C.c_uint64, C.c_int64, C.c_uint32],
                 C.c_size_t,
             ),
-            "request_count": ([C.c_void_p, C.c_size_t], C.c_size_t),
-            "request_view": (
-                [C.c_void_p, C.c_size_t, C.c_size_t, C.POINTER(RequestView)],
-                C.c_int32,
-            ),
             "request_views": (
                 [C.c_void_p, C.c_size_t, C.POINTER(BatchView), C.c_size_t],
                 C.c_int32,
@@ -337,7 +302,6 @@ class NativePool:
                     C.c_void_p,
                     C.c_size_t,
                     C.POINTER(C.c_size_t),
-                    C.c_size_t,
                     C.c_size_t,
                     C.c_size_t,
                     C.c_size_t,
@@ -401,9 +365,7 @@ class NativePool:
             if rng is not None
             else (previous or {}).get(
                 "rng",
-                np.random.default_rng(
-                    game.get("search_seed", game["seed"] ^ 0xA53113)
-                ).bit_generator.state,
+                np.random.default_rng(game["seed"] ^ 0xA53113).bit_generator.state,
             )
         )
         rng = rng_transport(rng, True)
@@ -484,8 +446,7 @@ class NativePool:
             self.check(self.lib.hc_pool_ack_records(self.handle, values, len(lanes)))
 
     def snapshot(self):
-        result = self.control("snapshot")
-        lanes = result["lanes"] if isinstance(result, dict) else result
+        lanes = self.control("snapshot")["lanes"]
         for lane in lanes:
             lane["rng"] = rng_transport(lane["rng"], False)
         return lanes

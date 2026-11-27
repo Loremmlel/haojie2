@@ -5,22 +5,22 @@ mod core;
 mod development;
 mod identity;
 mod learning;
-pub mod model;
+mod model;
 mod setup;
 
-use commands::{abilities, combat, damage, lifecycle, preparation, reactions};
-pub use commands::{inspection, movement, options, spells};
+use commands::{
+    abilities, combat, damage, inspection, lifecycle, movement, options, preparation, reactions,
+    spells,
+};
 use core::battle::{attack_profile, firelord, traits};
-pub use core::{allocation, geometry, resolution};
-use core::{canonical, chance, command, entities, shared, stats};
-use setup::shrines;
-pub use setup::{catalog, runtime, synthesis};
+use core::{allocation, canonical, chance, command, entities, geometry, resolution, shared, stats};
+use setup::{catalog, runtime, shrines, synthesis};
 
 use std::io;
 
 pub fn run_cli() -> io::Result<()> {
     match std::env::args().nth(1).as_deref() {
-        Some("--version" | "--capabilities") => {
+        Some("--version") => {
             println!("{}", identity::describe());
             Ok(())
         }

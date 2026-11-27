@@ -18,19 +18,14 @@ from .runtime.compute import Inference
 from .runtime.config import CHECKPOINT_FORMAT, Config
 from .runtime.storage import atomic_json
 
-SCALAR_CHECKPOINTS = ("haojie-classic-training-v3", "haojie-classic-training-v4")
-
-
 def checkpoint_weights(saved):
     fmt = saved.get("format")
-    if fmt in SCALAR_CHECKPOINTS:
-        marker = None
-    elif fmt == "haojie-selfplay-training-v5":
+    if fmt == "haojie-selfplay-training-v5":
         marker = "architecture_v5"
     elif fmt == CHECKPOINT_FORMAT:
         marker = Network.architecture_key
     else:
-        raise ValueError(f"未知评测检查点格式 {fmt}")
+        raise ValueError(f"仅支持 v5 或 v6 评测检查点格式: {fmt}")
     weights = saved["model"]
     for key in ("architecture_v5", Network.architecture_key):
         if (key in weights) != (key == marker):
@@ -52,11 +47,11 @@ def load(path, device):
     weights = read_weights(path)
     if "architecture_v6" in weights:
         return Network.from_weights(weights, device)
-    from .legacy_model import LegacyNetwork, V5Network
-
     if "architecture_v5" in weights:
+        from .legacy_model import V5Network
+
         return V5Network.from_weights(weights, device)
-    return LegacyNetwork.from_weights(weights, device)
+    raise ValueError("仅支持 v5 或 v6 冻结权重")
 
 
 def average_recent_weights(directory, output, count=4):
@@ -68,9 +63,8 @@ def average_recent_weights(directory, output, count=4):
         directory / "checkpoint.pt", map_location="cpu", weights_only=False
     )
     current = checkpoint_weights(saved)
-    legacy = saved["format"] in SCALAR_CHECKPOINTS
-    if type(count) is not int or count < 1 or (legacy and count != 4):
-        raise ValueError("平均份数须为正整数，v3/v4 使用四份权重")
+    if type(count) is not int or count < 1:
+        raise ValueError("平均份数须为正整数")
     latest = saved["stats"]["updates"]
     history = {}
     for path in sorted((directory / "models").glob("model-*.pt")):
@@ -91,31 +85,20 @@ def average_recent_weights(directory, output, count=4):
                 target = current[name]
                 if value.shape != target.shape or value.dtype != target.dtype:
                     raise ValueError(f"历史权重形状或精度不同 {name}")
-                if (
-                    not value.is_floating_point() or name == "material_value_projection"
-                ) and not torch.equal(value, target):
-                    raise ValueError("所选历史版本的模型标记或冻结投影不同")
+                if not value.is_floating_point() and not torch.equal(value, target):
+                    raise ValueError("所选历史版本的模型标记不同")
             yield weights
 
     result = dict(current)
-    if legacy:
-        first, second, third, _ = snapshots()
-        for name, value in current.items():
-            if value.is_floating_point() and name != "material_value_projection":
-                # 旧评测按原来的 BF16 配对顺序舍入。
-                earlier = first[name] * 0.5 + second[name] * 0.5
-                later = third[name] * 0.5 + value * 0.5
-                result[name] = earlier * 0.5 + later * 0.5
-    else:
-        totals = {
-            k: torch.zeros_like(v, dtype=torch.float32)
-            for k, v in current.items()
-            if v.is_floating_point()
-        }
-        for weights in snapshots():
-            for name, total in totals.items():
-                total.add_(weights[name])
-        result.update({k: v.div_(count).bfloat16() for k, v in totals.items()})
+    totals = {
+        k: torch.zeros_like(v, dtype=torch.float32)
+        for k, v in current.items()
+        if v.is_floating_point()
+    }
+    for weights in snapshots():
+        for name, total in totals.items():
+            total.add_(weights[name])
+    result.update({k: v.div_(count).bfloat16() for k, v in totals.items()})
     output.parent.mkdir(parents=True, exist_ok=True)
     destination = output.open("xb")
     try:
@@ -325,9 +308,7 @@ def play_frozen_pairs(
     max_commands,
     seconds,
     progress=None,
-    observe_position=None,
     parallel_games=16,
-    start_position=None,
     shared=None,
 ):
     """并行推进固定镜像局。同一公开局面的两边共用预算，截止时逐局保留棋谱与未知结果。"""
@@ -363,14 +344,10 @@ def play_frozen_pairs(
             game["actor_version"] = row["left"]
             if row["right"] is not None:
                 game["version"] = row["right"]
-            restored = {"environment": start_position(row)} if start_position else None
             pool.assign(
                 lane,
                 game,
-                restored,
-                rng=np.random.default_rng(
-                    row.get("search_seed", row["seed"] ^ 0x98AA)
-                ).bit_generator.state,
+                rng=np.random.default_rng(row["seed"] ^ 0x98AA).bit_generator.state,
             )
             active[lane] = (row, [], 0.0)
 
@@ -404,8 +381,6 @@ def play_frozen_pairs(
                 moves.append(record["command"])
                 info = record["info"]
                 active[lane] = row, moves, info["ply"]
-                if observe_position is not None and not record["done"]:
-                    observe_position(row, moves, info)
                 if record["done"]:
                     ended.append(
                         (

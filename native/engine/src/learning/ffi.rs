@@ -8,20 +8,18 @@ use crate::{
     runtime,
 };
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::{
     cell::OnceCell,
     collections::BTreeMap,
     panic::{AssertUnwindSafe, catch_unwind},
-    sync::{Arc, OnceLock},
+    sync::Arc,
 };
 
-/// 搜索按 128 位键查表，相同键再比较公开字节。历史 SHA 只在导出记录或读取诊断时计算。
+/// 搜索按 128 位键查表，相同键再比较公开字节。
 pub struct StateKey {
     pub(crate) short: u128,
     bytes: Box<[u8]>,
-    sha: OnceLock<String>,
 }
 impl StateKey {
     pub fn new(bytes: Vec<u8>) -> Arc<Self> {
@@ -32,12 +30,7 @@ impl StateKey {
         Arc::new(Self {
             short: u128::from(fast.finish()) << 64 | u128::from(sip.finish()),
             bytes: bytes.into(),
-            sha: OnceLock::new(),
         })
-    }
-    pub fn legacy(&self) -> &str {
-        self.sha
-            .get_or_init(|| format!("{:x}", Sha256::digest(&self.bytes)))
     }
 }
 impl Hash for StateKey {
@@ -65,7 +58,7 @@ pub struct Info {
 impl Info {
     pub fn value(&self) -> Value {
         json!({"id":self.id,"actor":self.actor,"ply":self.ply,"winner":self.winner,
-               "key":self.key.legacy(),"metrics":self.metrics})
+               "metrics":self.metrics})
     }
 }
 
@@ -204,11 +197,7 @@ impl Host {
             .clone())
     }
 
-    pub fn encode_typed(
-        &mut self,
-        id: u64,
-        _keep_bundle: bool,
-    ) -> Result<(Info, Arc<Bundle>), String> {
+    pub fn encode_typed(&mut self, id: u64) -> Result<(Info, Arc<Bundle>), String> {
         let _scope = timing::scope(Phase::HostEncode);
         let p = self.positions.get_mut(&id).ok_or("unknown position")?;
         p.encoding(&self.catalog)?;
@@ -253,28 +242,6 @@ impl Host {
             options: options.into(),
             stage: front.stage,
             focus: front.focus,
-        })
-    }
-
-    pub fn trace_typed(
-        &mut self,
-        id: u64,
-        command: &Command,
-    ) -> Result<Vec<(usize, usize)>, String> {
-        let _scope = timing::scope(Phase::HostDecode);
-        let p = self.positions.get_mut(&id).ok_or("unknown position")?;
-        let view = &p.public;
-        timing::measure(Phase::Decoder, || {
-            if p.decoder.is_none() {
-                p.decoder = Some(super::decoder::Decoder::new(
-                    view.position(),
-                    &self.catalog,
-                )?);
-            }
-            p.decoder
-                .as_mut()
-                .unwrap()
-                .trace(view.position(), &self.catalog, command)
         })
     }
 
@@ -470,27 +437,8 @@ impl Host {
     fn handle(&mut self, request: Value) -> Result<Value, String> {
         let id = request["id"].as_u64().unwrap_or(0);
         match request["op"].as_str().unwrap_or("") {
-            "replay" => {
-                let commands = request["commands"].as_array().ok_or("缺少正式命令序列")?;
-                let mut state = self.positions[&0].state.fork();
-                for (i, value) in commands.iter().enumerate() {
-                    let command = serde_json::from_value(value.clone())
-                        .map_err(|e| format!("命令 {i}: {e}"))?;
-                    state = crate::resolution::without_presentation(|| {
-                        crate::command::apply_runtime(&state, &command, &self.catalog)
-                    })
-                    .map_err(|e| format!("复算命令 {i} 被拒绝: {e:?}"))?;
-                    state.events.clear();
-                    state.log = Default::default();
-                }
-                let next = Position::new(state)?;
-                self.positions.clear();
-                self.positions.insert(0, next);
-                self.next = 1;
-                Ok(self.info_typed(0)?.value())
-            }
             "encode" => {
-                let (info, bundle) = self.encode_typed(id, true)?;
+                let (info, bundle) = self.encode_typed(id)?;
                 self.tensor.clear();
                 self.tensor.extend_from_slice(&bundle.states);
                 self.tensor.extend_from_slice(&bundle.records);
@@ -522,34 +470,6 @@ impl Host {
                         json!({"leaf":false,"next":front.next,"count":front.next.len(),"floats":self.tensor.len(),"stage":front.stage,"focus":front.focus}),
                     )
                 }
-            }
-            "trace" => {
-                let command = serde_json::from_value(request["command"].clone())
-                    .map_err(|e| e.to_string())?;
-                Ok(json!(self.trace_typed(id, &command)?))
-            }
-            "teacher-next" => {
-                let observation = request.get("observation").cloned().unwrap_or_else(|| {
-                    runtime::observe(
-                        &self.positions[&0].state,
-                        runtime::viewer(&self.positions[&0].state),
-                    )
-                    .expect("有效的公开观察者")
-                });
-                let difficulty = crate::ai::settings::Difficulty::parse(
-                    request["difficulty"].as_str().unwrap_or("easy"),
-                )?;
-                crate::ai::search::teacher_next(
-                    &observation,
-                    difficulty,
-                    &mut self.teacher,
-                    &self.catalog,
-                )
-            }
-            "teacher-snapshot" => Ok(self.teacher_snapshot()),
-            "teacher-restore" => {
-                self.teacher_restore(&request["teacher"]);
-                Ok(json!(true))
             }
             "info" => Ok(self.info_typed(id)?.value()),
             "observe" => {
@@ -866,13 +786,13 @@ mod tests {
         let (random, origin) = host.search_transition(0, &summon, seed).unwrap();
         assert_eq!(origin, TransitionOrigin::Stochastic);
         assert!(host.positions[&0].children.is_empty());
-        let sampled_bundle = host.encode_typed(random.id, true).unwrap().1;
+        let sampled_bundle = host.encode_typed(random.id).unwrap().1;
         let actual = host.apply(&summon).unwrap();
         assert!(actual.key == random.key);
         assert_eq!(host.positions.len(), 1);
         assert!(!Arc::ptr_eq(
             &sampled_bundle,
-            &host.encode_typed(0, true).unwrap().1
+            &host.encode_typed(0).unwrap().1
         ));
     }
 
@@ -890,7 +810,7 @@ mod tests {
         host.retain_child(0, &serde_json::to_string(&end).unwrap(), sample.id);
         let (again, origin) = host.search_transition(0, &end, 19).unwrap();
         assert_eq!((again.id, origin), (sample.id, TransitionOrigin::Retained));
-        let cached = host.encode_typed(sample.id, true).unwrap().1;
+        let cached = host.encode_typed(sample.id).unwrap().1;
         let (random_grandchild, origin) = host
             .search_transition(sample.id, &Command::new("summon"), 91)
             .unwrap();
@@ -901,7 +821,7 @@ mod tests {
         assert!(result.key == sample.key);
         assert!(!host.positions.contains_key(&random_grandchild.id));
         assert_eq!(host.positions.len(), 1);
-        assert!(Arc::ptr_eq(&cached, &host.encode_typed(0, true).unwrap().1));
+        assert!(Arc::ptr_eq(&cached, &host.encode_typed(0).unwrap().1));
         assert_eq!(host.snapshot()["state"]["rng"], original["state"]["rng"]);
         host.restore(&original).unwrap();
         assert!(host.positions[&0].encoding.is_none());

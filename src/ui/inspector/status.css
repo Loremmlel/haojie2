@@ -30,23 +30,6 @@
   line-height: 1.4;
   font-variant-numeric: tabular-nums;
 }
-.hj-game .status-tags {
-  display: flex;
-  gap: 5px;
-  flex-wrap: wrap;
-  margin-top: 10px;
-}
-.hj-game .status-tags span {
-  font-size: 9px;
-  padding: 2px 5px;
-  border-radius: 4px;
-  background: #f2eee1;
-  color: #94743e;
-}
-.hj-game .status-tags .upcoming {
-  background: var(--teal-soft);
-  color: var(--teal);
-}
 .hj-game .charge-meter {
   margin-top: 14px;
   font-size: 10px;
@@ -127,10 +110,6 @@
   padding: 6px 8px;
   margin-top: 8px;
 }
-.hj-game .status-tags .equipment-tag {
-  background: #e4e8ed;
-  color: #65758b;
-}
 .hj-game .stack-selector {
   display: flex;
   flex-wrap: wrap;
@@ -194,9 +173,6 @@
   }
   .hj-game .live-stats span svg {
     width: 11px;
-  }
-  .hj-game .status-tags:empty {
-    display: none;
   }
 }
 

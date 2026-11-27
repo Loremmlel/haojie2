@@ -205,16 +205,6 @@
   background: linear-gradient(#b38b38, #e0c675, #bba157);
   width: 3px;
 }
-.hj-game .ultimate-card .summon-number {
-  font-family: Georgia, serif;
-  font-size: 12px !important;
-  font-weight: 700;
-  letter-spacing: 0.5px;
-  background: linear-gradient(125deg, #9c681f, #c49b3b, #916629);
-  color: transparent !important;
-  background-clip: text;
-  text-shadow: 0 1px 8px #b8945133;
-}
 .hj-game .ultimate-card .rune {
   border-color: #c5a96e;
   box-shadow:
@@ -228,9 +218,6 @@
   border-radius: 5px 14px 5px 14px;
 }
 @container haojie (max-width: 820px) {
-  .hj-game .ultimate-card .summon-number {
-    font-size: 10px !important;
-  }
   .hj-game .hand-panel.summoning {
     order: 0;
   }

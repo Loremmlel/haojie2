@@ -42,7 +42,6 @@ pub struct Action {
     pub free: bool,
     pub materials: Vec<String>,
     pub chosen: Vec<crate::model::Kind>,
-    pub initial_inspection: Option<&'static str>,
 }
 fn action(id: impl Into<Cow<'static, str>>, c: Command, steps: &'static [Step]) -> Action {
     Action {
@@ -52,7 +51,6 @@ fn action(id: impl Into<Cow<'static, str>>, c: Command, steps: &'static [Step]) 
         free: false,
         materials: vec![],
         chosen: vec![],
-        initial_inspection: None,
     }
 }
 pub fn array(v: &Value) -> &[Value] {
@@ -82,10 +80,6 @@ pub fn permitted_command(s: &State, actor: usize, c: &Command) -> bool {
     }
     if let Some(r) = s.pending.first() {
         return c.kind == "react" && r.owner == actor;
-    }
-    if s.phase == "shrine-draft" {
-        return c.kind == "choose-shrine"
-            && s.shrine_draft.as_ref().is_none_or(|d| !d.committed[actor]);
     }
     let u = c.unit_id.as_deref().and_then(|id| s.unit(id));
     if c.unit_id.is_some() && u.is_none_or(|u| u.owner != actor) {
@@ -172,7 +166,6 @@ pub(crate) fn allowed(
     }
     if a.steps.is_empty() {
         let status = inspect(s, actor, &a.command, catalog, queries)?;
-        a.initial_inspection = Some(status);
         return Ok(status != "invalid");
     }
     let c = &a.command;
@@ -186,9 +179,6 @@ pub(crate) fn allowed(
     }
     if command == "synthesize" {
         return Ok(s.phase == "synthesis");
-    }
-    if s.phase == "shrine-setup" && ["deploy", "equip", "activate-aura"].contains(&command) {
-        return Ok(true);
     }
     if s.phase != "play" && command != "reroll" && id != "giant" {
         return Ok(false);
@@ -647,44 +637,14 @@ pub fn actions(
             },
         ));
         candidates.push(simple("react", Command::new("react")));
-    } else if s.phase == "shrine-draft" {
-        for k in s
-            .shrine_draft
-            .as_ref()
-            .into_iter()
-            .flat_map(|d| d.offers[actor].iter())
-        {
-            let mut c = Command::new("choose-shrine");
-            c.player = Some(actor);
-            c.shrine_kind = Some(k.clone());
-            if k.is("s9") {
-                for p in ["odd", "even"] {
-                    let mut command = c.clone();
-                    command.parity = Some(p.into());
-                    candidates.push(simple("choose-shrine", command));
-                }
-            } else {
-                candidates.push(simple("choose-shrine", c));
-            }
-        }
-    } else if let Some(offer) = s.summon_offer.as_ref() {
-        for i in 0..offer.groups.len() {
-            for j in i + 1..offer.groups.len() {
-                let mut command = Command::new("choose-summons");
-                command.offer_indices = Some(vec![i as f64, j as f64]);
-                candidates.push(simple("choose-summons", command));
-            }
-        }
     } else {
-        for t in ["begin", "end", "skip-synthesis", "finish-shrine-setup"] {
+        for t in ["begin", "end", "skip-synthesis"] {
             candidates.push(simple(t, Command::new(t)));
         }
-        for t in ["summon", "extra-summon"] {
-            for ultimate in [false, true] {
-                let mut command = Command::new(t);
-                command.ultimate = Some(ultimate);
-                candidates.push(simple(t, command));
-            }
+        for ultimate in [false, true] {
+            let mut command = Command::new("summon");
+            command.ultimate = Some(ultimate);
+            candidates.push(simple("summon", command));
         }
         for u in s.pieces().filter(|u| u.owner == actor) {
             let giant = u.has("u7");
@@ -703,11 +663,6 @@ pub fn actions(
             for c in s.hands[actor].iter() {
                 candidates.extend(card_actions(s, c, catalog));
             }
-            candidates.push(action(
-                "clock",
-                Command::new("clock"),
-                const { &[Step::target("any", "targetId", true)] },
-            ));
             if s.phase == "synthesis" {
                 for r in &catalog.recipes {
                     let ids = crate::synthesis::materials(s, r);

@@ -34,7 +34,7 @@ impl Environment for Host {
         self.info_typed(id)
     }
     fn encode(&mut self, id: u64) -> Result<Arc<Bundle>, String> {
-        Ok(self.encode_typed(id, true)?.1)
+        Ok(self.encode_typed(id)?.1)
     }
     fn decode(&mut self, id: u64, p: usize) -> Result<Front, String> {
         self.decode_typed(id, p)

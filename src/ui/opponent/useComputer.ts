@@ -3,7 +3,7 @@ import { AiClient } from '../../ai/client';
 import { cachedDecision } from '../../ai/planning/plan-cache';
 import { allocateBudget } from '../../ai/budget';
 import { decisionOwner, observe } from '../../ai/observation';
-import type { Decision, PlanStep } from '../../ai/types';
+import type { PlanStep } from '../../ai/types';
 import type { Command, Player, Session } from '../../engine';
 import { matchSettings, ownsComputerDecision } from '../../match/history';
 import type { GameModal } from '../game/interaction/types';
@@ -26,8 +26,7 @@ export function useComputer({ session, live, apply, modal, notice }: Port) {
   port.current = { apply, notice };
   const budget = useRef({ ply: -1, nodes: 0, ms: 0, commands: 0 });
   const [paused, setPaused] = useState(false),
-    [thinking, setThinking] = useState(false);
-  const [stats, setStats] = useState<Decision['stats'] | null>(null),
+    [thinking, setThinking] = useState(false),
     [backend, setBackend] = useState('worker');
   const busy = ownsComputerDecision(session),
     match = matchSettings(session);
@@ -70,7 +69,6 @@ export function useComputer({ session, live, apply, modal, notice }: Port) {
           if (predicted) {
             command = predicted.command;
             cache.current = predicted.plan.slice(1);
-            setStats(predicted.stats);
           } else {
             cache.current = [];
             client.current ??= new AiClient();
@@ -85,7 +83,6 @@ export function useComputer({ session, live, apply, modal, notice }: Port) {
             if (!alive || id !== revision.current || live.current.present !== source) return;
             budget.current.nodes += result.stats.simulations;
             budget.current.ms += performance.now() - started;
-            setStats(result.stats);
             setBackend(client.current.mode);
             command = result.command;
             cache.current = result.plan.slice(1);
@@ -160,7 +157,6 @@ export function useComputer({ session, live, apply, modal, notice }: Port) {
     busy,
     paused,
     thinking,
-    stats,
     backend,
     cancel,
     resume,

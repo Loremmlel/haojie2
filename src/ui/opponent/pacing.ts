@@ -25,7 +25,7 @@ export function actionDelay(command: Command, { first, previous, events }: Conte
     (command.type === 'deploy' && previous?.type === 'deploy')
   )
     delay = CADENCE.followUp;
-  if (['cast', 'skill', 'equip', 'craft', 'synthesize', 'charge', 'reroll'].includes(command.type))
+  if (['cast', 'skill', 'equip', 'synthesize', 'charge', 'reroll'].includes(command.type))
     delay = CADENCE.spell;
   if (command.type === 'summon') delay = CADENCE.summon;
   if (command.type === 'end') delay = CADENCE.end;

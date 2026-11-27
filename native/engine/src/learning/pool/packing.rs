@@ -39,7 +39,6 @@ pub unsafe extern "C" fn hc_pool_pack(
     count: usize,
     n: usize,
     m: usize,
-    _width: usize,
     buffers: *mut Buffer,
     length: usize,
 ) -> i32 {
@@ -151,7 +150,7 @@ mod tests {
     fn encode_and_value_pack_into_identical_rows_in_the_explicit_slot() {
         let pool = Pool::new(json!({"workers":1})).unwrap();
         let mut host = Host::new(713).unwrap();
-        let (info, bundle) = host.encode_typed(0, true).unwrap();
+        let (info, bundle) = host.encode_typed(0).unwrap();
         let n = (bundle.states.len() / 128).next_multiple_of(8);
         let m = bundle.owners.len().next_multiple_of(8);
         for kind in [0, 2] {
@@ -195,19 +194,7 @@ mod tests {
             .collect();
         let indices = [1, 0];
         assert_eq!(
-            unsafe {
-                hc_pool_pack(
-                    &pool,
-                    1,
-                    indices.as_ptr(),
-                    2,
-                    n,
-                    m,
-                    0,
-                    buffers.as_mut_ptr(),
-                    8,
-                )
-            },
+            unsafe { hc_pool_pack(&pool, 1, indices.as_ptr(), 2, n, m, buffers.as_mut_ptr(), 8,) },
             1
         );
         for ((buf, stride), width) in buffers.iter().zip(strides).zip(widths) {

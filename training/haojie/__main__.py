@@ -52,18 +52,8 @@ def main():
     average.add_argument("--directory", required=True)
     average.add_argument("--output", required=True)
     average.add_argument(
-        "--count", type=int, default=4, help="包含当前保存点的总份数，旧版固定为 4"
+        "--count", type=int, default=4, help="包含当前保存点的总份数"
     )
-    inspect = commands.add_parser(
-        "inspect-run", help="同一留出集的价值误差、普通策略分歧及配对续走"
-    )
-    inspect.add_argument("--directory", required=True)
-    inspect.add_argument("--baseline", required=True)
-    inspect.add_argument("--output", required=True)
-    inspect.add_argument("--continuation-games", type=int, default=0)
-    inspect.add_argument("--scenarios", type=int, default=2)
-    inspect.add_argument("--max-commands", type=int, default=3000)
-    inspect.add_argument("--continuation-seconds", type=float, default=0)
     web = commands.add_parser("web", help="本地训练控制台")
     web.add_argument("--root", default="artifacts/training")
     web.add_argument("--port", type=int, default=8765)
@@ -100,19 +90,6 @@ def main():
             trainer.control_input = sys.stdin
         del initial
         trainer.run()
-    elif args.command == "inspect-run":
-        from .diagnostics import inspect_run
-
-        result = inspect_run(
-            args.directory,
-            args.baseline,
-            args.output,
-            args.continuation_games,
-            args.scenarios,
-            args.max_commands,
-            args.continuation_seconds,
-        )
-        print(result["holdout"]["summary"], flush=True)
     elif args.command == "average-weights":
         from .evaluation import average_recent_weights
 

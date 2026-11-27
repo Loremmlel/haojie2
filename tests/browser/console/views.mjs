@@ -48,7 +48,6 @@ let state = {
     completed: 128,
     truncated: 16,
     trained_samples: 29440,
-    phase: 'self',
     active_games: 64,
     queued_games: 0,
     replay_sources: {

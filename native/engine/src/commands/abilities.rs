@@ -452,14 +452,14 @@ pub fn skill(
         let mut facts = json!({"action":match key.as_str(){"5"=>"quake","7"|"u23"=>"pull","21"=>"rush","u6"=>"cross","u14"=>"siphon","u24"=>"ice-mark",_=>"buff"},"ability":k,"actor":raw.actor_event()});
         if key == "5" {
             facts["area"] = json!(
-                crate::lifecycle::all_cells()
+                crate::geometry::all_cells()
                     .filter(|p| ring(&raw, &[*p]))
                     .collect::<Vec<_>>()
             );
         }
         if key == "u6" {
             facts["area"] = json!(
-                crate::lifecycle::all_cells()
+                crate::geometry::all_cells()
                     .filter(|p| square(&raw, *p) && (Some(p.x) == c.x || Some(p.y) == c.y))
                     .collect::<Vec<_>>()
             );

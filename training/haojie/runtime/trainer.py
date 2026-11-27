@@ -168,14 +168,12 @@ class Trainer:
                 dict(
                     format=CHECKPOINT_FORMAT,
                     config=asdict(self.config),
-                    phase="self",
                     workers=compact,
                     stats=dict(self.stats),
                     rng=self.rng.bit_generator.state,
                     pool=self.pool.entries,
                     published=self.published,
                     next_game=self.next_game,
-                    replay_saved=False,
                 )
             ),
             **{
@@ -202,7 +200,6 @@ class Trainer:
             self.stats,
             status=status,
             elapsed_seconds=elapsed,
-            phase="self",
             commands_per_second=(self.stats["commands"] - initial["commands"])
             / max(elapsed, 0.001),
             published=self.published,

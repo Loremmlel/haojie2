@@ -6,16 +6,10 @@ use crate::geometry::{
 use crate::model::{Catalog, Command, Failure, Point, State, Unit, ensure};
 use crate::movement::{consume, finish, sync};
 use crate::resolution::{Resolution, add_unit, normalize_guards, template, terminal};
+use crate::shrines::point;
 use crate::stats::stats;
 use serde_json::json;
 
-fn point(c: &Command) -> Result<Point, Failure> {
-    let (Some(x), Some(y)) = (c.x, c.y) else {
-        return Err(Failure::Invalid("请选择棋盘格。"));
-    };
-    ensure(x.fract() == 0.0 && y.fract() == 0.0, "请选择棋盘格。")?;
-    Ok(Point { x, y })
-}
 fn can_enter(s: &State, u: &Unit, p: Point, catalog: &Catalog) -> bool {
     if u.size > 1.0 {
         can_place(s, u, p, catalog)

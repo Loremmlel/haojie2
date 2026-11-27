@@ -27,22 +27,18 @@ def sample(writer, step=1, winner=None):
         np.zeros((0, 4), np.int32),
     )
     writer.sample(
-        bundle(), [(options, np.array([0.25, 0.75], np.float32), 1.0)], 1, step, 0
+        bundle(), [(options, np.array([0.25, 0.75], np.float32), 1.0)], 1, step
     )
-    writer.transition(
-        {"ply": step, "winner": winner, "metrics": [step / 10] * 4}, {"type": "end"}
-    )
+    writer.transition({"ply": step, "winner": winner, "metrics": [step / 10] * 4})
     return writer.flush()
 
 
 class StorageTests(unittest.TestCase):
     def test_first_future_ply_and_independent_published_weights(self):
-        writer = GameBuffer({"id": 9, "initial_metrics": [0.0] * 4})
-        writer.sample(bundle(), [], 2, 1, 0)
+        writer = GameBuffer({"id": 9})
+        writer.sample(bundle(), [], 2, 1)
         for ply, metric in ((1, 0.1), (2, 0.2), (3, 0.4), (3, 0.9)):
-            writer.transition(
-                {"ply": ply, "winner": None, "metrics": [metric] * 4}, {"type": "end"}
-            )
+            writer.transition({"ply": ply, "winner": None, "metrics": [metric] * 4})
         row = Replay(games=[writer.flush()]).batch(1, np.random.default_rng(1))[0]
         self.assertTrue(row.aux_valid)
         np.testing.assert_array_equal(row.auxiliary, np.full(4, -0.4, np.float32))
@@ -193,7 +189,6 @@ class StorageTests(unittest.TestCase):
             path = Path(tmp) / "checkpoint.pt"
             a = torch.load(path, map_location="cpu", weights_only=False)
             self.assertEqual(a["stats"]["updates"], 2)
-            self.assertFalse(a["replay_saved"])
             t = Trainer(tmp, cfg, resume=True)
             self.assertFalse(t.replay.games)
             self.assertEqual(t.replay.contributions, a["stats"]["replay_sources"])

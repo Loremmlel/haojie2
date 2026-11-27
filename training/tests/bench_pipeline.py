@@ -76,9 +76,7 @@ def starting_positions(saved):
             positions.append(
                 dict(source_game=seed, source_step=step, environment=initial)
             )
-            game = dict(
-                id=i, seed=seed, learner=1, opponent="self", initial_metrics=[0.0] * 4
-            )
+            game = dict(id=i, seed=seed, learner=1, opponent="self")
             games[i] = GameBuffer(game)
             pool.assign(i, game, {"environment": initial})
         done = 0
@@ -97,8 +95,8 @@ def starting_positions(saved):
             for r in records:
                 writer = games[r["lane"]]
                 a = r["sample"]
-                writer.sample(a["bundle"], a["decisions"], a["actor"], a["ply"], 0)
-                writer.transition(r["info"], r["command"])
+                writer.sample(a["bundle"], a["decisions"], a["actor"], a["ply"])
+                writer.transition(r["info"])
                 if r["done"] and r["info"]["winner"] is None:
                     with Environment(writer.game["seed"]) as env:
                         env.call("restore", snapshot=r["environment"])
@@ -224,12 +222,11 @@ class Feedback:
 
 
 def records(count, buffered):
-    cases, traces = {}, {}
+    cases = {}
     for number in range(count):
         game = buffered[number]
-        meta, trace, chunks = game["metadata"], game["commands"], game["chunks"]
+        meta, chunks = game["metadata"], game["chunks"]
         case = {
-            "commands": trace,
             "winner": meta["winner"],
             "status": meta["status"],
             "timeline": meta["timeline"],
@@ -239,8 +236,7 @@ def records(count, buffered):
             equal_tree(case, cases[number % 16], f"repeated-case-{number}")
         else:
             cases[number % 16] = case
-        traces[number] = trace
-    return {"cases": cases, "traces": traces}
+    return {"cases": cases}
 
 
 def execute(args):

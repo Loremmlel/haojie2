@@ -78,10 +78,6 @@
   line-height: 1.8;
   color: #708173;
 }
-.hj-game [aria-disabled='true'] .unit-actions,
-.hj-game [aria-disabled='true'] .card-actions {
-  opacity: 0.6;
-}
 @container haojie (max-width: 820px) {
   .hj-game .opponent-bar {
     gap: 8px;

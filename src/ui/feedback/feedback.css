@@ -142,9 +142,6 @@
   .hj-game .summon-reveal strong {
     font-size: 20px;
   }
-  .hj-game .v2-game .toast {
-    z-index: 100;
-  }
 }
 
 @container haojie (min-width: 1100px) {

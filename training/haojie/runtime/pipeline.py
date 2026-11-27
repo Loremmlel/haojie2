@@ -112,10 +112,9 @@ class Coordinator:
                     sample["decisions"],
                     sample["actor"],
                     sample["ply"],
-                    sample["version"],
                 )
-            info, command = record["info"], record["command"]
-            writer.transition(info, command)
+            info = record["info"]
+            writer.transition(info)
             trainer.stats["commands"] += 1
             done = record["done"]
             if done and info["winner"] is None:

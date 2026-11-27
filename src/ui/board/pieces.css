@@ -267,17 +267,6 @@
   text-shadow: 0 0 6px #f1d575;
   z-index: 4;
 }
-.hj-game .neutral-piece {
-  --side: #648997 !important;
-  --side-soft: #e2edf2 !important;
-}
-.hj-game .neutral-piece .piece {
-  background: linear-gradient(130deg, #f3fbff, #bcd9e9);
-  border-color: #82adbd;
-  box-shadow:
-    0 0 0 2px #bedfe155,
-    0 2px 7px #66a2c544;
-}
 .hj-game .frost-crystal {
   position: absolute;
   right: -6px;

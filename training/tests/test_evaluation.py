@@ -10,7 +10,6 @@ from unittest.mock import Mock, patch
 
 import psutil
 import torch
-from training.haojie.diagnostics import forecast_scores, relative_b
 
 from training.haojie.evaluation import (
     average_recent_weights,
@@ -23,8 +22,8 @@ from training.haojie.evaluation import (
     play_frozen_pairs,
 )
 from training.haojie.native import Environment
-from training.haojie.legacy_model import LegacyNetwork, V5Network
-from training.haojie.model import ModelConfig, Network, collate_options, collate_states
+from training.haojie.legacy_model import V5Network
+from training.haojie.model import ModelConfig, Network
 from training.haojie.runtime.config import Config
 from training.haojie.runtime.gpu import Local
 from training.haojie.runtime.evaluation import (
@@ -94,61 +93,18 @@ class EvaluationTests(unittest.TestCase):
             self.assertEqual({r["learner"] for r in status["results"]}, {1, 2})
             self.assertIn("round_infer", calls)
 
-    def test_average_uses_three_distinct_earlier_versions_and_keeps_markers(self):
-        with tempfile.TemporaryDirectory() as folder:
-            root = Path(folder)
-            (root / "models").mkdir()
-
-            def weights(value):
-                return {
-                    "w": torch.tensor([value], dtype=torch.bfloat16),
-                    "mode": torch.tensor(1),
-                }
-
-            for step in (1, 2, 3, 4, 5, 6):
-                torch.save(weights(step), root / "models" / f"model-{step:08}.pt")
-            torch.save(
-                dict(
-                    format="haojie-classic-training-v4",
-                    config={"recipe": "comparison"},
-                    stats={"updates": 5},
-                    model=weights(5),
-                ),
-                root / "checkpoint.pt",
-            )
-            out = root / "average.pt"
-            self.assertEqual(average_recent_weights(root, out), [2, 3, 4, 5])
-            result = torch.load(out, weights_only=True)
-            self.assertEqual(result["w"].dtype, torch.bfloat16)
-            self.assertEqual(result["w"].item(), 3.5)
-            self.assertEqual(result["mode"].item(), 1)
-            with self.assertRaises(FileExistsError):
-                average_recent_weights(root, out)
-
-    def test_scalar_checkpoints_are_evaluation_only(self):
-        with tempfile.TemporaryDirectory() as folder:
-            path = Path(folder) / "checkpoint.pt"
-            for version in (3, 4):
-                net = LegacyNetwork(ModelConfig(width=32), relative_policy=version == 4)
-                if version == 4:
-                    net.enable_per_game_value()
-                torch.save(
-                    dict(
-                        format=f"haojie-classic-training-v{version}",
-                        model=net.state_dict(),
-                    ),
-                    path,
-                )
-                restored = load(path, "cpu")
-                self.assertIsInstance(restored, LegacyNetwork)
-                self.assertFalse(any(p.requires_grad for p in restored.parameters()))
-                with self.assertRaisesRegex(ValueError, "v6"):
-                    read_weights(path, training=True)
-
     def test_v5_v6_average_counts_and_single_bf16_rounding(self):
         for generation, network in [(5, V5Network), (6, Network)]:
             with self.subTest(generation=generation):
                 self.check_average(generation, network)
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "old.pt"
+            for old in ("haojie-classic-training-v3", "haojie-classic-training-v4"):
+                torch.save(dict(format=old, model={}), path)
+                with self.assertRaisesRegex(ValueError, "v5 或 v6"):
+                    load(path, "cpu")
+                with self.assertRaisesRegex(ValueError, "v6"):
+                    read_weights(path, training=True)
 
     def check_average(self, generation, network):
         with tempfile.TemporaryDirectory() as folder:
@@ -188,37 +144,20 @@ class EvaluationTests(unittest.TestCase):
                     )
                 )
                 self.assertFalse(load(out, "cpu").training)
+            with self.assertRaises(FileExistsError):
+                average_recent_weights(root, root / "avg-1.pt", 1)
             for invalid in (0, 6):
                 with self.assertRaises(ValueError):
                     average_recent_weights(root, root / "unused.pt", invalid)
 
     def test_timed_pairs_preserve_real_commands_and_unfinished_results(self):
         torch.set_num_threads(1)
-        net = Network(ModelConfig(width=32))
+        net = Network(ModelConfig(32, 1, 4, 2))
         rows = [
-            dict(**r, left=0, right=1, search_seed=701)
-            for r in paired_games(723, 2, ("reference",))
+            dict(**r, left=0, right=1) for r in paired_games(723, 2, ("reference",))
         ]
-        observed = []
-
-        def observe(row, moves, info):
-            observed.append((row["learner"], len(moves), info["winner"]))
-
         results = list(
-            play_frozen_pairs(
-                [net, net],
-                rows,
-                "cpu",
-                8,
-                4,
-                4,
-                30,
-                observe_position=observe,
-                parallel_games=1,
-            )
-        )
-        self.assertEqual(
-            sorted(observed), [(seat, n, None) for seat in (1, 2) for n in (1, 2, 3)]
+            play_frozen_pairs([net, net], rows, "cpu", 2, 2, 4, 30, parallel_games=1)
         )
         self.assertEqual({r["learner"] for r, _ in results}, {1, 2})
         for row, r in results:
@@ -230,121 +169,13 @@ class EvaluationTests(unittest.TestCase):
                     self.assertFalse(env.call("apply", command=command).get("rejected"))
                 self.assertEqual(env.call("info")["ply"], r["ply"])
         self.assertFalse(net.training)
-        stopped = list(play_frozen_pairs([net, net], rows, "cpu", 8, 4, 100, 1e-8))
+        stopped = list(play_frozen_pairs([net, net], rows, "cpu", 2, 2, 100, 1e-8))
         self.assertTrue(
             all(
                 r["winner"] is None and r["truncation"] == "wall_clock"
                 for _, r in stopped
             )
         )
-
-    def test_frozen_continuation_replays_from_the_forced_first_command(self):
-        torch.set_num_threads(1)
-        net = Network(ModelConfig(width=32)).eval()
-        row = dict(
-            difficulty="self",
-            pair=0,
-            learner=1,
-            left=0,
-            right=0,
-            seed=137,
-            search_seed=19,
-        )
-        with Environment(row["seed"]) as env:
-            self.assertFalse(
-                env.call("apply", command={"type": "summon", "ultimate": False}).get(
-                    "rejected"
-                )
-            )
-            start = env.call("snapshot")
-            matches = list(
-                play_frozen_pairs(
-                    [net], [row], "cpu", 8, 4, 2, 30, start_position=lambda _: start
-                )
-            )
-            suffix = matches[0][1]
-            self.assertEqual(
-                (len(suffix["commands"]), suffix["truncation"]), (2, "command_limit")
-            )
-            for move in suffix["commands"]:
-                info = env.call("apply", command=move)
-                self.assertFalse(info.get("rejected"))
-            self.assertEqual(
-                (info["ply"], info["winner"]), (suffix["ply"], suffix["winner"])
-            )
-
-    def test_relative_b_uses_policy_context_from_current_and_legacy_networks(self):
-        with Environment(19) as env, torch.inference_mode():
-            snapshot = env.call("snapshot")
-            snapshot["state"]["heads"]["1"] = 2
-            env.call("restore", snapshot=snapshot)
-            a, b = (dict(type="summon", ultimate=flag) for flag in (False, True))
-            prefix, first = env.call("trace", id=0, command=a)[-1]
-            other_prefix, second = env.call("trace", id=0, command=b)[-1]
-            self.assertEqual(prefix, other_prefix)
-            _, state = env.encode()
-            _, options = env.decode(0, prefix)
-            for network in (LegacyNetwork, V5Network, Network):
-                with self.subTest(network=network.__name__):
-                    model = network(ModelConfig(32, 1, 4, 2)).eval()
-                    context, _, _ = model.evaluate(*collate_states([state], "cpu"))
-                    logits = model.decode(context, *collate_options([options], "cpu"))
-                    expected = logits[0, [first, second]].float().softmax(0)[1].item()
-                    self.assertAlmostEqual(
-                        relative_b(env, model, a, b), expected, places=6
-                    )
-
-    def test_paired_forecasts_use_identical_positions_and_equal_game_weights(self):
-        def p(prob, base=None):
-            row = dict(actor=1, probability=prob)
-            if base is not None:
-                row["references"] = {"parent": base}
-            return row
-
-        result = forecast_scores(
-            [
-                dict(
-                    game=1,
-                    start_id=None,
-                    winner=1,
-                    forecasts={"early": p(0.9, 0.5), "late": p(0.6, 0.4)},
-                ),
-                dict(
-                    game=2,
-                    start_id=None,
-                    winner=2,
-                    forecasts={"middle": p(0.3, 0.8), "late": p(0.99)},
-                ),
-                dict(
-                    game=3, start_id=None, winner=None, forecasts={"late": p(0.4, 0.9)}
-                ),
-            ]
-        )
-        paired = result["opening"]["paired"]
-        self.assertEqual((paired["games"], paired["positions"]), (2, 3))
-        self.assertAlmostEqual(
-            paired["brier"]["behavior"], ((0.01 + 0.16) / 2 + 0.09) / 2
-        )
-        self.assertAlmostEqual(
-            paired["brier"]["parent"], ((0.25 + 0.36) / 2 + 0.64) / 2
-        )
-
-    def test_prequential_brier_weights_games_equally_and_separates_unfinished(self):
-        one = dict(actor=1, probability=0.9)
-        two = dict(actor=2, probability=0.8)
-        result = forecast_scores(
-            [
-                dict(start_id=None, winner=1, forecasts={"early": one, "late": two}),
-                dict(start_id=None, winner=2, forecasts={"late": two}),
-                dict(start_id=None, winner=None, forecasts={"early": one}),
-                dict(start_id="8/64", winner="draw", forecasts={"late": two}),
-            ]
-        )
-        self.assertAlmostEqual(
-            result["opening"]["brier"], ((0.01 + 0.64) / 2 + 0.04) / 2
-        )
-        self.assertEqual(result["opening"]["unknown"], 1)
-        self.assertAlmostEqual(result["curriculum"]["brier"], 0.09)
 
     def test_history_paired_scores_unknowns_and_conservative_interval(self):
         rows = [dict(**r, winner=r["learner"]) for r in paired_games(71, 32, ("16",))]

@@ -338,18 +338,6 @@
   font-size: 10px;
   color: var(--text-secondary);
 }
-.stage-track b {
-  margin: auto 6px auto auto;
-  color: var(--line);
-  font-weight: 400;
-}
-.stage-symbol {
-  font-size: 24px;
-  color: var(--muted);
-}
-.current .stage-symbol {
-  color: var(--teal);
-}
 .metrics {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -843,14 +831,8 @@
   .stage-track {
     gap: 4px;
   }
-  .stage-symbol {
-    display: none;
-  }
   .stage-track > div {
     font-size: 11px;
-  }
-  .stage-track b {
-    margin: 0 2px;
   }
   .stage-track small {
     font-size: 8px;

@@ -1,7 +1,6 @@
 """单进程 GPU 所有者与本地控制队列；原生线程池直接供给神经请求。"""
 
 import copy
-import os
 from collections import deque
 from concurrent.futures import Future
 from queue import Queue, Empty
@@ -11,7 +10,6 @@ import torch
 
 from .compute import Compute
 from .storage import Weights
-from .state_graph import StateGraphs
 
 GPU_KEYS = (
     "updates",
@@ -48,14 +46,7 @@ class Executor(Compute):
         self.weights = Weights(self.models, initial["weights"], initial["history"])
         if initial["optimizer"] is None:
             self.weights.publish(self.published, self.model)
-        self.queue_seconds = initial["stats"].get("inference_queue_seconds", 0.0)
         self.queued_requests = initial["stats"].get("inference_queue_requests", 0)
-        self.state_graphs = StateGraphs.from_setting(
-            os.environ.get("HAOJIE_STATE_GRAPH_BUCKETS"),
-            self.model,
-            self.device,
-            config.inference_batch,
-        )
 
     def resolve(self, owner, message):
         previous = self.bindings.get(owner)
@@ -89,8 +80,6 @@ class Executor(Compute):
     def publish(self, version):
         self.published = version
         self.weights.publish(version, self.model)
-        if self.state_graphs is not None:
-            self.state_graphs.publish(self.model)
         self.inference_models.pop(version, None)
         self.trim_inference_models(self.config.inference_model_limit - 1)
         self.inference_models[version] = copy.deepcopy(self.model).eval()
@@ -105,7 +94,6 @@ class Executor(Compute):
         )
         result = {
             **self.stats,
-            "inference_queue_seconds": self.queue_seconds,
             "inference_queue_requests": self.queued_requests,
             "cuda_peak_bytes": (
                 torch.cuda.max_memory_allocated() if self.device.type == "cuda" else 0
@@ -119,9 +107,6 @@ class Executor(Compute):
         }
         if self.profile.enabled:
             result["profile_gpu"] = self.profile.report()
-        if self.state_graphs is not None:
-            result["state_graph_hits"] = self.state_graphs.hits
-            result["state_graph_buckets"] = len(self.state_graphs.buckets)
         return result
 
     def snapshot(self):
@@ -281,9 +266,6 @@ class Local:
     def publish(self, version):
         self.call("publish", version=version)
 
-    def infer(self, jobs):
-        return self.call("infer", jobs=jobs)
-
     def fail(self, error):
         self.error = error
         if self.updating is not None:
@@ -369,10 +351,6 @@ class Local:
             elif op == "archive":
                 executor.weights.archive(payload["version"])
                 result = None
-            elif op == "infer":
-                result = executor.infer(payload["jobs"])
-                for _, _, owner in payload["jobs"]:
-                    executor.release(owner)
             elif op == "release":
                 for lane in payload["lanes"]:
                     executor.release((0, lane))
