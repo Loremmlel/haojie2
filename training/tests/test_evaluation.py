@@ -10,7 +10,7 @@ from unittest.mock import Mock, patch
 
 import psutil
 import torch
-from training.haojie.diagnostics import forecast_scores
+from training.haojie.diagnostics import forecast_scores, relative_b
 
 from training.haojie.evaluation import (
     average_recent_weights,
@@ -21,7 +21,8 @@ from training.haojie.evaluation import (
     play_frozen_pairs,
 )
 from training.haojie.native import Environment
-from training.haojie.model import ModelConfig, Network
+from training.haojie.legacy_model import LegacyNetwork
+from training.haojie.model import ModelConfig, Network, collate_options, collate_states
 from training.haojie.runtime.config import Config
 from training.haojie.runtime.gpu import Local
 from training.haojie.runtime.evaluation import (
@@ -236,6 +237,27 @@ class EvaluationTests(unittest.TestCase):
             self.assertEqual(
                 (info["ply"], info["winner"]), (suffix["ply"], suffix["winner"])
             )
+
+    def test_relative_b_uses_policy_context_from_current_and_legacy_networks(self):
+        with Environment(19) as env, torch.inference_mode():
+            snapshot = env.call("snapshot")
+            snapshot["state"]["heads"]["1"] = 2
+            env.call("restore", snapshot=snapshot)
+            a, b = (dict(type="summon", ultimate=flag) for flag in (False, True))
+            prefix, first = env.call("trace", id=0, command=a)[-1]
+            other_prefix, second = env.call("trace", id=0, command=b)[-1]
+            self.assertEqual(prefix, other_prefix)
+            _, state = env.encode()
+            _, options = env.decode(0, prefix)
+            for network in (LegacyNetwork, Network):
+                with self.subTest(network=network.__name__):
+                    model = network(ModelConfig(32, 1, 4, 2)).eval()
+                    context, _, _ = model.evaluate(*collate_states([state], "cpu"))
+                    logits = model.decode(context, *collate_options([options], "cpu"))
+                    expected = logits[0, [first, second]].float().softmax(0)[1].item()
+                    self.assertAlmostEqual(
+                        relative_b(env, model, a, b), expected, places=6
+                    )
 
     def test_paired_forecasts_use_identical_positions_and_equal_game_weights(self):
         def p(prob, base=None):

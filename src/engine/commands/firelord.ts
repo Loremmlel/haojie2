@@ -19,7 +19,7 @@ export function firelordStrike(s: GamePosition, lord: Unit) {
       (b.unit?.hp ?? s.bases[b.owner]) - (a.unit?.hp ?? s.bases[a.owner]) ||
       a.y - b.y ||
       a.x - b.x ||
-      a.id.localeCompare(b.id),
+      (a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
   );
   const target = candidates[0];
   if (!target) return null;

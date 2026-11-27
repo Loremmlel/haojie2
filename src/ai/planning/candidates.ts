@@ -429,7 +429,9 @@ function choices(
             !has(s, view, 'convert') &&
             !view.equipment.some((k) => ['u5', 's15', 's16'].includes(String(k))) &&
             !piercing(view) &&
-            !t.unit?.effects.some((e) => e.type === 'mark' && e.owner === owner && e.until > s.ply)
+            !(t.unit?.effects ?? s.baseEffects[t.owner]).some(
+              (e) => e.type === 'mark' && e.owner === owner && e.until > s.ply,
+            )
           )
             return false;
           if (

@@ -7,6 +7,7 @@ import {
 } from '../../src/ai/planning/candidates';
 import { fixture, add, card } from '../helpers';
 import { targets } from '../../src/engine/core/geometry';
+import { applyCommand } from '../../src/engine';
 
 test('延迟落点评分保留组顺序、优先级、完整候选及同分顺序', () => {
   const s = fixture();
@@ -40,4 +41,26 @@ test('单目标续招等价于原全目标生成后的过滤，含侧面、基�
       attackCandidates(s, u.id, id),
       original.filter((c) => c.targetId === id),
     );
+});
+
+test('零攻棋子只在敌方基地有己方有效投石标记时保留攻击候选', () => {
+  for (const [owner, lifetime, kept] of [
+    [1, 1, true],
+    [2, 1, false],
+    [1, 0, false],
+  ] as const) {
+    const s = fixture(),
+      mage = add(s, 'u19', 1, 5, 11);
+    s.bases[2] = 290;
+    s.baseEffects[2].push({
+      type: 'mark',
+      owner,
+      from: s.ply - 1,
+      until: s.ply + lifetime,
+      global: true,
+    });
+    const attack = attackCandidates(s, mage.id).find((c) => c.targetId === 'base-2');
+    assert.equal(!!attack, kept);
+    if (attack) assert.equal(applyCommand(s, attack).bases[2], 285);
+  }
 });

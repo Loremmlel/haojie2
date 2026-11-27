@@ -155,7 +155,7 @@ def holdout(games, models):
 def relative_b(env, model, a, b):
     # trace 返回命令的一条规范解码路径。一个命令有多条别名时与搜索记录的已发现路径合计分开。
     _, bundle = env.encode()
-    context = model.encode(*collate_states([bundle], "cpu"))[0]
+    context = model.evaluate(*collate_states([bundle], "cpu"))[0]
     cache = {}
 
     def log_probability(command):

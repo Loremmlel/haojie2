@@ -369,11 +369,13 @@ fn choices(
                             && !s.effect(u, "convert")
                             && !u.weapon("u5")
                             && !u.piercing()
-                            && !t.unit.as_ref().is_some_and(|v| {
-                                v.effects.iter().any(|e| {
-                                    e.kind == "mark" && e.owner == owner && e.until > s.ply
-                                })
-                            })
+                            && !t
+                                .unit
+                                .as_ref()
+                                .map(|v| &v.effects)
+                                .unwrap_or_else(|| &s.base_effects[t.owner])
+                                .iter()
+                                .any(|e| e.kind == "mark" && e.owner == owner && e.until > s.ply)
                         {
                             return false;
                         }
@@ -890,4 +892,42 @@ pub fn deployment_candidates(s: &State, rows: &[usize], c: &Catalog) -> Vec<Comm
                 .collect::<Vec<_>>()
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Effect;
+
+    #[test]
+    fn zero_attack_keeps_enemy_base_with_live_friendly_mark() {
+        let catalog = crate::catalog::embedded().unwrap();
+        let mut s = crate::runtime::create(19, false, &catalog).unwrap();
+        s.phase = "play".into();
+        s.summon_slots = 0.;
+        s.bases[2] = 290.;
+        let mut mage =
+            crate::resolution::template(&s, "u19", 1, Point { x: 5., y: 11. }, "mage", &catalog);
+        mage.born = 0.;
+        s.units.push(mage);
+        for (owner, lifetime, kept) in [(1, 1., true), (2, 1., false), (1, 0., false)] {
+            s.base_effects[2] = vec![Effect {
+                kind: "mark".into(),
+                owner,
+                from: s.ply - 1.,
+                until: s.ply + lifetime,
+                global: Some(true),
+                source_id: None,
+                amount: None,
+            }];
+            let attack = attack_candidates(&s, "mage", None, &catalog)
+                .into_iter()
+                .find(|c| c.target_id.as_deref() == Some("base-2"));
+            assert_eq!(attack.is_some(), kept);
+            if let Some(command) = attack {
+                let hit = crate::command::apply_runtime(&s, &command, &catalog).unwrap();
+                assert_eq!(hit.bases[2], 285.);
+            }
+        }
+    }
 }

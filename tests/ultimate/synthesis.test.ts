@@ -6,6 +6,7 @@ import {
   getStats,
   hitPullDestination,
   hutSpawnPoints,
+  inspectCommand,
   isLegal,
   parseSession,
   createSession,
@@ -127,17 +128,24 @@ test('2.5 slayer pierces a straight ray, drains actual loss at 100%, and has no 
   const s = fixture(),
     slayer = add(s, 'slayer', 1, 3, 4),
     a = add(s, 'grave', 2, 3, 6),
-    b = add(s, 'grave', 2, 3, 8);
+    b = add(s, 'grave', 2, 3, 8),
+    diagonal = add(s, 'grave', 2, 5, 6);
   slayer.hp = 10;
-  const hit = strike(s, slayer, a);
+  const before = structuredClone(s);
+  const attack = { type: 'attack' as const, unitId: slayer.id, targetId: a.id };
+  const miss = { ...attack, targetId: diagonal.id };
+  assert.equal(inspectCommand(s, attack).status, 'available');
+  assert.equal(inspectCommand(s, miss).status, 'invalid');
+  assert.throws(() => applyCommand(s, miss), /目标不在射程内/);
+  const hit = applyCommand(s, attack);
+  assert.deepEqual(unit(hit, slayer.id).attacked, [a.id, b.id]);
   assert.equal(unit(hit, a.id).hp, 60);
   assert.equal(unit(hit, b.id).hp, 60);
   assert.equal(unit(hit, slayer.id).hp, 30);
   assert.equal(unit(hit, slayer.id).shots, 1);
   assert.deepEqual(unit(hit, a.id).effects, []);
   assert.equal(hit.rng, s.rng);
-  const diagonal = add(s, 'grave', 2, 5, 6);
-  assert.equal(isLegal(s, { type: 'attack', unitId: slayer.id, targetId: diagonal.id }), false);
+  assert.deepEqual(s, before);
 });
 
 test('2.5 slayer reflection is half actual health loss, survives lethal damage, respects immunity and never reflects reflection', () => {
@@ -253,6 +261,14 @@ test('2.5 firelord fires only at its own end, uses square geometry through block
     l = add(corner, 'firelord', 1, 1, 1),
     target = add(corner, 'grave', 2, 7, 7);
   assert.equal(firelordStrike(corner, l)!.target.id, target.id);
+});
+
+test('炎魔之王在同格同血的敌人中按 ID 码元序选择主目标', () => {
+  const s = fixture(),
+    lord = add(s, 'firelord', 1, 3, 4);
+  add(s, 'u25', 2, 5, 7).id = 'ua';
+  add(s, 'u25', 2, 5, 7).id = 'uZ';
+  assert.equal(firelordStrike(s, lord)!.target.id, 'uZ');
 });
 
 test('2.5 firelord includes frozen enemies in highest-HP selection, not as neutrals, and never fires after dying to end damage', () => {

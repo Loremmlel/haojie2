@@ -978,31 +978,6 @@ pub fn apply_prepared(
             None
         };
         let (u, t) = command_attack(&s, c, catalog, source_stats)?;
-        let mut hit_ids = vec![];
-        if !preview {
-            hit_ids.push(t.id.clone());
-        }
-        if !preview && u.piercing() && c.mode.as_deref() != Some("heal") {
-            let path = c
-                .path
-                .clone()
-                .or_else(|| {
-                    attack_path(
-                        &s,
-                        &u,
-                        &t,
-                        stats(&s, &u, catalog).range,
-                        c.direction.as_deref(),
-                        true,
-                    )
-                })
-                .unwrap_or_default();
-            for (v, _) in crate::geometry::piercing_targets(&s, &u, &path, catalog) {
-                if !hit_ids.contains(&v.id) {
-                    hit_ids.push(v.id);
-                }
-            }
-        }
         *s.unit_mut(&u.id).unwrap() = u.clone();
         let options = Options {
             mode: c.mode.clone(),
@@ -1014,6 +989,17 @@ pub fn apply_prepared(
             Some(p) => p,
             None => prepare(&s, &u, &t, &options, catalog, None, None)?,
         };
+        let mut hit_ids = vec![];
+        if !preview {
+            hit_ids.push(t.id.clone());
+            if p.can_pierce && p.path.len() > 1 {
+                for (v, _) in crate::geometry::piercing_targets(&s, &u, &p.path, catalog) {
+                    if !hit_ids.contains(&v.id) {
+                        hit_ids.push(v.id);
+                    }
+                }
+            }
+        }
         perform_prepared(&mut s, &u, &t, &options, catalog, &mut ctx, p)?;
         // 预检在完整攻击链返回后只读取合法性，尾部操作记账不会再触发规则拒绝或随机。
         if !preview {
@@ -1034,4 +1020,47 @@ pub fn apply_prepared(
         terminal(&mut s, &mut ctx);
     }
     Ok(s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Point;
+
+    #[test]
+    fn slayer_records_the_back_rank_only_on_commit() {
+        let catalog = crate::catalog::embedded().unwrap();
+        let mut s = crate::runtime::create(19, false, &catalog).unwrap();
+        s.phase = "play".into();
+        s.summon_slots = 0.0;
+        for (kind, owner, x, y, id) in [
+            ("slayer", 1, 3., 4., "slayer"),
+            ("grave", 2, 3., 6., "front"),
+            ("grave", 2, 3., 8., "rear"),
+            ("grave", 2, 5., 6., "diagonal"),
+        ] {
+            let mut u = crate::resolution::template(&s, kind, owner, Point { x, y }, id, &catalog);
+            u.born = 0.;
+            s.units.push(u);
+        }
+        let before = serde_json::to_value(&s).unwrap();
+        let mut attack = Command::new("attack");
+        attack.unit_id = Some("slayer".into());
+        attack.target_id = Some("front".into());
+        let preview = apply(&s, &attack, &catalog, true).unwrap();
+        assert!(preview.unit("slayer").unwrap().attacked.is_empty());
+        assert_eq!(preview.rng, s.rng);
+
+        let hit = crate::command::apply_runtime(&s, &attack, &catalog).unwrap();
+        let slayer = hit.unit("slayer").unwrap();
+        assert_eq!(slayer.attacked, ["front", "rear"]);
+        assert_eq!(slayer.shots, 1.);
+        assert_eq!(hit.unit("rear").unwrap().hp, 60.);
+        attack.target_id = Some("diagonal".into());
+        assert!(matches!(
+            crate::command::apply_runtime(&s, &attack, &catalog),
+            Err(Failure::Invalid(_))
+        ));
+        assert_eq!(serde_json::to_value(&s).unwrap(), before);
+    }
 }

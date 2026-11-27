@@ -549,16 +549,10 @@ pub fn kill(
     Ok(())
 }
 
-/// 按 TS 顺序处理单份伤害、免伤、死亡和反伤；多层标记必须逐份调用。
-/// 只修改外层命令副本，遇到随机预检/未移植钩子向上传播，禁止提交半次结算。
-pub fn damage(
-    s: &mut State,
-    target: &Target,
-    amount: f64,
-    source: &Source,
-    catalog: &Catalog,
-    ctx: &mut Resolution,
-) -> Result<f64, Failure> {
+fn damage_bonus(s: &State, source: &Source, catalog: &Catalog) -> f64 {
+    if source.modified || source.owner == 0 || matches!(source.kind, "sacrifice" | "expire") {
+        return 0.0;
+    }
     let mut bonus = if s.aura(source.owner, "s11") {
         5.0
     } else {
@@ -576,7 +570,20 @@ pub fn damage(
                 .filter(|u| u.owner == source.owner && u.has("s14") && !u.silenced)
                 .count() as f64;
     }
-    let mut amount = (amount + if source.modified { 0.0 } else { bonus }).max(0.0);
+    bonus
+}
+
+/// 按 TS 顺序处理单份伤害、免伤、死亡和反伤；多层标记必须逐份调用。
+/// 只修改外层命令副本，遇到随机预检/未移植钩子向上传播，禁止提交半次结算。
+pub fn damage(
+    s: &mut State,
+    target: &Target,
+    amount: f64,
+    source: &Source,
+    catalog: &Catalog,
+    ctx: &mut Resolution,
+) -> Result<f64, Failure> {
+    let mut amount = (amount + damage_bonus(s, source, catalog)).max(0.0);
     if amount <= 0.0 {
         return Ok(0.0);
     }
@@ -742,4 +749,34 @@ pub fn damage(
         crate::combat::retaliate(s, &snap, &origin, catalog, ctx)?;
     }
     Ok(loss)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Point;
+
+    #[test]
+    fn shrine_damage_bonuses_require_an_eligible_source() {
+        let catalog = crate::catalog::embedded().unwrap();
+        let mut s = crate::runtime::create(19, true, &catalog).unwrap();
+        s.auras_mut(1)
+            .push(serde_json::from_value(json!({"kind": "s11"})).unwrap());
+        let mage =
+            crate::resolution::template(&s, "s14", 1, Point { x: 4., y: 4. }, "mage", &catalog);
+        s.units.push(mage);
+        let target = find_target(&s, "base-2").unwrap();
+        let mut ctx = Resolution::default();
+        for (owner, kind, expected) in [
+            (1, "sacrifice", 10.),
+            (1, "expire", 10.),
+            (0, "spell", 10.),
+            (1, "attack", 15.),
+            (1, "spell", 30.),
+        ] {
+            let source = Source::effect(owner, kind);
+            let loss = damage(&mut s, &target, 10., &source, &catalog, &mut ctx).unwrap();
+            assert_eq!(loss, expected, "owner={owner}, kind={kind}");
+        }
+    }
 }

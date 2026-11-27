@@ -2,7 +2,6 @@ import { own, isRuntimePosition, exportOwnedPosition } from '../runtime/position
 import { emptyFor, transitUnit } from './movement';
 import {
   ALL_CELLS,
-  attackPath,
   createAttackQuery,
   createPlacementQuery,
   piercingTargets,
@@ -71,7 +70,6 @@ import { hutSpawnPoints } from './reactions';
 import {
   actor,
   hasWeapon,
-  piercing,
   addUnit,
   chooseMode,
   emit,
@@ -427,22 +425,13 @@ function transition<S extends GamePosition>(
         const u = actor(s, c.unitId);
         chooseMode(s, u, 'attack', prepared ? prepared.sourceStats : undefined);
         const t = attackTarget(s, c, u, prepared ? prepared.sourceStats.range : undefined);
+        const options = { direction: c.direction, mode: c.mode, path: c.path };
+        const attack = (prepared && prepared.attack) || prepareAttack(s, u, t, options);
         const hitIds =
-          !preview && piercing(u) && c.mode !== 'heal'
-            ? piercingTargets(
-                s,
-                u,
-                c.path ?? attackPath(s, u, t, getStats(s, u).range, c.direction, true) ?? [],
-              ).map((v) => v.target.id)
+          !preview && attack.canPierce && attack.path.length > 1
+            ? piercingTargets(s, u, attack.path).map((v) => v.target.id)
             : [];
-        performAttack(
-          s,
-          u,
-          t,
-          ctx,
-          { direction: c.direction, mode: c.mode, path: c.path },
-          prepared && prepared.attack,
-        );
+        performAttack(s, u, t, ctx, options, attack);
         // 预检只消费完整攻击后果；计数收尾没有随机、事件或后续资格检查。
         if (!preview) {
           u.attacked.push(...new Set([t.id, ...hitIds]));
