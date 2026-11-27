@@ -174,7 +174,7 @@ class TrainingTests(unittest.TestCase):
         config = Config(device="cpu")
         self.assertEqual(config.workers * config.games_per_worker, 64)
         self.assertEqual(config.max_ply, 200)
-        self.assertEqual(config.inference_model_limit, 6)
+        self.assertEqual(config.inference_model_limit, 16)
         config.inference_model_limit = 2
         with tempfile.TemporaryDirectory() as tmp:
             t = Trainer(

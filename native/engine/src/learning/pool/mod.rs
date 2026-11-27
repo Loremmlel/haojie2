@@ -133,7 +133,17 @@ struct RequestEnvelope {
 type BatchKey = (i64, u32);
 
 fn bound_key((model, kind): BatchKey, published: i64) -> BatchKey {
-    (if model == -1 { published } else { model }, kind)
+    (
+        if model == -1 { published } else { model },
+        if kind == 2 { 0 } else { kind },
+    )
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Take {
+    Wait,
+    Prefetch,
+    Drain,
 }
 
 const BATCH_WAIT: Duration = Duration::from_micros(500);
@@ -190,6 +200,8 @@ struct Batching {
     calls: u64,
     empty: u64,
     wake: u64,
+    prefetch: u64,
+    drain: u64,
     full: u64,
     age_deadline: u64,
     caller_deadline: u64,
@@ -454,7 +466,6 @@ pub struct Pool {
     senders: Vec<mpsc::Sender<Control>>,
     threads: Vec<JoinHandle<()>>,
     requests: [Mutex<Vec<RequestEnvelope>>; 2],
-    request_slot: std::sync::atomic::AtomicUsize,
     records: Mutex<RecordBatch>,
     response: Mutex<Vec<u8>>,
 }
@@ -493,14 +504,15 @@ impl Pool {
             senders,
             threads,
             requests: Default::default(),
-            request_slot: Default::default(),
             records: Mutex::new(RecordBatch::default()),
             response: Mutex::new(vec![]),
         })
     }
 
-    fn request_batch(&self) -> &Mutex<Vec<RequestEnvelope>> {
-        &self.requests[self.request_slot.load(Ordering::Relaxed)]
+    fn request_batch(&self, slot: usize) -> Result<&Mutex<Vec<RequestEnvelope>>, String> {
+        self.requests
+            .get(slot)
+            .ok_or_else(|| "神经批次槽号越界".into())
     }
 
     fn destination(&self, lane: usize) -> Result<(usize, usize), String> {
@@ -608,28 +620,36 @@ impl Pool {
         let mut queues = self.shared.queues.lock().unwrap_or_else(|e| e.into_inner());
         queues.wake_requests = true;
         drop(queues);
+        self.shared.changed.notify_all();
+        self.wake_records();
+    }
+    fn wake_records(&self) {
         self.shared
             .records
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .wake_records = true;
-        self.shared.changed.notify_all();
         self.shared.record_ready.notify_all();
     }
 
     fn take_requests(
         &self,
+        slot: usize,
         maximum: usize,
         wait_ms: u64,
         published: Option<i64>,
-        prefetch: bool,
+        mode: Take,
     ) -> Result<usize, String> {
         let locking = self.config.profile.then(Instant::now);
-        let mut held = self.request_batch().lock().unwrap();
+        let mut held = self.request_batch(slot)?.lock().unwrap();
+        if maximum == 0 {
+            return Err("神经批量必须为正".into());
+        }
         if !held.is_empty() {
             return Err("前一请求批次尚未释放".into());
         }
-        let deadline = Instant::now() + Duration::from_millis(wait_ms);
+        let wait = if mode == Take::Wait { wait_ms } else { 0 };
+        let deadline = Instant::now() + Duration::from_millis(wait);
         let mut queues = self.shared.queues.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(locking) = locking {
             queues.batching.lock_ns += locking.elapsed().as_nanos() as u64;
@@ -646,7 +666,7 @@ impl Pool {
                 .min()
                 .unwrap_or(deadline)
                 .min(deadline);
-            let flush = queues.wake_requests || now >= deadline;
+            let flush = mode == Take::Drain;
             let available = queues.requests.values().map(VecDeque::len).sum::<usize>();
             let (quotas, full) = if let Some(version) = published {
                 ready_groups(
@@ -654,18 +674,25 @@ impl Pool {
                         .requests
                         .iter()
                         .map(|(&key, q)| (bound_key(key, version), q.len(), q[0].at)),
-                    maximum,
+                    if mode == Take::Prefetch {
+                        maximum.min(4)
+                    } else {
+                        maximum
+                    },
                     now,
                     flush,
                 )
             } else {
                 (indexmap::IndexMap::new(), available >= maximum)
             };
-            // 首波仍然按期限服务小组。在它计算期间，第二个槽只提前接半批以上的组。
-            if prefetch && !quotas.values().any(|&count| count >= maximum.div_ceil(2)) {
-                return Ok(0);
-            }
-            if flush || full || now >= batch_deadline || !quotas.is_empty() {
+            // 调用截止或控制唤醒只结束等待。未成熟组留给后续波，只有排空显式取出全队列。
+            let raw_ready = published.is_none()
+                && (full
+                    || queues
+                        .requests
+                        .values()
+                        .any(|q| now.duration_since(q[0].at) >= BATCH_WAIT));
+            if flush || raw_ready || !quotas.is_empty() || queues.wake_requests || now >= deadline {
                 if let Some(version) = published {
                     queues.requests.retain(|&key, group| {
                         if quotas.contains_key(&bound_key(key, version)) {
@@ -673,7 +700,7 @@ impl Pool {
                         }
                         !group.is_empty()
                     });
-                } else {
+                } else if raw_ready || flush {
                     // 逐步调用者按到达次序最多取 maximum 个，不绑定发布版本。
                     while held.len() < maximum {
                         let Some((&key, _)) = queues.requests.iter().min_by_key(|(_, q)| q[0].at)
@@ -695,7 +722,9 @@ impl Pool {
                         .max()
                         .unwrap_or(0);
                     let wake = queues.wake_requests;
-                    let encode = held.iter().filter(|r| r.request.kind == 0).count();
+                    let mixed = held
+                        .windows(2)
+                        .any(|pair| pair[0].request.kind != pair[1].request.kind);
                     let row = &mut queues.batching;
                     row.calls += 1;
                     row.available += available as u64;
@@ -703,20 +732,24 @@ impl Pool {
                     row.remaining += (available - count) as u64;
                     row.oldest_age_ns += age;
                     row.oldest_age_max_ns = row.oldest_age_max_ns.max(age);
-                    row.mixed_operations += u64::from(encode > 0 && encode < count);
+                    row.mixed_operations += u64::from(mixed);
                     if count == 0 {
                         row.empty += 1;
                     } else {
                         row.sizes[count.min(32) - 1] += 1;
                     }
-                    if wake {
+                    if flush {
+                        row.drain += 1;
+                    } else if wake && count == 0 {
                         row.wake += 1;
+                    } else if mode == Take::Prefetch && count > 0 {
+                        row.prefetch += 1;
                     } else if full {
                         row.full += 1;
-                    } else if now >= deadline {
-                        row.caller_deadline += 1;
-                    } else {
+                    } else if count > 0 {
                         row.age_deadline += 1;
+                    } else {
+                        row.caller_deadline += 1;
                     }
                 }
                 queues.wake_requests = false;
@@ -812,6 +845,85 @@ impl Drop for Pool {
 #[cfg(test)]
 mod wave_tests {
     use super::*;
+
+    #[test]
+    fn wake_and_nonblocking_poll_leave_young_requests_for_explicit_drain() {
+        let pool = Pool::new(json!({"workers":1})).unwrap();
+        let msg = RequestEnvelope {
+            id: 1,
+            lane: 0,
+            game_id: 0,
+            step: 0,
+            model: -1,
+            request: Request {
+                kind: 1,
+                context: 0,
+                option_count: 1,
+                bundle: None,
+                options: Arc::default(),
+                key: crate::learning::ffi::StateKey::new(vec![]),
+            },
+            // 固定在成熟期限之前，避免慢速测试机依赖亚毫秒计时。
+            at: Instant::now() + Duration::from_secs(5),
+            replied: false,
+            retained: vec![],
+        };
+        pool.shared
+            .queues
+            .lock()
+            .unwrap()
+            .requests
+            .entry((-1, 1))
+            .or_default()
+            .push_back(msg);
+        pool.wake();
+        assert_eq!(
+            pool.take_requests(0, 64, 1000, Some(9), Take::Wait)
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            pool.take_requests(0, 64, 0, Some(9), Take::Wait).unwrap(),
+            0
+        );
+        assert_eq!(
+            pool.take_requests(1, 64, 0, Some(9), Take::Prefetch)
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            pool.take_requests(1, 64, 0, Some(9), Take::Drain).unwrap(),
+            1
+        );
+        assert!(pool.request_batch(0).unwrap().lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn mixed_state_wave_keeps_young_decode_and_other_versions_queued() {
+        let now = Instant::now();
+        let rows = [
+            ((-1, 0), 2, now),
+            ((17, 2), 2, now),
+            ((17, 1), 2, now),
+            ((16, 2), 1, now),
+        ];
+        let ready = |limit, flush| {
+            ready_groups(
+                rows.into_iter()
+                    .map(|(key, n, at)| (bound_key(key, 17), n, at)),
+                limit,
+                now,
+                flush,
+            )
+            .0
+        };
+        assert!(ready(64, false).is_empty());
+        assert_eq!(
+            ready(4, false).into_iter().collect::<Vec<_>>(),
+            [((17, 0), 4)]
+        );
+        assert_eq!(ready(64, true).len(), 3);
+    }
 
     #[test]
     fn batches_match_version_and_operation_with_bounded_wait() {

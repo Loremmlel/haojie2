@@ -5,7 +5,9 @@ import json
 import os
 import pickle
 import time
+from bisect import bisect_left
 from collections import OrderedDict
+from operator import itemgetter
 from pathlib import Path
 from dataclasses import dataclass
 import numpy as np
@@ -50,15 +52,6 @@ def atomic_json(path, value):
 
 def bf16_bits(array):
     return torch.from_numpy(array).to(torch.bfloat16).view(torch.uint16).numpy()
-
-
-def replay_float(array):
-    # 浮点原始位只在组批时还原。整数索引始终独立。
-    return (
-        (array.astype(np.uint32) << 16).view(np.float32)
-        if array.dtype == np.uint16
-        else array
-    )
 
 
 @dataclass(slots=True)
@@ -239,21 +232,19 @@ class Replay:
             def segment(key, offsets, index=i):
                 return chunk[key][chunk[offsets][index] : chunk[offsets][index + 1]]
 
-            s = replay_float(segment("states", "state_offsets"))
+            s = segment("states", "state_offsets")
             state = (
                 s,
-                replay_float(segment("records", "record_offsets")),
+                segment("records", "record_offsets"),
                 segment("owners", "record_offsets"),
-                replay_float(segment("relations", "relation_offsets")).reshape(
-                    len(s), len(s), 8
-                ),
+                segment("relations", "relation_offsets").reshape(len(s), len(s), 8),
                 segment("state_ids", "state_offsets"),
                 segment("record_ids", "record_offsets"),
             )
             decisions = [
                 (
                     (
-                        replay_float(segment("options", "option_offsets", d)),
+                        segment("options", "option_offsets", d),
                         segment("option_ids", "option_offsets", d),
                         segment("paths", "path_offsets", d),
                     ),
@@ -288,7 +279,8 @@ class Replay:
                 discount = self.bootstrap_gamma ** max(0, soft["ply"] - ply)
                 weight = soft["weight"] * discount
             timeline = meta["timeline"]
-            future = next((v for v in timeline[step:] if v[0] >= ply + 2), None)
+            index = bisect_left(timeline, ply + 2, lo=step, key=itemgetter(0))
+            future = timeline[index] if index < len(timeline) else None
             aux = np.zeros(4, np.float32)
             if future:
                 current = (
@@ -348,7 +340,7 @@ class Weights:
 
     def publish(self, version, model):
         self.states[version] = {
-            k: v.detach().cpu().clone() for k, v in model.state_dict().items()
+            k: v.detach().to("cpu", copy=True) for k, v in model.state_dict().items()
         }
 
     def archive(self, version):

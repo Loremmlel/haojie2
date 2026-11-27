@@ -1,7 +1,7 @@
 //! C ABI 仅交接批次描述和连续数组；控制与完整命令记录允许低频 JSON。
-use super::{Array, Control, Pool, RecordBatch};
+use super::{Array, Control, Pool, RecordBatch, Take};
 use crate::learning::search::Reply;
-use serde_json::{Value, json};
+use serde_json::json;
 use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     ptr,
@@ -68,138 +68,121 @@ pub struct ReplyView {
     version: i64,
 }
 
-pub(super) fn checked<T>(
-    pool: &Pool,
+pub(super) use crate::learning::ffi::{input, span};
+/// # Safety
+/// 非空输出区须已初始化，调用期间归调用方独占。
+pub(super) unsafe fn output<'a, T>(data: *mut T, len: usize) -> Result<&'a mut [T], String> {
+    span(data, len)?;
+    Ok(if len == 0 {
+        &mut []
+    } else {
+        unsafe { std::slice::from_raw_parts_mut(data, len) }
+    })
+}
+
+/// # Safety
+/// 非空且对齐的句柄必须仍由 hc_pool_new 持有。
+pub(super) unsafe fn pool_ref<'a>(handle: *const Pool) -> Option<&'a Pool> {
+    span(handle, 1).ok()?;
+    unsafe { handle.as_ref() }
+}
+pub(super) fn checked<T: Copy>(
+    pool: Option<&Pool>,
     fallback: T,
-    action: impl FnOnce() -> Result<T, String>,
+    action: impl FnOnce(&Pool) -> Result<T, String>,
 ) -> T {
-    match catch_unwind(AssertUnwindSafe(action)) {
+    let Some(pool) = pool else {
+        return fallback;
+    };
+    match catch_unwind(AssertUnwindSafe(|| action(pool))) {
         Ok(Ok(value)) => value,
-        Ok(Err(error)) => {
+        failure => {
+            let error = match failure {
+                Ok(Err(e)) => e,
+                _ => "原生池接口 panic".into(),
+            };
             pool.shared.fail(error);
             fallback
         }
-        Err(_) => {
-            pool.shared.fail("原生池接口 panic".into());
-            fallback
-        }
     }
 }
 
 /// # Safety
-/// 输入必须是存活的 UTF-8 配置字节。
+/// 非空输入必须指向存活的配置字节。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hc_pool_new(data: *const u8, length: usize) -> *mut Pool {
-    match catch_unwind(AssertUnwindSafe(|| -> Result<Pool, String> {
-        let config = serde_json::from_slice(unsafe { std::slice::from_raw_parts(data, length) })
-            .map_err(|e| e.to_string())?;
-        Pool::new(config)
-    })) {
-        Ok(Ok(pool)) => Box::into_raw(Box::new(pool)),
-        _ => ptr::null_mut(),
-    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let config =
+            serde_json::from_slice(unsafe { input(data, length)? }).map_err(|e| e.to_string())?;
+        Pool::new(config).map(|p| Box::into_raw(Box::new(p)))
+    }))
+    .ok()
+    .and_then(Result::ok)
+    .unwrap_or(ptr::null_mut())
 }
 
 /// # Safety
-/// pool 存活；控制调用仅由一个协调线程执行，返回字节在下一次 control 前有效。
+/// 控制调用由一个协调线程执行，返回字节在下一次控制前有效。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hc_pool_control(
     pool: *const Pool,
     data: *const u8,
     length: usize,
 ) -> *const u8 {
-    let pool = unsafe { &*pool };
-    let value = match catch_unwind(AssertUnwindSafe(|| -> Result<Value, String> {
-        let input = serde_json::from_slice(unsafe { std::slice::from_raw_parts(data, length) })
-            .map_err(|e| e.to_string())?;
-        pool.control(input)
-    })) {
-        Ok(Ok(value)) => value,
-        Ok(Err(error)) => json!({"error":error}),
-        Err(_) => json!({"error":"原生池控制 panic"}),
-    };
-    let mut response = pool.response.lock().unwrap_or_else(|e| e.into_inner());
-    *response = serde_json::to_vec(&value).unwrap();
-    response.as_ptr()
+    checked(unsafe { pool_ref(pool) }, ptr::null(), |pool| {
+        let result = unsafe { input(data, length) }
+            .and_then(|bytes| serde_json::from_slice(bytes).map_err(|e| e.to_string()))
+            .and_then(|v| pool.control(v));
+        let value = result.unwrap_or_else(|error| json!({"error":error}));
+        let mut response = pool.response.lock().unwrap_or_else(|e| e.into_inner());
+        *response = serde_json::to_vec(&value).map_err(|e| e.to_string())?;
+        Ok(response.as_ptr())
+    })
 }
 
 /// # Safety
-/// pool 存活；与 control 使用同一协调线程。
+/// 与控制调用使用同一存活句柄及协调线程。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hc_pool_response_len(pool: *const Pool) -> usize {
-    unsafe { &*pool }
-        .response
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .len()
-}
-
-/// # Safety
-/// 请求批次只有一个 GPU 所有者；前一批次先 reply 并 release。
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn hc_pool_take_requests(
-    pool: *const Pool,
-    maximum: usize,
-    wait_ms: u64,
-) -> usize {
-    let pool = unsafe { &*pool };
-    checked(pool, usize::MAX, || {
-        pool.take_requests(maximum, wait_ms, None, false)
+    checked(unsafe { pool_ref(pool) }, 0, |pool| {
+        Ok(pool.response.lock().unwrap().len())
     })
 }
 
 /// # Safety
-/// 与 take_requests 共用借用批次；GPU 所有者在本轮结束前不得改变发布版本。
+/// 每个槽的请求、视图、拼批和回应均由同一推理所有者管理，释放后才可再次取批。
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn hc_pool_take_wave(
+pub unsafe extern "C" fn hc_pool_take_slot(
     pool: *const Pool,
+    slot: usize,
     maximum: usize,
     wait_ms: u64,
     published: i64,
+    mode: u32,
 ) -> usize {
-    let pool = unsafe { &*pool };
-    checked(pool, usize::MAX, || {
-        pool.take_requests(maximum, wait_ms, Some(published), false)
+    checked(unsafe { pool_ref(pool) }, usize::MAX, |pool| {
+        let mode = match mode {
+            0 => Take::Wait,
+            1 => Take::Prefetch,
+            2 => Take::Drain,
+            _ => return Err("取批模式无效".into()),
+        };
+        pool.take_requests(
+            slot,
+            maximum,
+            wait_ms,
+            (published >= 0).then_some(published),
+            mode,
+        )
     })
 }
 
 /// # Safety
-/// 推理所有者在另一个请求槽工作时探测第二波；槽内数组仍须成批回应和释放。
+/// 槽中的数组在显式释放之前有效。
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn hc_pool_prefetch_wave(
-    pool: *const Pool,
-    maximum: usize,
-    published: i64,
-) -> usize {
-    let pool = unsafe { &*pool };
-    checked(pool, usize::MAX, || {
-        pool.take_requests(maximum, 0, Some(published), true)
-    })
-}
-
-/// # Safety
-/// pool 存活，GPU 所有者未并发释放请求批次。
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn hc_pool_request_count(pool: *const Pool) -> usize {
-    unsafe { &*pool }
-        .request_batch()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .len()
-}
-
-/// # Safety
-/// 同一池只允许一个推理所有者切换借用槽。两个槽的数组独立保活至各自 release。
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn hc_pool_select_requests(pool: *const Pool, slot: usize) -> i32 {
-    let pool = unsafe { &*pool };
-    checked(pool, 0, || {
-        if slot >= pool.requests.len() {
-            return Err("神经批次槽号越界".into());
-        }
-        pool.request_slot
-            .store(slot, std::sync::atomic::Ordering::Relaxed);
-        Ok(1)
+pub unsafe extern "C" fn hc_pool_request_count(pool: *const Pool, slot: usize) -> usize {
+    checked(unsafe { pool_ref(pool) }, usize::MAX, |pool| {
+        Ok(pool.request_batch(slot)?.lock().unwrap().len())
     })
 }
 
@@ -233,13 +216,14 @@ fn request_view(item: &super::RequestEnvelope, include_key: bool) -> RequestView
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hc_pool_request_view(
     pool: *const Pool,
+    slot: usize,
     index: usize,
     out: *mut RequestView,
 ) -> i32 {
-    let pool = unsafe { &*pool };
-    checked(pool, 0, || {
-        let held = pool.request_batch().lock().unwrap();
+    checked(unsafe { pool_ref(pool) }, 0, |pool| {
+        let held = pool.request_batch(slot)?.lock().unwrap();
         let item = held.get(index).ok_or("请求批次索引越界")?;
+        span(out, 1)?;
         unsafe { out.write(request_view(item, true)) };
         Ok(1)
     })
@@ -258,25 +242,25 @@ pub struct BatchView {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hc_pool_request_views(
     pool: *const Pool,
+    slot: usize,
     out: *mut BatchView,
     count: usize,
 ) -> i32 {
-    let pool = unsafe { &*pool };
-    checked(pool, 0, || {
-        let held = pool.request_batch().lock().unwrap();
+    checked(unsafe { pool_ref(pool) }, 0, |pool| {
+        let held = pool.request_batch(slot)?.lock().unwrap();
         if held.len() != count {
             return Err("请求批量长度不符".into());
         }
+        span(out, count)?;
         for (i, item) in held.iter().enumerate() {
             let key = item.request.key.short;
-            unsafe {
-                out.add(i).write(BatchView {
-                    request: request_view(item, false),
-                    token: [key as u64, (key >> 64) as u64],
-                    retained: item.retained.as_ptr(),
-                    retained_len: item.retained.len(),
-                })
+            let view = BatchView {
+                request: request_view(item, false),
+                token: [key as u64, (key >> 64) as u64],
+                retained: item.retained.as_ptr(),
+                retained_len: item.retained.len(),
             };
+            unsafe { out.add(i).write(view) };
         }
         Ok(1)
     })
@@ -286,13 +270,13 @@ pub unsafe extern "C" fn hc_pool_request_views(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hc_pool_reply(
     pool: *const Pool,
+    slot: usize,
     data: *const ReplyView,
     count: usize,
 ) -> i32 {
-    let pool = unsafe { &*pool };
-    checked(pool, 0, || {
-        let replies = unsafe { std::slice::from_raw_parts(data, count) };
-        let mut held = pool.request_batch().lock().unwrap();
+    checked(unsafe { pool_ref(pool) }, 0, |pool| {
+        let replies = unsafe { input(data, count)? };
+        let mut held = pool.request_batch(slot)?.lock().unwrap();
         let ordered = replies.len() == held.len()
             && replies.iter().zip(held.iter()).all(|(r, h)| r.id == h.id);
         let indices = (!ordered).then(|| {
@@ -322,8 +306,7 @@ pub unsafe extern "C" fn hc_pool_reply(
             if response.len != expected {
                 return Err("神经输出长度不匹配".into());
             }
-            let values =
-                unsafe { std::slice::from_raw_parts(response.data, response.len) }.to_vec();
+            let values = unsafe { input(response.data, response.len)? }.to_vec();
             let (worker, local) = pool.destination(item.lane)?;
             work[worker].push((
                 local,
@@ -351,10 +334,9 @@ pub unsafe extern "C" fn hc_pool_reply(
 /// # Safety
 /// 所有数组视图已经停止使用，且当前批次的每个请求都已经回应。
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn hc_pool_release_requests(pool: *const Pool) -> i32 {
-    let pool = unsafe { &*pool };
-    checked(pool, 0, || {
-        let mut held = pool.request_batch().lock().unwrap();
+pub unsafe extern "C" fn hc_pool_release_requests(pool: *const Pool, slot: usize) -> i32 {
+    checked(unsafe { pool_ref(pool) }, 0, |pool| {
+        let mut held = pool.request_batch(slot)?.lock().unwrap();
         if held.iter().any(|r| !r.replied) {
             return Err("未回应的神经请求不可释放".into());
         }
@@ -371,32 +353,27 @@ pub unsafe extern "C" fn hc_pool_take_records(
     maximum: usize,
     wait_ms: u64,
 ) -> usize {
-    let pool = unsafe { &*pool };
-    checked(pool, usize::MAX, || pool.take_records(maximum, wait_ms))
+    checked(unsafe { pool_ref(pool) }, usize::MAX, |pool| {
+        pool.take_records(maximum, wait_ms)
+    })
 }
 
 /// # Safety
 /// 返回 JSON 字节只在当前记录批次 release 前有效。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hc_pool_records_meta(pool: *const Pool) -> *const u8 {
-    unsafe { &*pool }
-        .records
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .metadata
-        .as_ptr()
+    checked(unsafe { pool_ref(pool) }, ptr::null(), |pool| {
+        Ok(pool.records.lock().unwrap().metadata.as_ptr())
+    })
 }
 
 /// # Safety
 /// pool 存活且记录批次未被其他线程释放。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hc_pool_records_len(pool: *const Pool) -> usize {
-    unsafe { &*pool }
-        .records
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .metadata
-        .len()
+    checked(unsafe { pool_ref(pool) }, 0, |pool| {
+        Ok(pool.records.lock().unwrap().metadata.len())
+    })
 }
 
 /// # Safety
@@ -407,10 +384,10 @@ pub unsafe extern "C" fn hc_pool_record_array(
     index: usize,
     out: *mut CArray,
 ) -> i32 {
-    let pool = unsafe { &*pool };
-    checked(pool, 0, || {
+    checked(unsafe { pool_ref(pool) }, 0, |pool| {
         let held = pool.records.lock().unwrap();
         let array = held.arrays.get(index).ok_or("记录数组索引越界")?;
+        span(out, 1)?;
         unsafe { out.write(CArray::from_array(array)) };
         Ok(1)
     })
@@ -424,9 +401,8 @@ pub unsafe extern "C" fn hc_pool_ack_records(
     lanes: *const u64,
     count: usize,
 ) -> i32 {
-    let pool = unsafe { &*pool };
-    checked(pool, 0, || {
-        for lane in unsafe { std::slice::from_raw_parts(lanes, count) } {
+    checked(unsafe { pool_ref(pool) }, 0, |pool| {
+        for lane in unsafe { input(lanes, count)? } {
             let (worker, local) = pool.destination(*lane as usize)?;
             pool.senders[worker]
                 .send(Control::Ack(local))
@@ -440,39 +416,76 @@ pub unsafe extern "C" fn hc_pool_ack_records(
 /// 当前记录批次的所有数组 view 已停止使用。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hc_pool_release_records(pool: *const Pool) {
-    *unsafe { &*pool }
-        .records
-        .lock()
-        .unwrap_or_else(|e| e.into_inner()) = RecordBatch::default();
+    checked(unsafe { pool_ref(pool) }, (), |pool| {
+        *pool.records.lock().unwrap() = RecordBatch::default();
+        Ok(())
+    })
 }
 
 /// # Safety
 /// pool 存活，唤醒操作可与取批次和控制线程并行。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hc_pool_wake(pool: *const Pool) {
-    unsafe { &*pool }.wake();
+    checked(unsafe { pool_ref(pool) }, (), |pool| {
+        pool.wake();
+        Ok(())
+    })
+}
+
+/// # Safety
+/// 仅唤醒等待学习完成的记录所有者。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hc_pool_wake_records(pool: *const Pool) {
+    checked(unsafe { pool_ref(pool) }, (), |pool| {
+        pool.wake_records();
+        Ok(())
+    })
 }
 
 /// # Safety
 /// 所有 Python 调用和数组 view 已结束；仅由句柄所有者释放一次。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hc_pool_close(pool: *mut Pool) {
-    if !pool.is_null() {
-        drop(unsafe { Box::from_raw(pool) });
+    if span(pool, 1).is_ok() {
+        let _ = catch_unwind(AssertUnwindSafe(|| drop(unsafe { Box::from_raw(pool) })));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::Value;
     use std::time::{Duration, Instant};
+    #[test]
+    fn empty_buffers_slots_and_null_handles_have_defined_results() {
+        unsafe {
+            assert!(hc_pool_new(ptr::null(), 0).is_null());
+            assert_eq!(hc_pool_take_slot(ptr::null(), 0, 4, 0, 1, 0), usize::MAX);
+            assert!(hc_pool_records_meta(ptr::null()).is_null());
+            hc_pool_close(ptr::null_mut());
+            let pool = Pool::new(json!({"workers":1})).unwrap();
+            assert_eq!(hc_pool_request_views(&pool, 1, ptr::null_mut(), 0), 1);
+            assert_eq!(hc_pool_reply(&pool, 1, ptr::null(), 0), 1);
+            assert_eq!(hc_pool_ack_records(&pool, ptr::null(), 0), 1);
+            assert!(input::<u64>(ptr::null(), 1).is_err());
+            assert!(output::<u64>(ptr::null_mut(), 1).is_err());
+            let bad = hc_pool_control(&pool, ptr::null(), 1);
+            assert!(!bad.is_null());
+            assert!(
+                serde_json::from_slice::<Value>(input(bad, hc_pool_response_len(&pool)).unwrap())
+                    .unwrap()["error"]
+                    .is_string()
+            );
+            assert_eq!(hc_pool_request_count(&pool, 2), usize::MAX);
+        }
+    }
     fn respond(pool: &Pool, version: i64) {
-        let count = unsafe { hc_pool_request_count(pool) };
+        let count = unsafe { hc_pool_request_count(pool, 0) };
         let mut views = vec![];
         for i in 0..count {
             let mut view = std::mem::MaybeUninit::uninit();
             assert_eq!(
-                unsafe { hc_pool_request_view(pool, i, view.as_mut_ptr()) },
+                unsafe { hc_pool_request_view(pool, 0, i, view.as_mut_ptr()) },
                 1
             );
             views.push(unsafe { view.assume_init() });
@@ -501,10 +514,10 @@ mod tests {
             })
             .collect();
         assert_eq!(
-            unsafe { hc_pool_reply(pool, replies.as_ptr(), replies.len()) },
+            unsafe { hc_pool_reply(pool, 0, replies.as_ptr(), replies.len()) },
             1
         );
-        assert_eq!(unsafe { hc_pool_release_requests(pool) }, 1);
+        assert_eq!(unsafe { hc_pool_release_requests(pool, 0) }, 1);
     }
 
     fn acknowledge(pool: &Pool) -> Vec<Value> {
@@ -540,12 +553,12 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             assert!(Instant::now() < deadline, "正常初始局面未进入神经决策");
-            let requests = unsafe { hc_pool_take_requests(&pool, 8, 2) };
+            let requests = unsafe { hc_pool_take_slot(&pool, 0, 8, 2, -1, 0) };
             assert_ne!(requests, usize::MAX);
             if requests > 0 {
                 break;
             }
-            unsafe { hc_pool_release_requests(&pool) };
+            unsafe { hc_pool_release_requests(&pool, 0) };
             acknowledge(&pool);
         }
         pool.control(json!({"op":"pause"})).unwrap();
@@ -568,17 +581,17 @@ mod tests {
         assert!(status["requests_taken"].as_u64().unwrap() > 0);
         // 控制唤醒在没有神经请求时也能让长等待立即返回。
         pool.wake();
-        assert_eq!(unsafe { hc_pool_take_requests(&pool, 8, 1000) }, 0);
-        unsafe { hc_pool_release_requests(&pool) };
+        assert_eq!(unsafe { hc_pool_take_slot(&pool, 0, 8, 1000, -1, 0) }, 0);
+        unsafe { hc_pool_release_requests(&pool, 0) };
         pool.control(json!({"op":"resume"})).unwrap();
         loop {
             assert!(Instant::now() < deadline);
-            let requests = unsafe { hc_pool_take_requests(&pool, 8, 2) };
+            let requests = unsafe { hc_pool_take_slot(&pool, 0, 8, 2, -1, 0) };
             assert_ne!(requests, usize::MAX);
             if requests > 0 {
                 respond(&pool, 7);
             } else {
-                unsafe { hc_pool_release_requests(&pool) };
+                unsafe { hc_pool_release_requests(&pool, 0) };
             }
             let records = acknowledge(&pool);
             if !records.is_empty() {

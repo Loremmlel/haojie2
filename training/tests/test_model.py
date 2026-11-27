@@ -20,16 +20,142 @@ from training.haojie.model import (
     wdl_target,
 )
 from training.haojie.native import Environment
-from training.haojie.native_pool import NativePool, PackedInputs
+from training.haojie.native_pool import NativePool, PackedInputs, Request
 from training.haojie.runtime.compute import Compute
 from training.haojie.runtime.config import Config
 from training.haojie.runtime.gpu import Local
+from training.haojie.runtime.state_graph import StateGraphs
 from training.haojie.runtime.storage import GameBuffer, Replay, TrainingSample
 
 
 class ModelTests(unittest.TestCase):
     def setUp(self):
         torch.set_num_threads(1)
+
+    @unittest.skipUnless(
+        torch.cuda.is_available()
+        and torch.cuda.is_bf16_supported(including_emulation=False),
+        "需要原生 BF16 CUDA",
+    )
+    @torch.inference_mode()
+    def test_active_graph_outputs_survive_another_stream_and_publication(self):
+        model = Network(ModelConfig(32, 1, 4, 2)).cuda().eval()
+        graphs = StateGraphs(model, [(2, 8, 8)])
+        static = graphs.buckets[2, 8, 8][0]
+        streams = [torch.cuda.Stream() for _ in range(2)]
+        addresses = [p.data_ptr() for p in graphs.model.parameters()]
+        saved = []
+        for version in range(2):
+            if version:
+                model.auxiliary[-1].bias.add_(0.5)
+                graphs.publish(model)
+            for roots, stream in enumerate(streams):
+                inputs = [torch.zeros_like(t) for t in static]
+                inputs[1].fill_(True)
+                inputs[3].fill_(True)
+                inputs[0].normal_()
+                inputs[2].normal_()
+                inputs[4].copy_(torch.arange(8, device="cuda"))
+                stream.wait_stream(torch.cuda.current_stream())
+                with torch.cuda.stream(stream):
+                    for t in inputs:
+                        t.record_stream(stream)
+                    ctx, v, a = graphs.evaluate(inputs, roots)
+                    ref, rv, ra = model.evaluate(*inputs)
+                    saved.append(
+                        ((*ctx, v, a), (*(t[:roots] for t in ref), rv, ra[:roots]))
+                    )
+            for stream in streams:
+                torch.cuda.current_stream().wait_stream(stream)
+        self.assertEqual(addresses, [p.data_ptr() for p in graphs.model.parameters()])
+        self.assertIsNone(graphs.evaluate([t[:1] for t in static], 1))
+        self.assertEqual(graphs.hits, 4)
+        for got, expected in saved:
+            for a, b in zip(got, expected, strict=True):
+                torch.testing.assert_close(a, b, atol=0, rtol=0)
+
+    def test_mixed_state_batch_preserves_reply_order_lengths_and_encode_cache(self):
+        with Environment(713) as env:
+            _, a = env.encode()
+            env.call("apply", command={"type": "summon", "ultimate": False})
+            _, b = env.encode()
+        ex = Compute()
+        ex.config = Config(device="cpu")
+        ex.initialize_network("cpu", Network(ModelConfig(32, 1, 4, 2)).state_dict())
+        ex.model.eval()
+        ex.profile.enabled = True
+        ex.published = 8
+        ex.state_graphs = Mock()
+        ex.state_graphs.evaluate.side_effect = AssertionError(
+            "历史版本必须使用自己的权重"
+        )
+        ex.stats, ex.contexts, ex.current_encodings = Counter(), {}, {}
+        requests = [
+            Request("value", 1, a),
+            Request("encode", 2, b),
+            Request("value", 3, b),
+        ]
+        for i, req in enumerate(requests):
+            req.token = (i, 0)
+        with torch.inference_mode(), patch.object(
+            ex.model, "evaluate", wraps=ex.model.evaluate
+        ) as forward:
+            result = ex.infer(
+                [(7, r, i) for i, r in enumerate(requests)], models={7: ex.model}
+            )
+            self.assertEqual(forward.call_count, 1)
+            ctx, v, aux = ex.model.evaluate(*collate_states([b, a, b], "cpu"))
+        for row, expected in zip(result, (v[1:2], torch.cat((v[:1], aux[0])), v[2:3])):
+            np.testing.assert_array_equal(row, expected.numpy())
+        self.assertEqual(set(ex.contexts), {1})
+        self.assertEqual(set(ex.current_encodings), {1})
+        self.assertEqual(ex.profile.observations["state.encode_rows"]["sum"], 1)
+        self.assertEqual(ex.profile.observations["state.value_rows"]["sum"], 2)
+        for cache, batch, n in zip(ex.contexts[1][2, 7], ctx, requests[1].sizes):
+            torch.testing.assert_close(cache, batch[0, :n], rtol=0, atol=0)
+        self.assertEqual(
+            (
+                ex.stats["inference_roots"],
+                ex.stats["inference_values"],
+                ex.stats["inference_batches"],
+            ),
+            (1, 2, 1),
+        )
+
+    def test_foreach_gradient_buffers_preserve_absent_adamw_steps(self):
+        for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
+            c = Compute()
+            c.config = Config(device=device)
+            c.initialize_network(device, Network(ModelConfig(16, 1, 4, 2)).state_dict())
+            ref = {
+                n: torch.nn.Parameter(p.detach().clone()) for n, p in c.master.items()
+            }
+            names = {id(p): n for n, p in c.master.items()}
+            opt = torch.optim.AdamW(
+                [
+                    {**group, "params": [ref[names[id(p)]] for p in group["params"]]}
+                    for group in c.optimizer.param_groups
+                ],
+                fused=device == "cuda",
+            )
+            for step in range(3):
+                for i, (n, p) in enumerate(c.model.named_parameters()):
+                    p.grad = (
+                        None
+                        if (step + i) % 3 == 0
+                        else torch.full_like(p, 0.125 * (step + 1))
+                    )
+                    ref[n].grad = None if p.grad is None else p.grad.float()
+                c.copy_gradients()
+                c.optimizer.step()
+                opt.step()
+                for n, p in c.master.items():
+                    self.assertEqual(p.grad is None, ref[n].grad is None)
+                    torch.testing.assert_close(p, ref[n], rtol=0, atol=0)
+                    for k, v in opt.state[ref[n]].items():
+                        torch.testing.assert_close(
+                            c.optimizer.state[p][k], v, rtol=0, atol=0
+                        )
 
     def test_wdl_master_decay_and_restart(self):
         with Environment(713) as env:
@@ -115,6 +241,8 @@ class ModelTests(unittest.TestCase):
 
     def test_slot_roles_mask_counts_dropout_and_old_v5(self):
         net = Network(ModelConfig(32, 1, 4, 2)).eval()
+        self.assertNotIn("path_scale", net.state_dict())
+        self.assertEqual(net.path_scale.dtype, net.action.weight.dtype)
         frozen = Network.from_weights(net.state_dict(), "cpu")
         self.assertFalse(frozen.training)
         pooled = torch.ones(12, frozen.value[0].in_features, dtype=torch.bfloat16)
@@ -241,6 +369,47 @@ class ModelTests(unittest.TestCase):
                 ):
                     torch.testing.assert_close(a, b, rtol=0, atol=0)
 
+    def test_record_counts_and_gradients_match_separate_bf16_reductions(self):
+        net = Network(ModelConfig(16, 1, 4, 2))
+        for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
+            for m, valid in ((8, False), (32, True), (520, True)):
+                with self.subTest(device=device, m=m, valid=valid):
+                    local = torch.ones(
+                        1,
+                        m,
+                        16,
+                        dtype=torch.bfloat16,
+                        device=device,
+                        requires_grad=True,
+                    )
+                    x = torch.ones(
+                        1, 3, 16, dtype=local.dtype, device=device, requires_grad=True
+                    )
+                    ids = torch.zeros(1, m, 3, dtype=torch.long, device=device)
+                    ids[:, ::3, 0] = 4
+                    owners = torch.zeros_like(ids[..., 0])
+                    mask = torch.full((1, m), valid, device=device)
+                    expected = x
+                    for keep in (mask & (ids[..., 0] == 4), mask & (ids[..., 0] != 4)):
+                        pool = torch.zeros_like(x).scatter_add_(
+                            1,
+                            owners[..., None].expand_as(local),
+                            local * keep[..., None],
+                        )
+                        count = x.new_zeros(x.shape[:2]).scatter_add_(
+                            1, owners, keep.to(x.dtype)
+                        )
+                        expected = (
+                            expected + pool / count.clamp_min(1).sqrt()[..., None]
+                        )
+                    actual = net.pool_records(x, local, mask, owners, ids)
+                    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+                    for a, b in zip(
+                        torch.autograd.grad(actual.sum(), (x, local)),
+                        torch.autograd.grad(expected.sum(), (x, local)),
+                    ):
+                        torch.testing.assert_close(a, b, atol=0, rtol=0)
+
     def test_value_pools_only_live_units_and_hands(self):
         model = Network(ModelConfig(32, 1, 4, 2))
         with Environment(713) as env:
@@ -300,8 +469,10 @@ class ModelTests(unittest.TestCase):
             _, state = env.encode()
         ids = np.zeros((5, 22), np.int32)
         ids[2, 10] = -65539
+        features = np.arange(55, dtype=np.float32).reshape(5, 11) / 7
+        features[0, 0] = -0.0
         options = (
-            np.zeros((5, 11), np.float32),
+            features,
             ids,
             np.array([[2, 1, 2, 0], [2, 2, 2, 1]], np.int32),
         )
@@ -314,9 +485,28 @@ class ModelTests(unittest.TestCase):
             5 * 704 * 4 // 10,
         )
         replay = Replay(games=[data])
-        restored = replay.batch(1, np.random.default_rng(1))[0].decisions[0][0]
-        for before, after in zip(options, restored):
-            np.testing.assert_array_equal(before, after)
+        sample = replay.batch(1, np.random.default_rng(1))[0]
+        restored = sample.decisions[0][0]
+        self.assertEqual(restored[0].dtype, np.uint16)
+        for j in (0, 1, 3):
+            self.assertEqual(sample.state[j].dtype, np.uint16)
+        for collate, raw, floats in (
+            (collate_states, sample.state, state),
+            (collate_options, restored, options),
+        ):
+            expected = collate([floats, floats], "cpu")
+            for items in ([raw, raw], [raw, floats], [floats, raw]):
+                for actual, reference in zip(
+                    collate(items, "cpu"), expected, strict=True
+                ):
+                    if actual.dtype == torch.bfloat16:
+                        self.assertTrue(
+                            torch.equal(
+                                actual.view(torch.uint16), reference.view(torch.uint16)
+                            )
+                        )
+                    else:
+                        self.assertTrue(torch.equal(actual, reference))
         batch = collate_options([options, options], "cpu")
         self.assertEqual(batch[3][:, 0].tolist(), [2, 2, 10, 10])
 
@@ -336,11 +526,14 @@ class ModelTests(unittest.TestCase):
                 if batch:
                     with batch:
                         req = batch.requests[0]
+                        self.assertIsNone(req._arrays)
+                        packed = packer.pack([req])
+                        self.assertIsNone(req._arrays)
                         prepare = (
                             collate_options if req.op == "decode" else collate_states
                         )
                         for a, b in zip(
-                            packer.pack([req]),
+                            packed,
                             prepare([req.arrays], "cpu"),
                             strict=True,
                         ):
@@ -349,7 +542,9 @@ class ModelTests(unittest.TestCase):
                         batch.reply(
                             [
                                 np.zeros(
-                                    len(req.arrays[0]) if req.op == "decode" else 5,
+                                    {"decode": req.sizes[0], "value": 1, "encode": 5}[
+                                        req.op
+                                    ],
                                     np.float32,
                                 )
                             ],
@@ -357,6 +552,6 @@ class ModelTests(unittest.TestCase):
                         )
                 records = pool.take_records()
                 pool.ack_records([r["lane"] for r in records])
-                if seen == {"encode", "decode"}:
+                if seen == {"encode", "decode", "value"}:
                     break
-        self.assertEqual(seen, {"encode", "decode"})
+        self.assertEqual(seen, {"encode", "decode", "value"})

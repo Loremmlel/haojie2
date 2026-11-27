@@ -30,7 +30,7 @@ training/.venv/Scripts/python.exe -B -m training.haojie run --directory artifact
 training/.venv/Scripts/python.exe -B -m training.haojie web --port 8765
 ```
 
-控制台监听本机 8765 端口。学习率、温度和冻结推理模型上限可在线应用。上限默认 6，命令行可用 `--inference-model-limit 8`。线程数、批量、搜索预算等变更会保存并重启，在途棋局继续，内存回放重新采集。Ctrl+C 或运行目录中的 `STOP` 会请求正常保存。命令行续训前移除本次创建的 `STOP`。
+控制台监听本机 8765 端口。学习率、温度和冻结推理模型上限可在线应用。新训练的上限默认 16，显存紧张时可用 `--inference-model-limit 6` 调低，已有检查点沿用保存的设置。线程数、批量、搜索预算等变更会保存并重启，在途棋局继续，内存回放重新采集。Ctrl+C 或运行目录中的 `STOP` 会请求正常保存。命令行续训前移除本次创建的 `STOP`。
 
 默认 8 个线程、每线程 8 局、16 次模拟、深度 2 个单方回合。`--workers`、`--games-per-worker`、`--simulations`、`--depth` 分别调整这四项。学习批量默认为 16，推理微批上限为 64。每 16 次更新发布，当前席位在新的搜索根使用最新发布版本。预设 20% 历史模型对局，其余为当前模型自对弈。默认上限为 200 ply 与 20,000 条正式命令。
 
@@ -56,3 +56,5 @@ training/.venv/Scripts/python.exe -B -m training.tests.bench_pipeline --checkpoi
 ```
 
 基准冻结反馈可供同一代网络、相同起点和预算重复比较。算法、存储与指标分别见[训练设计](../docs/ai/TRAINING.md)、[运行时](../docs/ai/TRAINING-RUNTIME.md)和[控制台](../docs/ai/TRAINING-WEB.md)。
+
+训练默认使用 Eager。复验活跃状态图时，可在启动 CUDA 训练前将环境变量 `HAOJIE_STATE_GRAPH_BUCKETS` 设为 `1x8x0,4x8x0,5x8x0,2x8x0`。每组三个数依次是微批量、填充实体数和填充记录数。未设置或为空时关闭，运行状态的 `state_graph_hits` 记录启用后的实际命中次数。训练用 Python 桥与原生库须来自同一版源码，显式槽号的批量 ABI 需要重新构建原生库。固定更新混跑数据见[训练状态](../docs/ai/STATUS.md#训练流水线固定更新混跑2026-11-27)。

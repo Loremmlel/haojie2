@@ -47,14 +47,16 @@ class Inference:
                             self.stats.get("reused_encodes", 0) + 1
                         )
                         continue
-                grouped.setdefault((version, request.op), []).append(i)
+                grouped.setdefault(
+                    (version, "decode" if request.op == "decode" else "state"), []
+                ).append(i)
             self.profile.observe("inference.input_batch", len(jobs))
             self.profile.observe("inference.groups", len(grouped))
         start = time.perf_counter()
         with torch.inference_mode():
             for (version, op), indices in grouped.items():
                 with self.profile.stage("inference.group_sort"):
-                    indices.sort(key=lambda i: len(jobs[i][1].arrays[0]))
+                    indices.sort(key=lambda i: jobs[i][1].sizes[0])
                 with self.profile.stage("inference.model_lookup"):
                     model = (
                         models[version]
@@ -63,26 +65,36 @@ class Inference:
                     )
                 for offset in range(0, len(indices), self.config.inference_batch):
                     selection = indices[offset : offset + self.config.inference_batch]
+                    if op == "state":
+                        # 微批按长度选定后，完整编码排在前面，价值行只回传一个标量。
+                        selection.sort(key=lambda i: jobs[i][1].op == "value")
+                        roots = sum(jobs[i][1].op == "encode" for i in selection)
                     if self.profile.enabled:
-                        arrays = [jobs[i][1].arrays for i in selection]
+                        requests = [jobs[i][1] for i in selection]
                         self.profile.observe(op + ".batch", len(selection))
-                        sizes = [len(a[0]) for a in arrays]
+                        sizes = [r.sizes[0] for r in requests]
+                        padded = (max(sizes) + 7) // 8 * 8
                         self.profile.observe(op + ".elements", sum(sizes))
                         self.profile.observe(
-                            op + ".padded_elements", len(sizes) * max(sizes)
+                            op + ".padded_elements", len(sizes) * padded
                         )
-                        if op == "encode":
+                        if op == "state":
+                            self.profile.observe("state.encode_rows", roots)
                             self.profile.observe(
-                                "encode.attention_pairs", sum(n * n for n in sizes)
+                                "state.value_rows", len(selection) - roots
                             )
                             self.profile.observe(
-                                "encode.padded_attention_pairs",
-                                len(sizes) * max(sizes) ** 2,
+                                "state.attention_pairs", sum(n * n for n in sizes)
                             )
-                            records = [len(a[1]) for a in arrays]
-                            self.profile.observe("encode.records", sum(records))
                             self.profile.observe(
-                                "encode.padded_records", len(records) * max(records)
+                                "state.padded_attention_pairs",
+                                len(sizes) * padded**2,
+                            )
+                            records = [r.sizes[1] for r in requests]
+                            self.profile.observe("state.records", sum(records))
+                            self.profile.observe(
+                                "state.padded_records",
+                                len(records) * ((max(records) + 7) // 8 * 8),
                             )
                     sampled = self.profile.select(op, 32, len(selection))
                     cuda = sampled and self.device.type == "cuda"
@@ -98,46 +110,53 @@ class Inference:
                             )
                     else:
                         native_tensors = None
-                    if op == "encode":
+                    if op == "state":
                         tensors = native_tensors or collate_states(
                             [jobs[i][1].arrays for i in selection],
                             self.device,
                             pinned=self.device.type == "cuda",
                             profile=self.profile,
-                            scope="inference.encode",
+                            scope="inference.state",
                             cuda=cuda,
                         )
                         with self.profile.stage(
-                            "inference.encode.network_submit", cuda=cuda
+                            "inference.state.network_submit", cuda=cuda
                         ):
-                            context, values, aux = model.evaluate(*tensors)
-                        with self.profile.stage(
-                            "inference.encode.pack_submit", cuda=cuda
-                        ):
-                            packed_tensor = torch.cat((values[:, None], aux), 1)
-                        with self.profile.stage(
-                            "inference.encode.scatter_cache", cuda=cuda
-                        ):
-                            for row, i in enumerate(selection):
-                                _, request, owner = jobs[i]
-                                cache = self.contexts.setdefault(owner, {})
-                                cache[request.context, version] = tuple(
-                                    t[row, : len(rows)].clone()
-                                    for t, rows in zip(context, request.arrays[:2])
-                                )
-                        self.stats["inference_roots"] += len(selection)
-                    elif op == "value":
-                        values = (
-                            model.evaluate(*native_tensors)[1]
-                            if native_tensors is not None
-                            else model.leaf_value(
-                                [jobs[i][1].arrays for i in selection],
-                                self.device,
-                                pinned=self.device.type == "cuda",
+                            graphs = getattr(self, "state_graphs", None)
+                            replay = (
+                                graphs.evaluate(tensors, roots)
+                                if graphs is not None and version == self.published
+                                else None
                             )
-                        )
-                        packed_tensor = values[:, None]
-                        self.stats["inference_values"] += len(selection)
+                            context, values, aux = (
+                                model.evaluate(*tensors) if replay is None else replay
+                            )
+                        with self.profile.stage(
+                            "inference.state.pack_submit", cuda=cuda
+                        ):
+                            if roots:
+                                parts.append(
+                                    torch.cat(
+                                        (values[:roots, None], aux[:roots]), 1
+                                    ).reshape(-1)
+                                )
+                                layouts.append((selection[:roots], 5))
+                            if roots < len(selection):
+                                parts.append(values[roots:])
+                                layouts.append((selection[roots:], 1))
+                        with self.profile.stage(
+                            "inference.state.scatter_cache", cuda=cuda
+                        ):
+                            for row, i in enumerate(selection[:roots]):
+                                _, request, owner = jobs[i]
+                                self.contexts.setdefault(owner, {})[
+                                    request.context, version
+                                ] = tuple(
+                                    t[row, :n].clone()
+                                    for t, n in zip(context, request.sizes)
+                                )
+                        self.stats["inference_roots"] += roots
+                        self.stats["inference_values"] += len(selection) - roots
                     else:
                         with self.profile.stage(
                             "inference.decode.context_pack", cuda=cuda
@@ -163,8 +182,8 @@ class Inference:
                         ):
                             packed_tensor = model.decode(context, *tensors)
                         self.stats["inference_decodes"] += len(selection)
-                    parts.append(packed_tensor.reshape(-1))
-                    layouts.append((selection, packed_tensor.shape[1], op))
+                        parts.append(packed_tensor.reshape(-1))
+                        layouts.append((selection, packed_tensor.shape[1]))
                     self.stats["inference_batches"] += 1
             ready = None
             if parts:
@@ -191,13 +210,13 @@ class Inference:
                 self.stats["inference_waves"] += 1
                 self.profile.collect()
                 offset = 0
-                for selection, stride, op in layouts:
+                for selection, stride in layouts:
                     for i in selection:
-                        size = len(jobs[i][1].arrays[0]) if op == "decode" else stride
-                        output[i] = flat[offset : offset + size].copy()
                         version, req, owner = jobs[i]
+                        size = req.sizes[0] if req.op == "decode" else stride
+                        output[i] = flat[offset : offset + size].copy()
                         if (
-                            op == "encode"
+                            req.op == "encode"
                             and hasattr(self, "current_encodings")
                             and hasattr(req, "token")
                         ):
@@ -227,6 +246,7 @@ class Compute(Inference):
             for name, p in self.model.named_parameters()
         }
         self.model.bfloat16()
+        self.grad_buffers = {}
         embeddings = {
             module.weight
             for module in self.model.modules()
@@ -271,6 +291,23 @@ class Compute(Inference):
     @torch.no_grad()
     def sync_compute_weights(self):
         torch._foreach_copy_(list(self.model.parameters()), list(self.master.values()))
+
+    def copy_gradients(self):
+        # 未走到的分支必须保留 None，AdamW 才会跳过权衰、动量和步数。
+        targets, sources = [], []
+        for (name, master), param in zip(
+            self.master.items(), self.model.parameters(), strict=True
+        ):
+            if param.grad is None:
+                master.grad = None
+                continue
+            if name not in self.grad_buffers:
+                self.grad_buffers[name] = torch.empty_like(master)
+            master.grad = self.grad_buffers[name]
+            targets.append(master.grad)
+            sources.append(param.grad)
+        if targets:
+            torch._foreach_copy_(targets, sources)
 
     def trim_inference_models(self, limit):
         while len(self.inference_models) > limit:
@@ -317,21 +354,21 @@ class Compute(Inference):
                 scope="training.prepare.states",
                 cuda=cuda,
             )
-            returns = torch.tensor(
-                np.stack([b.wdl for b in batch]),
-                device=self.device,
-                dtype=torch.float32,
-            )
-            value_weight = torch.tensor(
-                [b.value_weight for b in batch], device=self.device, dtype=torch.float32
-            )
-            auxiliary = torch.tensor(
-                np.stack([b.auxiliary for b in batch]),
-                device=self.device,
-                dtype=torch.float32,
-            )
-            aux_mask = torch.tensor(
-                [b.aux_valid for b in batch], device=self.device, dtype=torch.bool
+            pinned = self.device.type == "cuda"
+            # WDL、价值权重、辅助目标与有效位一次上传，CPU 路径复用同一布局。
+            host = torch.empty((len(batch), 9), dtype=torch.float32, pin_memory=pinned)
+            host_rows = host.numpy()
+            for i, sample in enumerate(batch):
+                host_rows[i, :3] = sample.wdl
+                host_rows[i, 3] = sample.value_weight
+                host_rows[i, 4:8] = sample.auxiliary
+                host_rows[i, 8] = sample.aux_valid
+            labels = host.to(self.device, non_blocking=pinned)
+            returns, value_weight, auxiliary, aux_mask = (
+                labels[:, :3],
+                labels[:, 3],
+                labels[:, 4:8],
+                labels[:, 8].bool(),
             )
             self.model.train()
             self.optimizer.zero_grad(set_to_none=True)
@@ -358,10 +395,9 @@ class Compute(Inference):
                     cuda=cuda,
                 )
                 indices = torch.tensor(
-                    [d[0] for d in decisions], dtype=torch.int64, device=self.device
-                )
+                    [d[0] for d in decisions], dtype=torch.long, pin_memory=pinned
+                ).to(self.device, non_blocking=pinned)
                 # 访问分布先在主机拼齐，避免每个条件前缀单独回等 CUDA。
-                pinned = self.device.type == "cuda"
                 host_target = torch.zeros(
                     options[1].shape, dtype=torch.float32, pin_memory=pinned
                 )
@@ -369,8 +405,8 @@ class Compute(Inference):
                     host_target[i, : len(d[2])].copy_(torch.from_numpy(d[2]))
                 target = host_target.to(self.device, non_blocking=pinned)
                 weight = torch.tensor(
-                    [d[3] for d in decisions], dtype=torch.float32, device=self.device
-                )
+                    [d[3] for d in decisions], dtype=torch.float32, pin_memory=pinned
+                ).to(self.device, non_blocking=pinned)
                 logits = self.model.decode(
                     tuple(t.index_select(0, indices) for t in context), *options
                 )
@@ -394,8 +430,7 @@ class Compute(Inference):
         self.profile.collect()
         with self.profile.stage("training.backward", cuda=cuda):
             loss.backward()
-            for master, p in zip(self.master.values(), self.model.parameters()):
-                master.grad = p.grad.float() if p.grad is not None else None
+            self.copy_gradients()
         with self.profile.stage("training.clip_grad", cuda=cuda):
             norm = torch.nn.utils.clip_grad_norm_(
                 self.master.values(), 1.0, error_if_nonfinite=False

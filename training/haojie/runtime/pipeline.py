@@ -382,7 +382,8 @@ def run(trainer):
         while not coordinator.finished.is_set():
             trace.step(executor.stats)
             with executor.profile.stage("runtime.loop"):
-                waves.step(1 if coordinator.local.updating is not None else 1000)
+                wait_ms = 1 if coordinator.local.updating is not None else 1000
+                waves.step(wait_ms if coordinator.local.commands.empty() else 0)
                 with executor.profile.stage("runtime.control"):
                     coordinator.local.execute_one(executor, waves)
             trace.complete(executor.stats)

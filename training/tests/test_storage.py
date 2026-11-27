@@ -15,7 +15,7 @@ import torch
 from training.haojie.runtime.config import Config
 from training.haojie.model import ModelConfig, Network
 from training.haojie.transfer import export_run
-from training.haojie.runtime.storage import GameBuffer, Replay, atomic_json
+from training.haojie.runtime.storage import GameBuffer, Replay, Weights, atomic_json
 from training.haojie.runtime.trainer import Trainer
 from training.tests.test_training import bundle
 
@@ -36,6 +36,26 @@ def sample(writer, step=1, winner=None):
 
 
 class StorageTests(unittest.TestCase):
+    def test_first_future_ply_and_independent_published_weights(self):
+        writer = GameBuffer({"id": 9, "initial_metrics": [0.0] * 4})
+        writer.sample(bundle(), [], 2, 1, 0)
+        for ply, metric in ((1, 0.1), (2, 0.2), (3, 0.4), (3, 0.9)):
+            writer.transition(
+                {"ply": ply, "winner": None, "metrics": [metric] * 4}, {"type": "end"}
+            )
+        row = Replay(games=[writer.flush()]).batch(1, np.random.default_rng(1))[0]
+        self.assertTrue(row.aux_valid)
+        np.testing.assert_array_equal(row.auxiliary, np.full(4, -0.4, np.float32))
+        with tempfile.TemporaryDirectory() as directory, torch.no_grad():
+            net = Network(ModelConfig(16, 1, 4, 2))
+            weights = Weights(directory)
+            original = net.state.weight.clone()
+            weights.publish(0, net)
+            net.state.weight.add_(1.0)
+            torch.testing.assert_close(
+                weights.get(0)["state.weight"], original, rtol=0, atol=0
+            )
+
     def test_atomic_status_retries_windows_reader_lock(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "status.json"

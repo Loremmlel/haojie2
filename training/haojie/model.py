@@ -119,6 +119,9 @@ class EntityWDLNetwork(nn.Module):
         self.register_buffer(
             "category_offsets", torch.arange(7) * 128, persistent=False
         )
+        self.register_buffer(
+            "path_scale", torch.tensor([9.0, 13.0, 256.0]), persistent=False
+        )
         self.path = nn.Sequential(nn.Linear(3, 32), nn.GELU(), nn.Linear(32, d))
         self.policy = nn.Sequential(
             nn.Linear(d * 5, d), nn.GELU(), ScalarLinear(d, 1, bias=False)
@@ -151,18 +154,13 @@ class EntityWDLNetwork(nn.Module):
         relations,
     ):
         x = self.embed(states, state_ids)
-        local = self.records(self.embed(records, record_ids))
+        if records.shape[1] or torch.is_grad_enabled():
+            local = self.records(self.embed(records, record_ids))
+        else:
+            # 无记录推理保留空局部表。反向路径仍能区分零梯度与未参与参数。
+            local = x[:, :0]
         if records.shape[1]:
-            # 墓地单独归约，活跃全局机制与实体附属记录按各自归属汇总。
-            grave = record_ids[..., 0] == 4
-            for selected in (record_mask & grave, record_mask & ~grave):
-                pooled = torch.zeros_like(x).scatter_add_(
-                    1, owners[..., None].expand_as(local), local * selected[..., None]
-                )
-                counts = x.new_zeros(x.shape[:2]).scatter_add_(
-                    1, owners, selected.to(x.dtype)
-                )
-                x = x + pooled / counts.clamp_min(1).sqrt()[..., None]
+            x = self.pool_records(x, local, record_mask, owners, record_ids)
         bias = self.relations(relations).unflatten(
             -1, (self.config.layers, self.config.heads)
         )
@@ -174,6 +172,34 @@ class EntityWDLNetwork(nn.Module):
         x = self.norm(x)
         pooled = self.value_features(x, states, mask, state_ids)
         return (x, local), self.value(pooled), self.auxiliary(x[:, 0])
+
+    def pool_records(self, x, local, record_mask, owners, record_ids):
+        # 标准拼批的全空记录轴长度为零。外部填充的 CPU 批次也可直接判空。
+        if record_mask.device.type == "cpu" and not record_mask.any():
+            return x + local[:, :0].sum() if torch.is_grad_enabled() else x
+        grave = record_ids[..., 0] == 4
+        masks = (record_mask & grave, record_mask & ~grave)
+        denominators = None
+        if local.shape[1] <= 256:
+            counts = x.new_zeros((*x.shape[:2], 2), dtype=torch.float32)
+            counts.scatter_add_(
+                1, owners[..., None].expand(-1, -1, 2), torch.stack(masks, -1).float()
+            )
+            denominators = counts.clamp_min_(1).sqrt_().to(x.dtype)
+        for i, selected in enumerate(masks):
+            pooled = torch.zeros_like(x).scatter_add_(
+                1, owners[..., None].expand_as(local), local * selected[..., None]
+            )
+            if denominators is None:
+                # 长记录的 BF16 累加可能在 256 停止，保留基线对应设备的舍入。
+                counts = x.new_zeros(x.shape[:2]).scatter_add_(
+                    1, owners, selected.to(x.dtype)
+                )
+                divisor = counts.clamp_min_(1).sqrt_()
+            else:
+                divisor = denominators[..., i]
+            x = x + pooled / divisor[..., None]
+        return x
 
     def value_features(self, x, states, mask, state_ids):
         live = (
@@ -220,7 +246,7 @@ class EntityWDLNetwork(nn.Module):
             ids[..., :7] + self.category_offsets
         ).sum(2)
         if paths.shape[0]:
-            coords = paths[:, 1:].to(a.dtype) / a.new_tensor([9, 13, 256])
+            coords = paths[:, 1:].to(a.dtype) / self.path_scale
             points = self.path(coords)
             total = a.new_zeros((b * k, d)).index_add_(0, paths[:, 0], points)
             a = a + total.reshape_as(a) / (actions[..., 10:] * 256).clamp_min(1)
@@ -266,10 +292,19 @@ def _batch(arrays, device, pinned):
     result = []
     for array, dtype in arrays:
         t = torch.from_numpy(array)
+        if array.dtype == np.uint16 and dtype == torch.bfloat16:
+            t = t.view(torch.bfloat16)
         if pinned:
             t = torch.empty(t.shape, dtype=dtype, pin_memory=True).copy_(t)
         result.append(t.to(device=device, dtype=dtype, non_blocking=pinned))
     return tuple(result)
+
+
+def _feature_rows(array, dtype):
+    # 混合批只把普通浮点行舍入一次，回放的 BF16 位直接复制。
+    if dtype == np.uint16 and array.dtype != np.uint16:
+        return torch.from_numpy(array).to(torch.bfloat16).view(torch.uint16).numpy()
+    return array
 
 
 def _aligned(size):
@@ -284,15 +319,20 @@ def collate_states(
         ns = np.array([len(item[0]) for item in items])
         ms = np.array([len(item[1]) for item in items])
         n, m = _aligned(ns.max()), _aligned(ms.max())
-        states, records = (
-            np.zeros((b, size, STATE_WIDTH), np.float32) for size in (n, m)
+        dtype = (
+            np.uint16
+            if any(item[j].dtype == np.uint16 for item in items for j in (0, 1, 3))
+            else np.float32
         )
+        states, records = (np.zeros((b, size, STATE_WIDTH), dtype) for size in (n, m))
         entity_ids, record_ids = (np.zeros((b, size, 3), np.int32) for size in (n, m))
         owners = np.zeros((b, m), np.int32)
-        relations = np.zeros((b, n, n, 8), np.float32)
+        relations = np.zeros((b, n, n, 8), dtype)
         for i, (s, r, o, g, si, ri) in enumerate(items):
-            states[i, : len(s)], records[i, : len(r)], owners[i, : len(o)] = s, r, o
-            relations[i, : len(s), : len(s)] = g
+            states[i, : len(s)] = _feature_rows(s, dtype)
+            records[i, : len(r)] = _feature_rows(r, dtype)
+            owners[i, : len(o)] = o
+            relations[i, : len(s), : len(s)] = _feature_rows(g, dtype)
             entity_ids[i, : len(s)], record_ids[i, : len(r)] = si, ri
     return _batch(
         (
@@ -315,12 +355,15 @@ def collate_options(
 ):
     sizes = np.array([len(item[0]) for item in items])
     k = _aligned(sizes.max())
-    features = np.zeros((len(items), k, ACTION_FEATURES), np.float32)
+    dtype = (
+        np.uint16 if any(item[0].dtype == np.uint16 for item in items) else np.float32
+    )
+    features = np.zeros((len(items), k, ACTION_FEATURES), dtype)
     ids = np.zeros((len(items), k, ACTION_IDS), np.int32)
     paths = np.empty((sum(len(item[2]) for item in items), 4), np.int64)
     offset = 0
     for i, (f, index, points) in enumerate(items):
-        features[i, : len(f)], ids[i, : len(f)] = f, index
+        features[i, : len(f)], ids[i, : len(f)] = _feature_rows(f, dtype), index
         part = paths[offset : offset + len(points)]
         part[:] = points
         part[:, 0] += i * k

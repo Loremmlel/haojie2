@@ -583,6 +583,30 @@ impl Host {
     }
 }
 
+// 空数组无需调用方传入哨兵地址。非空切片还须可对齐且字节长度可寻址。
+pub(super) fn span<T>(data: *const T, len: usize) -> Result<(), String> {
+    if len != 0
+        && (data.is_null()
+            || !data.is_aligned()
+            || len
+                .checked_mul(std::mem::size_of::<T>())
+                .is_none_or(|bytes| bytes > isize::MAX as usize))
+    {
+        return Err("原生数组地址、对齐或长度无效".into());
+    }
+    Ok(())
+}
+/// # Safety
+/// 非空输入区必须在借用期间可读且已初始化。
+pub(super) unsafe fn input<'a, T>(data: *const T, len: usize) -> Result<&'a [T], String> {
+    span(data, len)?;
+    Ok(if len == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(data, len) }
+    })
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn hc_new(seed: u32) -> *mut Host {
     match catch_unwind(|| Host::new(seed).map(Box::new)) {
@@ -594,48 +618,84 @@ pub extern "C" fn hc_new(seed: u32) -> *mut Host {
 /// host 必须来自 hc_new，且本调用期间独占；输入字节必须有效。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hc_call(host: *mut Host, data: *const u8, length: usize) -> *const u8 {
-    let host = unsafe { &mut *host };
-    let result = catch_unwind(AssertUnwindSafe(|| {
-        let request = serde_json::from_slice(unsafe { std::slice::from_raw_parts(data, length) })
-            .map_err(|e| e.to_string())?;
-        host.handle(request)
-    }));
-    let response = match result {
-        Ok(Ok(value)) => value,
-        Ok(Err(error)) => json!({"error":error}),
-        Err(_) => json!({"error":"native panic"}),
-    };
-    host.response = serde_json::to_vec(&response).unwrap();
-    host.response.as_ptr()
+    if span(host, 1).is_err() {
+        return std::ptr::null();
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let host = unsafe { &mut *host };
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            let request = serde_json::from_slice(unsafe { input(data, length)? })
+                .map_err(|e| e.to_string())?;
+            host.handle(request)
+        }));
+        let response = match result {
+            Ok(Ok(value)) => value,
+            Ok(Err(error)) => json!({"error":error}),
+            Err(_) => json!({"error":"native panic"}),
+        };
+        host.response = serde_json::to_vec(&response).unwrap();
+        host.response.as_ptr()
+    }))
+    .unwrap_or(std::ptr::null())
 }
 /// # Safety
 /// host 为仍存活的独占句柄。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hc_length(host: *const Host) -> usize {
-    unsafe { (*host).response.len() }
+    if span(host, 1).is_err() {
+        return 0;
+    }
+    catch_unwind(AssertUnwindSafe(|| unsafe { (*host).response.len() })).unwrap_or(0)
 }
 /// # Safety
 /// out 至少可写 capacity 个 f32，调用期间不能访问同一句柄。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hc_tensor(host: *const Host, out: *mut f32, capacity: usize) -> usize {
-    let tensor = unsafe { &(*host).tensor };
-    if capacity >= tensor.len() {
-        unsafe { std::ptr::copy_nonoverlapping(tensor.as_ptr(), out, tensor.len()) };
+    if span(host, 1).is_err() {
+        return 0;
     }
-    tensor.len()
+    catch_unwind(AssertUnwindSafe(|| {
+        let tensor = unsafe { &(*host).tensor };
+        if !tensor.is_empty() && capacity >= tensor.len() {
+            if span(out, tensor.len()).is_err() {
+                return 0;
+            }
+            unsafe { std::ptr::copy_nonoverlapping(tensor.as_ptr(), out, tensor.len()) };
+        }
+        tensor.len()
+    }))
+    .unwrap_or(0)
 }
 /// # Safety
 /// 句柄只能在所属进程释放一次，不能在其他调用期间释放。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hc_close(host: *mut Host) {
-    if !host.is_null() {
-        drop(unsafe { Box::from_raw(host) });
+    if span(host, 1).is_ok() {
+        let _ = catch_unwind(AssertUnwindSafe(|| drop(unsafe { Box::from_raw(host) })));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_ffi_handles_empty_input_and_output_size_queries() {
+        unsafe {
+            assert!(hc_call(std::ptr::null_mut(), std::ptr::null(), 0).is_null());
+            assert_eq!(hc_length(std::ptr::null()), 0);
+            hc_close(std::ptr::null_mut());
+            let mut h = Host::new(713).unwrap();
+            let result = hc_call(&mut h, std::ptr::null(), 0);
+            let payload: Value =
+                serde_json::from_slice(input(result, hc_length(&h)).unwrap()).unwrap();
+            assert!(payload["error"].is_string());
+            assert_eq!(hc_tensor(&h, std::ptr::null_mut(), 0), 0);
+            h.tensor = vec![1., 2.];
+            assert_eq!(hc_tensor(&h, std::ptr::null_mut(), 0), 2);
+            assert_eq!(hc_tensor(&h, std::ptr::null_mut(), 2), 0);
+        }
+    }
 
     #[test]
     fn sparse_paths_and_grave_indices_are_independent() {

@@ -20,6 +20,10 @@ class Request:
     context: object
     arrays: tuple
 
+    @cached_property
+    def sizes(self):
+        return tuple(len(a) for a in self.arrays[:3])
+
 
 def search_values(bits):
     return np.asarray(bits, dtype=np.float32)
@@ -115,12 +119,12 @@ class PackedInputs:
 
         b = len(requests)
         op = requests[0].op
-        n = max(len(r.arrays[0]) for r in requests)
+        n = max(r.sizes[0] for r in requests)
         n = (n + 7) // 8 * 8
         m = w = 0
         bf, mask, ids = torch.bfloat16, torch.bool, torch.int64
         if op == "decode":
-            m = sum(len(r.arrays[2]) for r in requests)
+            m = sum(r.sizes[2] for r in requests)
             layout = [
                 (bf, (b, n, 11)),
                 (mask, (b, n)),
@@ -128,7 +132,7 @@ class PackedInputs:
                 (ids, (m, 4)),
             ]
         else:
-            m = (max(len(r.arrays[1]) for r in requests) + 7) // 8 * 8
+            m = (max(r.sizes[1] for r in requests) + 7) // 8 * 8
             layout = [
                 (bf, (b, n, 128)),
                 (mask, (b, n)),
@@ -163,11 +167,16 @@ class PackedInputs:
         )
         indices = (C.c_size_t * b)(*[r._index for r in requests])
         batch = requests[0]._batch()
+        if (
+            batch is None
+            or batch.pool is None
+            or any(r._batch() is not batch for r in requests)
+        ):
+            raise ValueError("拼批请求必须来自同一个存活的借用槽")
         pool = batch.pool
-        pool.select_requests(batch.slot)
         pool.check(
             pool.lib.hc_pool_pack(
-                pool.handle, indices, b, n, m, w, buffers, len(buffers)
+                pool.handle, batch.slot, indices, b, n, m, w, buffers, len(buffers)
             )
         )
         if self.stream is None:
@@ -187,7 +196,10 @@ class PackedInputs:
 
 
 @dataclass
-class PoolRequest(Request):
+class PoolRequest:
+    op: str
+    context: int
+    sizes: tuple
     id: int
     lane: int
     game_id: int
@@ -198,34 +210,53 @@ class PoolRequest(Request):
     token: tuple
     retained: tuple
 
-    @cached_property
-    def key(self):
+    _arrays: tuple | None = None
+
+    def batch(self):
         batch = self._batch()
         if batch is None or batch.pool is None:
             raise RuntimeError("请求批次已释放")
+        return batch
+
+    @property
+    def arrays(self):
+        batch = self.batch()
+        if self._arrays is None:
+            view = batch.views[self._index].request
+            self._arrays = tuple(a.array() for a in view.arrays[: view.array_count])
+        return self._arrays
+
+    @cached_property
+    def key(self):
+        batch = self.batch()
         pool = batch.pool
         view = RequestView()
-        pool.select_requests(batch.slot)
         pool.check(
-            pool.lib.hc_pool_request_view(pool.handle, self._index, C.byref(view))
+            pool.lib.hc_pool_request_view(
+                pool.handle, batch.slot, self._index, C.byref(view)
+            )
         )
         return C.string_at(view.key, view.key_len).decode()
 
 
 class RequestBatch:
-    def __init__(self, pool, count):
+    def __init__(self, pool, slot, count):
         self.pool = pool
-        self.slot = pool.request_slot
+        self.slot = slot
         self.requests = []
-        views = (BatchView * count)()
-        pool.check(pool.lib.hc_pool_request_views(pool.handle, views, count))
-        for index, item in enumerate(views):
+        self.views = (BatchView * count)()
+        pool.check(pool.lib.hc_pool_request_views(pool.handle, slot, self.views, count))
+        for index, item in enumerate(self.views):
             view = item.request
             self.requests.append(
                 PoolRequest(
                     ("encode", "decode", "value")[view.kind],
                     view.context,
-                    tuple(a.array() for a in view.arrays[: view.array_count]),
+                    (
+                        view.arrays[0].shape[0],
+                        view.arrays[1].shape[0],
+                        view.arrays[2].shape[0],
+                    ),
                     view.id,
                     view.lane,
                     view.game_id,
@@ -239,7 +270,6 @@ class RequestBatch:
             )
 
     def reply(self, outputs, versions):
-        self.pool.select_requests(self.slot)
         if len(outputs) != len(self.requests) or len(versions) != len(outputs):
             raise ValueError("神经回复数量与请求不一致")
         buffers = [
@@ -258,13 +288,14 @@ class RequestBatch:
             ]
         )
         self.pool.check(
-            self.pool.lib.hc_pool_reply(self.pool.handle, views, len(views))
+            self.pool.lib.hc_pool_reply(self.pool.handle, self.slot, views, len(views))
         )
 
     def close(self):
         if self.pool is not None:
-            self.pool.select_requests(self.slot)
-            self.pool.check(self.pool.lib.hc_pool_release_requests(self.pool.handle))
+            self.pool.check(
+                self.pool.lib.hc_pool_release_requests(self.pool.handle, self.slot)
+            )
             self.pool = None
 
     def __enter__(self):
@@ -288,22 +319,23 @@ class NativePool:
             "new": ([C.c_char_p, C.c_size_t], C.c_void_p),
             "control": ([C.c_void_p, C.c_char_p, C.c_size_t], C.c_void_p),
             "response_len": ([C.c_void_p], C.c_size_t),
-            "take_requests": ([C.c_void_p, C.c_size_t, C.c_uint64], C.c_size_t),
-            "take_wave": ([C.c_void_p, C.c_size_t, C.c_uint64, C.c_int64], C.c_size_t),
-            "request_count": ([C.c_void_p], C.c_size_t),
-            "prefetch_wave": ([C.c_void_p, C.c_size_t, C.c_int64], C.c_size_t),
-            "select_requests": ([C.c_void_p, C.c_size_t], C.c_int32),
+            "take_slot": (
+                [C.c_void_p, C.c_size_t, C.c_size_t, C.c_uint64, C.c_int64, C.c_uint32],
+                C.c_size_t,
+            ),
+            "request_count": ([C.c_void_p, C.c_size_t], C.c_size_t),
             "request_view": (
-                [C.c_void_p, C.c_size_t, C.POINTER(RequestView)],
+                [C.c_void_p, C.c_size_t, C.c_size_t, C.POINTER(RequestView)],
                 C.c_int32,
             ),
             "request_views": (
-                [C.c_void_p, C.POINTER(BatchView), C.c_size_t],
+                [C.c_void_p, C.c_size_t, C.POINTER(BatchView), C.c_size_t],
                 C.c_int32,
             ),
             "pack": (
                 [
                     C.c_void_p,
+                    C.c_size_t,
                     C.POINTER(C.c_size_t),
                     C.c_size_t,
                     C.c_size_t,
@@ -314,14 +346,18 @@ class NativePool:
                 ],
                 C.c_int32,
             ),
-            "reply": ([C.c_void_p, C.POINTER(ReplyView), C.c_size_t], C.c_int32),
-            "release_requests": ([C.c_void_p], C.c_int32),
+            "reply": (
+                [C.c_void_p, C.c_size_t, C.POINTER(ReplyView), C.c_size_t],
+                C.c_int32,
+            ),
+            "release_requests": ([C.c_void_p, C.c_size_t], C.c_int32),
             "take_records": ([C.c_void_p, C.c_size_t, C.c_uint64], C.c_size_t),
             "records_meta": ([C.c_void_p], C.c_void_p),
             "records_len": ([C.c_void_p], C.c_size_t),
             "record_array": ([C.c_void_p, C.c_size_t, C.POINTER(ArrayView)], C.c_int32),
             "ack_records": ([C.c_void_p, C.POINTER(C.c_uint64), C.c_size_t], C.c_int32),
             "release_records": ([C.c_void_p], None),
+            "wake_records": ([C.c_void_p], None),
             "wake": ([C.c_void_p], None),
             "close": ([C.c_void_p], None),
         }
@@ -332,7 +368,6 @@ class NativePool:
         values.update(audit=audit, record_window=record_window)
         data = json.dumps(values, separators=(",", ":")).encode()
         self.handle = self.lib.hc_pool_new(data, len(data))
-        self.request_slot = 0
         if not self.handle:
             raise RuntimeError("原生线程池初始化失败")
 
@@ -342,6 +377,8 @@ class NativePool:
         ).encode()
         with self.lock:
             pointer = self.lib.hc_pool_control(self.handle, data, len(data))
+            if not pointer:
+                raise RuntimeError("原生池控制未返回结果")
             result = json.loads(
                 C.string_at(pointer, self.lib.hc_pool_response_len(self.handle))
             )
@@ -374,11 +411,6 @@ class NativePool:
             previous["rng"] = rng
         return self.control("assign", lane=lane, game=game, rng=rng, restored=previous)
 
-    def select_requests(self, slot):
-        if self.request_slot != slot:
-            self.check(self.lib.hc_pool_select_requests(self.handle, slot))
-            self.request_slot = slot
-
     def take_requests(
         self,
         max_batch=32,
@@ -388,25 +420,23 @@ class NativePool:
         published=None,
         slot=0,
         prefetch=False,
+        drain=False,
     ):
-        self.select_requests(slot)
         with profile.stage("bridge.request_wait") if profile else nullcontext():
-            if prefetch:
-                count = self.lib.hc_pool_prefetch_wave(
-                    self.handle, max_batch, published
-                )
-            elif published is None:
-                count = self.lib.hc_pool_take_requests(self.handle, max_batch, wait_ms)
-            else:
-                count = self.lib.hc_pool_take_wave(
-                    self.handle, max_batch, wait_ms, published
-                )
+            count = self.lib.hc_pool_take_slot(
+                self.handle,
+                slot,
+                max_batch,
+                wait_ms,
+                -1 if published is None else published,
+                2 if drain else 1 if prefetch else 0,
+            )
         if count == C.c_size_t(-1).value:
             self.check(0)
         if not count:
             return None
         with profile.stage("bridge.request_views") if profile else nullcontext():
-            return RequestBatch(self, count)
+            return RequestBatch(self, slot, count)
 
     def take_records(self, max_records=64, wait_ms=0):
         count = self.lib.hc_pool_take_records(self.handle, max_records, wait_ms)
@@ -471,6 +501,9 @@ class NativePool:
 
     def resume(self):
         return self.control("resume")
+
+    def wake_records(self):
+        self.lib.hc_pool_wake_records(self.handle)
 
     def wake(self):
         self.lib.hc_pool_wake(self.handle)

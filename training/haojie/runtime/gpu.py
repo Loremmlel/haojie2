@@ -1,6 +1,7 @@
 """单进程 GPU 所有者与本地控制队列；原生线程池直接供给神经请求。"""
 
 import copy
+import os
 from collections import deque
 from concurrent.futures import Future
 from queue import Queue, Empty
@@ -10,6 +11,7 @@ import torch
 
 from .compute import Compute
 from .storage import Weights
+from .state_graph import StateGraphs
 
 GPU_KEYS = (
     "updates",
@@ -48,6 +50,12 @@ class Executor(Compute):
             self.weights.publish(self.published, self.model)
         self.queue_seconds = initial["stats"].get("inference_queue_seconds", 0.0)
         self.queued_requests = initial["stats"].get("inference_queue_requests", 0)
+        self.state_graphs = StateGraphs.from_setting(
+            os.environ.get("HAOJIE_STATE_GRAPH_BUCKETS"),
+            self.model,
+            self.device,
+            config.inference_batch,
+        )
 
     def resolve(self, owner, message):
         previous = self.bindings.get(owner)
@@ -81,6 +89,8 @@ class Executor(Compute):
     def publish(self, version):
         self.published = version
         self.weights.publish(version, self.model)
+        if self.state_graphs is not None:
+            self.state_graphs.publish(self.model)
         self.inference_models.pop(version, None)
         self.trim_inference_models(self.config.inference_model_limit - 1)
         self.inference_models[version] = copy.deepcopy(self.model).eval()
@@ -109,6 +119,9 @@ class Executor(Compute):
         }
         if self.profile.enabled:
             result["profile_gpu"] = self.profile.report()
+        if self.state_graphs is not None:
+            result["state_graph_hits"] = self.state_graphs.hits
+            result["state_graph_buckets"] = len(self.state_graphs.buckets)
         return result
 
     def snapshot(self):
@@ -296,7 +309,7 @@ class Local:
                 if ready is None:
                     self.updating = None
                     future.set_result({"stats": executor.report(), "samples": size})
-                    self.pool.wake()
+                    self.pool.wake_records()
                 else:
                     self.updating = steps, ready, future, size
             except BaseException as error:
@@ -309,7 +322,13 @@ class Local:
         except Empty:
             return
         try:
-            if waves is not None and op != "learn":
+            # 发布、释放和保存等操作拥有借用上下文或版本状态，先等在途波完成。
+            if waves is not None and op not in (
+                "learn",
+                "stats",
+                "evaluation",
+                "archive",
+            ):
                 waves.drain()
             if op == "learn":
                 if executor.device.type == "cuda":
@@ -365,6 +384,7 @@ class Local:
                         0,
                         profile=executor.profile,
                         published=executor.published,
+                        drain=True,
                     )
                 ) is not None:
                     with batch:
@@ -394,6 +414,8 @@ class Local:
             else:
                 raise ValueError(f"未知 GPU 控制: {op}")
             future.set_result(result)
+            if op == "learn":
+                self.pool.wake_records()
         except BaseException as error:
             future.set_exception(error)
             # 评测取权重失败由调度器报告，不终止训练执行循环。
@@ -403,5 +425,3 @@ class Local:
                 "round_infer",
             ) or not isinstance(error, Exception):
                 raise
-        finally:
-            self.pool.wake()

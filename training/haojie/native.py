@@ -50,6 +50,8 @@ class Environment:
             {"op": op, **args}, separators=(",", ":"), ensure_ascii=False
         ).encode()
         pointer = self.lib.hc_call(self.handle, data, len(data))
+        if not pointer:
+            raise RuntimeError("原生环境未返回控制结果")
         value = json.loads(ctypes.string_at(pointer, self.lib.hc_length(self.handle)))
         if isinstance(value, dict) and "error" in value:
             raise RuntimeError(value["error"])

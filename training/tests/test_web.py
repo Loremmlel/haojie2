@@ -36,7 +36,7 @@ class WebTests(unittest.TestCase):
                 validate(changes)
         with self.assertRaisesRegex(ValueError, "仅能在新建"):
             validate({"seed": 99}, defaults())
-        self.assertEqual(validate({})["inference_model_limit"], 6)
+        self.assertEqual(validate({})["inference_model_limit"], 16)
         self.assertEqual(
             validate({"inference_model_limit": 8})["inference_model_limit"], 8
         )

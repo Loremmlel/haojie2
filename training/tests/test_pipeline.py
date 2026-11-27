@@ -5,7 +5,7 @@ import io
 import tempfile
 import threading
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import torch
 from training.haojie.model import Network, ModelConfig
 from training.haojie.runtime.trainer import Trainer
@@ -17,6 +17,7 @@ import numpy as np
 from training.haojie.native import Environment
 from training.haojie.native_pool import NativePool
 from training.haojie.runtime.config import Config
+from training.haojie.runtime.gpu import Local
 from training.tests.helpers import equal_tree
 
 
@@ -49,6 +50,23 @@ def command(pool):
 class PipelineTests(unittest.TestCase):
     config = Config(workers=1, games_per_worker=1, simulations=4, depth=2)
     game = dict(id=0, seed=713, learner=1, opponent="self", ply_limit=200)
+
+    def test_read_controls_leave_waves_running_and_release_waits_for_callbacks(self):
+        pool, ex, waves = Mock(), Mock(), Mock()
+        local = Local(pool)
+        for op in ("stats", "evaluation", "archive"):
+            future = local.submit(op, version=4)
+            local.execute_one(ex, waves)
+            future.result()
+        waves.drain.assert_not_called()
+        order = []
+        waves.drain.side_effect = lambda: order.append("回调完成")
+        ex.release.side_effect = lambda owner: order.append(owner)
+        future = local.submit("release", lanes=[3])
+        local.execute_one(ex, waves)
+        future.result()
+        self.assertEqual(order, ["回调完成", (0, 3)])
+        self.assertEqual(pool.wake.call_count, 4)
 
     def test_forced_opening_keeps_root_sample_without_search_visits(self):
         with NativePool(self.config, audit=True) as pool:
