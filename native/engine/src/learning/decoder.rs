@@ -431,11 +431,10 @@ impl Decoder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::Point;
+    use crate::runtime::{place_unit, play_state};
 
     #[test]
     fn attacks_have_one_representation_per_selectable_direction() {
-        let catalog = crate::catalog::embedded().unwrap();
         for (kind, victim, silence, sensitive) in [
             ("9", "13", false, false),
             ("u20", "13", false, true),
@@ -443,35 +442,15 @@ mod tests {
             ("9", "24", false, true),
             ("9", "24", true, false),
         ] {
-            let mut s = crate::runtime::create(73, false, &catalog).unwrap();
-            s.phase = "play".into();
-            s.summon_slots = 0.0;
-            s.ply = 5.0;
-            s.turns[1] = 3.0;
-            let mut u = crate::resolution::template(
-                &s,
-                kind,
-                1,
-                Point { x: 4., y: 6. },
-                "source",
-                &catalog,
-            );
-            let mut v = crate::resolution::template(
-                &s,
-                victim,
-                2,
-                Point { x: 5., y: 7. },
-                "victim",
-                &catalog,
-            );
-            u.born = 0.;
-            v.born = 0.;
-            if victim == "24" {
-                v.silenced = silence;
-            } else {
+            let (catalog, mut s) = play_state(73);
+            let u = place_unit(&mut s, kind, 1, 4., 6., "source", &catalog);
+            if victim != "24" {
                 u.silenced = silence;
             }
-            s.units = vec![u, v].into();
+            let v = place_unit(&mut s, victim, 2, 5., 7., "victim", &catalog);
+            if victim == "24" {
+                v.silenced = silence;
+            }
             let mut d = Decoder::new(&s, &catalog).unwrap();
             let mut queue = vec![0];
             let mut directions = vec![];
@@ -515,35 +494,12 @@ mod tests {
 
     #[test]
     fn rush_decoder_checks_every_random_immunity_outcome() {
-        let catalog = crate::catalog::embedded().unwrap();
         for moves in [1.0, 2.0] {
-            let mut state = crate::runtime::create(19, false, &catalog).unwrap();
-            state.phase = "play".into();
-            state.summon_slots = 0.0;
-            state.ply = 5.0;
-            state.turns[1] = 3.0;
-            state.turns[2] = 2.0;
-            let mut runner = crate::resolution::template(
-                &state,
-                "u12p",
-                1,
-                Point { x: 4.0, y: 6.0 },
-                "runner",
-                &catalog,
-            );
-            runner.born = 0.0;
+            let (catalog, mut state) = play_state(19);
+            let runner = place_unit(&mut state, "u12p", 1, 4.0, 6.0, "runner", &catalog);
             runner.mode = "move".into();
             runner.moves = moves;
-            let mut target = crate::resolution::template(
-                &state,
-                "17p",
-                2,
-                Point { x: 4.0, y: 7.0 },
-                "target",
-                &catalog,
-            );
-            target.hp = 30.0;
-            state.units = vec![runner, target].into();
+            place_unit(&mut state, "17p", 2, 4.0, 7.0, "target", &catalog).hp = 30.0;
             let command: Command = serde_json::from_value(json!({
                 "type":"move", "unitId":"runner", "x":4, "y":7
             }))

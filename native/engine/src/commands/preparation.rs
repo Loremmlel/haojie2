@@ -677,15 +677,11 @@ pub fn apply(
 #[cfg(test)]
 mod reroll_tests {
     use super::*;
+    use crate::runtime::{place_unit, play_state};
 
     #[test]
     fn reroll_sources_and_previews_preserve_order_errors_randomness_and_input() {
-        let catalog = crate::catalog::embedded().unwrap();
-        let mut s = crate::runtime::create(73127, false, &catalog).unwrap();
-        s.phase = "play".into();
-        s.summon_slots = 0.0;
-        s.ply = 5.0;
-        s.turns[1] = 3.0;
+        let (catalog, mut s) = play_state(73127);
         s.hands[1] = serde_json::from_value(json!([
             {"id":"fresh","kind":"u13","drawnAt":3,"summonedPly":5,"summonPool":"ultimate"},
             {"id":"old","kind":1,"drawnAt":2,"summonedPly":3,"summonPool":"normal"}
@@ -701,23 +697,13 @@ mod reroll_tests {
         .into_iter()
         .enumerate()
         {
-            let mut u = template(
-                &s,
-                "u13",
-                1,
-                Point {
-                    x: 1.0 + i as f64,
-                    y: 4.0,
-                },
-                id,
-                &catalog,
-            );
+            let ply = s.ply;
+            let u = place_unit(&mut s, "u13", 1, 1.0 + i as f64, 4.0, id, &catalog);
             u.deployed_at = deployed;
             u.silenced = silenced;
             if used {
-                u.extra.insert("rerollUsedPly".into(), json!(s.ply));
+                u.extra.insert("rerollUsedPly".into(), json!(ply));
             }
-            s.units.push(u);
         }
         let before = serde_json::to_value(&s).unwrap();
         let commands = reroll_commands(&s, &hand(&s)[0], &catalog);

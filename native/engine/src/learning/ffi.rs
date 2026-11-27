@@ -649,7 +649,7 @@ mod tests {
     }
 
     #[test]
-    fn repetition_crosses_quiet_plies_but_preserves_live_hand_timers() {
+    fn repetition_key_normalizes_quiet_plies_and_refreshed_timers() {
         let mut host = Host::new(739).unwrap();
         let state = host.positions[&0].state.fork();
         let mut wire = serde_json::to_value(host.positions[&0].public.position()).unwrap();
@@ -672,23 +672,19 @@ mod tests {
             host.repetition_key(0).unwrap(),
             host.repetition_key(1).unwrap()
         );
-        let mut early = state.fork();
+        let mut early_hand = state.fork();
         let hands = json!({"1":[{"id":"c1","kind":1,"expiresAt":5}],"2":[]});
-        early.hands = serde_json::from_value(hands.clone()).unwrap();
+        early_hand.hands = serde_json::from_value(hands.clone()).unwrap();
         later.hands = serde_json::from_value(hands).unwrap();
-        host.positions.insert(0, Position::new(early).unwrap());
+        host.positions.insert(0, Position::new(early_hand).unwrap());
         host.positions.insert(1, Position::new(later).unwrap());
         assert_ne!(
             host.repetition_key(0).unwrap(),
             host.repetition_key(1).unwrap()
         );
-    }
 
-    #[test]
-    fn refreshed_timers_match_across_plies_without_changing_the_public_state() {
-        let mut host = Host::new(739).unwrap();
         let fixture = |ply: f64, turn: f64| {
-            let mut s = host.positions[&0].state.fork();
+            let mut s = state.fork();
             s.ply = ply;
             s.turns[1] = turn;
             s.turns[2] = turn;

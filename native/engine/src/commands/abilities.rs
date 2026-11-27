@@ -902,26 +902,12 @@ fn prepare_wall(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime::{place_unit, play_state};
 
     #[test]
     fn lazy_skill_facts_keep_ice_coordinates_before_silence_rejection() {
-        let catalog = crate::catalog::embedded().unwrap();
-        let mut state = crate::runtime::create(73127, false, &catalog).unwrap();
-        state.phase = "play".into();
-        state.summon_slots = 0.0;
-        state.ply = 5.0;
-        state.turns[1] = 3.0;
-        let mut source = template(
-            &state,
-            "u24",
-            1,
-            Point { x: 4.0, y: 4.0 },
-            "ice-source",
-            &catalog,
-        );
-        source.born = 0.0;
-        source.silenced = true;
-        state.units = vec![source].into();
+        let (catalog, mut state) = play_state(73127);
+        place_unit(&mut state, "u24", 1, 4.0, 4.0, "ice-source", &catalog).silenced = true;
         for preview in [false, true] {
             let mut context = Resolution {
                 preview,

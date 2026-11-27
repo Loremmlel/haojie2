@@ -3,7 +3,6 @@ import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { initialRules, protocol } from '../rules-package';
 import { RULESET_ID } from '../../../../src/engine/catalog';
-export { protocol };
 
 /** 实验用常驻进程，一次一个请求；超时或异常直接失败，禁止隐式回退到 TS。 */
 export async function nativeClient(executable: string, timeoutMs = 60_000) {
@@ -54,7 +53,6 @@ export async function nativeClient(executable: string, timeoutMs = 60_000) {
     child.stdin.end();
     child.kill();
   };
-  let commands: string[];
   try {
     const hello = await request(initialRules());
     assert.equal(hello.protocol, protocol);
@@ -63,10 +61,9 @@ export async function nativeClient(executable: string, timeoutMs = 60_000) {
     assert.ok(
       Array.isArray(hello.commands) && hello.commands.every((c: unknown) => typeof c === 'string'),
     );
-    commands = hello.commands;
   } catch (error) {
     close();
     throw error;
   }
-  return { request, close, commands, pid: child.pid };
+  return { request, close };
 }

@@ -561,43 +561,21 @@ pub fn apply(previous: &State, c: &Command, catalog: &Catalog) -> Result<State, 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime::{place_unit, play_state};
 
     #[test]
-    fn friendly_runner_transit_survives_serialization_and_array_order() {
-        let catalog = crate::catalog::embedded().unwrap();
+    fn runner_transit_survives_serialization_order_and_inactive_mode() {
         for size in [1.0, 2.0] {
             for reversed in [false, true] {
-                let mut s = crate::runtime::create(731280053, false, &catalog).unwrap();
-                s.phase = "play".into();
-                s.summon_slots = 0.0;
-                s.ply = 5.0;
-                s.turns[1] = 3.0;
-                s.turns[2] = 2.0;
-                let mut stationary = crate::resolution::template(
-                    &s,
-                    "u12p",
-                    1,
-                    Point { x: 4.0, y: 6.0 },
-                    "stationary",
-                    &catalog,
-                );
+                let (catalog, mut s) = play_state(731280053);
+                let stationary = place_unit(&mut s, "u12p", 1, 4.0, 6.0, "stationary", &catalog);
                 stationary.size = size;
-                stationary.born = 0.0;
                 stationary.mode = "move".into();
                 stationary.moves = 1.0;
-                let mut mover = crate::resolution::template(
-                    &s,
-                    "u12p",
-                    1,
-                    Point { x: 3.0, y: 6.0 },
-                    "mover",
-                    &catalog,
-                );
-                mover.born = 0.0;
+                let mover = place_unit(&mut s, "u12p", 1, 3.0, 6.0, "mover", &catalog);
                 mover.reserve.charge = 1.0;
                 mover.reserve.ready_charge = 1.0;
                 mover.reserve.charge_type = crate::model::ChargeMode::Move;
-                s.units = vec![stationary, mover].into();
                 if reversed {
                     s.units.reverse();
                 }
@@ -617,41 +595,14 @@ mod tests {
                 assert!(crate::lifecycle::prepare_end(&escaped, &catalog).is_ok());
             }
         }
-    }
-
-    #[test]
-    fn inactive_movement_mode_cannot_capture_the_current_runners_transit() {
-        let catalog = crate::catalog::embedded().unwrap();
         for active in [1, 2] {
-            let mut state = crate::runtime::create(731280053, false, &catalog).unwrap();
+            let (catalog, mut state) = play_state(731280053);
             state.active = active;
-            state.phase = "play".into();
-            state.summon_slots = 0.0;
-            state.ply = 5.0;
-            state.turns[1] = 3.0;
-            state.turns[2] = 2.0;
-            let mut stationary = crate::resolution::template(
-                &state,
-                "u12p",
-                3 - active,
-                Point { x: 4.0, y: 6.0 },
-                "stationary",
-                &catalog,
-            );
-            let mut mover = crate::resolution::template(
-                &state,
-                "u12p",
-                active,
-                Point { x: 4.0, y: 6.0 },
-                "mover",
-                &catalog,
-            );
-            for unit in [&mut stationary, &mut mover] {
+            for (owner, id) in [(3 - active, "stationary"), (active, "mover")] {
+                let unit = place_unit(&mut state, "u12p", owner, 4.0, 6.0, id, &catalog);
                 unit.mode = "move".into();
                 unit.moves = 1.0;
-                unit.born = 0.0;
             }
-            state.units = vec![stationary, mover].into();
             assert_eq!(transit(&state, &catalog), Some("mover"));
             let mut command = Command::new("move");
             command.unit_id = Some("mover".into());

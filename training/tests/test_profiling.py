@@ -41,47 +41,7 @@ class ProfilingTests(unittest.TestCase):
         self.assertEqual(report["pending_events"], 0)
         self.assertEqual(report["observations"], {})
 
-    def test_batch_observations_and_delayed_trace(self):
-        with patch.dict(os.environ, {"HAOJIE_PROFILE": "1"}):
-            profile = Profile()
-            for value in (2, 32, 33):
-                profile.observe("batch", value)
-            self.assertEqual(
-                profile.report()["observations"]["batch"],
-                {
-                    "count": 3,
-                    "sum": 67,
-                    "max": 33,
-                    "histogram": {"2": 1, "32": 1, "64": 1},
-                },
-            )
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "delayed.json"
-            with (
-                patch.dict(
-                    os.environ,
-                    {"HAOJIE_TRACE": str(path), "HAOJIE_TRACE_START_SECONDS": "20"},
-                ),
-                patch(
-                    "training.haojie.profiling.time.perf_counter",
-                    side_effect=[0, 19, 20],
-                ),
-                patch("training.haojie.profiling.torch.profiler.profile"),
-            ):
-                trace = TraceWindow(Profile(), "cpu")
-                trace.step({})
-                trace.step({})
-                self.assertIsNone(trace.profiler)
-                trace.step({})
-                trace.complete({"updates": 1})
-                trace.close()
-            meta = json.loads(
-                path.with_suffix(".meta.json").read_text(encoding="utf-8")
-            )
-            self.assertEqual(meta["start"]["iteration"], 3)
-            self.assertEqual(meta["completed_loops"], 1)
-
-    def test_nested_exclusive_times_do_not_count_children_twice(self):
+    def test_nested_exclusive_times_and_observations(self):
         with (
             patch.dict(os.environ, {"HAOJIE_PROFILE": "1"}),
             patch(
@@ -94,11 +54,23 @@ class ProfilingTests(unittest.TestCase):
             ),
         ):
             profile = Profile()
+            for value in (2, 32, 33):
+                profile.observe("batch", value)
             with profile.stage("outer"):
                 with profile.stage("middle"):
                     with profile.stage("inner"):
                         pass
-            stages = profile.report()["host_stages"]
+            report = profile.report()
+        self.assertEqual(
+            report["observations"]["batch"],
+            {
+                "count": 3,
+                "sum": 67,
+                "max": 33,
+                "histogram": {"2": 1, "32": 1, "64": 1},
+            },
+        )
+        stages = report["host_stages"]
         for name, wall, exclusive_wall, cpu, exclusive_cpu in (
             ("outer", 10, 4, 6, 2),
             ("middle", 6, 4, 4, 3),
@@ -154,8 +126,33 @@ class ProfilingTests(unittest.TestCase):
         self.assertEqual(end.query.call_count, 2)
         start.elapsed_time.assert_called_once_with(end)
 
-    def test_trace_counts_completed_loops_and_keeps_final_stats(self):
+    def test_trace_window_and_run_profile_reset(self):
         with tempfile.TemporaryDirectory() as directory:
+            delayed = Path(directory) / "delayed.json"
+            with (
+                patch.dict(
+                    os.environ,
+                    {"HAOJIE_TRACE": str(delayed), "HAOJIE_TRACE_START_SECONDS": "20"},
+                ),
+                patch(
+                    "training.haojie.profiling.time.perf_counter",
+                    side_effect=[0, 19, 20],
+                ),
+                patch("training.haojie.profiling.torch.profiler.profile"),
+            ):
+                trace = TraceWindow(Profile(), "cpu")
+                trace.step({})
+                trace.step({})
+                self.assertIsNone(trace.profiler)
+                trace.step({})
+                trace.complete({"updates": 1})
+                trace.close()
+            meta = json.loads(
+                delayed.with_suffix(".meta.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(meta["start"]["iteration"], 3)
+            self.assertEqual(meta["completed_loops"], 1)
+
             for complete_count in (0, 1, 32):
                 with self.subTest(complete_count=complete_count):
                     path = Path(directory) / f"trace-{complete_count}.json"
@@ -197,7 +194,6 @@ class ProfilingTests(unittest.TestCase):
                         7 if complete_count == 0 else complete_count,
                     )
 
-    def test_run_discards_previous_profile_counters(self):
         trainer = SimpleNamespace(
             stats={
                 "updates": 9,

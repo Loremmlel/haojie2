@@ -7,7 +7,10 @@ import { launchBrowser, testContext } from '../support/harness.mjs';
 
 const directory = await mkdtemp(join(tmpdir(), 'haojie-console-'));
 const python =
-  process.platform === 'win32' ? 'training/.venv/Scripts/python.exe' : 'training/.venv/bin/python';
+  process.env.PYTHON ||
+  (process.platform === 'win32'
+    ? 'training/.venv/Scripts/python.exe'
+    : 'training/.venv/bin/python');
 const child = spawn(
   python,
   ['-u', '-B', '-m', 'training.haojie', 'web', '--root', directory, '--port', '0'],

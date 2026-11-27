@@ -39,10 +39,8 @@ jobs:
       - run: npm run native:rules:check
       - run: npm run native:test
       - run: npm run native:check
-      - run: npm run native:build
-      - run: node --import tsx scripts/native/engine/validation/run.ts --output artifacts/native-rules
-      - run: npm run training:validate
-      - run: node --import tsx scripts/native/learning/teacher-validation.ts
+      - run: cargo build --locked --release --bin haojie-engine --manifest-path native/engine/Cargo.toml --target-dir artifacts/native-target
+      - run: npm run native:validate -- --output artifacts/native-rules
       - uses: actions/upload-artifact@v4
         if: always()
         with:

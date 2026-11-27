@@ -18,6 +18,7 @@ import time
 from unittest.mock import patch
 
 import numpy as np
+from training.haojie.runtime.storage import atomic_json
 from training.tests.helpers import equal_tree
 
 
@@ -121,21 +122,6 @@ def starting_positions(saved):
     return positions, replay
 
 
-def write_json(path, value):
-    path = Path(path)
-    temporary = path.with_suffix(".tmp")
-    temporary.write_text(json.dumps(value, ensure_ascii=False), encoding="utf-8")
-    for attempt in range(20):
-        try:
-            os.replace(temporary, path)
-            return
-        except PermissionError:
-            # Windows 读句柄短暂阻止替换；采样器读完即释放。
-            if attempt == 19:
-                raise
-            time.sleep(0.001)
-
-
 def read_json(path):
     for attempt in range(20):
         try:
@@ -149,7 +135,7 @@ def read_json(path):
 def role(name, tid=None):
     directory = Path(os.environ["HAOJIE_BENCH_OUTPUT"]) / "roles"
     directory.mkdir(exist_ok=True)
-    write_json(
+    atomic_json(
         directory / (name + ".json"),
         {
             "name": name,
@@ -166,7 +152,6 @@ def starting_lane(game, starts):
         "environment": starts[case]["environment"],
         "rng": np.random.default_rng(game["seed"] ^ 0xA53113).bit_generator.state,
         "root_version": None,
-        "teacher": None,
         "steps": 0,
     }
 
@@ -320,7 +305,7 @@ def execute(args):
             now = time.perf_counter()
             if force or now - state["last_write"] >= 0.5:
                 state["last_write"] = now
-                write_json(
+                atomic_json(
                     output / "monitor.json",
                     {
                         "time": now,
@@ -366,7 +351,6 @@ def execute(args):
                 "seed": 910001 + number % 16,
                 "learner": 1,
                 "opponent": "self",
-                "difficulty": "easy",
                 "ply_limit": 0,
             }
 
@@ -437,7 +421,7 @@ def execute(args):
                 "trained_samples_per_second": trainer.stats["trained_samples"]
                 / elapsed,
             }
-            write_json(output / "result.json", result)
+            atomic_json(output / "result.json", result)
         finally:
             (output / "STOP-MONITOR").touch()
             if sampler is not None:
@@ -670,7 +654,7 @@ def sample(directory):
             for scope, samples in (("steady", active), ("whole_run", rows))
         },
     }
-    write_json(directory / "utilization.json", report)
+    atomic_json(directory / "utilization.json", report)
 
 
 def main():

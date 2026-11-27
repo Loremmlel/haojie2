@@ -189,3 +189,32 @@ pub fn observe(s: &State, viewer: usize) -> Result<Value, String> {
     }
     Ok(output)
 }
+
+#[cfg(test)]
+pub(crate) fn play_state(seed: u32) -> (Catalog, State) {
+    let catalog = crate::catalog::embedded().unwrap();
+    let mut s = create(seed, false, &catalog).unwrap();
+    s.phase = "play".into();
+    s.summon_slots = 0.0;
+    s.ply = 5.0;
+    s.turns[1] = 3.0;
+    s.turns[2] = 2.0;
+    (catalog, s)
+}
+
+#[cfg(test)]
+pub(crate) fn place_unit<'a>(
+    s: &'a mut State,
+    kind: &str,
+    owner: usize,
+    x: f64,
+    y: f64,
+    id: &str,
+    catalog: &Catalog,
+) -> &'a mut crate::model::Unit {
+    let mut u =
+        crate::resolution::template(s, kind, owner, crate::model::Point { x, y }, id, catalog);
+    u.born = 0.0;
+    s.units.push(u);
+    s.units.last_mut().unwrap()
+}

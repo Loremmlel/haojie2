@@ -13,11 +13,11 @@ import numpy as np
 import torch
 
 from training.haojie.runtime.config import Config
-from training.haojie.model import ModelConfig, Network
+from training.haojie.model import Network
 from training.haojie.transfer import export_run
 from training.haojie.runtime.storage import GameBuffer, Replay, Weights, atomic_json
 from training.haojie.runtime.trainer import Trainer
-from training.tests.test_training import bundle
+from training.tests.helpers import empty_bundle, tiny_config, tiny_trainer_config
 
 
 def sample(writer, step=1, winner=None):
@@ -27,7 +27,7 @@ def sample(writer, step=1, winner=None):
         np.zeros((0, 4), np.int32),
     )
     writer.sample(
-        bundle(), [(options, np.array([0.25, 0.75], np.float32), 1.0)], 1, step
+        empty_bundle(), [(options, np.array([0.25, 0.75], np.float32), 1.0)], 1, step
     )
     writer.transition({"ply": step, "winner": winner, "metrics": [step / 10] * 4})
     return writer.flush()
@@ -36,14 +36,14 @@ def sample(writer, step=1, winner=None):
 class StorageTests(unittest.TestCase):
     def test_first_future_ply_and_independent_published_weights(self):
         writer = GameBuffer({"id": 9})
-        writer.sample(bundle(), [], 2, 1)
+        writer.sample(empty_bundle(), [], 2, 1)
         for ply, metric in ((1, 0.1), (2, 0.2), (3, 0.4), (3, 0.9)):
             writer.transition({"ply": ply, "winner": None, "metrics": [metric] * 4})
         row = Replay(games=[writer.flush()]).batch(1, np.random.default_rng(1))[0]
         self.assertTrue(row.aux_valid)
         np.testing.assert_array_equal(row.auxiliary, np.full(4, -0.4, np.float32))
         with tempfile.TemporaryDirectory() as directory, torch.no_grad():
-            net = Network(ModelConfig(16, 1, 4, 2))
+            net = Network(tiny_config())
             weights = Weights(directory)
             original = net.state.weight.clone()
             weights.publish(0, net)
@@ -160,7 +160,7 @@ class StorageTests(unittest.TestCase):
             ),
         )
 
-    def test_old_replay_cannot_enter_v6(self):
+    def test_v6_checkpoint_resume_restores_fp32_and_starts_with_empty_replay(self):
         record = GameBuffer(dict(id=7)).flush()
         record["metadata"]["format"] = "entity-wdl-v5"
         with self.assertRaisesRegex(ValueError, "轨迹格式"):
@@ -168,23 +168,9 @@ class StorageTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "回放格式"):
             Replay(games=[record])
 
-    def test_v6_checkpoint_resume_restores_fp32_and_starts_with_empty_replay(self):
         with tempfile.TemporaryDirectory() as tmp:
-            cfg = Config(
-                device="cpu",
-                workers=1,
-                games_per_worker=1,
-                simulations=1,
-                batch=1,
-                updates=2,
-                chunk_commands=1,
-                max_commands=2,
-                evaluation_seconds=0,
-                history_evaluation_games=0,
-            )
-            t = Trainer(
-                tmp, cfg, initial_weights=Network(ModelConfig(16, 1, 4, 2)).state_dict()
-            )
+            cfg = tiny_trainer_config(batch=1, updates=2, max_commands=2)
+            t = Trainer(tmp, cfg, initial_weights=Network(tiny_config()).state_dict())
             t.run()
             path = Path(tmp) / "checkpoint.pt"
             a = torch.load(path, map_location="cpu", weights_only=False)

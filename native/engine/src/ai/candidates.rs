@@ -898,18 +898,13 @@ pub fn deployment_candidates(s: &State, rows: &[usize], c: &Catalog) -> Vec<Comm
 mod tests {
     use super::*;
     use crate::model::Effect;
+    use crate::runtime::{place_unit, play_state};
 
     #[test]
     fn zero_attack_keeps_enemy_base_with_live_friendly_mark() {
-        let catalog = crate::catalog::embedded().unwrap();
-        let mut s = crate::runtime::create(19, false, &catalog).unwrap();
-        s.phase = "play".into();
-        s.summon_slots = 0.;
+        let (catalog, mut s) = play_state(19);
         s.bases[2] = 290.;
-        let mut mage =
-            crate::resolution::template(&s, "u19", 1, Point { x: 5., y: 11. }, "mage", &catalog);
-        mage.born = 0.;
-        s.units.push(mage);
+        place_unit(&mut s, "u19", 1, 5., 11., "mage", &catalog);
         for (owner, lifetime, kept) in [(1, 1., true), (2, 1., false), (1, 0., false)] {
             s.base_effects[2] = vec![Effect {
                 kind: "mark".into(),

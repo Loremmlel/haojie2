@@ -1,7 +1,14 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { readFile, mkdir } from 'node:fs/promises';
+import { join, resolve } from 'node:path';
+import { parseArgs } from 'node:util';
 import { launchBrowser, testContext } from '../support/harness.mjs';
+
+const { values } = parseArgs({
+  options: { output: { type: 'string' } },
+});
+const screenshotDir = values.output ? resolve(values.output) : null;
 
 // 图表视觉与草稿回执验收使用明确标注的合成数据，不作为训练记录。
 const python =
@@ -186,15 +193,36 @@ try {
   await page.locator('.chart-tooltip').waitFor();
   await page.keyboard.press('Escape');
   assert.equal(await page.locator('.chart-tooltip').count(), 0);
-  await mkdir('artifacts/training-web', { recursive: true });
-  await page.screenshot({
-    path: 'artifacts/training-web/fixture-desktop.png',
-    fullPage: true,
-  });
+  if (screenshotDir) {
+    await mkdir(screenshotDir, { recursive: true });
+    await page.screenshot({
+      path: join(screenshotDir, 'fixture-desktop.png'),
+      fullPage: true,
+    });
+  }
   const changedWorkers = schema.defaults.workers === 1 ? '2' : '1';
   await page.locator('#workers').fill(changedWorkers);
   await page.getByRole('button', { name: '应用参数' }).click();
-  await page.waitForTimeout(3000);
+  // 等待模拟重启回到运行态，并确认新配置已通过状态轮询送达且草稿未回跳。
+  await page.waitForResponse(
+    async (response) => {
+      if (!response.url().includes('/api/state')) return false;
+      const payload = await response.json().catch(() => null);
+      return payload?.revision === 2 && payload?.state === 'running';
+    },
+    { timeout: 10000 },
+  );
+  await page.waitForFunction(
+    (expected) => {
+      const input = document.querySelector('#workers');
+      const apply = [...document.querySelectorAll('button')].find(
+        (button) => button.textContent?.trim() === '应用参数',
+      );
+      return input?.value === expected && apply?.disabled === true;
+    },
+    changedWorkers,
+    { timeout: 10000 },
+  );
   assert.equal(await page.locator('#workers').inputValue(), changedWorkers);
   assert.equal(await page.getByRole('button', { name: '应用参数' }).isDisabled(), true);
   await page.setViewportSize({ width: 390, height: 844 });
@@ -202,10 +230,12 @@ try {
   await historical.getByText('逐局记录与镜像种子', { exact: true }).focus();
   await page.keyboard.press('Enter');
   await historical.getByText('种子 71 · 1600 步', { exact: true }).waitFor();
-  await page.screenshot({
-    path: 'artifacts/training-web/fixture-mobile.png',
-    fullPage: true,
-  });
+  if (screenshotDir) {
+    await page.screenshot({
+      path: join(screenshotDir, 'fixture-mobile.png'),
+      fullPage: true,
+    });
+  }
   state = {
     ...state,
     session: 'restarted-service',

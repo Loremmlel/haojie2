@@ -1025,23 +1025,18 @@ pub fn apply_prepared(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::Point;
+    use crate::runtime::{place_unit, play_state};
 
     #[test]
     fn slayer_records_the_back_rank_only_on_commit() {
-        let catalog = crate::catalog::embedded().unwrap();
-        let mut s = crate::runtime::create(19, false, &catalog).unwrap();
-        s.phase = "play".into();
-        s.summon_slots = 0.0;
+        let (catalog, mut s) = play_state(19);
         for (kind, owner, x, y, id) in [
             ("slayer", 1, 3., 4., "slayer"),
             ("grave", 2, 3., 6., "front"),
             ("grave", 2, 3., 8., "rear"),
             ("grave", 2, 5., 6., "diagonal"),
         ] {
-            let mut u = crate::resolution::template(&s, kind, owner, Point { x, y }, id, &catalog);
-            u.born = 0.;
-            s.units.push(u);
+            place_unit(&mut s, kind, owner, x, y, id, &catalog);
         }
         let before = serde_json::to_value(&s).unwrap();
         let mut attack = Command::new("attack");

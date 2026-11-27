@@ -1,4 +1,49 @@
+from collections import Counter
+
 import numpy as np
+
+from training.haojie.model import ModelConfig, Network
+from training.haojie.runtime.compute import Compute
+from training.haojie.runtime.config import Config
+
+
+def tiny_config(width=16, layers=1, heads=4, expansion=2):
+    return ModelConfig(width=width, layers=layers, heads=heads, expansion=expansion)
+
+
+def empty_bundle(n=3):
+    return (
+        np.zeros((n, 128), np.float32),
+        np.zeros((0, 128), np.float32),
+        np.zeros(0, np.int32),
+        np.zeros((n, n, 8), np.float32),
+        np.zeros((n, 3), np.int32),
+        np.zeros((0, 3), np.int32),
+    )
+
+
+def make_compute(weights=None, device="cpu", width=32, layers=1):
+    compute = Compute()
+    compute.config = Config(device=device)
+    compute.stats = Counter()
+    if weights is None:
+        weights = Network(tiny_config(width=width, layers=layers)).state_dict()
+    compute.initialize_network(device, weights)
+    return compute
+
+
+def tiny_trainer_config(**overrides):
+    defaults = dict(
+        device="cpu",
+        workers=1,
+        games_per_worker=1,
+        simulations=1,
+        chunk_commands=1,
+        evaluation_seconds=0,
+        history_evaluation_games=0,
+    )
+    defaults.update(overrides)
+    return Config(**defaults)
 
 
 def equal_tree(actual, expected, path="root"):

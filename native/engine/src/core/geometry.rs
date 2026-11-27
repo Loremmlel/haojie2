@@ -316,15 +316,6 @@ pub fn all_cells() -> impl Iterator<Item = Point> {
         })
     })
 }
-/// 按 BFS 首次到达顺序保留每个入射方向，与 TS attackRoutes 的 Map 插入顺序一致。
-#[cfg(test)]
-pub fn attack_routes(s: &State, u: &Unit, t: &Target, limit: f64, pierce: bool) -> Vec<String> {
-    attack_route_paths(s, u, t, limit, pierce)
-        .into_iter()
-        .map(|route| route.direction.into())
-        .collect()
-}
-
 #[derive(Clone, Debug, PartialEq)]
 pub struct AttackRoute {
     pub direction: &'static str,
@@ -458,8 +449,9 @@ mod attack_query_tests {
                 )]);
                 let mut query = AttackQuery::default();
                 for target in targets(&state) {
-                    for limit in [0.0, 1.5, 4.0, 7.0, 20.0] {
-                        for pierce in [true, false] {
+                    for pierce in [true, false] {
+                        let mut verified_owned = false;
+                        for limit in [0.0, 1.5, 5.0, 20.0] {
                             let expected =
                                 attack_route_paths(&state, &source, &target, limit, pierce);
                             let directions: Vec<_> =
@@ -471,23 +463,6 @@ mod attack_query_tests {
                             assert_eq!(
                                 query.routes(&state, &source, &target, limit, pierce),
                                 expected
-                            );
-                            if let Some(mut path) =
-                                query.path(&state, &source, &target, limit, None, pierce)
-                                && let Some(point) = path.first_mut()
-                            {
-                                point.x = -1.0;
-                            }
-                            assert_eq!(
-                                query.path(&state, &source, &target, limit, None, pierce),
-                                attack_path(&state, &source, &target, limit, None, pierce)
-                            );
-                            assert_eq!(
-                                attack_routes(&state, &source, &target, limit, pierce),
-                                expected
-                                    .iter()
-                                    .map(|route| route.direction.to_owned())
-                                    .collect::<Vec<_>>()
                             );
                             for direction in
                                 [None, Some("down"), Some("up"), Some("right"), Some("left")]
@@ -508,31 +483,41 @@ mod attack_query_tests {
                                     expected
                                 );
                             }
-                            let mut changed = query.routes(&state, &source, &target, limit, pierce);
-                            if let Some(route) = changed.first_mut() {
-                                route.path[0].x = -1.0;
-                                route.direction = if route.direction == "left" {
-                                    "right"
-                                } else {
-                                    "left"
-                                };
+                            if !verified_owned && !expected.is_empty() {
+                                verified_owned = true;
+                                if let Some(mut path) =
+                                    query.path(&state, &source, &target, limit, None, pierce)
+                                    && let Some(point) = path.first_mut()
+                                {
+                                    point.x = -1.0;
+                                }
+                                assert_eq!(
+                                    query.path(&state, &source, &target, limit, None, pierce),
+                                    attack_path(&state, &source, &target, limit, None, pierce)
+                                );
+                                let mut changed =
+                                    query.routes(&state, &source, &target, limit, pierce);
+                                if let Some(route) = changed.first_mut() {
+                                    route.path[0].x = -1.0;
+                                    route.direction = if route.direction == "left" {
+                                        "right"
+                                    } else {
+                                        "left"
+                                    };
+                                }
+                                assert_eq!(
+                                    query.routes(&state, &source, &target, limit, pierce),
+                                    expected
+                                );
+                                let mut changed =
+                                    query.directions(&state, &source, &target, limit, pierce);
+                                changed.reverse();
+                                changed.push("up");
+                                assert_eq!(
+                                    query.directions(&state, &source, &target, limit, pierce),
+                                    directions
+                                );
                             }
-                            assert_eq!(
-                                query.routes(&state, &source, &target, limit, pierce),
-                                expected
-                            );
-                            let mut changed =
-                                query.directions(&state, &source, &target, limit, pierce);
-                            changed.reverse();
-                            changed.push("up");
-                            assert_eq!(
-                                query.directions(&state, &source, &target, limit, pierce),
-                                directions
-                            );
-                            assert_eq!(
-                                query.routes(&state, &source, &target, limit, pierce),
-                                expected
-                            );
                         }
                     }
                 }

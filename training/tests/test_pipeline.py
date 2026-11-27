@@ -7,7 +7,7 @@ import threading
 from pathlib import Path
 from unittest.mock import Mock, patch
 import torch
-from training.haojie.model import Network, ModelConfig
+from training.haojie.model import Network
 from training.haojie.runtime.trainer import Trainer
 import time
 import unittest
@@ -18,7 +18,7 @@ from training.haojie.native import Environment
 from training.haojie.native_pool import NativePool
 from training.haojie.runtime.config import Config
 from training.haojie.runtime.gpu import Local
-from training.tests.helpers import equal_tree
+from training.tests.helpers import equal_tree, tiny_config, tiny_trainer_config
 
 
 def feedback(req):
@@ -67,16 +67,16 @@ class PipelineTests(unittest.TestCase):
         future.result()
         self.assertEqual(order, ["回调完成", (0, 3)])
         self.assertEqual(pool.wake.call_count, 4)
-
-    def test_forced_opening_keeps_root_sample_without_search_visits(self):
-        with NativePool(self.config, audit=True) as pool:
-            pool.assign(0, self.game)
-            record = command(pool)
-        self.assertEqual(record["command"], {"type": "summon", "ultimate": False})
-        self.assertEqual(record["audit"]["visits"], 0)
-        self.assertEqual(record["audit"]["max_depth"], 0)
-        self.assertEqual(record["sample"]["version"], 17)
-        self.assertEqual(record["sample"]["decisions"], [])
+        # 评测权重快照失败后，同一控制通道仍须继续响应后续统计请求。
+        failing = Mock(published=7)
+        failing.weights.get.side_effect = RuntimeError("weights unavailable")
+        failed = local.submit("evaluation")
+        local.execute_one(failing)
+        with self.assertRaisesRegex(RuntimeError, "weights unavailable"):
+            failed.result()
+        stats = local.submit("stats")
+        local.execute_one(failing)
+        self.assertEqual(stats.result(), failing.report.return_value)
 
     def test_public_search_ignores_hidden_rng_and_labels_have_full_support(self):
         with Environment(713) as env:
@@ -115,7 +115,13 @@ class PipelineTests(unittest.TestCase):
     def test_pause_at_neural_request_recomputes_original_root(self):
         with NativePool(self.config, audit=True) as pool:
             pool.assign(0, self.game)
-            for _ in range(3):
+            first = command(pool)
+            self.assertEqual(first["command"], {"type": "summon", "ultimate": False})
+            self.assertEqual(first["audit"]["visits"], 0)
+            self.assertEqual(first["audit"]["max_depth"], 0)
+            self.assertEqual(first["sample"]["version"], 17)
+            self.assertEqual(first["sample"]["decisions"], [])
+            for _ in range(2):
                 self.assertEqual(command(pool)["audit"]["visits"], 0)
             with pool.take_requests(1, wait_ms=1000) as root:
                 self.assertEqual(root.requests[0].op, "encode")
@@ -156,20 +162,11 @@ class PipelineTests(unittest.TestCase):
 
     def test_collection_continues_during_checkpoint_write_and_stop_saves_latest(self):
         with tempfile.TemporaryDirectory() as directory:
-            config = Config(
-                device="cpu",
-                workers=1,
-                games_per_worker=1,
-                simulations=1,
-                save_seconds=0.1,
-                seconds=15,
-                chunk_commands=1,
-                evaluation_seconds=0,
-            )
+            config = tiny_trainer_config(save_seconds=0.1, seconds=15)
             trainer = Trainer(
                 directory,
                 config,
-                initial_weights=Network(ModelConfig(16, 1, 4, 2)).state_dict(),
+                initial_weights=Network(tiny_config()).state_dict(),
             )
             writing, release = threading.Event(), threading.Event()
             progress = []
@@ -216,20 +213,11 @@ class PipelineTests(unittest.TestCase):
 
     def test_background_checkpoint_failure_preserves_previous_checkpoint(self):
         with tempfile.TemporaryDirectory(prefix="训练-") as directory:
-            config = Config(
-                device="cpu",
-                workers=1,
-                games_per_worker=1,
-                simulations=1,
-                save_seconds=0.1,
-                seconds=10,
-                chunk_commands=1,
-                evaluation_seconds=0,
-            )
+            config = tiny_trainer_config(save_seconds=0.1, seconds=10)
             trainer = Trainer(
                 directory,
                 config,
-                initial_weights=Network(ModelConfig(16, 1, 4, 2)).state_dict(),
+                initial_weights=Network(tiny_config()).state_dict(),
             )
             path = Path(directory) / "checkpoint.pt"
             config.updates = 1

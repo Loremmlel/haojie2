@@ -23,9 +23,8 @@ from training.haojie.evaluation import (
 )
 from training.haojie.native import Environment
 from training.haojie.legacy_model import V5Network
-from training.haojie.model import ModelConfig, Network
+from training.haojie.model import Network
 from training.haojie.runtime.config import Config
-from training.haojie.runtime.gpu import Local
 from training.haojie.runtime.evaluation import (
     EvaluationSchedule,
     HistoryEvaluationSchedule,
@@ -33,12 +32,13 @@ from training.haojie.runtime.evaluation import (
     read_evaluation,
 )
 from training.haojie.runtime.storage import atomic_json
+from training.tests.helpers import tiny_config
 
 
 class EvaluationTests(unittest.TestCase):
     def test_shared_round_hands_off_unfinished_pairs_and_resumes(self):
         torch.set_num_threads(1)
-        net = Network(ModelConfig(width=32)).eval()
+        net = Network(tiny_config(32)).eval()
         calls = []
 
         def serve(op, **data):
@@ -110,7 +110,7 @@ class EvaluationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             (root / "models").mkdir()
-            weights = network(ModelConfig(32, 1, 4, 2)).state_dict()
+            weights = network(tiny_config(32)).state_dict()
             values = [0.5, 1.0, 1.0078125, 1.0078125, 1.0078125]
             for step, value in enumerate(values, 1):
                 weights["norm.weight"].fill_(value)
@@ -152,7 +152,7 @@ class EvaluationTests(unittest.TestCase):
 
     def test_timed_pairs_preserve_real_commands_and_unfinished_results(self):
         torch.set_num_threads(1)
-        net = Network(ModelConfig(32, 1, 4, 2))
+        net = Network(tiny_config(32))
         rows = [
             dict(**r, left=0, right=1) for r in paired_games(723, 2, ("reference",))
         ]
@@ -274,7 +274,7 @@ class EvaluationTests(unittest.TestCase):
                     device="cpu",
                 ),
             )
-            networks = [Network(), Network(ModelConfig(width=256))]
+            networks = [Network(tiny_config(16)), Network(tiny_config(32))]
             with patch("training.haojie.evaluation.load", side_effect=networks), patch(
                 "training.haojie.evaluation.infer", wraps=infer
             ) as inference, patch(
@@ -299,18 +299,6 @@ class EvaluationTests(unittest.TestCase):
             self.assertEqual((status["completed"], status["total"]), (2, 2))
             self.assertEqual(status["summary"]["16"]["unknown"], 2)
             self.assertTrue(all(not r.get("error") for r in status["results"]))
-
-    def test_weight_request_failure_keeps_training_control_alive(self):
-        local = Local(Mock())
-        executor = Mock(published=7)
-        executor.weights.get.side_effect = RuntimeError("weights unavailable")
-        request = local.submit("evaluation")
-        local.execute_one(executor)
-        with self.assertRaisesRegex(RuntimeError, "weights unavailable"):
-            request.result()
-        stats = local.submit("stats")
-        local.execute_one(executor)
-        self.assertEqual(stats.result(), executor.report.return_value)
 
     def test_balanced_seeds_and_complete_pairs_only(self):
         rows = list(paired_games(12345))
@@ -385,7 +373,7 @@ class EvaluationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             job = Path(directory) / "evaluations" / "round-test"
             job.mkdir(parents=True)
-            weights = Network().state_dict()
+            weights = Network(tiny_config(32)).state_dict()
             torch.save(weights, job / "model.pt")
             atomic_json(
                 job / "round.json",

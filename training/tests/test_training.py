@@ -1,6 +1,5 @@
 """纯自对弈数据流、权重刷新和损失权重。"""
 
-from collections import Counter
 from dataclasses import replace
 import tempfile
 import unittest
@@ -9,24 +8,13 @@ import numpy as np
 import torch
 
 from training.haojie.native import Environment
-from training.haojie.model import ModelConfig, Network
+from training.haojie.model import Network
 from training.haojie.runtime.opponents import Opponents
-from training.haojie.runtime.compute import Compute
 from training.haojie.runtime.config import Config
 from training.haojie.runtime.storage import TrainingSample
 from training.haojie.runtime.trainer import Trainer
 from training.haojie.runtime.gpu import Executor
-
-
-def bundle(n=3):
-    return (
-        np.zeros((n, 128), np.float32),
-        np.zeros((0, 128), np.float32),
-        np.zeros(0, np.int32),
-        np.zeros((n, n, 8), np.float32),
-        np.zeros((n, 3), np.int32),
-        np.zeros((0, 3), np.int32),
-    )
+from training.tests.helpers import empty_bundle, make_compute, tiny_config
 
 
 class TrainingTests(unittest.TestCase):
@@ -77,7 +65,7 @@ class TrainingTests(unittest.TestCase):
 
     def test_fully_masked_batch_waits_for_supervision(self):
         sample = TrainingSample(
-            bundle(),
+            empty_bundle(),
             [],
             np.array([0, 1, 0], np.float32),
             0.0,
@@ -114,13 +102,10 @@ class TrainingTests(unittest.TestCase):
             True,
         )
         masked = replace(sample, decisions=[], value_weight=0.0, terminal=False)
-        weights = Network(ModelConfig(32, 1, 4, 2)).state_dict()
+        weights = Network(tiny_config(32)).state_dict()
 
         def loss(batch):
-            c = Compute()
-            c.config = Config(device="cpu")
-            c.stats = Counter()
-            c.initialize_network("cpu", weights)
+            c = make_compute(weights)
             c.update(batch)
             return c.stats["loss"]
 
@@ -180,7 +165,7 @@ class TrainingTests(unittest.TestCase):
             t = Trainer(
                 tmp,
                 config,
-                initial_weights=Network(ModelConfig(32, 1, 4, 2)).state_dict(),
+                initial_weights=Network(tiny_config(32)).state_dict(),
             )
             self.assertFalse(hasattr(t, "model") or hasattr(t, "optimizer"))
             initial = dict(t.initial, stats={}, published=0, history=[])

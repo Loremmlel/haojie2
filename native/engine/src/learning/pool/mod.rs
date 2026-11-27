@@ -899,9 +899,9 @@ mod wave_tests {
     }
 
     #[test]
-    fn mixed_state_wave_keeps_young_decode_and_other_versions_queued() {
+    fn ready_groups_match_version_operation_and_bounded_wait() {
         let now = Instant::now();
-        let rows = [
+        let mixed = [
             ((-1, 0), 2, now),
             ((17, 2), 2, now),
             ((17, 1), 2, now),
@@ -909,7 +909,8 @@ mod wave_tests {
         ];
         let ready = |limit, flush| {
             ready_groups(
-                rows.into_iter()
+                mixed
+                    .into_iter()
                     .map(|(key, n, at)| (bound_key(key, 17), n, at)),
                 limit,
                 now,
@@ -923,11 +924,7 @@ mod wave_tests {
             [((17, 0), 4)]
         );
         assert_eq!(ready(64, true).len(), 3);
-    }
 
-    #[test]
-    fn batches_match_version_and_operation_with_bounded_wait() {
-        let now = Instant::now();
         let old = now - Duration::from_millis(3);
         let (encode, decode, history) = ((7, 0), (7, 1), (3, 0));
         let rows = [

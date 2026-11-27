@@ -22,12 +22,11 @@ npm run native:test
 npm run native:check
 npm run native:build
 npm run native:validate
-npm run training:validate
 ```
 
 输出位于 `artifacts/native-target/release`：Windows CLI 为 `haojie-engine.exe`，Linux 为 `haojie-engine`；动态库为 `haojie_native.dll` / `libhaojie_native.so`。公开模块供仓库内部复用，不承诺稳定的外部 Rust API。
 
-规则差分默认把报告写入新建的系统临时目录并打印路径。指定产物位置可用 `npm.cmd run native:validate -- --output artifacts/native-rules`，目标须是新目录。普通局校验默认比较解码、评分、候选和三档搜索，也可用 `--decoder`、`--evaluation`、`--candidates`、`--search` 单独选择。
+`npm run native:validate` 在同一原生进程内依次运行规则差分（`--rules`）、普通局校验（`--classic`，可用 `--decoder`、`--evaluation`、`--candidates`、`--search` 单选）与手工 AI 轨迹对拍（`--teacher`）。规则差分默认把报告写入新建的系统临时目录并打印路径，也可通过 `--output <dir>` 指定输出目录。
 
 `haojie-engine --version` 返回规则与构建身份；`--development` 接收受信任的规范状态和规则包，用于预检、命令执行、观察、驻留恢复和差分。它不是联网服务的输入鉴权边界。
 
@@ -39,6 +38,6 @@ Rust 工作线程数和每线程管理的局数由训练入口传入；新建与
 
 `hc_pool_*` 接口以 C 结构批量提供请求和连续数组视图，神经回复以 FP32 回填。请求视图有效到显式释放批次；正式命令记录由 Python 复制后确认，随后 lane 才推进下一条命令。低频分配、暂停和快照使用控制 JSON；原 `hc_call` 保留为可信开发与恢复接口。暂停时排空响应和记录，通过屏障后保存命令起点环境、RNG、模型绑定与可继承子树。
 
-Rust 搜索从标准 PCG64 状态恢复，在本地执行有界整数与 Ziggurat 指数采样。指数和采样的数值向量由单元测试保护，Ziggurat 表的上游来源和许可随源码分发。[NumPy 许可](NUMPY-LICENSE.txt)
+Rust 搜索从标准 PCG64 状态恢复，在本地执行与 NumPy 对应的有界整数采样与对数均匀指数采样。PCG64 原始字与有界采样数值向量由单元测试保护，上游算法来源和许可随源码分发。[NumPy 许可](NUMPY-LICENSE.txt)
 
 训练运行方式见[训练入口](../../training/README.md)，完整线程、数组和恢复契约见[运行时架构](../../docs/ai/TRAINING-RUNTIME.md)。

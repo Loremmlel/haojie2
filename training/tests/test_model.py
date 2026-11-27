@@ -1,6 +1,5 @@
 """第六代数值边界、只读历史模型和原生张量布局。"""
 
-from collections import Counter
 import copy
 from dataclasses import dataclass
 from functools import cached_property
@@ -10,10 +9,8 @@ from unittest.mock import Mock, patch
 import numpy as np
 import torch
 
-from training.haojie import evaluation
 from training.haojie.legacy_model import V5Network, v5_layout
 from training.haojie.model import (
-    ModelConfig,
     Network,
     collate_states,
     collate_options,
@@ -25,6 +22,7 @@ from training.haojie.runtime.compute import Compute
 from training.haojie.runtime.config import Config
 from training.haojie.runtime.gpu import Local
 from training.haojie.runtime.storage import GameBuffer, Replay, TrainingSample
+from training.tests.helpers import make_compute, tiny_config
 
 
 @dataclass
@@ -47,13 +45,11 @@ class ModelTests(unittest.TestCase):
             _, a = env.encode()
             env.call("apply", command={"type": "summon", "ultimate": False})
             _, b = env.encode()
-        ex = Compute()
-        ex.config = Config(device="cpu")
-        ex.initialize_network("cpu", Network(ModelConfig(32, 1, 4, 2)).state_dict())
+        ex = make_compute(width=32)
         ex.model.eval()
         ex.profile.enabled = True
         ex.published = 8
-        ex.stats, ex.contexts, ex.current_encodings = Counter(), {}, {}
+        ex.contexts, ex.current_encodings = {}, {}
         requests = [
             FakeRequest("value", 1, a),
             FakeRequest("encode", 2, b),
@@ -88,9 +84,7 @@ class ModelTests(unittest.TestCase):
 
     def test_foreach_gradient_buffers_preserve_absent_adamw_steps(self):
         for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
-            c = Compute()
-            c.config = Config(device=device)
-            c.initialize_network(device, Network(ModelConfig(16, 1, 4, 2)).state_dict())
+            c = make_compute(device=device, width=16)
             ref = {
                 n: torch.nn.Parameter(p.detach().clone()) for n, p in c.master.items()
             }
@@ -137,16 +131,7 @@ class ModelTests(unittest.TestCase):
             False,
         )
 
-        def learner():
-            obj = Compute()
-            obj.config = Config(device="cpu")
-            obj.stats = Counter()
-            obj.initialize_network(
-                "cpu", Network(ModelConfig(32, 2, 4, 2)).state_dict()
-            )
-            return obj
-
-        a = learner()
+        a = make_compute(width=32, layers=2)
         x, logits, aux = a.model.encode(*collate_states([state], "cpu"))
         self.assertEqual((logits.dtype, aux.dtype), (torch.float32, torch.float32))
         torch.testing.assert_close(expectation(logits), -expectation(logits.flip([-1])))
@@ -161,7 +146,7 @@ class ModelTests(unittest.TestCase):
             a.optimizer.state[a.master["norm.weight"]]["exp_avg_sq"].dtype,
             torch.float32,
         )
-        b = learner()
+        b = make_compute(width=32, layers=2)
         b.restore_optimizer(copy.deepcopy(a.optimizer_snapshot()))
         for _ in range(2):
             rng = torch.get_rng_state()
@@ -204,7 +189,7 @@ class ModelTests(unittest.TestCase):
         self.assertTrue(all(p.dtype == torch.bfloat16 for p in frozen.parameters()))
 
     def test_slot_roles_mask_counts_dropout_and_old_v5(self):
-        net = Network(ModelConfig(32, 1, 4, 2)).eval()
+        net = Network(tiny_config(32)).eval()
         self.assertNotIn("path_scale", net.state_dict())
         self.assertEqual(net.path_scale.dtype, net.action.weight.dtype)
         frozen = Network.from_weights(net.state_dict(), "cpu")
@@ -315,7 +300,7 @@ class ModelTests(unittest.TestCase):
             ):
                 torch.testing.assert_close(restored, expected, rtol=0, atol=0)
             options = collate_options([choices], "cpu")
-            net = V5Network(ModelConfig(32, 1, 4, 2)).eval()
+            net = V5Network(tiny_config(32)).eval()
             with patch(
                 "training.haojie.legacy_model.v5_layout",
                 side_effect=lambda s, r, g: (s, r, g),
@@ -329,7 +314,7 @@ class ModelTests(unittest.TestCase):
                 torch.testing.assert_close(a, b, rtol=0, atol=0)
 
     def test_record_counts_and_gradients_match_separate_bf16_reductions(self):
-        net = Network(ModelConfig(16, 1, 4, 2))
+        net = Network(tiny_config(16))
         for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
             for m, valid in ((8, False), (32, True), (520, True)):
                 with self.subTest(device=device, m=m, valid=valid):
@@ -370,7 +355,7 @@ class ModelTests(unittest.TestCase):
                         torch.testing.assert_close(a, b, atol=0, rtol=0)
 
     def test_value_pools_only_live_units_and_hands(self):
-        model = Network(ModelConfig(32, 1, 4, 2))
+        model = Network(tiny_config(32))
         with Environment(713) as env:
             _, (states, records, owners, _, ids, record_ids) = env.encode()
         states = np.repeat(states[:1], 6, axis=0)
@@ -400,7 +385,7 @@ class ModelTests(unittest.TestCase):
         )
 
     def test_v5_is_read_only_and_rejects_v3_v4(self):
-        net = V5Network(ModelConfig(32, 1, 4, 2))
+        net = V5Network(tiny_config(32))
         frozen = V5Network.from_weights(net.state_dict(), "cpu")
         self.assertFalse(any(p.requires_grad for p in frozen.parameters()))
         with self.assertRaisesRegex(ValueError, "v6"):

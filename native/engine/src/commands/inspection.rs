@@ -265,56 +265,18 @@ impl Queries {
 #[cfg(test)]
 mod raw_attribute_tests {
     use super::*;
+    use crate::runtime::{place_unit, play_state};
     use serde_json::json;
 
     #[test]
     fn raw_attributes_share_root_and_attack_without_crossing_state_or_projection() {
-        let catalog = crate::catalog::embedded().unwrap();
-        let mut state = crate::runtime::create(731280049, false, &catalog).unwrap();
-        state.phase = "play".into();
-        state.summon_slots = 0.0;
-        state.ply = 5.0;
-        state.turns[1] = 3.0;
-        state.turns[2] = 2.0;
-        let mut source = crate::resolution::template(
-            &state,
-            "26",
-            1,
-            Point { x: 4.0, y: 4.0 },
-            "source",
-            &catalog,
-        );
+        let (catalog, mut state) = play_state(731280049);
+        let source = place_unit(&mut state, "26", 1, 4.0, 4.0, "source", &catalog);
         source.kills = 1.0;
         source.extra.insert("extraOperations".into(), json!(1));
-        let mut victim = crate::resolution::template(
-            &state,
-            "1",
-            2,
-            Point { x: 4.0, y: 5.0 },
-            "victim",
-            &catalog,
-        );
-        victim.hp = 1.0;
-        let runner = crate::resolution::template(
-            &state,
-            "20",
-            2,
-            Point { x: 5.0, y: 4.0 },
-            "runner",
-            &catalog,
-        );
-        let healer = crate::resolution::template(
-            &state,
-            "2",
-            1,
-            Point { x: 3.0, y: 4.0 },
-            "healer",
-            &catalog,
-        );
-        state.units = vec![source, victim, runner, healer].into();
-        for u in &mut state.units {
-            u.born = 0.0;
-        }
+        place_unit(&mut state, "1", 2, 4.0, 5.0, "victim", &catalog).hp = 1.0;
+        place_unit(&mut state, "20", 2, 5.0, 4.0, "runner", &catalog);
+        place_unit(&mut state, "2", 1, 3.0, 4.0, "healer", &catalog);
         let attack = crate::stats::stats(&state, state.unit("source").unwrap(), &catalog).attack;
         state.unit_mut("runner").unwrap().hp = attack + 1.0;
         let before = serde_json::to_value(&state).unwrap();
