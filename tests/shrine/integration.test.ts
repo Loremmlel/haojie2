@@ -14,8 +14,10 @@ import {
   type Player,
   type Kind,
 } from '../../src/engine';
-import { observe } from '../../src/ai/observation';
+import { observe, decisionOwner } from '../../src/ai/observation';
 import { decide } from '../../src/ai/planning/search';
+import { Arena } from '../../src/match/arena';
+import type { Difficulty } from '../../src/ai/types';
 import { chargeFor } from '../../src/engine/core/traits';
 import { add, card, fixture, round, unit } from '../helpers';
 
@@ -176,4 +178,41 @@ test('3.0 inherited fractional movement has a selectable charge, not an unpayabl
   s = applyCommand(s, { type: 'move', unitId: u.id, x: 3, y: 5 });
   assert.equal(unit(s, u.id).y, 5);
   assert.equal(chargeFor(unit(s, u.id), 3).charge, 0);
+});
+
+test('3.0 神龛三档固定预算冒烟对局使用真实 RNG 与公开观察顺利推进', () => {
+  let seed = 1;
+  while (
+    !createGame(seed, 'shrine').shrineDraft!.offers[1].includes('s8') ||
+    !createGame(seed, 'shrine').shrineDraft!.offers[2].includes('s13')
+  )
+    seed++;
+  for (const difficulty of ['easy', 'medium', 'hard'] as Difficulty[]) {
+    const arena = new Arena(createSession(createGame(seed, 'shrine')));
+    let commands = 0;
+    const act = (c: Parameters<Arena['play']>[0]) => {
+      arena.play(c);
+      assert.ok(
+        validState(arena.session.present),
+        `${difficulty}/${commands}: ${JSON.stringify(c)}`,
+      );
+      commands++;
+    };
+    act({ type: 'choose-shrine', player: 1, shrineKind: 's8' });
+    act({ type: 'choose-shrine', player: 2, shrineKind: 's13' });
+    act({ type: 'deploy', cardId: arena.session.present.hands[1][0].id, x: 5, y: 7 });
+    act({ type: 'finish-shrine-setup' });
+    act({ type: 'activate-aura', cardId: arena.session.present.hands[2][0].id });
+    act({ type: 'finish-shrine-setup' });
+    while (arena.session.present.ply < 9 && !arena.session.present.winner && commands < 180) {
+      const s = arena.session.present;
+      const d = decide(observe(s), decisionOwner(s), difficulty, {
+        mode: 'work',
+        simulations: 240,
+      });
+      assert.ok(d.command, `${difficulty}: no command at ${s.ply}/${s.phase}`);
+      act(d.command);
+    }
+    assert.ok(arena.session.present.ply >= 9 || arena.session.present.winner, 'match stalled');
+  }
 });

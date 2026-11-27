@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   ALL_CELLS,
+  HAOJIE_RULESET,
   actorCommandError,
   applyCommand,
   applyPlayerCommand,
@@ -16,11 +17,13 @@ import {
   parseCommand,
   queryCommandError,
   template,
+  validState,
   type Command,
+  type GameState,
   type Player,
 } from '../../src/engine';
 import { observe } from '../../src/ai/observation';
-import { selectOnlineUpdate, updateError } from '../../src/ui/online/types';
+import { selectOnlineUpdate, updateError, type OnlineUpdate } from '../../src/ui/online/types';
 import { DemoRoom } from '../../examples/online/room';
 import { add, fixture, unit } from '../helpers';
 const wire = <T>(v: T): T => JSON.parse(JSON.stringify(v)) as T;
@@ -315,8 +318,68 @@ test('controlled update selection rejects incompatible versions and ignores equa
   assert.equal(selectOnlineUpdate(zero, one), one);
   assert.equal(selectOnlineUpdate(one, wire(one)), one);
   assert.equal(selectOnlineUpdate(one, zero), one);
-  assert.ok(
-    updateError({ ...one, view: { ...one.view, ruleset: 'wrong' } } as unknown as typeof one),
+  assert.match(
+    updateError({ ...one, view: { ...one.view, ruleset: 'wrong' } } as unknown as typeof one) ?? '',
+    /版本不一致/,
   );
   assert.throws(() => selectOnlineUpdate(one, { ...one, matchId: 'another' }));
+});
+
+test('联机权威快照恢复在双模式保留 RNG、暗选保密、反应归属与蓄力资源', () => {
+  function resume(s: GameState, actor: Player, command: Command) {
+    const saved = wire({ ruleset: HAOJIE_RULESET, revision: 42, state: s });
+    assert.ok(validState(saved.state));
+    const next = applyPlayerCommand(saved.state, actor, wire(command));
+    assert.deepEqual(wire(next), wire(applyPlayerCommand(s, actor, command)));
+    assert.equal(next.rng, applyPlayerCommand(s, actor, command).rng);
+    for (const viewer of [1, 2] as const) {
+      const snapshot: OnlineUpdate = {
+        matchId: 'resume-fixture',
+        revision: saved.revision,
+        kind: 'snapshot',
+        view: getPlayerView(saved.state, viewer),
+      };
+      assert.equal(updateError(snapshot), null);
+      assert.equal('rng' in snapshot.view.state, false);
+      const update: OnlineUpdate = {
+        ...snapshot,
+        revision: 43,
+        kind: 'update',
+        view: getPlayerView(next, viewer),
+      };
+      assert.equal(selectOnlineUpdate(snapshot, update), update);
+      assert.equal(selectOnlineUpdate(update, snapshot), update);
+    }
+    return saved.state;
+  }
+
+  resume(createGame(20260921), 1, { type: 'summon' });
+  const s = createGame(20260921, 'shrine');
+  const partial = applyPlayerCommand(s, 2, {
+    type: 'choose-shrine',
+    shrineKind: s.shrineDraft!.offers[2][0],
+    parity: 'even',
+  });
+  const loaded = resume(partial, 1, {
+    type: 'choose-shrine',
+    shrineKind: partial.shrineDraft!.offers[1][0],
+    parity: 'odd',
+  });
+  assert.deepEqual(loaded.shrineDraft!.choices[2], partial.shrineDraft!.choices[2]);
+  assert.equal(getPlayerView(loaded, 1).state.shrineDraft!.choices[2], undefined);
+  assert.deepEqual(
+    getPlayerView(loaded, 2).state.shrineDraft!.choices[2],
+    partial.shrineDraft!.choices[2],
+  );
+
+  const mid = fixture();
+  mid.active = 2;
+  const hook = add(mid, 'formless', 2, 3, 9);
+  const target = add(mid, 1, 1, 3, 4);
+  hook.charge = hook.readyCharge = 1;
+  hook.chargeType = 'attack';
+  const hit = applyPlayerCommand(mid, 2, { type: 'attack', unitId: hook.id, targetId: target.id });
+  assert.equal(hit.pending[0].kind, 'hit-pull');
+  resume(hit, 2, { type: 'react', mode: 'pull' });
+  assert.throws(() => applyPlayerCommand(wire(hit), 1, { type: 'react', mode: 'pull' }));
 });

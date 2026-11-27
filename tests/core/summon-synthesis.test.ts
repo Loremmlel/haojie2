@@ -1,26 +1,30 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  SUMMON_POOL,
+  SYNTHESIS_RECIPES,
+  ULTIMATE_POOL,
   applyCommand,
   availableSyntheses,
-  SYNTHESIS_RECIPES,
-  getStats,
-  definition,
+  canRerollWith,
+  commandError,
   createSession,
+  definition,
   dispatch,
-  undo,
-  redo,
-  parseSession,
+  getStats,
   isLegal,
+  parseSession,
+  redo,
+  rerollCommands,
+  summonRerolls,
   synthesisDestinations,
-  ULTIMATE_POOL,
-  SUMMON_POOL,
+  undo,
   type Command,
 } from '../../src/engine';
 import { addEffect } from '../../src/engine/core/state';
-import { add, card, fixture } from '../helpers';
+import { add, card, fixture, round, unit } from '../helpers';
 
-export function fusionFixture(recipeId: string) {
+function fusionFixture(recipeId: string) {
   const s = fixture();
   const recipe = SYNTHESIS_RECIPES.find((r) => r.id === recipeId)!;
   const ids = Array.from({ length: 3 }, (_, i) =>
@@ -38,7 +42,7 @@ const fuse = (recipeId: string, materialIds: string[], x = 2, y = 3): Command =>
   y,
 });
 
-test('2.5 seven recipes remove exactly three materials atomically, deploy fresh units, and leave both random pools unchanged', () => {
+test('2.5 七项单位合成原子移除三份材料、部署全新单位，且不改动普通与终极抽卡池', () => {
   assert.equal(SUMMON_POOL.length, 26);
   assert.equal(ULTIMATE_POOL.length, 28);
   for (const { id } of SYNTHESIS_RECIPES.filter((r) => !definition(r.result).aura)) {
@@ -73,7 +77,7 @@ test('2.5 seven recipes remove exactly three materials atomically, deploy fresh 
   }
 });
 
-test('2.5 fusion window opens only at an actual own start after expiry, and skipping closes it without spending materials', () => {
+test('2.5 合成窗口仅在真实己方回合到期结算后打开，跳过关闭窗口且保留材料', () => {
   let s = fixture();
   for (let i = 0; i < 3; i++) add(s, 'u21', 1, 2 + i, 3);
   assert.equal(availableSyntheses(s).length, 1);
@@ -111,7 +115,6 @@ test('2.5 fusion window opens only at an actual own start after expiry, and skip
   );
   const expired = structuredClone(s);
   expired.units[0].expiresAt = 5;
-  // 到期可触发纪耶原有治疗，但不能留下三份合成材料。
   assert.equal(applyCommand(expired, { type: 'end' }).phase, 'summon');
   s = fixture();
   for (let i = 0; i < 3; i++) card(s, 'u28');
@@ -122,7 +125,7 @@ test('2.5 fusion window opens only at an actual own start after expiry, and skip
   assert.equal(applyCommand(s, { type: 'end' }).phase, 'summon');
 });
 
-test('2.5 material identity, allegiance and destination are validated before removal; no friendly death effects or links leak', () => {
+test('2.5 合成材料身份、阵营与落点先校验后移除，不触发友方亡语或泄漏虹吸', () => {
   const { s, ids } = fusionFixture('sage');
   const friend = add(s, 26, 1, 6, 3);
   friend.hp = 1;
@@ -161,7 +164,7 @@ test('2.5 material identity, allegiance and destination are validated before rem
   );
 });
 
-test('2.5 repeated synthesis and in-progress selection state survive saves, undo and redo without rerolling', () => {
+test('2.5 连续合成与进行中状态完整保留于存档和悔棋/重做，不消耗随机数', () => {
   const { s, ids } = fusionFixture('archmage');
   const extra = Array.from({ length: 3 }, (_, i) => add(s, 'u3', 1, 2 + i, 5).id);
   const first = dispatch(createSession(s), fuse('archmage', ids));
@@ -178,4 +181,74 @@ test('2.5 repeated synthesis and in-progress selection state survive saves, undo
       (p) => p.x === 2 && p.y === 3,
     ),
   );
+});
+
+test('U13 改判等待全部召唤完成、按来源独立消耗、号令不刷新，前五回合自改判与终极克隆整批改判', () => {
+  let s = fixture();
+  s.phase = 'summon';
+  s.summonSlots = 1;
+  const a = add(s, 'u13', 1, 2, 4),
+    b = add(s, 'u13', 1, 3, 4);
+  const old = card(s, 1);
+  const snap = structuredClone(s);
+  assert.ok(commandError(s, { type: 'reroll', cardId: old, unitId: a.id }));
+  assert.equal(summonRerolls(s).length, 0);
+  assert.deepEqual(s, snap);
+  s = applyCommand(s, { type: 'summon' }, () => 0.05);
+  assert.equal(summonRerolls(s).length, 2);
+  s = applyCommand(s, { type: 'reroll', cardId: old, unitId: a.id }, () => 0.05);
+  assert.equal(canRerollWith(s, unit(s, a.id)), false);
+  assert.equal(canRerollWith(s, unit(s, b.id)), true);
+  s = applyCommand(s, { type: 'begin' });
+  const horn = card(s, 'u17');
+  s = applyCommand(s, { type: 'cast', cardId: horn, targetId: a.id });
+  assert.equal(canRerollWith(s, unit(s, a.id)), false);
+  const target = s.hands[1][0];
+  assert.ok(commandError(s, { type: 'reroll', cardId: target.id, unitId: a.id }));
+  const heads = s.heads[1],
+    slots = s.summonSlots;
+  s = applyCommand(s, { type: 'reroll', cardId: target.id, unitId: b.id }, () => 0.05);
+  assert.equal(s.heads[1], heads);
+  assert.equal(s.summonSlots, slots);
+  assert.equal(summonRerolls(s).length, 0);
+  s = round(s);
+  card(s, 1);
+  assert.equal(canRerollWith(s, unit(s, a.id)), true);
+  assert.equal(canRerollWith(s, unit(s, b.id)), true);
+
+  for (const turn of [1, 5, 6]) {
+    const self = fixture();
+    self.turns[1] = turn;
+    const id = card(self, 'u13');
+    if (turn === 6) {
+      assert.ok(commandError(self, { type: 'reroll', cardId: id }));
+      continue;
+    }
+    const n = applyCommand(self, { type: 'reroll', cardId: id }, () => 12.5 / 28);
+    assert.equal(n.hands[1][0].kind, 'u13');
+    assert.equal(n.hands[1][0].summonPool, 'ultimate');
+    assert.equal(rerollCommands(n, n.hands[1][0]).length, 0);
+  }
+
+  let batch = fixture();
+  batch.phase = 'summon';
+  batch.summonSlots = 1;
+  const mage = add(batch, 'u13', 1, 3, 4);
+  batch = applyCommand(batch, { type: 'summon', ultimate: true }, () => 24.5 / 28);
+  assert.equal(batch.hands[1].length, 8);
+  const choices = summonRerolls(batch);
+  assert.equal(choices.length, 1);
+  assert.equal(choices[0].pool, 'ultimate');
+  const partial = structuredClone(batch);
+  partial.hands[1].pop();
+  assert.ok(
+    commandError(partial, { type: 'reroll', unitId: mage.id, cardId: partial.hands[1][0].id }),
+  );
+  const before = createSession(batch);
+  const after = dispatch(before, choices[0].commands[0]);
+  assert.equal(after.present.heads[1], 4);
+  assert.ok(after.present.hands[1].every((c) => c.summonPool === 'ultimate'));
+  assert.ok(after.present.hands[1].every((c) => definition(c.kind).tier !== 'normal'));
+  assert.deepEqual(redo(undo(after)), after);
+  assert.deepEqual(parseSession(JSON.stringify(after)), after);
 });

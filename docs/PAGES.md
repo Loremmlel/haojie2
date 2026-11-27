@@ -16,7 +16,6 @@ npm run check
 npm test
 npm run deploy
 npm run test:browser
-npm run test:pages
 # 确认diff，再把源码与新生成的index.html/.nojekyll一并提交和推送main
 ```
 
@@ -55,4 +54,4 @@ npm run test:pages
 
 同一单文件产物现在内联AI Worker及分片降级代码；页面运行不下载模型/Worker资产，不新增后端。模式、难度和人类阵营保存在Session.match，继续使用haojie.session.v2。旧v2局面缺少设置时作为同屏双人恢复。人机悔棋同时撤销电脑回应，并可重新做回实际历史；AI思考线程不在存档中，刷新后按公开当前局面重新规划。
 
-发布前额外运行npm run test:browser:ai；CI仍校验生成的index.html，源码更新时不要漏更新发布物。减少动态效果或关闭音效不会关闭AI，也不会改变规则概率。
+发布前运行 `npm run test:browser`（单次浏览器验收已含 `pages` 与 `ai` 套件）；CI仍校验生成的index.html，源码更新时不要漏更新发布物。减少动态效果或关闭音效不会关闭AI，也不会改变规则概率。

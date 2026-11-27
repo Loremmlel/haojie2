@@ -1,0 +1,343 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  applyCommand,
+  commandError,
+  createGame,
+  isLegal,
+  validState,
+  type Kind,
+} from '../../src/engine';
+import { applyRuntimeCommand } from '../../src/engine/commands/game';
+import { attackProfile } from '../../src/engine/core/attack-profile';
+import { asTarget } from '../../src/engine/core/state';
+import { importRuntimePosition } from '../../src/engine/runtime/position';
+import { allocateBudget, emptyBudget } from '../../src/ai/budget';
+import { hitPackets } from '../../src/ai/evaluation/threats';
+import { decisionOwner, imagined, observe, planKey, positionKey } from '../../src/ai/observation';
+import { decide } from '../../src/ai/planning/search';
+import { distribution } from '../../src/ai/simulation/simulate';
+import { createStateKeys } from '../../src/ai/simulation/state-key';
+import { structuredKey, structuredSeed } from '../../src/ai/simulation/structured-key';
+import type { Difficulty } from '../../src/ai/types';
+import { add, card, fixture } from '../helpers';
+
+const limits = { simulations: 2200, milliseconds: 100000 };
+const plan = (s: ReturnType<typeof fixture>, d: Difficulty = 'medium') =>
+  decide(observe(s), decisionOwner(s), d, limits);
+
+function focusPosition() {
+  const s = fixture();
+  const a = add(s, 26, 1, 4, 5),
+    b = add(s, 26, 1, 4, 6);
+  const fragile = add(s, 26, 2, 5, 7);
+  fragile.hp = 30;
+  const tank = add(s, 5, 2, 6, 6);
+  return { s, a, b, fragile, tank };
+}
+
+test('公开观察白名单剥离 RNG/seed/log 与未知字段，搜索不修改权威局面', () => {
+  const s = fixture();
+  Object.assign(s, { futureSecret: 'not for AI' });
+  s.log.push('a secret');
+  const o = observe(s);
+  assert.ok(!('rng' in o) && !('seed' in o) && !('log' in o) && !('futureSecret' in o));
+  const twin = structuredClone(s);
+  twin.rng = 918202;
+  twin.seed = 8181;
+  twin.events = [];
+  twin.log = [];
+  add(s, 9, 1, 5, 10);
+  add(twin, 9, 1, 5, 10);
+  assert.deepEqual(plan(s, 'easy'), plan(twin, 'easy'));
+  assert.equal(imagined(o).rng, 1);
+
+  const imm = fixture();
+  add(imm, 1, 1, 3, 4);
+  add(imm, 20, 2, 3, 5);
+  const before = structuredClone(imm);
+  plan(imm);
+  assert.deepEqual(imm, before);
+});
+
+test('概率展开精确枚举暴击、反伤、独立虚拟召唤采样，并与规则攻击轮廓一致', () => {
+  const s = fixture(),
+    a = add(s, 1, 1, 3, 4),
+    b = add(s, 1, 2, 3, 5);
+  b.hp = 30;
+  const crit = distribution(s, { type: 'attack', unitId: a.id, targetId: b.id });
+  assert.equal(crit.sampled, false);
+  const killChance = crit.outcomes
+    .filter((o) => !o.state.units.some((u) => u.id === b.id))
+    .reduce((n, o) => n + o.weight, 0);
+  assert.ok(Math.abs(killChance - 1 / 3) < 1e-9);
+  assert.ok(Math.abs(crit.outcomes.reduce((n, o) => n + o.weight, 0) - 1) < 1e-9);
+
+  const comp = fixture(),
+    ca = add(comp, 1, 1, 3, 4),
+    cb = add(comp, 20, 2, 3, 5);
+  const combined = distribution(comp, { type: 'attack', unitId: ca.id, targetId: cb.id }, 20);
+  assert.equal(combined.sampled, false);
+  assert.ok(
+    Math.abs(
+      combined.outcomes
+        .filter((o) => o.state.heads[1] === comp.heads[1] + 1)
+        .reduce((n, o) => n + o.weight, 0) - 0.5,
+    ) < 1e-9,
+  );
+
+  const drawState = createGame(77),
+    before = structuredClone(drawState);
+  const da = distribution(imagined(observe(drawState)), { type: 'summon' }, 12, 4);
+  drawState.rng = 50001;
+  const db = distribution(imagined(observe(drawState)), { type: 'summon' }, 12, 4);
+  assert.deepEqual(da, db);
+  assert.equal(da.sampled, true);
+  assert.ok(da.outcomes.length >= 2);
+  assert.deepEqual(before.units, drawState.units);
+
+  for (const kind of [1, 'u1', 'u8'] as Kind[])
+    for (const kills of [0, 2, 4, 7])
+      for (const silenced of [false, true]) {
+        const p = fixture(),
+          att = add(p, kind, 1, 4, 5),
+          target = add(p, 26, 2, 4, 6);
+        att.kills = kills;
+        att.silenced = silenced;
+        target.hp = target.maxHp = 1000;
+        const packets = hitPackets(p, att, asTarget(target));
+        assert.ok(Math.abs(packets.reduce((n, item) => n + item.probability, 0) - 1) < 1e-10);
+        const exact = distribution(p, { type: 'attack', unitId: att.id, targetId: target.id }, 64);
+        assert.equal(exact.sampled, false);
+        const expected = new Map<number, number>();
+        for (const item of packets)
+          if (item.probability > 0)
+            expected.set(item.damage, (expected.get(item.damage) ?? 0) + item.probability);
+        const actual = new Map<number, number>();
+        for (const o of exact.outcomes) {
+          const dmg = 1000 - o.state.units.find((u) => u.id === target.id)!.hp;
+          actual.set(dmg, (actual.get(dmg) ?? 0) + o.weight);
+        }
+        assert.equal(actual.size, expected.size);
+        for (const [dmg, prob] of expected)
+          assert.ok(
+            Math.abs(prob - actual.get(dmg)!) < 1e-10,
+            `${kind}/${kills}/${silenced}/${dmg}`,
+          );
+        assert.ok(
+          attackProfile(kind, 20, kills, silenced, false).packets.every((x) => x.probability >= 0),
+        );
+      }
+});
+
+test('工作量预算独立于墙钟、限时模式显式兜底、成对回应轮与 begin 不整段缓存', (t) => {
+  const { s } = focusPosition(),
+    observation = observe(s);
+  const spent = { ...emptyBudget(), ply: s.ply, nodes: 120, commands: 1 };
+  const fast = allocateBudget(s, 'hard', { ...spent, ms: 1 });
+  const slow = allocateBudget(s, 'hard', { ...spent, ms: 1_000_000 });
+  assert.deepEqual(fast, slow);
+  const ordinary = decide(observation, 1, 'hard', fast);
+  let clock = 0;
+  const mock = t.mock.method(performance, 'now', () => (clock += 50_000));
+  assert.deepEqual(decide(observation, 1, 'hard', slow), ordinary);
+  assert.deepEqual(observe(s), observation);
+
+  clock = 0;
+  mock.mock.mockImplementation(() => (clock += 50));
+  const timed = decide(observe(s), 1, 'hard', {
+    mode: 'timed',
+    simulations: 800,
+    milliseconds: 10,
+  });
+  assert.ok(timed.command);
+  assert.equal(commandError(s, timed.command), null);
+  assert.equal(timed.stats.mode, 'timed');
+  assert.equal(timed.stats.stopReason, 'time');
+  assert.equal(timed.stats.exhausted, true);
+  mock.mock.restore();
+
+  const results = [50, 60, 70, 90, 140].map((simulations) =>
+    decide(observe(s), 1, 'hard', { simulations, trace: true }),
+  );
+  let adopted = false,
+    partialRetained = false;
+  for (const r of results) {
+    const stages = new Set(r.trace!.alternatives.map((a) => a.stage));
+    assert.equal(stages.size, 1, 'never compare partial reply and static scores');
+    assert.ok(r.stats.replyCandidates === 0 || r.stats.replyCandidates === 2);
+    if (r.stats.replyCandidates) {
+      adopted = true;
+      assert.ok(r.stats.replySamples! >= 1);
+      assert.equal(r.trace!.alternatives.length, r.stats.replyCandidates);
+      if (r.stats.replySamples === 1) partialRetained = true;
+    }
+  }
+  assert.ok(adopted);
+  assert.ok(partialRetained);
+
+  const summonPos = focusPosition().s;
+  summonPos.phase = 'summon';
+  const begin = decide(observe(summonPos), 1, 'hard');
+  assert.deepEqual(
+    begin.plan.map((p) => p.command),
+    [{ type: 'begin' }],
+  );
+  const play = applyCommand(summonPos, begin.command!);
+  const next = decide(observe(play), 1, 'hard', allocateBudget(play, 'hard', emptyBudget()));
+  assert.equal(next.stats.replyCandidates, 2);
+});
+
+test('核心搜索不变量：三档基地斩杀、延迟处决、困难真实展开对手回应、反应归属与冲撞逃脱', () => {
+  for (const d of ['easy', 'medium', 'hard'] as Difficulty[]) {
+    const s = fixture();
+    add(s, 9, 1, 5, 10);
+    s.bases[2] = 10;
+    const result = plan(s, d);
+    assert.ok(result.command);
+    assert.equal(
+      applyCommand(s, result.command).winner,
+      1,
+      `${d}: ${JSON.stringify(result.command)}`,
+    );
+  }
+
+  const exec = fixture(),
+    ea = add(exec, 9, 1, 4, 4),
+    eb = add(exec, 5, 2, 4, 6);
+  ea.born = exec.turns[1];
+  ea.deployedAt = exec.ply;
+  card(exec, 18);
+  card(exec, 'u17');
+  const execRes = plan(exec, 'medium');
+  assert.ok(execRes.command);
+  let execNext = exec;
+  for (const step of execRes.plan) execNext = applyCommand(execNext, step.command);
+  assert.equal(
+    execNext.units.some((u) => u.id === eb.id),
+    true,
+  );
+
+  const adv = fixture();
+  add(adv, 9, 1, 3, 5);
+  add(adv, 26, 1, 6, 5);
+  add(adv, 26, 2, 3, 7);
+  add(adv, 9, 2, 6, 8);
+  const hardRes = decide(observe(adv), 1, 'hard', { simulations: 7000, milliseconds: 100000 });
+  assert.ok(hardRes.stats.replies > 0);
+  assert.ok(hardRes.command && isLegal(adv, hardRes.command));
+
+  const react = fixture(),
+    ru = add(react, 2, 2, 3, 5);
+  react.units = [];
+  react.pending.push({ kind: 'death-shot', owner: 2, source: ru, amount: 20 });
+  add(react, 1, 1, 3, 4);
+  assert.equal(decisionOwner(react), 2);
+  assert.equal(decide(observe(react), 1, 'hard').command, null);
+  const r2 = decide(observe(react), 2, 'easy', limits);
+  assert.equal(r2.command?.type, 'react');
+  assert.ok(isLegal(react, r2.command!));
+
+  for (const kind of ['u12', 'u12p'] as const) {
+    const s = fixture(),
+      a = add(s, kind, 1, 3, 4);
+    add(s, 5, 2, 3, 5);
+    a.charge = a.readyCharge = 1;
+    a.chargeType = 'move';
+    const next = applyCommand(s, { type: 'move', unitId: a.id, x: 3, y: 5 });
+    const result = plan(next, 'easy');
+    assert.ok(result.command && isLegal(next, result.command));
+    assert.equal(result.command.type, kind === 'u12' ? 'react' : 'move');
+  }
+});
+
+test('三粒种子有界贪心自对弈无非法命令并顺利推进多回合', () => {
+  for (const seed of [7, 42, 20260907]) {
+    let s = createGame(seed),
+      count = 0;
+    while (s.ply < 9 && !s.winner && count++ < 220) {
+      const decision = decide(observe(s), decisionOwner(s), 'easy', {
+        simulations: 160,
+        milliseconds: 100000,
+      });
+      assert.ok(decision.command, `no command: ${seed} ply${s.ply}`);
+      s = applyCommand(s, decision.command);
+      assert.ok(validState(s));
+    }
+    assert.ok(s.ply >= 9 || s.winner, `seed ${seed} did not progress; ply${s.ply}`);
+  }
+});
+
+test('搜索快照键、结构化键向量与运行分支分布保持协议和分支隔离', () => {
+  const s = createGame(19),
+    keys = createStateKeys();
+  assert.equal(keys.positionKey(s), positionKey(s));
+  assert.equal(keys.fingerprint(s), planKey(s));
+  const next = structuredClone(s);
+  next.bases[1]--;
+  assert.notEqual(keys.positionKey(next), keys.positionKey(s));
+  assert.equal(keys.fingerprint(next), planKey(next));
+  s.bases[2]--;
+  const fresh = createStateKeys();
+  assert.equal(fresh.positionKey(s), positionKey(s));
+  assert.equal(fresh.fingerprint(s), planKey(s));
+
+  const original = createGame(19),
+    saved = structuredClone(original),
+    runtime = importRuntimePosition(original);
+  for (const limit of [2, 64]) {
+    const expected = distribution(original, { type: 'summon' }, limit, 3);
+    assert.ok(expected.outcomes.length > 0);
+    assert.deepEqual(
+      distribution(
+        original,
+        { type: 'summon' },
+        limit,
+        3,
+        0,
+        undefined,
+        createStateKeys().positionKey,
+      ),
+      expected,
+    );
+    const actual = distribution(
+      runtime,
+      { type: 'summon' },
+      limit,
+      3,
+      0,
+      undefined,
+      positionKey,
+      applyRuntimeCommand,
+    );
+    assert.deepEqual(actual, expected);
+    const snapshots = structuredClone(actual.outcomes);
+    for (const out of actual.outcomes)
+      assert.deepEqual(
+        distribution(
+          out.state,
+          { type: 'summon' },
+          limit,
+          3,
+          0,
+          undefined,
+          positionKey,
+          applyRuntimeCommand,
+        ),
+        distribution(out.state, { type: 'summon' }, limit, 3),
+      );
+    assert.deepEqual(actual.outcomes, snapshots);
+    assert.deepEqual(runtime, saved);
+  }
+  assert.deepEqual(original, saved);
+
+  assert.equal(
+    structuredKey({ z: -0, '🦋': [false, null], a: undefined }),
+    structuredKey({ '🦋': [false, null], z: 0 }),
+  );
+  assert.notEqual(structuredKey([1, '2']), structuredKey(['1', 2]));
+  assert.notEqual(structuredKey({}), structuredKey({ x: null }));
+  const vector = { '🦋': [false, null], é: 3.25, z: -0 };
+  assert.equal(structuredKey(vector), 'ak1-4580dbb8ae103a42');
+  assert.equal(structuredSeed(vector), 2920299074);
+});

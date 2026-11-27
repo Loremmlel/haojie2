@@ -1,23 +1,26 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { applyCommand, createSession, parseSession } from '../../src/engine';
+import { applyCommand, createSession, parseSession, type GameEvent } from '../../src/engine';
 import { addEffect, emit } from '../../src/engine/core/state';
 import { eventActor, withEventFacts } from '../../src/engine/core/event-facts';
 import {
-  planEffects,
-  center,
-  appendBatch,
   MAX_BATCHES,
   MAX_CUES,
+  appendBatch,
+  center,
+  planEffects,
   type EffectBatch,
 } from '../../src/ui/board/vfx/plan';
+import { actionDelay, waitForPresentation } from '../../src/ui/opponent/pacing';
 import { vfxScenarios } from '../../scripts/vfx/scenarios';
 import { add, fixture } from '../helpers';
+
 const scenarios = vfxScenarios();
 const scenario = (name: string) => scenarios.find((s) => s.name === name)!;
 const effects = (name: string) => planEffects(scenario(name).after.events);
+const emptyPacing = { first: false, previous: null, events: [] as GameEvent[] };
 
-test('attack identity separates contact, arrows, heavy shots and friendly healing without rule guesses', () => {
+test('攻击表现按身份区分斩击、箭矢、重炮、法弹与治疗，不依赖规则猜测', () => {
   for (const [name, family] of [
     ['近身斩击', 'slash'],
     ['射手箭矢', 'arrow'],
@@ -39,7 +42,7 @@ test('attack identity separates contact, arrows, heavy shots and friendly healin
   assert.deepEqual(arrow.to, center(scenario('射手箭矢').before.units[1], 2));
 });
 
-test('effect facts are bounded identity snapshots and survive source death, movement and conversion', () => {
+test('特效事实为有界身份快照，在死亡、位移与策反后保持准确', () => {
   const hook = structuredClone(scenario('钩子牵引')),
     move = hook.after.events.find((e) => e.type === 'move')!;
   assert.equal(move.actor!.kind, 7);
@@ -62,7 +65,7 @@ test('effect facts are bounded identity snapshots and survive source death, move
   assert.equal(converted.subject!.owner, 1);
 });
 
-test('spell areas are exact board cells, including delayed storm, and immunity never reports success', () => {
+test('法术区域为精确格集，反制与免疫不产生误报命中或虹吸', () => {
   assert.equal(effects('爆弹区域')[0].area.length, 4);
   assert.equal(effects('烈焰风暴')[0].area.length, 9);
   assert.equal(effects('风暴再临')[0].area.length, 13);
@@ -94,7 +97,7 @@ test('spell areas are exact board cells, including delayed storm, and immunity n
   }
 });
 
-test('hit numbers share a causal impact, drain follows actual healing and reaction attacks remain nested', () => {
+test('伤害数字对齐因果命中、吸血紧随回流、反击保持父子嵌套且规划纯函数可重放', () => {
   const shot = effects('赤焰重炮'),
     main = shot.find((c) => c.family === 'cannon')!;
   assert.ok(shot.filter((c) => c.family === 'damage').every((c) => c.start === main.impact));
@@ -112,9 +115,7 @@ test('hit numbers share a causal impact, drain follows actual healing and reacti
   assert.equal(attacks[1].parentId, attacks[0].causeId);
   const plans = planEffects(next.events).filter((c) => c.family === 'slash');
   assert.ok(plans[1].start >= plans[0].impact);
-});
 
-test('presentation planning is pure, deterministic, uses no RNG and preserves old saves', () => {
   for (const sample of scenarios) {
     const before = JSON.stringify(sample.after);
     assert.deepEqual(planEffects(sample.after.events), planEffects(sample.after.events));
@@ -129,22 +130,22 @@ test('presentation planning is pure, deterministic, uses no RNG and preserves ol
     owner: 1 as const,
   };
   assert.equal(planEffects([old])[0].family, 'bolt');
-  const s = fixture(),
-    a = add(s, 26, 1, 3, 5),
-    serial = s.serial,
-    rng = s.rng;
+  const aborted = fixture(),
+    actor = add(aborted, 26, 1, 3, 5),
+    serial = aborted.serial,
+    rng = aborted.rng;
   assert.throws(() =>
-    withEventFacts(s, { action: 'bomb', actor: eventActor(a) }, () => {
+    withEventFacts(aborted, { action: 'bomb', actor: eventActor(actor) }, () => {
       throw new Error('abort');
     }),
   );
-  emit(s, { type: 'skill', to: a });
-  assert.equal(s.events.at(-1)!.action, undefined);
-  assert.equal(s.serial, serial + 1);
-  assert.equal(s.rng, rng);
+  emit(aborted, { type: 'skill', to: actor });
+  assert.equal(aborted.events.at(-1)!.action, undefined);
+  assert.equal(aborted.serial, serial + 1);
+  assert.equal(aborted.rng, rng);
 });
 
-test('effect batches coexist, expire independently and bound both batches and cues', () => {
+test('特效批次并存、独立过期并严格限制批次与条目上限', () => {
   const make = (id: number, born: number, expires: number): EffectBatch => ({
     id,
     born,
@@ -176,15 +177,45 @@ test('effect batches coexist, expire independently and bound both batches and cu
     amount: 1,
   }));
   assert.ok(planEffects(storm).length <= MAX_CUES);
-  // 即使绕过 planEffects 直接调用，播放边界也必须遵守数量上限。
   const oversized = make(99, 0, 1000);
-  const [decoration, damage] = effects('近身斩击');
+  const [decoration, dmg] = effects('近身斩击');
   oversized.cues = [
     ...Array.from({ length: MAX_CUES + 30 }, (_, i) => ({ ...decoration, id: String(i) })),
-    damage,
+    dmg,
   ];
   const limited = appendBatch([], oversized, 0);
   assert.equal(limited[0].cues.length, MAX_CUES);
   assert.ok(limited[0].cues.some((c) => c.family === 'damage'));
   assert.equal(oversized.cues.length, MAX_CUES + 31);
+});
+
+test('AI 节奏留足展示间隔、可随时取消且已覆盖时不叠加额外等待', async () => {
+  const move = { type: 'move' as const, unitId: 'runner' };
+  const regular = actionDelay(move, emptyPacing);
+  const repeated = actionDelay(move, { ...emptyPacing, previous: move });
+  const start = actionDelay(move, { ...emptyPacing, first: true });
+  assert.ok(start >= 1400 && start >= regular);
+  assert.ok(regular >= 1000);
+  assert.ok(repeated >= 700 && repeated < regular);
+  assert.ok(actionDelay({ type: 'cast' }, emptyPacing) > regular);
+  assert.ok(actionDelay({ type: 'begin' }, emptyPacing) < repeated);
+
+  const events: GameEvent[] = [{ id: 'hit', type: 'damage', amount: 20 }];
+  const before = structuredClone(events);
+  assert.ok(actionDelay({ type: 'finish-mode' }, { ...emptyPacing, events }) >= 1400);
+  assert.ok(
+    actionDelay({ type: 'begin' }, { ...emptyPacing, events: [{ id: 'draw', type: 'summon' }] }) >=
+      1500,
+  );
+  assert.deepEqual(events, before, '节奏计算不得修改事件或局面数据');
+
+  const abort = new AbortController();
+  const waiting = waitForPresentation(5000, abort.signal);
+  abort.abort();
+  await assert.rejects(waiting, { name: 'AbortError' });
+  await assert.rejects(waitForPresentation(0, abort.signal), { name: 'AbortError' });
+
+  const doneAbort = new AbortController();
+  await waitForPresentation(-1000, doneAbort.signal);
+  doneAbort.abort();
 });

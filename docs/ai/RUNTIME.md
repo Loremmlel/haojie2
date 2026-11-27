@@ -59,9 +59,9 @@ TS 的 `createStateKeys` 与 Rust 的 `SearchState` 都按只读搜索快照复�
 
 每局的规则局面、搜索图与模拟 PCG64 固定归属一个 Rust 线程，默认 8 线程 × 8 局。Python GPU 主线程借用原生请求数组、以双锁页缓冲拼批并将神经回复以 FP32 回填，协调/I/O 线程复制正式记录、抽取回放及保存。保存先暂停、排空并通过屏障；恢复保留在途局面、worker/lane 映射、可继承子树与随机状态，从原命令起点及固定模型重算未完成搜索。
 
-原生搜索在 Rust 内执行纯本地 PCG64、Lemire 有界整数与 Ziggurat 指数采样，随机流与舍入由单元测试及固定数值向量保护。
+原生搜索在 Rust 内执行纯本地 PCG64、Lemire 有界整数与反变换指数采样（`-ln(u)`），随机流与舍入由单元测试及固定数值向量保护。
 
-`scripts/native/engine/fixtures/` 保存规则夹具，`validation/` 比较两端预检、成功/失败命令、完整后继、输入不可变和驻留状态恢复。已有神龛规则夹具仍用于保证原游戏不退化；新训练只做普通局。
+`scripts/native/engine/fixtures/` 保存规则夹具，`scripts/native/validate.ts` 统一执行两端规则差分（预检、成功/失败命令、完整后继、输入不可变和驻留状态恢复）、普通局编码/解码差分与教师对弈验证（支持 `--rules`、`--classic`、`--teacher` 选择性执行）。已有神龛规则夹具仍用于保证原游戏不退化；新训练只做普通局。
 
 ```sh
 npm run native:rules:check
@@ -69,5 +69,4 @@ npm run native:test
 npm run native:check
 npm run native:build
 npm run native:validate
-npm run training:validate
 ```

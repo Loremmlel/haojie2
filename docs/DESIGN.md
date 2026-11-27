@@ -42,7 +42,7 @@
 
 ## 验证
 
-`tests/browser/game.mjs` 覆盖部署、方向选择、取消/悔棋、额外召唤、蓄力条、多来源改判/自我重铸、状态面板、390px/键盘交互；`tests/browser/ai.mjs` 覆盖AI及多宽度布局。真实file://离线验收由CI执行；沙箱setContent结果只称渲染与交互验证。
+`tests/browser/suites/gameplay.mjs` 覆盖部署、方向选择、取消/悔棋、额外召唤、蓄力条、多来源改判/自我重铸、状态面板、390px/键盘交互及反馈 3/4；`tests/browser/suites/ai.mjs` 覆盖AI及多宽度布局。真实file://离线验收由CI执行；沙箱setContent结果只称渲染与交互验证。
 
 ## 神龛工作流（3.0）
 
@@ -52,7 +52,7 @@
 
 永久光环由手牌侧栏 `AuraPanel` 展示双方状态；时钟沿用棋盘目标选择、取消、错误提示和悔棋。`SummonControls` 统一承载免费常驻与付人头额外召唤；`OfferChoice` 使用原生checkbox恰选2个，克隆一整批单列。牢千K沿用 `SynthesisControls` 的三材料确认，但光环不需落点；原生select只负责下一次匹配来源池的自选计划，不提前消费次数。
 
-规范所有者：规则数值catalog；操作合法性engine；选择/取消/反馈useGameController与现有Toast；模态shared/Modal；棋盘层选择Inspector/ActionPanel；原生radio/checkbox/select与details接受平台键盘/弹层行为。自选计划只在本地UI暂存，换局/载入/悔棋清除。成功/错误不移动棋盘，手机侧栏继续文档流。`tests/browser/shrine.mjs`覆盖全部新流、双方人机身份、Worker/回退、390px、键盘与零外部网络请求。
+规范所有者：规则数值catalog；操作合法性engine；选择/取消/反馈useGameController与现有Toast；模态shared/Modal；棋盘层选择Inspector/ActionPanel；原生radio/checkbox/select与details接受平台键盘/弹层行为。自选计划只在本地UI暂存，换局/载入/悔棋清除。成功/错误不移动棋盘，手机侧栏继续文档流。`tests/browser/suites/shrine.mjs`覆盖全部新流、双方人机身份、Worker/回退、390px、键盘与零外部网络请求。
 
 ## 问题反馈3（2026-09-20）
 
@@ -60,7 +60,7 @@
 
 巨大化沿用 `selection.ts` 的“目标→落点”流程，以所选2×2左上格表达扩展方向，`Board`复用范围预览；大体型移动在 `ActionPanel` 增加四向一小格按钮，棋盘合法相邻格也可点击。炎魔之心在同一操作栏新增逐格绘制路径、撤回一格、确认攻击；未确认前不改变局面，Esc取消不花次数。SVG只读预览，选择点使用原生棋盘按钮，支持键盘/触摸，不引入拖拽专用入口。
 
-引擎 `validAttackRoute` / `expansionAnchors` 为真值源；控制权限由 `match/history.ts` 统一，人类只能以自己的巨大化打断AI，选择期间停止旧计算，不能偷用对方技能。UI不另建伤害计算或异步状态机。`tests/browser/feedback3.mjs` 验证四个核心操作、AI中断、默认描述、折叠状态与390px零横向溢出。
+引擎 `validAttackRoute` / `expansionAnchors` 为真值源；控制权限由 `match/history.ts` 统一，人类只能以自己的巨大化打断AI，选择期间停止旧计算，不能偷用对方技能。UI不另建伤害计算或异步状态机。`tests/browser/suites/gameplay.mjs` 验证四个核心操作、AI中断、默认描述、折叠状态与390px零横向溢出。
 
 ## 名称与单位介绍（2026-09-21）
 
@@ -68,7 +68,7 @@
 
 `library/DefinitionCard` 是图鉴列表、自选召唤预览和名称介绍的共同卡片所有者；卡片标题均为普通文本，描述中的单位引用保留链接。`UnitReferenceProvider` 为每个本地/联机实例持有独立介绍栈。弹窗复用 `shared/Modal`，保留原图鉴搜索和规则滚动位置，支持介绍内跳转与返回，Escape 只关闭最上层弹窗并恢复入口焦点。打开介绍不改变局面、随机数、地址、存档或宿主导航。原生 select 的选项保留文本，选中后的卡片直接展示介绍。
 
-对局难度、玉碎奇偶、自选召唤使用原生 Select/Listbox 控件，沿用操作系统的弹层与键盘行为。名称链接仅用文字颜色区分，不加下划线或悬停底色，保留键盘可见焦点，不新增主题或依赖。`tests/browser/library/references.mjs` 覆盖离线文件、1440px/390px、键盘、嵌套弹窗、搜索空态、手牌名称选牌与详情无链接。
+对局难度、玉碎奇偶、自选召唤使用原生 Select/Listbox 控件，沿用操作系统的弹层与键盘行为。名称链接仅用文字颜色区分，不加下划线或悬停底色，保留键盘可见焦点，不新增主题或依赖。`tests/browser/suites/library.mjs` 覆盖离线文件、1440px/390px、键盘、嵌套弹窗、搜索空态、手牌名称选牌与详情无链接。
 
 ## 状态与特性词典
 

@@ -20,6 +20,7 @@
     "tests/**/*.ts",
     "tests/**/*.tsx",
     "scripts/**/*.ts",
+    "scripts/**/*.tsx",
     "examples/**/*.ts",
     "examples/**/*.tsx"
   ]

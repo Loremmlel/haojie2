@@ -106,17 +106,17 @@ type CommandReceipt = { ok: true; revision: number } | { ok: false; message: str
 
 **DemoRoom只是内存演示宿主，不是生产房间服务。** 为了演示，示例把它放在同一浏览器中；真实网站必须将权威状态、引擎调用和去重记录移到服务器。测试专用 `inspect()` 和 `window.onlineDemo` 不能进入生产客户端。
 
-自动测试位于 `tests/session/online.test.ts` 及 `tests/browser/online.mjs`（故障注入宿主在 `tests/browser/fixtures/online-host.tsx`）。后者在离线浏览器中挂载两个真实组件，覆盖连续对局、JSON视图、权限、路径、重复/旧更新、回执先后顺序、明确拒绝、断线、延迟回执、神龛并发暗选、无本机存储/AI及窄屏布局。执行：
+自动测试位于 `tests/session/online.test.ts` 及 `tests/browser/suites/online.mjs`（故障注入宿主在 `tests/browser/fixtures/online-host.tsx`）。后者在离线浏览器中挂载两个真实组件，覆盖连续对局、JSON视图、权限、路径、重复/旧更新、回执先后顺序、明确拒绝、断线、延迟回执、神龛并发暗选、无本机存储/AI及窄屏布局。执行：
 
 ```sh
 npm run check
 npm test
 npm run deploy
 npm run deploy:check
-npm run test:browser:online
+npm run test:browser -- online
 ```
 
-标准CI还保留本地双人、存档导入导出/撤销、人机三档、Pages嵌入、VFX、神龛、反馈3和各历史规则版本CLI回放。测试截图与报告输出到 `artifacts/online-*.png`、`artifacts/online-browser-report.json`；报告记录实际完成的场景，不用模拟宿主测试替代真实WS验收。
+标准CI还保留本地双人、存档导入导出/撤销、人机三档、Pages嵌入、VFX、神龛、反馈3/4和各历史规则版本CLI回放。显式传入 `--screenshots --report artifacts/browser-report.json` 时输出截图与报告；报告记录实际完成的场景，不用模拟宿主测试替代真实WS验收。
 
 ## 维护与已知边界
 
@@ -134,7 +134,7 @@ npm run test:browser:online
 
 ## 保存与断点续玩（2026-09-21）
 
-**普通断线重连、退出后继续未结束对局，网站适配即可，不要求再重构游戏引擎。** GameState本身已保存完整局面、seed/rng/serial、手牌、技能状态、未决反应、部署行兼容字段、神龛秘密选择及局部时钟快照。9月23日起部署权限由当前棋子实时派生，载入时重算该字段，不重开回合。`tests/session/online-resume.test.ts`验证JSON往返后继续相同命令得到相同局面与随机状态；不是只保存棋盘截图或初始种子。
+**普通断线重连、退出后继续未结束对局，网站适配即可，不要求再重构游戏引擎。** GameState本身已保存完整局面、seed/rng/serial、手牌、技能状态、未决反应、部署行兼容字段、神龛秘密选择及局部时钟快照。9月23日起部署权限由当前棋子实时派生，载入时重算该字段，不重开回合。`tests/session/online.test.ts`验证JSON往返后继续相同命令得到相同局面与随机状态；不是只保存棋盘截图或初始种子。
 
 宿主应在服务器持久化一个包含完整GameState的存档封套，并保存规则标识、准确源代码提交、房间ID、双方认证席位、状态、单调递增revision及请求去重结果。已有每步原子持久化时，“保存”通常只需暂停/保留房间，不必再造一份引擎存档。
 

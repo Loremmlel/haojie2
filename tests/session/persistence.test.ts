@@ -1,28 +1,54 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import {
   applyCommand,
-  createGame,
-  createDemoGame,
-  createSession,
-  dispatch,
-  undo,
-  redo,
-  parseSession,
   commandError,
+  createDemoGame,
+  createGame,
+  createSession,
   deploymentRows,
+  dispatch,
+  parseSession,
+  redo,
+  serializeSession,
+  sessionSave,
+  undo,
+  type Command,
+  type GameState,
+  type RecordedSave,
+  type Session,
 } from '../../src/engine';
-import { add, card, fixture, round, seedFor, strike, unit } from '../helpers';
 import { addEffect } from '../../src/engine/core/state';
-import { kill } from '../../src/engine/commands/combat';
-import type { Command, GameState } from '../../src/engine';
+import { matchSettings, rewindMatch } from '../../src/match/history';
+import {
+  DEFAULT_STORAGE_KEY,
+  readStoredSession,
+  writeStoredSession,
+} from '../../src/ui/session/storage';
+import { replayTranscript } from '../../scripts/ai/cli/transcript';
+import { add, card, fixture, seedFor, unit } from '../helpers';
+
 const roundtrip = (s: GameState) =>
   assert.deepEqual(parseSession(JSON.stringify(createSession(s))).present, {
     ...s,
     deployRows: { 1: deploymentRows(s, 1), 2: deploymentRows(s, 2) },
   });
 
-test('v2 saves roundtrip opening, demonstration and multi-operation history', () => {
+function currentReplay() {
+  const [header, ...rows] = readFileSync(
+    'docs/playtests/current/cli-feedback5-20260923.jsonl',
+    'utf8',
+  )
+    .trim()
+    .split('\n')
+    .map((line) => JSON.parse(line));
+  let session = parseSession(JSON.stringify(header.initial));
+  for (const row of rows) session = dispatch(session, row.command);
+  return session;
+}
+
+test('v2 存档往返开局、演示局、多步操作、随机暴击/终极召唤与终局悔棋', () => {
   for (const s of [createGame(7), createDemoGame()]) roundtrip(s);
   let session = createSession(createGame(7));
   for (const c of [{ type: 'summon' }, { type: 'summon' }, { type: 'begin' }] as Command[])
@@ -30,8 +56,7 @@ test('v2 saves roundtrip opening, demonstration and multi-operation history', ()
   const copied = parseSession(JSON.stringify(session));
   assert.deepEqual(copied, session);
   assert.deepEqual(redo(undo(copied)).present, copied.present);
-});
-test('undoing a critical hit restores both random numbers and heads', () => {
+
   const s = fixture(),
     u = add(s, 1, 1, 3, 4),
     v = add(s, 20, 2, 3, 5);
@@ -43,26 +68,27 @@ test('undoing a critical hit restores both random numbers and heads', () => {
   assert.deepEqual(dispatch(undo(next), c).present, next.present);
   assert.equal(dispatch(undo(next), c).future.length, 0);
   roundtrip(next.present);
+
+  const terminal = fixture(),
+    finisher = add(terminal, 9, 1, 5, 10);
+  terminal.bases[2] = 10;
+  const ended = dispatch(createSession(terminal), {
+    type: 'attack',
+    unitId: finisher.id,
+    targetId: 'base-2',
+  });
+  assert.equal(ended.present.winner, 1);
+  roundtrip(ended.present);
+  assert.equal(undo(ended).present.winner, undefined);
+
+  const ult = createGame(12345);
+  ult.heads[1] = 4;
+  const cmd: Command = { type: 'summon', ultimate: true };
+  const drawn = dispatch(createSession(ult), cmd);
+  assert.deepEqual(dispatch(undo(drawn), cmd).present, drawn.present);
 });
-test('undo of terminal base damage reopens the same match', () => {
-  const s = fixture(),
-    u = add(s, 9, 1, 5, 10);
-  s.bases[2] = 10;
-  const start = createSession(s),
-    end = dispatch(start, { type: 'attack', unitId: u.id, targetId: 'base-2' });
-  assert.equal(end.present.winner, 1);
-  roundtrip(end.present);
-  assert.equal(undo(end).present.winner, undefined);
-});
-test('undo does not reroll an ultimate summon or the secondary SZF transformation', () => {
-  const s = createGame(12345);
-  s.heads[1] = 4;
-  const start = createSession(s),
-    cmd: Command = { type: 'summon', ultimate: true };
-  const next = dispatch(start, cmd);
-  assert.deepEqual(dispatch(undo(next), cmd).present, next.present);
-});
-test('clone stacks, frozen neutrality, equipment and links all survive serialization', () => {
+
+test('克隆栈、冰冻、装备、虹吸、区域、冲撞反应与回合末亡语均完整序列化', () => {
   const s = fixture(),
     mage = add(s, 'u14', 1, 3, 4),
     a = add(s, 'u25', 2, 4, 5),
@@ -74,48 +100,46 @@ test('clone stacks, frozen neutrality, equipment and links all survive serializa
   s.hazards.push({ id: 'fire-test', owner: 2, axis: 'row', line: 4, due: s.ply + 2 });
   s.iceMarks.push({ id: 'ice-test', owner: 1, sourceId: mage.id, x: 4, y: 6, due: s.ply + 2 });
   roundtrip(s);
-});
-test('a saved SZF collision resumes its compulsory bounce without losing move budget', () => {
-  let s = fixture();
-  const u = add(s, 'u12', 1, 3, 4);
-  add(s, 1, 2, 3, 5);
-  u.charge = u.readyCharge = 1;
-  s = applyCommand(s, { type: 'move', unitId: u.id, x: 3, y: 5 });
-  roundtrip(s);
-  let session = dispatch(createSession(s), { type: 'react', x: 4, y: 5 });
-  assert.equal(unit(session.present, u.id).moves, 4);
+
+  let bounce = fixture();
+  const u12 = add(bounce, 'u12', 1, 3, 4);
+  add(bounce, 1, 2, 3, 5);
+  u12.charge = u12.readyCharge = 1;
+  bounce = applyCommand(bounce, { type: 'move', unitId: u12.id, x: 3, y: 5 });
+  roundtrip(bounce);
+  let session = dispatch(createSession(bounce), { type: 'react', x: 4, y: 5 });
+  assert.equal(unit(session.present, u12.id).moves, 4);
   session = undo(session);
   assert.equal(session.present.pending[0].kind, 'bounce');
   assert.deepEqual(parseSession(JSON.stringify(session)), session);
+
+  let transit = fixture();
+  const u12p = add(transit, 'u12p', 1, 3, 4);
+  add(transit, 1, 2, 3, 5);
+  const ward = card(transit, 17);
+  u12p.charge = u12p.readyCharge = 1;
+  transit = applyCommand(transit, { type: 'move', unitId: u12p.id, x: 3, y: 5 });
+  roundtrip(transit);
+  assert.ok(commandError(transit, { type: 'cast', cardId: ward, targetId: u12p.id }));
+  transit = applyCommand(transit, { type: 'move', unitId: u12p.id, x: 4, y: 5 });
+  assert.equal(commandError(transit, { type: 'cast', cardId: ward, targetId: u12p.id }), null);
+  roundtrip(transit);
+
+  let endTurn = fixture();
+  const healer = add(endTurn, 2, 1, 3, 4);
+  healer.hp = 5;
+  addEffect(endTurn, healer, 'burn', 2, 0, 12, 5);
+  endTurn = applyCommand(endTurn, { type: 'end' });
+  assert.equal(endTurn.active, 1);
+  assert.equal(endTurn.summonSlots, -1);
+  roundtrip(endTurn);
+  endTurn = applyCommand(endTurn, { type: 'react' });
+  assert.equal(endTurn.active, 2);
+  assert.equal(endTurn.phase, 'summon');
+  roundtrip(endTurn);
 });
-test('a saved small-BW transit disallows unrelated actions until it reaches empty ground', () => {
-  let s = fixture();
-  const u = add(s, 'u12p', 1, 3, 4);
-  add(s, 1, 2, 3, 5);
-  const id = card(s, 17);
-  u.charge = u.readyCharge = 1;
-  s = applyCommand(s, { type: 'move', unitId: u.id, x: 3, y: 5 });
-  roundtrip(s);
-  assert.ok(commandError(s, { type: 'cast', cardId: id, targetId: u.id }));
-  s = applyCommand(s, { type: 'move', unitId: u.id, x: 4, y: 5 });
-  assert.equal(commandError(s, { type: 'cast', cardId: id, targetId: u.id }), null);
-  roundtrip(s);
-});
-test('end-of-turn death choices serialize before switching players', () => {
-  let s = fixture();
-  const u = add(s, 2, 1, 3, 4);
-  u.hp = 5;
-  addEffect(s, u, 'burn', 2, 0, 12, 5);
-  s = applyCommand(s, { type: 'end' });
-  assert.equal(s.active, 1);
-  assert.equal(s.summonSlots, -1);
-  roundtrip(s);
-  s = applyCommand(s, { type: 'react' });
-  assert.equal(s.active, 2);
-  assert.equal(s.phase, 'summon');
-  roundtrip(s);
-});
-test('old saves and malformed numeric, graph and event fields fail without mutation', () => {
+
+test('旧版、损坏数值/图字段及增量记录篡改均被原子拒绝', () => {
   const base = createSession(createDemoGame());
   assert.throws(
     () => parseSession(JSON.stringify({ ...base, format: 'haojie2-session-v1' })),
@@ -136,100 +160,238 @@ test('old saves and malformed numeric, graph and event fields fail without mutat
     assert.throws(() => parseSession(JSON.stringify(bad)));
   }
   assert.deepEqual(base.present, createDemoGame());
-});
-test('gold body also rejects hook, silence, firestorm and hostile inner-fire', () => {
-  for (const k of [7, 'u4', 'u9', 'u26'] as const) {
-    let s = fixture();
-    const v = add(s, 1, 2, 3, 6);
-    addEffect(s, v, 'immune', 2, 0, 4);
-    if (k === 7) {
-      const u = add(s, k, 1, 3, 4);
-      s = applyCommand(s, { type: 'skill', unitId: u.id, targetId: v.id, x: 4, y: 4 });
-      assert.equal(unit(s, v.id).y, 6);
-    } else if (k === 'u4') {
-      const u = add(s, k, 1, 3, 4);
-      s = strike(s, u, v);
-      assert.equal(unit(s, v.id).hp, 50);
-      assert.equal(unit(s, v.id).silenced, false);
-    } else {
-      const id = card(s, k);
-      s = applyCommand(
-        s,
-        k === 'u9'
-          ? { type: 'cast', cardId: id, mode: 'row', row: 6 }
-          : { type: 'cast', cardId: id, targetId: v.id },
-      );
-      assert.equal(unit(s, v.id).hp, 50);
-      assert.equal(
-        unit(s, v.id).effects.some((e) => e.type === 'inner-fire'),
-        false,
-      );
-    }
-    roundtrip(s);
+
+  const session = dispatch(createSession(createGame(7)), { type: 'summon' });
+  assert.equal(sessionSave(session).origin, 'opening');
+  for (const corrupt of [
+    (s: RecordedSave) => {
+      s.ruleset = 'older';
+    },
+    (s: RecordedSave) => {
+      s.initial.rng++;
+    },
+    (s: RecordedSave) => {
+      s.commands[0] = { type: 'attack', unitId: 'missing' };
+    },
+    (s: RecordedSave) => {
+      s.present.rng++;
+    },
+    (s: RecordedSave) => {
+      s.commands = [];
+    },
+  ]) {
+    const bad = JSON.parse(serializeSession(session));
+    corrupt(bad);
+    assert.throws(() => parseSession(JSON.stringify(bad)));
   }
+  const malformed: Session = structuredClone(session);
+  malformed.record!.cursor = -1;
+  assert.throws(() => parseSession(JSON.stringify(malformed)));
 });
-test('enemy AoE skills select only the exposed clone, while spells select the full stack', () => {
-  for (const kind of [5, 'u6'] as const) {
-    const s = fixture(),
-      u = add(s, kind, 1, 3, 4),
-      a = add(s, 'u25', 2, 5, 5),
-      b = add(s, 'u25', 2, 5, 5);
-    a.group = b.group = 'batch';
-    u.charge = u.readyCharge = 1;
-    u.chargeType = 'skill';
-    const n = applyCommand(s, { type: 'skill', unitId: u.id, x: 5, y: 5 });
-    assert.equal(
-      n.units.some((v) => v.id === a.id),
-      false,
-    );
-    assert.ok(n.units.some((v) => v.id === b.id));
-    assert.equal(n.heads[1], 6);
-    roundtrip(n);
-  }
+
+test('完整79步路线跨越60步缓存，紧凑存档重放、续玩和CLI共用结果', () => {
+  const session = currentReplay();
+  const text = serializeSession(session);
+  const save = JSON.parse(text);
+  assert.equal(save.format, 'haojie-record-v1');
+  assert.equal(save.commands.length, 79);
+  assert.equal(save.past, undefined);
+  assert.equal(save.future, undefined);
+  assert.equal(save.humanAnchor, undefined);
+  assert.ok(Buffer.byteLength(text) < Buffer.byteLength(JSON.stringify(session)) / 5);
+  const restored = parseSession(text);
+  assert.deepEqual(restored.present, session.present);
+  assert.deepEqual(restored.past, session.past);
+  assert.equal(restored.past.length, 60);
+  assert.deepEqual(parseSession(JSON.stringify(session)), session);
+  assert.equal(serializeSession(restored), text);
+  assert.deepEqual(replayTranscript(text), { state: session.present, commands: 79 });
+  assert.deepEqual(redo(undo(restored)).present, session.present);
 });
-test('ordinary non-charge minion can equip a heart next turn; haste does not bypass charge deployment ban', () => {
-  let s = fixture();
-  const summon = card(s, 1),
-    heart = card(s, 'u28');
-  s = applyCommand(s, { type: 'deploy', cardId: summon, x: 3, y: 4 });
-  const u = s.units[0];
-  s = round(s);
-  s = applyCommand(s, { type: 'equip', cardId: heart, targetId: u.id });
-  assert.deepEqual(unit(s, u.id).equipment, ['u28']);
-  s = fixture();
-  const id = card(s, 1),
-    h = card(s, 'u28'),
-    horn = card(s, 'u17');
-  s = applyCommand(s, { type: 'deploy', cardId: id, x: 3, y: 4, charge: true });
-  const charge = s.units[0];
-  assert.ok(commandError(s, { type: 'equip', cardId: h, targetId: charge.id }));
-  s = applyCommand(s, { type: 'cast', cardId: horn, targetId: charge.id });
-  assert.ok(commandError(s, { type: 'equip', cardId: h, targetId: charge.id }));
-  s = round(s);
-  assert.equal(commandError(s, { type: 'equip', cardId: h, targetId: charge.id }), null);
+
+test('悔棋导出仅保存当前路线，另走丢弃旧分支，参数与旧v2起录互不污染', () => {
+  const state = fixture();
+  const piece = add(state, 1, 1, 3, 4);
+  const start = createSession(state);
+  const command = { type: 'move' as const, unitId: piece.id, x: 3, y: 5 };
+  const first = dispatch(start, command);
+  command.y = 6;
+  const back = undo(first);
+  assert.equal(sessionSave(back).commands.length, 0);
+  assert.equal(parseSession(serializeSession(back)).future.length, 0);
+  assert.deepEqual(redo(back).present, first.present);
+  const branch = dispatch(back, { type: 'move', unitId: piece.id, x: 4, y: 4 });
+  assert.equal(branch.future.length, 0);
+  assert.equal(sessionSave(branch).commands.length, 1);
+  assert.equal(sessionSave(branch).commands[0].x, 4);
+  assert.deepEqual(parseSession(serializeSession(branch)).present, branch.present);
+  const original = serializeSession(branch);
+  assert.throws(() => dispatch(branch, { type: 'attack', unitId: 'missing', targetId: 'missing' }));
+  assert.equal(serializeSession(branch), original);
+
+  const oldFull = dispatch(createSession(createGame(7)), { type: 'summon' });
+  const { record: _, ...old } = oldFull;
+  const restored = parseSession(JSON.stringify(old));
+  assert.deepEqual(undo(restored).present, oldFull.past[0]);
+  const save = sessionSave(restored);
+  assert.equal(save.origin, 'position');
+  assert.equal(save.commands.length, 0);
+  assert.deepEqual(save.initial, restored.present);
+  const next = dispatch(restored, { type: 'summon' });
+  assert.equal(sessionSave(next).commands.length, 1);
+  assert.equal(sessionSave(next).origin, 'position');
+  assert.deepEqual(parseSession(serializeSession(next)).present, next.present);
 });
-test('a solitary clone can be enlarged, but a stack cannot be enlarged through an occupied footprint', () => {
-  const s = fixture(),
-    u = add(s, 'u7', 1, 1, 3),
-    v = add(s, 'u25', 1, 4, 4);
-  v.group = 'batch';
-  const n = applyCommand(s, { type: 'skill', unitId: u.id, targetId: v.id });
-  assert.equal(unit(n, v.id).size, 2);
-  roundtrip(n);
-  add(s, 'u25', 1, 4, 4);
-  assert.ok(commandError(s, { type: 'skill', unitId: u.id, targetId: v.id }));
-});
-test('lowering a huts maximum to zero removes it and does not leave a zero-health live unit', () => {
-  const s = fixture(),
-    hut = add(s, 'u22', 1, 3, 4),
-    v = add(s, 1, 1, 3, 5);
-  hut.hp = hut.maxHp = 10;
-  kill(s, v, { owner: 2, kind: 'spell' });
-  const n = applyCommand(s, { type: 'react', x: 3, y: 5 });
-  assert.equal(
-    n.units.some((u) => u.id === hut.id),
-    false,
+
+test('人机悔棋整段回退，超过60步的AI响应及旧人机档锚点均可恢复与重做', () => {
+  const shortState = fixture();
+  add(shortState, 9, 2, 5, 10);
+  let short = createSession(shortState, { mode: 'ai', human: 1, difficulty: 'medium' });
+  const beforeShort = short.present;
+  for (const c of [
+    { type: 'end' },
+    { type: 'summon' },
+    { type: 'summon' },
+    { type: 'begin' },
+  ] as Command[])
+    short = dispatch(short, c);
+  const afterShort = short.present;
+  const shortBack = rewindMatch(short);
+  assert.deepEqual(shortBack.present, beforeShort);
+  assert.deepEqual(rewindMatch(shortBack, true).present, afterShort);
+
+  // 70 步响应跨越 60 步缓存窗口，验证增量记录与锚点整段悔棋/重做。
+  const state = fixture();
+  state.bonus[2] = 80;
+  let session = dispatch(createSession(state, { mode: 'ai', human: 1, difficulty: 'medium' }), {
+    type: 'end',
+  });
+  for (let i = 0; i < 70; i++) session = dispatch(session, { type: 'summon' });
+  const restored = parseSession(serializeSession(session));
+  assert.equal(restored.record!.cursor, 71);
+  assert.equal(restored.past.length, 60);
+  const back = rewindMatch(restored);
+  assert.deepEqual(back.present, state);
+  assert.equal(sessionSave(back).commands.length, 0);
+  const forward = rewindMatch(back, true);
+  assert.deepEqual(forward.present, restored.present);
+  assert.equal(serializeSession(forward), serializeSession(restored));
+  assert.deepEqual(rewindMatch(forward).present, state);
+
+  const legacyState = fixture();
+  legacyState.bonus[2] = 100;
+  const played = dispatch(
+    createSession(legacyState, { mode: 'ai', human: 1, difficulty: 'easy' }),
+    {
+      type: 'end',
+    },
   );
-  assert.ok(n.units.some((u) => u.kind === 20));
-  roundtrip(n);
+  const { record: _, humanAnchorCursor: __, ...legacy } = played;
+  let legacySession = parseSession(JSON.stringify(legacy));
+  for (let i = 0; i < 70; i++) legacySession = dispatch(legacySession, { type: 'summon' });
+  const legacyBack = rewindMatch(legacySession);
+  assert.deepEqual(legacyBack.present, legacyState);
+  assert.deepEqual(parseSession(serializeSession(legacyBack)).present, legacyState);
+  assert.equal(sessionSave(legacyBack).commands.length, 0);
+  assert.deepEqual(rewindMatch(legacyBack, true).present, legacySession.present);
+});
+
+test('旧v2无限号令迁移、haojie.session.v2 本地存储、损坏保护、配额降级与AI设置往返', () => {
+  const s = fixture(),
+    id = card(s, 'u17');
+  delete s.hands[1][0].expiresAt;
+  const expired = structuredClone(s);
+  expired.turns[1] += 8;
+  const before = { ...createSession(s), past: [structuredClone(s)], future: [expired] };
+  const after = parseSession(JSON.stringify(before));
+  assert.equal(after.present.hands[1][0].expiresAt, s.turns[1] + 8);
+  assert.equal(after.past[0].hands[1][0].id, id);
+  assert.equal(after.past[0].hands[1][0].expiresAt, s.turns[1] + 8);
+  assert.deepEqual(after.future[0].hands[1], []);
+  assert.equal(after.present.rng, s.rng);
+  assert.equal(before.present.hands[1][0].expiresAt, undefined);
+  assert.deepEqual(parseSession(JSON.stringify(after)), after);
+
+  const data = new Map<string, string>();
+  const storage = {
+    getItem: (key: string) => data.get(key) ?? null,
+    setItem: (key: string, value: string) => {
+      data.set(key, value);
+    },
+  };
+  const session = dispatch(createSession(createGame(7)), { type: 'summon' });
+  assert.equal(writeStoredSession(storage, DEFAULT_STORAGE_KEY, session), 'saved');
+  const loaded = readStoredSession(storage, DEFAULT_STORAGE_KEY, () => {
+    throw new Error('must not start a new game');
+  });
+  assert.equal(serializeSession(loaded.session), serializeSession(session));
+  assert.deepEqual(loaded.session.past, session.past);
+  assert.equal(loaded.writable, true);
+  assert.equal(data.size, 1);
+
+  let writes = 0;
+  const corruptResult = readStoredSession(
+    {
+      getItem: () => '{corrupt',
+      setItem: () => {
+        writes++;
+      },
+    },
+    DEFAULT_STORAGE_KEY,
+    () => createSession(fixture()),
+  );
+  assert.equal(corruptResult.writable, false);
+  assert.equal(writes, 0);
+  assert.match(corruptResult.notice, /暂停/);
+
+  let value = '';
+  const quota = {
+    getItem: () => null,
+    setItem: (_key: string, raw: string) => {
+      if (JSON.parse(raw).commands.length) throw new Error('quota');
+      value = raw;
+    },
+  };
+  assert.equal(writeStoredSession(quota, DEFAULT_STORAGE_KEY, session), 'snapshot');
+  assert.deepEqual(JSON.parse(value).present, session.present);
+  assert.equal(session.past.length, 1);
+  assert.equal(
+    writeStoredSession(
+      {
+        getItem: () => null,
+        setItem: () => {
+          throw new Error('denied');
+        },
+      },
+      DEFAULT_STORAGE_KEY,
+      session,
+    ),
+    'unavailable',
+  );
+
+  // AI 设置往返、旧档默认同屏本地、配额降级不丢失人机配置
+  const aiSession = createSession(fixture(), { mode: 'ai', human: 2, difficulty: 'hard' });
+  assert.deepEqual(parseSession(JSON.stringify(aiSession)), aiSession);
+  assert.equal(matchSettings(parseSession(JSON.stringify(createSession(fixture())))).mode, 'local');
+  assert.throws(() =>
+    parseSession(
+      JSON.stringify({ ...aiSession, match: { mode: 'ai', human: 5, difficulty: 'extra' } }),
+    ),
+  );
+  let aiStored = '';
+  writeStoredSession(
+    {
+      getItem: () => null,
+      setItem: (_k, v) => {
+        if (!aiStored) {
+          aiStored = 'retry';
+          throw new Error('quota');
+        }
+        aiStored = v;
+      },
+    },
+    'test',
+    aiSession,
+  );
+  assert.deepEqual(JSON.parse(aiStored).match, aiSession.match);
 });

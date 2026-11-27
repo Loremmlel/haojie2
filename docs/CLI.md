@@ -136,7 +136,7 @@ export { cachedDecision } from './src/ai/plan-cache';
 ```sh
 npm run play:cli -- --new --rules shrine --seed 90 --human 1 --difficulty hard
 npm run play:cli -- --replay docs/playtests/cli-shrine-20260918.jsonl
-node --import tsx scripts/ai/shrine-smoke.ts
+node --import tsx --test tests/shrine/integration.test.ts
 ```
 
 `--rules classic|shrine`选择规则；原`--mode work|timed`仍只表示AI预算算法，二者独立。`show`显示公开的双方候选和锁定状态，不提前显示已锁定的选择；地标另列血量与休眠重建，永久光环另列状态。JSON命令覆盖全部能力。

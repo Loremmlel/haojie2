@@ -48,7 +48,7 @@ training/.venv/Scripts/python.exe -B -m training.haojie evaluate --checkpoint ar
 
 ```powershell
 npm run native:test
-npm run training:validate
+npm run native:validate -- --classic
 npm run training:web:build
 npm run test:training-ui
 training/.venv/Scripts/python.exe -B -m unittest discover -s training/tests -v

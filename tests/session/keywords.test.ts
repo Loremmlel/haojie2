@@ -99,3 +99,28 @@ test('待生效附魔与同值多层效果各自可查，不生成额外局面�
   assert.match(rows[0].detail, /下个己方回合生效；冲锋号令不能提前/);
   assert.deepEqual(rows[0].keywords, ['execute']);
 });
+
+test('状态面板列出待生效与生效中效果、保护来源与装备，忽略已过期条目', () => {
+  const s = fixture(),
+    mage = add(s, 'u6', 1, 4, 4);
+  mage.equipment = ['u5'];
+  mage.offset = 2;
+  mage.effects.push(
+    { type: 'execute', owner: 1, from: 7, until: 9, global: true },
+    { type: 'attack', owner: 1, from: 5, until: 9, amount: 10 },
+    { type: 'attack', owner: 2, from: 5, until: 9, amount: -15 },
+    { type: 'stun', owner: 1, from: 3, until: 4 },
+  );
+  add(s, 3, 1, 3, 4);
+  add(s, 'u15', 1, 5, 4);
+  const original = structuredClone(s),
+    rows = unitStatus(s, mage);
+  assert.equal(rows.find((r) => r.label === '死吧！')?.pending, true);
+  assert.ok(rows.some((r) => r.label.includes('剩余 1 次')));
+  assert.ok(rows.some((r) => r.label === '免疫塔保护'));
+  assert.ok(rows.some((r) => r.label === '装备 · 寒冰法杖'));
+  assert.match(rows.find((r) => r.label === '攻击强化')!.detail, /攻击 \+10/);
+  assert.match(rows.find((r) => r.label === '攻击削弱')!.detail, /攻击 -15/);
+  assert.ok(!rows.some((r) => r.label === '眩晕'));
+  assert.deepEqual(s, original);
+});

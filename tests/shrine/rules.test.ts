@@ -514,3 +514,20 @@ test('3.0 three on-board U13 synthesize persistent Laoqian, choose correct pool 
   assert.ok(commandError(s, { type: 'summon', chosenKind: 1 }));
   assert.ok(validState(s));
 });
+
+test('3.0 CX 可策反敌方大肉比，但继承大肉比后不可再触发策反且不改随机顺序', () => {
+  for (const inherited of [false, true]) {
+    const s = fixture();
+    const cx = add(s, 's3', 1, 3, 4);
+    const big = add(s, 5, 2, 3, 6);
+    if (inherited) cx.traits = [5];
+    let rolls = 0;
+    const n = applyCommand(s, { type: 'attack', unitId: cx.id, targetId: big.id }, () => {
+      rolls++;
+      return 0;
+    });
+    assert.equal(unit(n, big.id).owner, inherited ? 2 : 1);
+    assert.ok(unit(n, big.id).hp < big.hp);
+    assert.equal(rolls, 2);
+  }
+});
