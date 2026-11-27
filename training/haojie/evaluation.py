@@ -15,28 +15,47 @@ from .model import Network, collate_states, collate_options, device_for_bf16
 from .native_pool import NativePool
 from .profiling import Profile
 from .runtime.compute import Inference
-from .runtime.config import Config
+from .runtime.config import CHECKPOINT_FORMAT, Config
 from .runtime.storage import atomic_json
 
+SCALAR_CHECKPOINTS = ("haojie-classic-training-v3", "haojie-classic-training-v4")
 
-def read_weights(path):
+
+def checkpoint_weights(saved):
+    fmt = saved.get("format")
+    if fmt in SCALAR_CHECKPOINTS:
+        marker = None
+    elif fmt == "haojie-selfplay-training-v5":
+        marker = "architecture_v5"
+    elif fmt == CHECKPOINT_FORMAT:
+        marker = Network.architecture_key
+    else:
+        raise ValueError(f"未知评测检查点格式 {fmt}")
+    weights = saved["model"]
+    for key in ("architecture_v5", Network.architecture_key):
+        if (key in weights) != (key == marker):
+            raise ValueError(f"检查点格式与权重架构不符 {fmt}")
+    return weights
+
+
+def read_weights(path, *, training=False):
     saved = torch.load(path, map_location="cpu", weights_only=False)
-    if "format" in saved:
-        if saved["format"] not in (
-            "haojie-classic-training-v3",
-            "haojie-classic-training-v4",
-        ):
-            Config.from_checkpoint(saved)
-        return saved["model"]
-    return saved
+    if training and "format" in saved and saved["format"] != CHECKPOINT_FORMAT:
+        raise ValueError("训练初始化需要 v6 检查点")
+    weights = checkpoint_weights(saved) if "format" in saved else saved
+    if training and Network.architecture_key not in weights:
+        raise ValueError("训练初始化需要 v6 权重")
+    return weights
 
 
 def load(path, device):
     weights = read_weights(path)
-    if "architecture_v5" in weights:
+    if "architecture_v6" in weights:
         return Network.from_weights(weights, device)
-    from .legacy_model import LegacyNetwork
+    from .legacy_model import LegacyNetwork, V5Network
 
+    if "architecture_v5" in weights:
+        return V5Network.from_weights(weights, device)
     return LegacyNetwork.from_weights(weights, device)
 
 
@@ -48,14 +67,10 @@ def average_recent_weights(directory, output, count=4):
     saved = torch.load(
         directory / "checkpoint.pt", map_location="cpu", weights_only=False
     )
-    legacy = saved.get("format") in (
-        "haojie-classic-training-v3",
-        "haojie-classic-training-v4",
-    )
-    if not legacy:
-        Config.from_checkpoint(saved)
+    current = checkpoint_weights(saved)
+    legacy = saved["format"] in SCALAR_CHECKPOINTS
     if type(count) is not int or count < 1 or (legacy and count != 4):
-        raise ValueError("v5 平均份数须为正整数，旧版使用四份权重")
+        raise ValueError("平均份数须为正整数，v3/v4 使用四份权重")
     latest = saved["stats"]["updates"]
     history = {}
     for path in sorted((directory / "models").glob("model-*.pt")):
@@ -65,7 +80,6 @@ def average_recent_weights(directory, output, count=4):
     versions = [*sorted(history), latest][-count:]
     if len(versions) != count:
         raise ValueError(f"平均 {count} 份权重需要此前 {count - 1} 个历史版本")
-    current = saved["model"]
     del saved
 
     def snapshots():

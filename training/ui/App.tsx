@@ -126,7 +126,7 @@ export default function App() {
         name?: string;
       } = {};
       try {
-        saved = JSON.parse(sessionStorage.getItem('haojie-training-v5-draft') || '{}');
+        saved = JSON.parse(sessionStorage.getItem('haojie-training-v6-draft') || '{}');
       } catch {
         /* 损坏草稿不影响服务端训练。 */
       }
@@ -169,7 +169,7 @@ export default function App() {
     if (initialized.current) {
       try {
         sessionStorage.setItem(
-          'haojie-training-v5-draft',
+          'haojie-training-v6-draft',
           JSON.stringify({ run: state?.run || '', draft, creating, name }),
         );
       } catch {
@@ -324,7 +324,7 @@ export default function App() {
           <div className="stage-track" aria-label="训练方式">
             <div className="current">
               <span>
-                纯自对弈 · v5<small>当前与历史权重对弈，WDL 价值监督</small>
+                纯自对弈 · v6<small>当前与历史权重对弈，WDL 价值监督</small>
               </span>
             </div>
           </div>
@@ -430,6 +430,44 @@ export default function App() {
               raw={raw}
             />
           </div>
+          {stat.replay_sources && (
+            <section className="evaluation" aria-labelledby="replay-heading">
+              <div className="evaluation-heading">
+                <h2 id="replay-heading">回放贡献</h2>
+              </div>
+              <div className="evaluation-table">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>抽样时来源</th>
+                      <th>不同棋局</th>
+                      <th>不同位置</th>
+                      <th>抽样次数</th>
+                      <th>累计价值权重</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {Object.entries({
+                      terminal: '真终局',
+                      truncated: '截断局',
+                      running: '在途局',
+                    }).map(([key, label]) => {
+                      const source = stat.replay_sources[key];
+                      return (
+                        <tr key={key}>
+                          <th scope="row">{label}</th>
+                          <td>{number(source.games, 0)}</td>
+                          <td>{number(source.positions, 0)}</td>
+                          <td>{number(source.draws, 0)}</td>
+                          <td>{number(source.value_weight, 2)}</td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </section>
+          )}
           <Evaluation
             status={state?.evaluation}
             interval={Number(

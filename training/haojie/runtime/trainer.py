@@ -31,7 +31,6 @@ class Trainer:
         self.pool = Opponents()
         self.next_game = self.published = 0
         self.credit = 0.0
-        self.replay = Replay(config.replay_games, max_bytes=config.replay_mib * 1024**2)
         self.stop_requested = False
         self.control_input = None
         self.initial = {
@@ -52,11 +51,16 @@ class Trainer:
             self.rng.bit_generator.state = saved["rng"]
         elif path.exists() or any(self.models.iterdir()):
             raise ValueError("目录已有训练，请使用 --resume 或新目录")
-        if (
-            self.initial["model"] is not None
-            and "architecture_v5" not in self.initial["model"]
-        ):
-            raise ValueError("训练初始化需要 v5 权重")
+        if resume or initial_weights is not None:
+            weights = self.initial["model"]
+            if not isinstance(weights, dict) or "architecture_v6" not in weights:
+                raise ValueError("训练初始化需要 v6 权重")
+        self.replay = Replay(
+            config.replay_games,
+            max_bytes=config.replay_mib * 1024**2,
+            contributions=self.stats.get("replay_sources"),
+        )
+        self.stats["replay_sources"] = self.replay.contributions
 
     def game(self):
         number = self.next_game
@@ -81,7 +85,11 @@ class Trainer:
     def publish(self):
         self.published = self.stats["updates"]
         self.remote.publish(self.published)
-        if self.published and not self.pool.entries:
+        if self.published and (
+            not self.pool.entries
+            or self.published - self.pool.entries[-1]["version"]
+            >= self.config.history_updates
+        ):
             self.archive()
 
     def archive(self):
@@ -91,12 +99,13 @@ class Trainer:
         self.pool.add(self.published, self.stats["completed"])
 
     def training_batch(self):
+        cfg = self.config
+        if len(self.replay.games) < min(
+            4, cfg.batch, cfg.replay_games, cfg.workers * cfg.games_per_worker
+        ):
+            return []
         batch = self.replay.batch(self.config.batch, self.rng)
-        return (
-            batch
-            if any(s.decisions or s.value_weight or s.aux_valid for s in batch)
-            else []
-        )
+        return batch if any(s.supervised() for s in batch) else []
 
     def event(self, event):
         data = event["data"]

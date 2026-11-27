@@ -82,31 +82,13 @@ def masked_mean(values, mask):
     return (values * mask[..., None]).sum(1) / mask.sum(1, keepdim=True).clamp_min(1)
 
 
-class Network(nn.Module):
-    @classmethod
-    def from_weights(cls, weights, device, *, upgrade_slots=False):
-        if "architecture_v5" not in weights:
-            raise ValueError("当前训练只接受 v5 权重，历史权重可用于独立评测")
-        # 加载冻结棋手不消耗学习器的 Dropout 随机流。
-        with torch.random.fork_rng(devices=[]):
-            model = cls(ModelConfig(*weights["architecture_v5"].tolist())).to(device)
-        if "slot_roles.weight" not in weights:
-            if upgrade_slots:
-                weights = {
-                    **weights,
-                    "slot_roles.weight": model.slot_roles.weight.detach(),
-                }
-            else:
-                model.slot_roles = None
-        model.load_state_dict(weights)
-        return model.eval()
-
+class EntityWDLNetwork(nn.Module):
     def __init__(self, config=None, *, dtype=torch.bfloat16):
         super().__init__()
         self.config = config or ModelConfig()
         d = self.config.width
         self.register_buffer(
-            "architecture_v5", torch.tensor(list(asdict(self.config).values()))
+            self.architecture_key, torch.tensor(list(asdict(self.config).values()))
         )
         self.state = nn.Linear(STATE_WIDTH - 2, d)
         self.roles = nn.Embedding(32, d)
@@ -141,7 +123,6 @@ class Network(nn.Module):
         self.policy = nn.Sequential(
             nn.Linear(d * 5, d), nn.GELU(), ScalarLinear(d, 1, bias=False)
         )
-        # 追加在已有参数之后，早期 v5 的 AdamW 参数序号仍然有效。
         self.slot_roles = nn.Embedding(7, d)
         nn.init.normal_(self.slot_roles.weight, mean=1.0, std=0.1)
         self.register_buffer(
@@ -191,6 +172,10 @@ class Network(nn.Module):
         for block, layer_bias in zip(self.blocks, bias.unbind()):
             x = block(x, layer_bias)
         x = self.norm(x)
+        pooled = self.value_features(x, states, mask, state_ids)
+        return (x, local), self.value(pooled), self.auxiliary(x[:, 0])
+
+    def value_features(self, x, states, mask, state_ids):
         live = (
             mask
             & (state_ids[..., 0] == 2)
@@ -198,8 +183,7 @@ class Network(nn.Module):
             & (states[..., 14] > 0)
         )
         hands = mask & (state_ids[..., 0] == 3)
-        pooled = torch.cat((x[:, 0], masked_mean(x, live), masked_mean(x, hands)), -1)
-        return (x, local), self.value(pooled), self.auxiliary(x[:, 0])
+        return torch.cat((x[:, 0], masked_mean(x, live), masked_mean(x, hands)), -1)
 
     def evaluate(self, *inputs):
         context, logits, aux = self.encode(*inputs)
@@ -207,6 +191,13 @@ class Network(nn.Module):
 
     def leaf_value(self, items, device, pinned=False):
         return self.evaluate(*collate_states(items, device, pinned))[1]
+
+    def pool_slots(self, auxiliary, valid):
+        # 单槽分别学习各特征的权重，同一材料列表内保持排列不变。
+        auxiliary.masked_fill_(~valid[..., None], 0)
+        auxiliary.mul_(self.slot_roles(self.aux_roles))
+        counts = valid.sum(-1, keepdim=True, dtype=auxiliary.dtype).clamp_min_(1)
+        return auxiliary.sum(2) / counts
 
     def decode(self, context, actions, mask, ids, paths):
         entities, records = context
@@ -224,14 +215,7 @@ class Network(nn.Module):
         ).reshape(b, k, -1, d)
         valid = refs[..., 2:] != 0
         auxiliary = tokens[:, :, 2:]
-        if self.slot_roles is None:
-            selected = (auxiliary * valid[..., None]).sum(2)
-        else:
-            # 单槽分别学习各特征的权重，同一材料列表内保持排列不变。
-            auxiliary.masked_fill_(~valid[..., None], 0)
-            auxiliary.mul_(self.slot_roles(self.aux_roles))
-            counts = valid.sum(-1, keepdim=True, dtype=actions.dtype).clamp_min_(1)
-            selected = auxiliary.sum(2) / counts
+        selected = self.pool_slots(auxiliary, valid)
         a = self.action(actions) + self.categories(
             ids[..., :7] + self.category_offsets
         ).sum(2)
@@ -259,8 +243,23 @@ class Network(nn.Module):
             state_width=STATE_WIDTH,
             action_features=ACTION_FEATURES,
             dtype="bfloat16",
-            format="entity-wdl-v5",
+            format=self.format,
         )
+
+
+class Network(EntityWDLNetwork):
+    architecture_key = "architecture_v6"
+    format = "entity-wdl-v6"
+
+    @classmethod
+    def from_weights(cls, weights, device):
+        if cls.architecture_key not in weights:
+            raise ValueError("当前训练只接受 v6 权重，历史权重可用于独立评测")
+        # 加载冻结棋手不消耗学习器的 Dropout 随机流。
+        with torch.random.fork_rng(devices=[]):
+            model = cls(ModelConfig(*weights[cls.architecture_key].tolist())).to(device)
+        model.load_state_dict(weights)
+        return model.eval()
 
 
 def _batch(arrays, device, pinned):

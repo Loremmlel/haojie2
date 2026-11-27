@@ -12,6 +12,28 @@ import { fixtures } from '../../scripts/native/engine/fixtures/movement';
 import { applyCommand, inspectCommand } from '../../src/engine/commands/game';
 import type { Command, Kind } from '../../src/engine/types';
 
+test('普通局实体分别保留实际阵营和来源，反应中的墓地仍为中立', () => {
+  const s = fixture();
+  add(s, 1, 1, 3, 3);
+  add(s, 1, 2, 3, 5);
+  const grave = add(s, 'grave', 1, 4, 3);
+  s.pending.push({ kind: 'reflect', owner: 2, source: { ...grave, owner: 2 }, amount: 5 });
+  const { entities, affiliations, relations } = classicRelations(observe(s, 2));
+  const expected = [
+    [0, 0],
+    [1, 1],
+    [-1, -1],
+    [-1, -1],
+    [1, 1],
+    [0, -1],
+    [0, 1],
+  ];
+  assert.deepEqual(affiliations, expected);
+  for (const [i, [side]] of expected.entries())
+    for (const [j, [other]] of expected.entries())
+      assert.equal(relations[(i * entities + j) * 8 + 6], Number(side !== 0 && side === other));
+});
+
 test('冲撞解码排除随机免疫后无处落脚的命令，保留有余步的冲撞', () => {
   for (const moves of [1, 2]) {
     const { job } = fixtures().find((f) => f.name === `rush-random-immunity-${moves}`)!;

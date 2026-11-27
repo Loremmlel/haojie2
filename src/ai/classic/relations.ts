@@ -20,19 +20,19 @@ export function classicRelations(observation: Observation) {
   const s = classicPosition(observation),
     viewer = decisionOwner(observation),
     other = (3 - viewer) as Player;
-  const entries: { owner: number; target?: Target }[] = [
-    { owner: 0 },
+  const entries: { side: number; target?: Target }[] = [
+    { side: 0 },
     ...[viewer, other].map((p) => ({
-      owner: p,
+      side: p,
       target: { id: `base-${p}`, owner: p, ...basePoint(p as Player) },
     })),
     ...s.units.map((u) => ({
-      owner: u.owner,
+      side: allegiance(s, u),
       target: { id: u.id, owner: u.owner, x: u.x, y: u.y, unit: u },
     })),
-    ...[viewer, other].flatMap((p) => s.hands[p as Player].map(() => ({ owner: p }))),
+    ...[viewer, other].flatMap((p) => s.hands[p as Player].map(() => ({ side: p }))),
     ...s.pending.map((r) => ({
-      owner: r.source.owner,
+      side: allegiance(s, r.source),
       target: {
         id: r.source.id,
         owner: r.source.owner,
@@ -81,7 +81,7 @@ export function classicRelations(observation: Observation) {
     for (let j = 0; j < entries.length; j++) {
       const a = entries[i],
         b = entries[j],
-        row = [0, 0, 0, 0, 0, 0, Number(a.owner !== 0 && a.owner === b.owner), 0];
+        row = [0, 0, 0, 0, 0, 0, Number(a.side !== 0 && a.side === b.side), 0];
       if (a.target && b.target) {
         const from = a.target,
           to = b.target;
@@ -148,5 +148,10 @@ export function classicRelations(observation: Observation) {
       relations.push(...row.map(Math.fround));
     }
   }
-  return { entities: entries.length, relations };
+  const relative = (side: number) => (side === 0 ? 0 : side === viewer ? 1 : -1);
+  const affiliations = entries.map(({ side, target }) => [
+    relative(side),
+    relative(target?.owner ?? side),
+  ]);
+  return { entities: entries.length, affiliations, relations };
 }

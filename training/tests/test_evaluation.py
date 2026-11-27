@@ -14,6 +14,8 @@ from training.haojie.diagnostics import forecast_scores, relative_b
 
 from training.haojie.evaluation import (
     average_recent_weights,
+    load,
+    read_weights,
     evaluate_round,
     paired_games,
     paired_summary,
@@ -21,7 +23,7 @@ from training.haojie.evaluation import (
     play_frozen_pairs,
 )
 from training.haojie.native import Environment
-from training.haojie.legacy_model import LegacyNetwork
+from training.haojie.legacy_model import LegacyNetwork, V5Network
 from training.haojie.model import ModelConfig, Network, collate_options, collate_states
 from training.haojie.runtime.config import Config
 from training.haojie.runtime.gpu import Local
@@ -123,24 +125,55 @@ class EvaluationTests(unittest.TestCase):
             with self.assertRaises(FileExistsError):
                 average_recent_weights(root, out)
 
-    def test_v5_average_counts_and_single_bf16_rounding(self):
+    def test_scalar_checkpoints_are_evaluation_only(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "checkpoint.pt"
+            for version in (3, 4):
+                net = LegacyNetwork(ModelConfig(width=32), relative_policy=version == 4)
+                if version == 4:
+                    net.enable_per_game_value()
+                torch.save(
+                    dict(
+                        format=f"haojie-classic-training-v{version}",
+                        model=net.state_dict(),
+                    ),
+                    path,
+                )
+                restored = load(path, "cpu")
+                self.assertIsInstance(restored, LegacyNetwork)
+                self.assertFalse(any(p.requires_grad for p in restored.parameters()))
+                with self.assertRaisesRegex(ValueError, "v6"):
+                    read_weights(path, training=True)
+
+    def test_v5_v6_average_counts_and_single_bf16_rounding(self):
+        for generation, network in [(5, V5Network), (6, Network)]:
+            with self.subTest(generation=generation):
+                self.check_average(generation, network)
+
+    def check_average(self, generation, network):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             (root / "models").mkdir()
-            weights = Network(ModelConfig(32, 1, 4, 2)).state_dict()
+            weights = network(ModelConfig(32, 1, 4, 2)).state_dict()
             values = [0.5, 1.0, 1.0078125, 1.0078125, 1.0078125]
             for step, value in enumerate(values, 1):
                 weights["norm.weight"].fill_(value)
                 torch.save(weights, root / "models" / f"model-{step:08}.pt")
             torch.save(
                 dict(
-                    format="haojie-selfplay-training-v5",
+                    format=f"haojie-selfplay-training-v{generation}",
                     config={},
                     stats={"updates": 5},
                     model=weights,
                 ),
                 root / "checkpoint.pt",
             )
+            self.assertIs(type(load(root / "checkpoint.pt", "cpu")), network)
+            if generation == 5:
+                with self.assertRaisesRegex(ValueError, "v6"):
+                    read_weights(root / "checkpoint.pt", training=True)
+                with self.assertRaisesRegex(ValueError, "v6"):
+                    read_weights(root / "models/model-00000001.pt", training=True)
             for count in (1, 2, 3, 4, 5):
                 out = root / f"avg-{count}.pt"
                 self.assertEqual(
@@ -150,9 +183,11 @@ class EvaluationTests(unittest.TestCase):
                 expected = torch.tensor(values[-count:]).mean().bfloat16().item()
                 self.assertEqual(got["norm.weight"][0].item(), expected)
                 self.assertTrue(
-                    torch.equal(got["architecture_v5"], weights["architecture_v5"])
+                    torch.equal(
+                        got[network.architecture_key], weights[network.architecture_key]
+                    )
                 )
-                self.assertFalse(Network.from_weights(got, "cpu").training)
+                self.assertFalse(load(out, "cpu").training)
             for invalid in (0, 6):
                 with self.assertRaises(ValueError):
                     average_recent_weights(root, root / "unused.pt", invalid)
@@ -249,7 +284,7 @@ class EvaluationTests(unittest.TestCase):
             self.assertEqual(prefix, other_prefix)
             _, state = env.encode()
             _, options = env.decode(0, prefix)
-            for network in (LegacyNetwork, Network):
+            for network in (LegacyNetwork, V5Network, Network):
                 with self.subTest(network=network.__name__):
                     model = network(ModelConfig(32, 1, 4, 2)).eval()
                     context, _, _ = model.evaluate(*collate_states([state], "cpu"))

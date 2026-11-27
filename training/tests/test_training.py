@@ -89,7 +89,11 @@ class TrainingTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             trainer = Trainer(tmp, Config(device="cpu"))
             trainer.replay = Mock()
+            trainer.replay.games = [object()]
             trainer.replay.batch.return_value = [sample]
+            self.assertEqual(trainer.training_batch(), [])
+            trainer.replay.batch.assert_not_called()
+            trainer.config.workers = trainer.config.games_per_worker = 1
             self.assertEqual(trainer.training_batch(), [])
             sample.value_weight = 0.25
             self.assertIs(trainer.training_batch()[0], sample)
@@ -106,8 +110,8 @@ class TrainingTests(unittest.TestCase):
             0.25,
             np.zeros(4, np.float32),
             False,
-            True,
             False,
+            True,
         )
         masked = replace(sample, decisions=[], value_weight=0.0, terminal=False)
         weights = Network(ModelConfig(32, 1, 4, 2)).state_dict()
@@ -131,8 +135,40 @@ class TrainingTests(unittest.TestCase):
                 masked,
             ]
         )
-        for name in ("policy", "value"):
-            self.assertAlmostEqual(baseline[name], scaled[name], places=5)
+        self.assertAlmostEqual(baseline["policy"], scaled["policy"], places=5)
+        self.assertAlmostEqual(baseline["value"], 0.25 * scaled["value"], places=5)
+        self.assertEqual(loss([masked])["value"], 0.0)
+        for count in (1, 2):
+            soft = replace(sample, decisions=[])
+            sparse = loss([soft] * count + [masked] * 14)
+            unit = loss([replace(soft, value_weight=1.0)] * count + [masked] * 14)
+            self.assertGreater(sparse["value"], 0.0)
+            self.assertTrue(np.isfinite(sparse["gradient_norm"]))
+            self.assertAlmostEqual(sparse["value"] * 4, unit["value"], places=5)
+            self.assertAlmostEqual(
+                sparse["gradient_norm"] * 4, unit["gradient_norm"], places=4
+            )
+
+    def test_archive_after_updates_and_after_natural_wins(self):
+        with tempfile.TemporaryDirectory() as directory:
+            t = Trainer(directory, Config(history_updates=4, history_games=2))
+            t.remote = Mock()
+            for version in (2, 4, 6):
+                t.stats["updates"] = version
+                t.publish()
+            self.assertEqual([e["version"] for e in t.pool.entries], [2, 6])
+            t.stats["updates"] = 8
+            t.publish()
+            for _ in range(2):
+                t.event(
+                    dict(
+                        type="done",
+                        data={"metadata": {}},
+                        game={"opponent": "self"},
+                        winner=1,
+                    )
+                )
+            self.assertEqual([e["version"] for e in t.pool.entries], [2, 6, 8])
 
     def test_executor_alone_owns_model_and_changes_version_at_next_root(self):
         config = Config(device="cpu")

@@ -17,7 +17,7 @@ from training.haojie.web.settings import defaults, schema, validate
 
 
 class WebTests(unittest.TestCase):
-    def test_v5_fields_and_invalid_controls(self):
+    def test_v6_fields_and_invalid_controls(self):
         self.assertEqual(
             {f["key"] for f in schema()} | {"device"}, set(asdict(Config()))
         )
@@ -26,6 +26,7 @@ class WebTests(unittest.TestCase):
             {"batch": float("nan")},
             {"workers": True},
             {"inference_model_limit": 0},
+            {"history_updates": 0},
             {"depth": 1},
             {"history_evaluation_games": 3},
             {"teacher_fraction": 0.2},
@@ -36,7 +37,9 @@ class WebTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "仅能在新建"):
             validate({"seed": 99}, defaults())
         self.assertEqual(validate({})["inference_model_limit"], 6)
-        self.assertEqual(validate({"inference_model_limit": 8})["inference_model_limit"], 8)
+        self.assertEqual(
+            validate({"inference_model_limit": 8})["inference_model_limit"], 8
+        )
 
     def test_hot_update_uses_child_input_while_resize_requests_save(self):
         with tempfile.TemporaryDirectory() as folder, patch.object(

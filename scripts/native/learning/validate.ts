@@ -102,11 +102,26 @@ try {
       const left = classicRelations(observation),
         right = await native.request({ op: 'classic-relations', observation });
       assert.equal(right.entities, left.entities, `${name}: compact entities`);
+      assert.deepEqual(right.affiliations, left.affiliations, name);
       assert.equal(right.relations.length, left.relations.length);
       assert.deepEqual(right.relations.map(Math.fround), left.relations, name);
       if (baseline) {
         const old = await baseline.request({ op: 'classic-relations', observation });
-        assert.deepEqual(right, old, name);
+        if (old.affiliations) assert.deepEqual(right, old, name);
+        else {
+          // v5 第六通道比较来源玩家；其余七个几何通道须逐位相同。
+          const width = left.entities;
+          const owners = left.affiliations.map((entry) => entry[1]);
+          const historical = left.relations.map((value, index) => {
+            if (index % 8 !== 6) return value;
+            const pair = Math.floor(index / 8);
+            const owner = owners[Math.floor(pair / width)];
+            return Number(owner !== 0 && owner === owners[pair % width]);
+          });
+          assert.equal(old.entities, width, name);
+          assert.equal(old.records, right.records, name);
+          assert.deepEqual(old.relations.map(Math.fround), historical, name);
+        }
       }
       relationValues += left.relations.length;
     }

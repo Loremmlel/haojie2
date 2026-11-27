@@ -23,7 +23,7 @@ def cpu_limit():
     return affinity
 
 
-CHECKPOINT_FORMAT = "haojie-selfplay-training-v5"
+CHECKPOINT_FORMAT = "haojie-selfplay-training-v6"
 HOT_FIELDS = frozenset({"learning_rate", "temperature", "inference_model_limit"})
 
 
@@ -39,6 +39,7 @@ class Config:
     sample_reuse: float = 4
     publish_updates: int = 16
     history_games: int = 64
+    history_updates: int = 1024
     replay_games: int = 256
     replay_mib: int = 8192
     chunk_commands: int = 32
@@ -65,7 +66,7 @@ class Config:
     @classmethod
     def from_checkpoint(cls, saved):
         if saved.get("format") != CHECKPOINT_FORMAT:
-            raise ValueError("纯自对弈续训需要 v5 检查点，历史模型可用于独立评测")
+            raise ValueError("纯自对弈续训需要 v6 检查点，历史模型可用于独立评测")
         return cls(**saved["config"])
 
     def validate(self):
@@ -91,6 +92,7 @@ class Config:
             "inference_model_limit",
             "publish_updates",
             "history_games",
+            "history_updates",
             "replay_games",
             "replay_mib",
             "chunk_commands",

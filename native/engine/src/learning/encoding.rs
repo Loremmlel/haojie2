@@ -82,6 +82,15 @@ struct Encoder<'a> {
 }
 
 impl Encoder<'_> {
+    fn relative_side(&self, side: usize) -> f32 {
+        if side == 0 {
+            0.
+        } else if side == self.viewer {
+            1.
+        } else {
+            -1.
+        }
+    }
     fn reference(&mut self, id: &str) -> f32 {
         if id.is_empty() {
             return 0.;
@@ -109,7 +118,8 @@ impl Encoder<'_> {
     ) -> Row {
         let mut row = [0.; STATE_WIDTH];
         row[0] = role;
-        row[2] = owner.map_or(0., |p| if p == self.viewer { 1. } else { -1. });
+        row[11] = self.relative_side(owner.unwrap_or(0));
+        row[2] = row[11];
         row[3] = self.reference(id);
         row[4] = self.reference(parent);
         row[8] = order as f32;
@@ -173,6 +183,7 @@ impl Encoder<'_> {
         let id = u.id.as_str();
         let extra = |key: &str| u.extra.get(key).unwrap_or(&Value::Null);
         let mut row = self.row(2., Some(u.owner), id, parent, order);
+        row[2] = self.relative_side(u.side());
         row[1] = self.kind(&u.kind.key_ref());
         row[5] = self.reference(text(extra("sourceId")));
         row[6] = self.reference(text(extra("targetId")));
@@ -403,6 +414,57 @@ fn detailed(
 
 pub const RELATION_WIDTH: usize = 8;
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Point, Reaction};
+
+    #[test]
+    fn affiliation_columns_and_relations_keep_neutral_origins() {
+        let catalog = crate::catalog::embedded().unwrap();
+        let mut s = crate::runtime::create(19, false, &catalog).unwrap();
+        for (id, kind, owner, x) in [
+            ("friend", "1", 1, 3.),
+            ("enemy", "1", 2, 4.),
+            ("neutral", "grave", 1, 5.),
+        ] {
+            let unit =
+                crate::resolution::template(&s, kind, owner, Point { x, y: 5. }, id, &catalog);
+            s.units.push(unit);
+        }
+        let mut snap = s.units[2].fork();
+        snap.owner = 2;
+        s.pending.push(Reaction::new("reflect", &snap, 5.));
+        let view = crate::runtime::public_view(&s, 2).unwrap();
+        let (_, bundle) = Compact::new(&view, &catalog).unwrap();
+        let (rows, _) = bundle.states.as_chunks::<STATE_WIDTH>();
+        let sides = [
+            (0., 0.),
+            (1., 1.),
+            (-1., -1.),
+            (-1., -1.),
+            (1., 1.),
+            (0., -1.),
+            (0., 1.),
+        ];
+        assert_eq!(rows.len(), sides.len());
+        for (i, &(side, owner)) in sides.iter().enumerate() {
+            assert_eq!((rows[i][2], rows[i][11]), (side, owner));
+            for (j, &(other, _)) in sides.iter().enumerate() {
+                assert_eq!(
+                    bundle.relations[(i * rows.len() + j) * 8 + 6],
+                    f32::from(side != 0. && side == other)
+                );
+            }
+        }
+        assert_eq!(rows[1][3], 1. / 256.);
+        assert_ne!(rows[6][4], 0.);
+        let (records, _) = bundle.records.as_chunks::<STATE_WIDTH>();
+        let reaction = records.iter().find(|r| r[0] == 13.).unwrap();
+        assert_eq!((reaction[2], reaction[11]), (1., 1.));
+    }
+}
+
 #[derive(Default)]
 pub struct Options {
     pub features: Arc<[f32]>,
@@ -453,7 +515,7 @@ impl Compact {
         let mut owners = vec![];
         let mut record_ids = vec![];
         let scaled = |mut row: Row| {
-            for v in &mut row[..11] {
+            for v in &mut row[3..11] {
                 *v /= 256.;
             }
             row
@@ -547,11 +609,8 @@ impl Compact {
             for j in 0..columns {
                 let row =
                     &mut relations[(i * columns + j) * channels..(i * columns + j + 1) * channels];
-                {
-                    row[6] = u8::from(
-                        raw[entities[i]][2] != 0. && raw[entities[i]][2] == raw[entities[j]][2],
-                    ) as f32;
-                }
+                let side = raw[entities[i]][2];
+                row[6] = u8::from(side != 0. && side == raw[entities[j]][2]) as f32;
                 if let (Some(from), Some(to)) = (&targets[i], &targets[j]) {
                     row[0] = ((to.at.x - from.at.x) / 9.) as f32;
                     row[1] = ((to.at.y - from.at.y) / 13.) as f32;

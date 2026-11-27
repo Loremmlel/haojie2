@@ -1,15 +1,16 @@
-"""第五代数值边界、只读历史模型和原生张量布局。"""
+"""第六代数值边界、只读历史模型和原生张量布局。"""
 
 from collections import Counter
 import copy
 from pathlib import Path
 import unittest
+from unittest.mock import Mock, patch
 
 import numpy as np
 import torch
 
 from training.haojie import evaluation
-from training.haojie.legacy_model import LegacyNetwork
+from training.haojie.legacy_model import LegacyNetwork, V5Network, v5_layout
 from training.haojie.model import (
     ModelConfig,
     Network,
@@ -22,6 +23,7 @@ from training.haojie.native import Environment
 from training.haojie.native_pool import NativePool, PackedInputs
 from training.haojie.runtime.compute import Compute
 from training.haojie.runtime.config import Config
+from training.haojie.runtime.gpu import Local
 from training.haojie.runtime.storage import GameBuffer, Replay, TrainingSample
 
 
@@ -81,14 +83,33 @@ class ModelTests(unittest.TestCase):
             self.assertTrue(
                 torch.equal(a.model.state_dict()[key], a.master[key].bfloat16())
             )
-        p = a.master["norm.weight"]
-        a.optimizer.state.pop(p)
+        self.assertEqual(
+            [g["weight_decay"] for g in a.optimizer.param_groups], [0.0001, 0.0]
+        )
+        p = a.master["state.weight"]
+        excluded = [
+            a.master[n]
+            for n in ("norm.weight", "state.bias", "roles.weight", "slot_roles.weight")
+        ]
         a.optimizer.zero_grad(set_to_none=True)
-        p.grad = torch.zeros_like(p)
-        before = p.detach().clone()
-        a.optimizer.param_groups[0].update(lr=0.01, weight_decay=0.1)
+        before = [param.detach().clone() for param in (p, *excluded)]
+        for param in (p, *excluded):
+            a.optimizer.state.pop(param, None)
+            param.grad = torch.zeros_like(param)
+        for group in a.optimizer.param_groups:
+            group["lr"] = 1.0
         a.optimizer.step()
-        self.assertTrue(torch.equal(p, before * 0.999))
+        self.assertTrue(torch.equal(p, before[0] * 0.9999))
+        for param, saved in zip(excluded, before[1:]):
+            self.assertTrue(torch.equal(param, saved))
+        b.config.learning_rate = 0.002
+        b.restore_optimizer(a.optimizer_snapshot())
+        self.assertEqual([g["lr"] for g in b.optimizer.param_groups], [0.002, 0.002])
+        local = Local(Mock())
+        applied = local.submit("learning_rate", value=0.001)
+        local.execute_one(b)
+        applied.result(timeout=1)
+        self.assertEqual([g["lr"] for g in b.optimizer.param_groups], [0.001, 0.001])
         frozen = Network.from_weights(a.model.state_dict(), "cpu")
         self.assertTrue(all(p.dtype == torch.bfloat16 for p in frozen.parameters()))
 
@@ -96,7 +117,7 @@ class ModelTests(unittest.TestCase):
         net = Network(ModelConfig(32, 1, 4, 2)).eval()
         frozen = Network.from_weights(net.state_dict(), "cpu")
         self.assertFalse(frozen.training)
-        pooled = torch.ones(12, 96, dtype=torch.bfloat16)
+        pooled = torch.ones(12, frozen.value[0].in_features, dtype=torch.bfloat16)
         self.assertTrue(torch.equal(frozen.value(pooled), frozen.value(pooled)))
         frozen.train()
         self.assertFalse(torch.equal(frozen.value(pooled), frozen.value(pooled)))
@@ -104,8 +125,11 @@ class ModelTests(unittest.TestCase):
         with torch.no_grad():
             for i, weight in enumerate(net.slot_roles.weight):
                 weight.fill_(i + 1)
-        old = {k: v for k, v in net.state_dict().items() if k != "slot_roles.weight"}
-        legacy = Network.from_weights(old, "cpu")
+        previous = V5Network(net.config)
+        old = {
+            k: v for k, v in previous.state_dict().items() if k != "slot_roles.weight"
+        }
+        legacy = V5Network.from_weights(old, "cpu")
         self.assertIsNone(legacy.slot_roles)
         entities = torch.tensor([100, 2, 6], dtype=torch.bfloat16)[
             None, :, None
@@ -146,13 +170,76 @@ class ModelTests(unittest.TestCase):
 
         learner = Compute()
         learner.config = Config(device="cpu")
-        learner.initialize_network("cpu", old)
-        snapshot = copy.deepcopy(learner.optimizer_snapshot())
-        del snapshot["master"]["slot_roles.weight"]
-        snapshot["adamw"]["param_groups"][0]["params"].pop()
-        learner.restore_optimizer(snapshot)
-        self.assertTrue(torch.equal(learner.model.norm.weight, old["norm.weight"]))
-        self.assertIsNotNone(learner.model.slot_roles)
+        with self.assertRaisesRegex(ValueError, "v6"):
+            learner.initialize_network("cpu", old)
+        incomplete = dict(net.state_dict())
+        del incomplete["slot_roles.weight"]
+        with self.assertRaisesRegex(RuntimeError, "slot_roles"):
+            Network.from_weights(incomplete, "cpu")
+
+    def test_historical_context_policy_and_value_match_original_layout(self):
+        with Environment(713) as env, torch.inference_mode():
+            _, base = env.encode()
+            _, choices = env.decode(0)
+            # 两个基地、一个有来源的中立墓地及一个反应快照；附属记录也保留来源。
+            rows = np.concatenate([base[0], base[0][1:]], axis=0)
+            rows[:, 0] = [0, 1, 1, 2, 2]
+            rows[:, 1] = [0, 0, 0, 19, 21]
+            rows[:, 2] = [0, 1, -1, 0, -1]
+            rows[:, 11] = [0, 1, -1, 1, -1]
+            rows[4, 4] = 3 / 256
+            records = rows[3:4].copy()
+            records[0, :3] = [5, 1, -1]
+            records[0, 11] = -1
+
+            def ids(r):
+                return np.column_stack([r[:, :2], np.arange(len(r))]).astype(np.int32)
+
+            rel = np.zeros((5, 5, 8), np.float32)
+            sides = rows[:, 2]
+            rel[..., 6] = (sides[:, None] != 0) & (sides[:, None] == sides)
+            bundle = (
+                rows,
+                records,
+                np.array([3], np.int32),
+                rel,
+                ids(rows),
+                ids(records),
+            )
+            inputs = collate_states([bundle], "cpu")
+            old_rows, old_records, old_rel = rows.copy(), records.copy(), rel.copy()
+            for old, owners in ((old_rows, [0, 1, -1, 1, -1]), (old_records, [-1])):
+                old[:, 2] = owners
+                old[:, :3] /= 256
+                old[:, 11] = 0
+            owners = np.array([0, 1, -1, 1, -1])
+            old_rel[..., 6] = (owners[:, None] != 0) & (owners[:, None] == owners)
+            old_inputs = collate_states(
+                [(old_rows, old_records, bundle[2], old_rel, *bundle[4:])], "cpu"
+            )
+            for restored, expected in zip(
+                v5_layout(inputs[0], inputs[2], inputs[-1]),
+                (old_inputs[0], old_inputs[2], old_inputs[-1]),
+            ):
+                torch.testing.assert_close(restored, expected, rtol=0, atol=0)
+            options = collate_options([choices], "cpu")
+            cfg = ModelConfig(32, 1, 4, 2)
+            board = LegacyNetwork(cfg, relative_policy=True)
+            board.enable_material_value(torch.randn(6, 136))
+            board.board_value.weight.fill_(0.2)
+            for net in (LegacyNetwork(cfg), board, V5Network(cfg)):
+                net.eval()
+                with patch(
+                    "training.haojie.legacy_model.v5_layout",
+                    side_effect=lambda s, r, g: (s, r, g),
+                ):
+                    before, v, aux = net.evaluate(*old_inputs)
+                after, new_v, new_aux = net.evaluate(*inputs)
+                for a, b in zip(
+                    (*before, v, aux, net.decode(before, *options)),
+                    (*after, new_v, new_aux, net.decode(after, *options)),
+                ):
+                    torch.testing.assert_close(a, b, rtol=0, atol=0)
 
     def test_value_pools_only_live_units_and_hands(self):
         model = Network(ModelConfig(32, 1, 4, 2))
@@ -201,7 +288,7 @@ class ModelTests(unittest.TestCase):
                     network = evaluation.load(path, "cpu")
                     self.assertIsInstance(network, LegacyNetwork)
                     self.assertFalse(any(p.requires_grad for p in network.parameters()))
-                    with self.assertRaisesRegex(ValueError, "v5"):
+                    with self.assertRaisesRegex(ValueError, "v6"):
                         Network.from_weights(network.state_dict(), "cpu")
                     context, v, _ = network.evaluate(*collate_states([state], "cpu"))
                     logits = network.decode(context, *collate_options([options], "cpu"))

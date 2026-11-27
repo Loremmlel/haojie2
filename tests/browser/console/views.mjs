@@ -51,6 +51,11 @@ let state = {
     phase: 'self',
     active_games: 64,
     queued_games: 0,
+    replay_sources: {
+      terminal: { games: 12, positions: 70, draws: 120, value_weight: 120 },
+      truncated: { games: 9, positions: 54, draws: 61, value_weight: 13.25 },
+      running: { games: 25, positions: 90, draws: 141, value_weight: 0 },
+    },
   },
   running: true,
   checkpoint: true,
@@ -155,6 +160,7 @@ try {
   await page.goto('http://127.0.0.1:48765/');
   await page.locator('.trend-line').first().waitFor();
   assert.match(await page.locator('.stage-track').innerText(), /纯自对弈/);
+  assert.match(await page.getByRole('row', { name: /截断局/ }).innerText(), /13\.25/);
   assert.match(
     await page.getByRole('region', { name: '手工 AI 对弈', exact: true }).innerText(),
     /12 \/ 12/,

@@ -72,30 +72,41 @@ class TrainingSample:
     terminal: bool
     bootstrap: bool
 
+    def supervised(self):
+        return (
+            self.value_weight > 0
+            or self.aux_valid
+            or any(weight > 0 for _, _, weight in self.decisions)
+        )
+
 
 class GameBuffer:
+    format = "entity-wdl-v6"
+
     def __init__(self, game, previous=None):
         self.game = game
         self.samples = []
-        self.data = previous or {
-            "chunks": [],
-            "commands": [],
-            "bytes": 0,
-            "credited": 0,
-        }
-        self.metadata = self.data.setdefault(
-            "metadata",
-            {
-                "format": "entity-wdl-v5",
-                "game": game,
-                "samples": 0,
-                "timeline": [],
-                "winner": None,
-                "steps": 0,
-                "status": "running",
-            },
+        self.data = (
+            previous
+            if previous is not None
+            else {
+                "chunks": [],
+                "commands": [],
+                "bytes": 0,
+                "credited": 0,
+                "metadata": {
+                    "format": self.format,
+                    "game": game,
+                    "samples": 0,
+                    "timeline": [],
+                    "winner": None,
+                    "steps": 0,
+                    "status": "running",
+                },
+            }
         )
-        if self.metadata.get("format") != "entity-wdl-v5":
+        self.metadata = self.data.get("metadata", {})
+        if self.metadata.get("format") != self.format:
             raise ValueError("轨迹格式不兼容，请新建训练目录")
 
     def sample(self, bundle, decisions, actor, ply, version):
@@ -160,6 +171,8 @@ class GameBuffer:
                 plies=np.asarray(plies),
                 versions=np.asarray(versions),
                 steps=np.asarray(steps),
+                # 同一步可先在途、再按终局抽样。去重位随片段释放，无需常驻全局位置表。
+                sampled_sources=np.zeros(len(steps), np.uint8),
             )
             self.data["chunks"].append(chunk)
             self.data["bytes"] += sum(a.nbytes for a in chunk.values())
@@ -169,15 +182,32 @@ class GameBuffer:
 
 
 class Replay:
-    def __init__(self, capacity=256, games=None, max_bytes=8 * 1024**3):
+    source_bits = {"terminal": 1, "truncated": 2, "running": 4}
+    bootstrap_gamma = 0.98
+
+    def __init__(
+        self, capacity=256, games=None, max_bytes=8 * 1024**3, contributions=None
+    ):
         self.capacity = capacity
         self.max_bytes = max_bytes
         self.games = []
         self.bytes = 0
+        self.contributions = (
+            contributions
+            if contributions is not None
+            else {
+                source: dict(games=0, positions=0, draws=0, value_weight=0.0)
+                for source in self.source_bits
+            }
+        )
         for game in games or []:
             Replay.add(self, game)
 
     def add(self, game):
+        if game["metadata"].get("format") != GameBuffer.format:
+            raise ValueError("回放格式不兼容，请使用 v6 轨迹")
+        if not game["chunks"]:
+            return
         if any(
             sum(a.nbytes for a in c.values()) > self.max_bytes for c in game["chunks"]
         ):
@@ -186,28 +216,22 @@ class Replay:
             self.games.append(game)
         self.bytes = sum(g["bytes"] for g in self.games)
         while len(self.games) > self.capacity or self.bytes > self.max_bytes:
-            old = self.games.pop(0)
-            self.bytes -= old["bytes"]
-            old["chunks"].clear()
-            old["bytes"] = 0
+            self._release(0)
+
+    def _release(self, index):
+        game = self.games.pop(index)
+        self.bytes -= game["bytes"]
+        game["chunks"].clear()
+        game["bytes"] = 0
 
     # 终局确认后，同一盘棋最多再向学习器贡献这么多个样本。
     terminal_reuse = 64
 
     def batch(self, size, rng):
-        available = [
-            g
-            for g in self.games
-            if g["chunks"]
-            and (
-                g["metadata"]["winner"] is None
-                or g["metadata"].get("terminal_draws", 0) < self.terminal_reuse
-            )
-        ]
         result = []
-        while available and len(result) < size:
-            choice = int(rng.integers(len(available)))
-            game = available[choice]
+        while self.games and len(result) < size:
+            choice = int(rng.integers(len(self.games)))
+            game = self.games[choice]
             meta = game["metadata"]
             chunk = game["chunks"][int(rng.integers(len(game["chunks"])))]
             i = int(rng.integers(len(chunk["actors"])))
@@ -257,14 +281,12 @@ class Replay:
                 weight = 1.0
                 meta["terminal_draws"] = meta.get("terminal_draws", 0) + 1
                 if meta["terminal_draws"] >= self.terminal_reuse:
-                    available.pop(choice)
+                    self._release(choice)
             elif soft:
                 boundary = np.asarray(soft["wdl"], np.float32)
-                if actor != soft["actor"]:
-                    boundary = boundary[::-1]
-                discount = 0.98 ** max(1, soft["ply"] - ply)
-                target = (1 - discount) * target + discount * boundary
-                weight = soft["weight"]
+                target = boundary if actor == soft["actor"] else boundary[::-1]
+                discount = self.bootstrap_gamma ** max(0, soft["ply"] - ply)
+                weight = soft["weight"] * discount
             timeline = meta["timeline"]
             future = next((v for v in timeline[step:] if v[0] >= ply + 2), None)
             aux = np.zeros(4, np.float32)
@@ -275,18 +297,31 @@ class Replay:
                     else meta["game"].get("initial_metrics", [0.0] * 4)
                 )
                 aux[:] = (np.asarray(future[1:]) - current) * (1 if actor == 1 else -1)
-            result.append(
-                TrainingSample(
-                    state,
-                    decisions,
-                    target,
-                    weight,
-                    aux,
-                    future is not None,
-                    terminal,
-                    soft is not None,
-                )
+            sample = TrainingSample(
+                state,
+                decisions,
+                target,
+                weight,
+                aux,
+                future is not None,
+                terminal,
+                soft is not None,
             )
+            if sample.supervised():
+                source = (
+                    "terminal" if terminal else "truncated" if soft else meta["status"]
+                )
+                bit = self.source_bits[source]
+                totals = self.contributions[source]
+                if not meta.get("sampled_sources", 0) & bit:
+                    totals["games"] += 1
+                    meta["sampled_sources"] = meta.get("sampled_sources", 0) | bit
+                if not chunk["sampled_sources"][i] & bit:
+                    totals["positions"] += 1
+                    chunk["sampled_sources"][i] |= bit
+                totals["draws"] += 1
+                totals["value_weight"] += weight
+            result.append(sample)
         return result
 
 

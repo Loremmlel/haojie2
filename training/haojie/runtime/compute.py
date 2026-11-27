@@ -220,20 +220,28 @@ class Compute(Inference):
         self.model = (
             Network(dtype=torch.float32).to(self.device)
             if weights is None
-            else Network.from_weights(weights, self.device, upgrade_slots=True)
-        )
-        self.upgrading_slots = (
-            weights is not None and "slot_roles.weight" not in weights
+            else Network.from_weights(weights, self.device)
         )
         self.master = {
             name: torch.nn.Parameter(p.detach().to(torch.float32, copy=True))
             for name, p in self.model.named_parameters()
         }
         self.model.bfloat16()
+        embeddings = {
+            module.weight
+            for module in self.model.modules()
+            if isinstance(module, torch.nn.Embedding)
+        }
+        decay, exempt = [], []
+        for name, param in self.model.named_parameters():
+            group = exempt if param.ndim <= 1 or param in embeddings else decay
+            group.append(self.master[name])
         self.optimizer = torch.optim.AdamW(
-            self.master.values(),
+            [
+                dict(params=decay, weight_decay=0.0001),
+                dict(params=exempt, weight_decay=0.0),
+            ],
             lr=self.config.learning_rate,
-            weight_decay=0.0001,
             fused=self.device.type == "cuda",
         )
 
@@ -245,9 +253,7 @@ class Compute(Inference):
 
     @torch.no_grad()
     def restore_optimizer(self, state):
-        missing = self.master.keys() - state["master"].keys()
-        upgrade = self.upgrading_slots and missing == {"slot_roles.weight"}
-        if (missing and not upgrade) or state["master"].keys() - self.master.keys():
+        if self.master.keys() != state["master"].keys():
             raise ValueError("FP32 主权重与网络结构不符")
         for name, saved in state["master"].items():
             param = self.master[name]
@@ -260,9 +266,6 @@ class Compute(Inference):
             dict(g, fused=self.device.type == "cuda", lr=self.config.learning_rate)
             for g in adamw["param_groups"]
         ]
-        if upgrade:
-            (group,) = adamw["param_groups"]
-            group["params"] = [*group["params"], len(self.master) - 1]
         self.optimizer.load_state_dict(adamw)
 
     @torch.no_grad()
@@ -382,7 +385,7 @@ class Compute(Inference):
             ).sum().clamp_min(1)
             value_loss = (
                 F.cross_entropy(values, returns, reduction="none") * value_weight
-            ).sum() / value_weight.sum().clamp_min(1e-12)
+            ).sum() / (value_weight > 0).sum().clamp_min(1)
             aux_loss = (
                 F.smooth_l1_loss(predicted_aux, auxiliary, reduction="none").mean(-1)
                 * aux_mask

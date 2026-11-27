@@ -1,6 +1,6 @@
 # 普通局纯自对弈训练
 
-v5 从随机权重开始，由 Rust 推进普通局与公开信息搜索，由一个 PyTorch 执行器承担学习、发布和评测推理。默认网络宽 384、6 层、8 个注意力头，共 12,330,391 个参数。
+v6 从随机权重开始，由 Rust 推进普通局与公开信息搜索，由一个 PyTorch 执行器承担学习、发布和评测推理。默认网络宽 384、6 层、8 个注意力头，共 12,330,391 个参数。
 
 ## 安装
 
@@ -25,8 +25,8 @@ Linux 对应使用 `training/.venv/bin/python`。规则库默认为 `artifacts/n
 在仓库根目录运行。新建时选择空目录，续训时使用同一目录。
 
 ```powershell
-training/.venv/Scripts/python.exe -B -m training.haojie run --directory artifacts/selfplay-v5
-training/.venv/Scripts/python.exe -B -m training.haojie run --directory artifacts/selfplay-v5 --resume
+training/.venv/Scripts/python.exe -B -m training.haojie run --directory artifacts/selfplay-v6
+training/.venv/Scripts/python.exe -B -m training.haojie run --directory artifacts/selfplay-v6 --resume
 training/.venv/Scripts/python.exe -B -m training.haojie web --port 8765
 ```
 
@@ -36,12 +36,12 @@ training/.venv/Scripts/python.exe -B -m training.haojie web --port 8765
 
 ## 保存与评测
 
-`checkpoint.pt` 使用 `haojie-selfplay-training-v5`，保存 BF16 网络、FP32 主权重、AdamW 动量、随机状态、在途棋局及可继承子树。回放留在内存，容量默认 256 局和 8192 MiB。状态可在 `status.json` 查看。`--seconds`、`--updates`、`--games` 可限制本次运行。
+`checkpoint.pt` 使用 `haojie-selfplay-training-v6`，保存 BF16 网络、FP32 主权重、AdamW 动量、随机状态、在途棋局及可继承子树。回放留在内存，容量默认 256 局和 8192 MiB。状态文件 `status.json` 的 `replay_sources` 分别记录真终局、截断局和在途局贡献的棋局数、不同位置数、抽样次数与累计价值权重。`--seconds`、`--updates`、`--games` 可限制本次运行。
 
-`models/` 存放已归档权重。独立评测接受 v5、历史 v3/v4 恢复点及其独立权重，也可选择 easy、medium 或 hard。限时与截断均保留未知胜负。
+`models/` 存放已归档权重。续训和 `--init-weights` 使用 v6，独立评测支持 v3/v4/v5/v6 检查点及各代冻结权重，也可选择 easy、medium 或 hard。限时与截断均保留未知胜负。
 
 ```powershell
-training/.venv/Scripts/python.exe -B -m training.haojie evaluate --checkpoint artifacts/selfplay-v5/checkpoint.pt --opponent easy --output artifacts/selfplay-v5/easy.jsonl --games 4
+training/.venv/Scripts/python.exe -B -m training.haojie evaluate --checkpoint artifacts/selfplay-v6/checkpoint.pt --opponent easy --output artifacts/selfplay-v6/easy.jsonl --games 4
 ```
 
 ## 验证与基准
@@ -52,7 +52,7 @@ npm run training:validate
 npm run training:web:build
 npm run test:training-ui
 training/.venv/Scripts/python.exe -B -m unittest discover -s training/tests -v
-training/.venv/Scripts/python.exe -B -m training.tests.bench_pipeline --checkpoint artifacts/selfplay-v5/checkpoint.pt --output artifacts/selfplay-v5-benchmark --tasks 128 --commands 8 --trials 1
+training/.venv/Scripts/python.exe -B -m training.tests.bench_pipeline --checkpoint artifacts/selfplay-v6/checkpoint.pt --output artifacts/selfplay-v6-benchmark --tasks 128 --commands 8 --trials 1
 ```
 
 基准冻结反馈可供同一代网络、相同起点和预算重复比较。算法、存储与指标分别见[训练设计](../docs/ai/TRAINING.md)、[运行时](../docs/ai/TRAINING-RUNTIME.md)和[控制台](../docs/ai/TRAINING-WEB.md)。

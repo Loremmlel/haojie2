@@ -92,7 +92,7 @@ def main():
         if args.init_weights:
             from .evaluation import read_weights
 
-            initial = read_weights(args.init_weights)
+            initial = read_weights(args.init_weights, training=True)
         trainer = Trainer(args.directory, config, args.resume, initial_weights=initial)
         if args.control_stdin:
             import sys

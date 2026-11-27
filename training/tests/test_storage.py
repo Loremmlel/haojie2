@@ -1,4 +1,4 @@
-"""内存回放、历史权重和 v5 恢复点的完整生命周期验收。"""
+"""内存回放、历史权重和 v6 恢复点的完整生命周期验收。"""
 
 import gc
 import os
@@ -101,18 +101,58 @@ class StorageTests(unittest.TestCase):
         self.assertEqual(len(batch), Replay.terminal_reuse)
         self.assertTrue(all(s.terminal and s.wdl.tolist() == [0, 0, 1] for s in batch))
         self.assertFalse(r.batch(1, rng))
+        self.assertEqual((r.games, r.bytes, data["chunks"]), ([], 0, []))
+        self.assertEqual(
+            r.contributions["terminal"],
+            dict(games=1, positions=1, draws=64, value_weight=64.0),
+        )
         writer = GameBuffer(dict(id=2, opponent="self"))
         data = sample(writer)
         data["metadata"]["soft_target"] = dict(
             actor=2, ply=3, wdl=[1.0, 0.0, 0.0], weight=0.25
         )
         s = Replay(games=[data]).batch(1, rng)[0]
-        np.testing.assert_allclose(s.wdl, [0, 1 - 0.98**2, 0.98**2], atol=1e-7)
+        np.testing.assert_array_equal(s.wdl, [0, 0, 1])
         self.assertTrue(s.bootstrap and not s.terminal)
         self.assertIsNone(data["metadata"]["winner"])
-        self.assertEqual(s.value_weight, 0.25)
+        self.assertAlmostEqual(s.value_weight, 0.25 * Replay.bootstrap_gamma**2)
 
-    def test_v5_checkpoint_resume_restores_fp32_and_starts_with_empty_replay(self):
+    def test_contributions_count_each_game_and_position_once_per_source(self):
+        rng = np.random.default_rng(92)
+        writer = GameBuffer(dict(id=1, opponent="self"))
+        data = sample(writer)
+        replay = Replay(games=[data])
+        replay.batch(3, rng)
+        replay.add(sample(writer, step=2))
+        replay.batch(40, rng)
+        data["metadata"].update(
+            status="truncated",
+            soft_target=dict(wdl=[0.5, 0.3, 0.2], actor=1, ply=2, weight=0.25),
+        )
+        batch = replay.batch(40, rng)
+        self.assertEqual(
+            replay.contributions["running"],
+            dict(games=1, positions=2, draws=43, value_weight=0.0),
+        )
+        self.assertEqual(
+            replay.contributions["truncated"],
+            dict(
+                games=1,
+                positions=2,
+                draws=40,
+                value_weight=sum(s.value_weight for s in batch),
+            ),
+        )
+
+    def test_old_replay_cannot_enter_v6(self):
+        record = GameBuffer(dict(id=7)).flush()
+        record["metadata"]["format"] = "entity-wdl-v5"
+        with self.assertRaisesRegex(ValueError, "轨迹格式"):
+            GameBuffer(dict(id=7), record)
+        with self.assertRaisesRegex(ValueError, "回放格式"):
+            Replay(games=[record])
+
+    def test_v6_checkpoint_resume_restores_fp32_and_starts_with_empty_replay(self):
         with tempfile.TemporaryDirectory() as tmp:
             cfg = Config(
                 device="cpu",
@@ -136,6 +176,7 @@ class StorageTests(unittest.TestCase):
             self.assertFalse(a["replay_saved"])
             t = Trainer(tmp, cfg, resume=True)
             self.assertFalse(t.replay.games)
+            self.assertEqual(t.replay.contributions, a["stats"]["replay_sources"])
             for key, v in a["optimizer"]["master"].items():
                 self.assertTrue(torch.equal(v, t.initial["optimizer"]["master"][key]))
             t.run()
@@ -146,8 +187,10 @@ class StorageTests(unittest.TestCase):
                 torch.equal(b["optimizer"]["master"][name].bfloat16(), b["model"][name])
             )
             self.assertEqual(b["config"]["learning_rate"], cfg.learning_rate)
-            with self.assertRaisesRegex(ValueError, "v5"):
-                Config.from_checkpoint({"format": "haojie-classic-training-v4"})
+            self.assertEqual(t.replay.contributions, b["stats"]["replay_sources"])
+            for old in ("haojie-classic-training-v4", "haojie-selfplay-training-v5"):
+                with self.assertRaisesRegex(ValueError, "v6"):
+                    Config.from_checkpoint({"format": old})
 
             archive = Path(tmp) / "transfer.zip"
             info = export_run(tmp, archive)

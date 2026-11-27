@@ -201,14 +201,15 @@ fn handle(
             ))
         }
         "classic-relations" => {
+            use crate::learning::encoding::{Compact, STATE_WIDTH};
             let catalog = catalog.as_ref().ok_or("initialize first")?;
             let state = crate::options::position(&request["observation"])?;
             let public = runtime::public_view(&state, runtime::viewer(&state))?;
-            let (_, bundle) = crate::learning::encoding::Compact::new(&public, catalog)?;
-            Ok(
-                json!({"entities":bundle.states.len()/crate::learning::encoding::STATE_WIDTH,
-                      "records":bundle.owners.len(),"relations":bundle.relations}),
-            )
+            let (_, bundle) = Compact::new(&public, catalog)?;
+            let (rows, _) = bundle.states.as_chunks::<STATE_WIDTH>();
+            let affiliations: Vec<_> = rows.iter().map(|row| [row[2], row[11]]).collect();
+            Ok(json!({"entities":rows.len(),
+                      "records":bundle.owners.len(),"affiliations":affiliations,"relations":bundle.relations}))
         }
         "classic-decode" => {
             let catalog = catalog.as_ref().ok_or("initialize first")?;
