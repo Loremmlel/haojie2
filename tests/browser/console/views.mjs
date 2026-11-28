@@ -56,6 +56,15 @@ let state = {
     truncated: 16,
     trained_samples: 29440,
     active_games: 64,
+    curriculum: {
+      phase: 'warmup',
+      simulations: 4,
+      max_ply: 200,
+      finished_games: 3,
+      target_games: 8,
+      value_samples: 20,
+      target_value_samples: 64,
+    },
     queued_games: 0,
     replay_sources: {
       terminal: { games: 12, positions: 70, draws: 120, value_weight: 120 },
@@ -166,6 +175,22 @@ try {
   await page.goto('http://127.0.0.1:48765/');
   await page.locator('.trend-line').first().waitFor();
   assert.match(await page.locator('.stage-track').innerText(), /纯自对弈/);
+  assert.match(
+    await page.getByLabel('训练阶段').innerText(),
+    /冷启动 · 4 模拟 · 3\/8 局 · 20\/64 价值样本/,
+  );
+  const curriculumBox = await page.getByLabel('训练阶段').boundingBox();
+  assert.ok(curriculumBox && curriculumBox.height <= 24, '桌面冷启动阶段提示应保持单行');
+  state.stats.curriculum = {
+    ...state.stats.curriculum,
+    phase: 'standard',
+    simulations: 16,
+    max_ply: 200,
+  };
+  await page
+    .getByLabel('训练阶段')
+    .filter({ hasText: /正式 · 16 模拟/ })
+    .waitFor();
   assert.match(await page.getByRole('row', { name: /截断局/ }).innerText(), /13\.25/);
   assert.match(
     await page.getByRole('region', { name: '手工 AI 对弈', exact: true }).innerText(),

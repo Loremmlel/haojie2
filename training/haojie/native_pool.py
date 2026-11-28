@@ -133,14 +133,14 @@ class PackedInputs:
             spans.append((offset, size, dtype, shape))
         slot = self.slot
         self.slot ^= 1
-        if self.events[slot] is not None:
+        if self.events[slot] is not None and not self.events[slot].query():
             self.events[slot].synchronize()
         host = self.host[slot]
         if host is None or host.numel() < size:
-            host = self.host[slot] = torch.empty(
+            host = self.host[slot] = torch.zeros(
                 size, dtype=torch.uint8, pin_memory=self.stream is not None
             )
-        host = host[:size].zero_()
+        host = host[:size]
         buffers = (Buffer * len(spans))(
             *[
                 Buffer(host.data_ptr() + lo, math.prod(shape))

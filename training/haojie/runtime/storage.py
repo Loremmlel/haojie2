@@ -311,13 +311,24 @@ class Replay:
 class Weights:
     """临时发布只在内存；历史文件按需读入 CPU 缓存。"""
 
-    def __init__(self, directory, states=None, history=(), cache_bytes=256 * 1024**2):
+    def __init__(
+        self,
+        directory,
+        states=None,
+        history=(),
+        cache_bytes=256 * 1024**2,
+        *,
+        resident=None,
+    ):
         self.directory = Path(directory)
         self.states = OrderedDict(states or {})
         self.history = set(history)
         self.cache_bytes = cache_bytes
+        self.resident = resident if resident is not None else {}
 
     def get(self, version):
+        if version not in self.states and version in self.resident:
+            self.publish(version, self.resident[version])
         if version not in self.states:
             if version not in self.history:
                 raise KeyError(f"临时模型 {version} 已无存活引用")

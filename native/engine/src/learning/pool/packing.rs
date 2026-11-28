@@ -1,4 +1,4 @@
-//! 将一组请求直接写入锁页张量。调用方先清零填充区域，类别和索引从原数值单独提取。
+//! 将一组请求直接写入可复用锁页张量，每行写有效数据并清零自己的填充。
 use super::{
     Pool,
     ffi::{checked, input, output, pool_ref, span},
@@ -24,13 +24,27 @@ impl Buffer {
     }
 }
 fn bf16(src: &[f32], dst: &mut [u16]) {
+    let (dst, padding) = dst.split_at_mut(src.len());
+    padding.fill(0);
     for (&v, out) in src.iter().zip(dst) {
         let bits = v.to_bits();
         *out = (bits.wrapping_add(0x7fff + ((bits >> 16) & 1)) >> 16) as u16;
     }
 }
+fn ids(src: &[i32], dst: &mut [i64]) {
+    let (dst, padding) = dst.split_at_mut(src.len());
+    padding.fill(0);
+    for (to, &from) in dst.iter_mut().zip(src) {
+        *to = i64::from(from);
+    }
+}
+fn mask(dst: &mut [u8], rows: usize) {
+    let (valid, padding) = dst.split_at_mut(rows);
+    valid.fill(1);
+    padding.fill(0);
+}
 /// # Safety
-/// indices 指向 count 个有效槽号。buffers 提供对应模式的互不重叠、已清零和正确对齐的张量。
+/// indices 指向 count 个有效槽号。buffers 提供对应模式的互不重叠、已初始化和正确对齐的张量。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hc_pool_pack(
     pool: *const Pool,
@@ -72,30 +86,19 @@ pub unsafe extern "C" fn hc_pool_pack(
                 if length != 8 || records > m || bundle.relation_shape != [size, 8] {
                     return Err("实体编码拼批布局无效".into());
                 }
-                for (buf, mask, ids, source, categories, max, rows) in [
+                for (buf, mask_buf, id_buf, source, categories, max, rows) in [
                     (0, 1, 5, &bundle.states, &bundle.state_ids, n, size),
                     (2, 3, 6, &bundle.records, &bundle.record_ids, m, records),
                 ] {
                     bf16(source, out[buf].row::<u16>(i, max * 128)?);
-                    out[mask].row::<u8>(i, max)?[..rows].fill(1);
-                    for (dst, &v) in out[ids]
-                        .row::<i64>(i, max * 3)?
-                        .iter_mut()
-                        .zip(categories.iter())
-                    {
-                        *dst = i64::from(v);
-                    }
+                    mask(out[mask_buf].row::<u8>(i, max)?, rows);
+                    ids(categories, out[id_buf].row::<i64>(i, max * 3)?);
                 }
-                for (dst, &v) in out[4]
-                    .row::<i64>(i, m)?
-                    .iter_mut()
-                    .zip(bundle.owners.iter())
-                {
-                    *dst = i64::from(v);
-                }
+                ids(&bundle.owners, out[4].row::<i64>(i, m)?);
                 let dst = out[7].row::<u16>(i, n * n * 8)?;
+                dst[size * n * 8..].fill(0);
                 for (j, row) in bundle.relations.chunks_exact(size * 8).enumerate() {
-                    bf16(row, &mut dst[j * n * 8..]);
+                    bf16(row, &mut dst[j * n * 8..(j + 1) * n * 8]);
                 }
             } else {
                 use crate::learning::encoding::{ACTION_FEATURES, ACTION_IDS};
@@ -108,18 +111,12 @@ pub unsafe extern "C" fn hc_pool_pack(
                 {
                     return Err("候选拼批布局无效".into());
                 }
-                out[1].row::<u8>(i, n)?[..size].fill(1);
+                mask(out[1].row::<u8>(i, n)?, size);
                 bf16(
                     &req.options.features,
                     out[0].row::<u16>(i, n * ACTION_FEATURES)?,
                 );
-                for (dst, &v) in out[2]
-                    .row::<i64>(i, n * ACTION_IDS)?
-                    .iter_mut()
-                    .zip(req.options.ids.iter())
-                {
-                    *dst = i64::from(v);
-                }
+                ids(&req.options.ids, out[2].row::<i64>(i, n * ACTION_IDS)?);
                 let paths = out[3].row::<i64>(0, m * 4)?;
                 for point in req.options.paths.as_chunks::<4>().0 {
                     let dst = paths
@@ -134,6 +131,9 @@ pub unsafe extern "C" fn hc_pool_pack(
                     path_offset += 4;
                 }
             }
+        }
+        if length == 4 && path_offset != m * 4 {
+            return Err("路径拼批长度与实际路径不符".into());
         }
         Ok(1)
     })
@@ -152,7 +152,7 @@ mod tests {
         let mut host = Host::new(713).unwrap();
         let (info, bundle) = host.encode_typed(0).unwrap();
         let n = (bundle.states.len() / 128).next_multiple_of(8);
-        let m = bundle.owners.len().next_multiple_of(8);
+        let m = bundle.owners.len().next_multiple_of(8) + 8;
         for kind in [0, 2] {
             pool.request_batch(1)
                 .unwrap()
@@ -182,7 +182,11 @@ mod tests {
         let mut storage: Vec<Vec<u64>> = strides
             .iter()
             .zip(widths)
-            .map(|(&s, w)| vec![0; (2 * s * w).div_ceil(8)])
+            .map(|(&s, w)| {
+                let mut words = vec![0; (2 * s * w).div_ceil(8)];
+                words[..s * w / 8].fill(u64::MAX);
+                words
+            })
             .collect();
         let mut buffers: Vec<_> = storage
             .iter_mut()

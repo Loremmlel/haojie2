@@ -15,7 +15,7 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{
         Arc, Condvar, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
         mpsc,
     },
     thread::{self, JoinHandle},
@@ -81,7 +81,7 @@ struct Config {
     record_window: usize,
     workers: usize,
     games_per_worker: usize,
-    simulations: usize,
+    simulations: AtomicUsize,
     depth: usize,
     temperature: Temperature,
     max_commands: u64,
@@ -94,7 +94,7 @@ impl Config {
             record_window: v["record_window"].as_u64().unwrap_or(1).clamp(1, 2) as usize,
             workers: v["workers"].as_u64().unwrap_or(4) as usize,
             games_per_worker: v["games_per_worker"].as_u64().unwrap_or(16) as usize,
-            simulations: v["simulations"].as_u64().unwrap_or(64) as usize,
+            simulations: AtomicUsize::new(v["simulations"].as_u64().unwrap_or(64) as usize),
             depth: v["depth"].as_u64().unwrap_or(2) as usize,
             temperature: Temperature(AtomicU64::new(
                 v["temperature"].as_f64().unwrap_or(1.).to_bits(),
@@ -146,8 +146,9 @@ enum Take {
     Drain,
 }
 
-const BATCH_WAIT: Duration = Duration::from_micros(500);
-/// 满批、到期或排空的组同时出队；未绑定的新根在取批时归入当前发布版本。
+const BATCH_WAIT: Duration = Duration::from_millis(2);
+const FAIR_WAIT: Duration = Duration::from_millis(12);
+/// 每波优先一个大组；长等待组按最早到达顺序服务。显式排空包含所有组。
 fn ready_groups(
     requests: impl Iterator<Item = (BatchKey, usize, Instant)>,
     batch: usize,
@@ -160,15 +161,23 @@ fn ready_groups(
         *count += size;
         *oldest = (*oldest).min(at);
     }
-    let full = groups.values().any(|&(count, _)| count >= batch);
+    if flush {
+        let full = groups.values().any(|&(count, _)| count >= batch);
+        return (
+            groups.into_iter().map(|(key, (n, _))| (key, n)).collect(),
+            full,
+        );
+    }
+    let selected = groups
+        .into_iter()
+        .filter(|(_, (n, at))| *n >= batch || now.duration_since(*at) >= BATCH_WAIT)
+        .max_by_key(|(_, (n, at))| {
+            let age = now.duration_since(*at);
+            (age >= FAIR_WAIT, if age >= FAIR_WAIT { 0 } else { *n }, age)
+        });
+    let full = selected.is_some_and(|(_, (n, _))| n >= batch);
     (
-        groups
-            .into_iter()
-            .filter_map(|(key, (count, at))| {
-                (flush || count >= batch || now.duration_since(at) >= BATCH_WAIT)
-                    .then_some((key, count))
-            })
-            .collect(),
+        selected.into_iter().map(|(key, (n, _))| (key, n)).collect(),
         full,
     )
 }
@@ -585,6 +594,15 @@ impl Pool {
                     .store(v.to_bits(), Ordering::Relaxed);
                 Ok(json!(true))
             }
+            "simulations" => {
+                let value = value["value"]
+                    .as_u64()
+                    .and_then(|n| usize::try_from(n).ok())
+                    .filter(|&n| n > 0)
+                    .ok_or("无效模拟预算")?;
+                self.config.simulations.store(value, Ordering::Relaxed);
+                Ok(json!(true))
+            }
             "status" | "barrier" => {
                 let (error, batching) = {
                     let queues = self.shared.queues.lock().unwrap_or_else(|e| e.into_inner());
@@ -649,6 +667,11 @@ impl Pool {
             return Err("前一请求批次尚未释放".into());
         }
         let wait = if mode == Take::Wait { wait_ms } else { 0 };
+        let age_limit = if published.is_some() {
+            BATCH_WAIT
+        } else {
+            Duration::from_micros(500)
+        };
         let deadline = Instant::now() + Duration::from_millis(wait);
         let mut queues = self.shared.queues.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(locking) = locking {
@@ -662,7 +685,7 @@ impl Pool {
             let batch_deadline = queues
                 .requests
                 .values()
-                .map(|q| q[0].at + BATCH_WAIT)
+                .map(|q| q[0].at + age_limit)
                 .min()
                 .unwrap_or(deadline)
                 .min(deadline);
@@ -674,11 +697,7 @@ impl Pool {
                         .requests
                         .iter()
                         .map(|(&key, q)| (bound_key(key, version), q.len(), q[0].at)),
-                    if mode == Take::Prefetch {
-                        maximum.min(4)
-                    } else {
-                        maximum
-                    },
+                    maximum.min((self.config.workers * self.config.games_per_worker).div_ceil(2)),
                     now,
                     flush,
                 )
@@ -691,19 +710,19 @@ impl Pool {
                     || queues
                         .requests
                         .values()
-                        .any(|q| now.duration_since(q[0].at) >= BATCH_WAIT));
+                        .any(|q| now.duration_since(q[0].at) >= age_limit));
             if flush || raw_ready || !quotas.is_empty() || queues.wake_requests || now >= deadline {
-                if let Some(version) = published {
-                    queues.requests.retain(|&key, group| {
-                        if quotas.contains_key(&bound_key(key, version)) {
-                            held.extend(group.drain(..));
-                        }
-                        !group.is_empty()
-                    });
-                } else if raw_ready || flush {
-                    // 逐步调用者按到达次序最多取 maximum 个，不绑定发布版本。
+                let split = !flush && quotas.values().any(|&count| count > maximum);
+                if split || (published.is_none() && (raw_ready || flush)) {
+                    // 逐步调用按全队列年龄取，超大状态批按同组各子队首的年龄取。
                     while held.len() < maximum {
-                        let Some((&key, _)) = queues.requests.iter().min_by_key(|(_, q)| q[0].at)
+                        let Some((&key, _)) = queues
+                            .requests
+                            .iter()
+                            .filter(|(key, _)| {
+                                published.is_none_or(|v| quotas.contains_key(&bound_key(**key, v)))
+                            })
+                            .min_by_key(|(_, q)| q[0].at)
                         else {
                             break;
                         };
@@ -713,6 +732,13 @@ impl Pool {
                             queues.requests.swap_remove(&key);
                         }
                     }
+                } else if let Some(version) = published {
+                    queues.requests.retain(|&key, group| {
+                        if quotas.contains_key(&bound_key(key, version)) {
+                            held.extend(group.drain(..));
+                        }
+                        !group.is_empty()
+                    });
                 }
                 let count = held.len();
                 if self.config.profile {
@@ -846,28 +872,67 @@ impl Drop for Pool {
 mod wave_tests {
     use super::*;
 
-    #[test]
-    fn wake_and_nonblocking_poll_leave_young_requests_for_explicit_drain() {
-        let pool = Pool::new(json!({"workers":1})).unwrap();
-        let msg = RequestEnvelope {
-            id: 1,
+    fn queued(id: u64, model: i64, kind: u32, at: Instant) -> RequestEnvelope {
+        RequestEnvelope {
+            id,
             lane: 0,
             game_id: 0,
             step: 0,
-            model: -1,
+            model,
             request: Request {
-                kind: 1,
+                kind,
                 context: 0,
                 option_count: 1,
                 bundle: None,
                 options: Arc::default(),
                 key: crate::learning::ffi::StateKey::new(vec![]),
             },
-            // 固定在成熟期限之前，避免慢速测试机依赖亚毫秒计时。
-            at: Instant::now() + Duration::from_secs(5),
+            at,
             replied: false,
             retained: vec![],
-        };
+        }
+    }
+
+    #[test]
+    fn merged_state_group_respects_cap_and_oldest_raw_head() {
+        let pool = Pool::new(json!({"workers":1})).unwrap();
+        let now = Instant::now();
+        for (id, model, kind) in [(1, -1, 0), (2, 9, 2), (3, -1, 0), (4, 9, 2), (5, 7, 1)] {
+            let at = now - Duration::from_millis(6 - id);
+            pool.shared
+                .queues
+                .lock()
+                .unwrap()
+                .requests
+                .entry((model, kind))
+                .or_default()
+                .push_back(queued(id, model, kind, at));
+        }
+        assert_eq!(
+            pool.take_requests(0, 3, 0, Some(9), Take::Prefetch)
+                .unwrap(),
+            3
+        );
+        assert_eq!(
+            pool.requests[0]
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|r| r.id)
+                .collect::<Vec<_>>(),
+            [1, 2, 3]
+        );
+        assert_eq!(
+            pool.take_requests(1, 1, 0, Some(9), Take::Drain).unwrap(),
+            2
+        );
+    }
+
+    #[test]
+    fn wake_and_nonblocking_poll_leave_young_requests_for_explicit_drain() {
+        let pool = Pool::new(json!({"workers":1})).unwrap();
+        // 固定在成熟期限之前，避免慢速测试机依赖亚毫秒计时。
+        let msg = queued(1, -1, 1, Instant::now() + Duration::from_secs(5));
         pool.shared
             .queues
             .lock()
@@ -936,10 +1001,7 @@ mod wave_tests {
         ];
         let (plan, full) = ready_groups(rows.into_iter(), 3, now, false);
         assert!(full);
-        assert_eq!(
-            plan.into_iter().collect::<Vec<_>>(),
-            [(history, 1), (encode, 3)]
-        );
+        assert_eq!(plan.into_iter().collect::<Vec<_>>(), [(encode, 3)]);
         assert!(
             ready_groups([(decode, 1, now)].into_iter(), 3, now, false)
                 .0
@@ -949,7 +1011,7 @@ mod wave_tests {
             ready_groups([(decode, 1, now)].into_iter(), 3, now, true).0[&decode],
             1
         );
-        // 过期的冷门版本与满批版本在同一波得到服务。
+        // 普通到龄组只挑最大的一组；长等待的冷门版本随后取得优先权。
         let expired = [
             (history, 1, old),
             (decode, 1, old),
@@ -957,9 +1019,11 @@ mod wave_tests {
             (encode, 1, old),
         ];
         let (plan, _) = ready_groups(expired.into_iter(), 3, now, false);
+        assert_eq!(plan.into_iter().collect::<Vec<_>>(), [(encode, 2)]);
+        let starved = [(history, 1, now - FAIR_WAIT), (encode, 32, now)];
         assert_eq!(
-            plan.into_iter().collect::<Vec<_>>(),
-            [(history, 1), (decode, 1), (encode, 2)]
+            ready_groups(starved.into_iter(), 32, now, false).0[&history],
+            1
         );
         let (plan, _) = ready_groups(rows.into_iter(), 1, now, true);
         assert_eq!(

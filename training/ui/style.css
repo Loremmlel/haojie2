@@ -260,6 +260,7 @@
   color: var(--text-secondary);
 }
 .feedback {
+  flex: 1 1 auto;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -269,8 +270,15 @@
   color: var(--ember);
   font-weight: 600;
 }
+.curriculum-note {
+  flex-shrink: 0;
+  white-space: nowrap;
+  font-size: 11px;
+  color: var(--teal);
+}
 .lifecycle-note {
   flex-shrink: 0;
+  white-space: nowrap;
   font-size: 11px;
   color: var(--text-secondary);
 }
@@ -960,6 +968,12 @@
     gap: 2px;
   }
   .feedback {
+    flex: none;
+    width: 100%;
+    white-space: normal;
+  }
+  .curriculum-note,
+  .lifecycle-note {
     white-space: normal;
   }
   .metrics {

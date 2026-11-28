@@ -32,7 +32,9 @@ training/.venv/Scripts/python.exe -B -m training.haojie web --port 8765
 
 控制台监听本机 8765 端口。学习率、温度和冻结推理模型上限可在线应用。新训练的上限默认 16，显存紧张时可用 `--inference-model-limit 6` 调低，已有检查点沿用保存的设置。线程数、批量、搜索预算等变更会保存并重启，在途棋局继续，内存回放重新采集。Ctrl+C 或运行目录中的 `STOP` 会请求正常保存。命令行续训前移除本次创建的 `STOP`。
 
-默认 8 个线程、每线程 8 局、16 次模拟、深度 2 个单方回合。`--workers`、`--games-per-worker`、`--simulations`、`--depth` 分别调整这四项。学习批量默认为 16，推理微批上限为 64。每 16 次更新发布，当前席位在新的搜索根使用最新发布版本。预设 20% 历史模型对局，其余为当前模型自对弈。默认上限为 200 ply 与 20,000 条正式命令。
+默认 8 个线程、每线程 16 局，正式搜索每步 16 次模拟，深度 2 个单方回合。`--workers`、`--games-per-worker`、`--simulations`、`--depth` 分别调整这四项。学习批量为 16，推理微批上限为 64。每局每 8 条命令交付一批样本，每 64 次更新发布模型。当前席位在新搜索根使用最新发布版本。预设 20% 历史模型对局，正式上限为 200 ply 与 20,000 条命令。
+
+随机权重新训练会自动以最多 4 次模拟加速开局，保持正式回合上限（默认 200 ply）。累计结束 8 局且已学习 64 个正价值权重样本后，新根切回正式模拟预算，并发布归档首个历史基线。控制台状态栏和 `status.json` 展示当前进度。可用 `--warmup 0` 关闭，续训保留阶段与在途根的预算。
 
 ## 保存与评测
 
@@ -56,5 +58,22 @@ training/.venv/Scripts/python.exe -B -m training.tests.bench_pipeline --checkpoi
 ```
 
 基准冻结反馈可供同一代网络、相同起点和预算重复比较。算法、存储与指标分别见[训练设计](../docs/ai/TRAINING.md)、[运行时](../docs/ai/TRAINING-RUNTIME.md)和[控制台](../docs/ai/TRAINING-WEB.md)。
+
+中盘基准从检查点选择 16 个至少走到第 4 ply 的在途局面。各组固定来源回放、起点、搜索种子与学习量。有早于当前版本的历史归档时，每 16 个起点中有 4 个含历史对手。以下 PowerShell 命令比较两组并发。跨版本复现时，两边使用相同的基准驱动、夹具和反馈，各自加载配套的训练源码与原生库。4 次模拟使用独立的冻结反馈。
+
+```powershell
+$py = 'training/.venv/Scripts/python.exe'
+$pt = 'artifacts/training/训练-20261128113825/checkpoint.pt'
+$dir = New-Item -ItemType Directory -Path (Join-Path ([IO.Path]::GetTempPath()) ('haojie-bench-' + [guid]::NewGuid()))
+$fixture = Join-Path $dir 'midgame.pkl'
+& $py -B -m training.tests.bench_pipeline --checkpoint $pt --prepare-midgame $fixture
+foreach ($budget in 16,4) {
+    $base = Join-Path $dir "baseline-$budget"
+    & $py -B -m training.tests.bench_pipeline --checkpoint $pt --midgame $fixture --simulations $budget --games-per-worker 8 --tasks 192 --commands 2 --trials 1 --output $base
+    & $py -B -m training.tests.bench_pipeline --checkpoint $pt --midgame $fixture --simulations $budget --games-per-worker 16 --inference-batch 64 --tasks 192 --commands 2 --trials 1 --feedback (Join-Path $base 'feedback.pkl') --output (Join-Path $dir "candidate-$budget")
+}
+```
+
+使用 `--execute --feedback <文件>` 可运行单组，`--save-numerics <文件>` 与 `--compare-numerics <文件>` 分别记录、核对确定性 CUDA 下的正式命令、监督、随机状态、网络与完整优化器状态。普通吞吐使用正常的 CUDA 算子。独立剖析可在真实检查点副本上设置 `HAOJIE_PROFILE=1`、`HAOJIE_TRACE=<trace.json>` 后运行限时续训。
 
 训练采用 Eager 执行；训练用 Python 桥与原生库须来自同一版源码，批量 ABI 改动后需要重新构建原生库。固定更新混跑数据见[训练状态](../docs/ai/STATUS.md#训练流水线固定更新混跑2026-11-27)。

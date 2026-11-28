@@ -18,7 +18,7 @@ from training.haojie.model import (
 )
 from training.haojie.native import Environment
 from training.haojie.native_pool import NativePool, PackedInputs
-from training.haojie.runtime.compute import Compute
+from training.haojie.runtime.compute import Compute, compact_rows, pack_context
 from training.haojie.runtime.config import Config
 from training.haojie.runtime.gpu import Local
 from training.haojie.runtime.storage import GameBuffer, Replay, TrainingSample
@@ -39,6 +39,20 @@ class FakeRequest:
 class ModelTests(unittest.TestCase):
     def setUp(self):
         torch.set_num_threads(1)
+
+    def test_cached_contexts_own_exact_rows_and_zero_ragged_padding(self):
+        for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
+            original = (
+                torch.arange(48, device=device).to(torch.bfloat16).reshape(3, 4, 4)
+            )
+            for lengths in ([3, 1, 0], [2, 2, 2], [0, 0, 0]):
+                source = original.clone()
+                rows = compact_rows(source, lengths)
+                source.zero_()
+                expected = torch.nn.utils.rnn.pad_sequence(
+                    [original[i, :n] for i, n in enumerate(lengths)], batch_first=True
+                )
+                torch.testing.assert_close(pack_context(rows), expected, rtol=0, atol=0)
 
     def test_mixed_state_batch_preserves_reply_order_lengths_and_encode_cache(self):
         with Environment(713) as env:

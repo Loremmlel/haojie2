@@ -136,7 +136,7 @@ class TrainingTests(unittest.TestCase):
 
     def test_archive_after_updates_and_after_natural_wins(self):
         with tempfile.TemporaryDirectory() as directory:
-            t = Trainer(directory, Config(history_updates=4, history_games=2))
+            t = Trainer(directory, Config(history_updates=4, history_games=2, warmup=0))
             t.remote = Mock()
             for version in (2, 4, 6):
                 t.stats["updates"] = version
@@ -155,9 +155,32 @@ class TrainingTests(unittest.TestCase):
                 )
             self.assertEqual([e["version"] for e in t.pool.entries], [2, 6, 8])
 
+    def test_warmup_respects_config_and_imported_weights(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for cfg, expected in (
+                (Config(simulations=2, max_ply=3), (2, 3)),
+                (Config(max_ply=0), (4, 0)),
+                (Config(max_ply=200), (4, 200)),
+                (Config(warmup=0), (16, 200)),
+            ):
+                trainer = Trainer(directory, cfg)
+                self.assertEqual(
+                    (trainer.simulations, trainer.game()["ply_limit"]), expected
+                )
+            trainer = Trainer(directory, Config())
+            trainer.remote = Mock()
+            trainer.stats["updates"] = 64
+            trainer.stats["weighted_value_samples"] = 1
+            trainer.publish()
+            self.assertEqual(trainer.pool.entries, [])
+            trainer = Trainer(
+                directory, Config(), initial_weights=Network(tiny_config()).state_dict()
+            )
+            self.assertFalse(trainer.warmup_active)
+
     def test_executor_alone_owns_model_and_changes_version_at_next_root(self):
         config = Config(device="cpu")
-        self.assertEqual(config.workers * config.games_per_worker, 64)
+        self.assertEqual(config.workers * config.games_per_worker, 128)
         self.assertEqual(config.max_ply, 200)
         self.assertEqual(config.inference_model_limit, 16)
         config.inference_model_limit = 2
@@ -170,15 +193,39 @@ class TrainingTests(unittest.TestCase):
             self.assertFalse(hasattr(t, "model") or hasattr(t, "optimizer"))
             initial = dict(t.initial, stats={}, published=0, history=[])
             ex = Executor(tmp, config, initial)
+            self.assertFalse(ex.weights.states)
+            token = (13, 9)
+            item = (object(), object())
+            ex.resolve(3, dict(root=(4, 0), model="current"))
+            ex.current_encodings[3] = {(token, 0): item}
+            for step in (1, 2):
+                ex.resolve(3, dict(root=(4, step), model="current", retained=[token]))
+                self.assertIs(ex.previous_encodings[3][token, 0], item)
+            ex.resolve(3, dict(root=(4, 3), model="1", retained=[token]))
+            self.assertFalse(ex.previous_encodings.get(3))
+            ex.release(3)
             root = dict(root=(1, 0), model="current")
             self.assertEqual(ex.resolve(0, root), 0)
             ex.resolve(1, dict(root=(2, 0), model="0"))
+            with torch.no_grad():
+                ex.model.state.weight.add_(1)
+            first_weights = ex.model.state.weight.detach().clone()
             ex.publish(1)
             self.assertEqual(ex.resolve(0, root), 0)
             self.assertEqual(ex.resolve(0, dict(root=(1, 1), model="current")), 1)
             ex.inference_model(0)
+            with torch.no_grad():
+                ex.model.state.weight.zero_()
             ex.publish(2)
             self.assertEqual(list(ex.inference_models), [0, 2])
-            ex.inference_model(1)
+            torch.testing.assert_close(
+                ex.inference_model(1).state.weight, first_weights, rtol=0, atol=0
+            )
             self.assertEqual(list(ex.inference_models), [2, 1])
+            torch.testing.assert_close(
+                ex.weights.get(0)["state.weight"],
+                initial["model"]["state.weight"],
+                rtol=0,
+                atol=0,
+            )
             self.assertEqual({t.game()["opponent"] for _ in range(100)}, {"self"})

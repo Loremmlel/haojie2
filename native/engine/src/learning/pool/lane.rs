@@ -11,6 +11,7 @@ use crate::{
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 type LearningSample = (Info, Arc<Bundle>, Vec<Supervision>, i64);
 
@@ -29,6 +30,7 @@ pub struct Lane {
     rng: Random,
     root_rng: Option<Random>,
     root_temperature: Option<f64>,
+    root_simulations: Option<usize>,
     root_teacher: Option<Value>,
     tree: Tree,
     search: Option<Search>,
@@ -68,6 +70,7 @@ impl Lane {
             rng,
             root_rng: None,
             root_temperature: restored["root_temperature"].as_f64(),
+            root_simulations: restored["root_simulations"].as_u64().map(|n| n as usize),
             root_teacher: None,
             tree: serde_json::from_value(
                 restored
@@ -122,7 +125,9 @@ impl Lane {
                 return Ok(Advanced::Record(self.commit(command, None, None)?));
             }
             self.search = Some(Search::new(
-                self.config.simulations,
+                *self
+                    .root_simulations
+                    .get_or_insert_with(|| self.config.simulations.load(Ordering::Relaxed)),
                 self.config.depth,
                 *self.root_temperature.get_or_insert_with(|| {
                     if evaluation {
@@ -222,6 +227,7 @@ impl Lane {
         self.search = None;
         self.root_rng = None;
         self.root_temperature = None;
+        self.root_simulations = None;
         self.root_teacher = None;
         self.root_version = None;
         Ok(Record { metadata, arrays })
@@ -237,7 +243,8 @@ impl Lane {
         };
         let snapshot = json!({"game":self.game,"environment":self.host.snapshot(),"steps":self.steps,
             "rng":self.root_rng.as_ref().unwrap_or(&self.rng).snapshot(),"root_version":self.root_version,"teacher":teacher,
-            "tree":self.tree,"repetitions":self.repetitions,"root_temperature":self.root_temperature});
+            "tree":self.tree,"repetitions":self.repetitions,"root_temperature":self.root_temperature,
+            "root_simulations":self.root_simulations});
         snapshot
     }
 }

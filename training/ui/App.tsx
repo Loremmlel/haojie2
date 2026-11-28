@@ -262,6 +262,7 @@ export default function App() {
   const activePoints = points.filter((p) => p.t >= (points.at(-1)?.t || Date.now() / 1000) - range);
   const recent = points.at(-1);
   const stat = state?.stats || {};
+  const curriculum = !creating && stat.curriculum;
   const allGroups = [...new Set(schema?.fields.map((f) => f.group))];
   const hotFields = schema?.fields.filter((f) => HOT_KEYS.has(f.key)) || [];
   const cursorValue = sharedCursor?.value ?? null;
@@ -278,23 +279,36 @@ export default function App() {
         {f.label}
         {HOT_KEYS.has(f.key) && <em className="hot-tag">热调</em>}
       </span>
-      <input
-        id={f.key}
-        type="number"
-        min={f.min}
-        max={f.max}
-        step={f.step}
-        value={draft[f.key] ?? ''}
-        disabled={pending || (!creating && f.initial)}
-        aria-describedby={`${f.key}-help`}
-        aria-invalid={error.startsWith(f.label) || undefined}
-        onChange={(e) =>
-          setDraft((v) => ({
-            ...v,
-            [f.key]: e.target.value === '' ? '' : Number(e.target.value),
-          }))
-        }
-      />
+      {f.key === 'warmup' ? (
+        <select
+          id={f.key}
+          value={draft[f.key] ?? 1}
+          disabled={pending || !creating}
+          aria-describedby={`${f.key}-help`}
+          onChange={(e) => setDraft((v) => ({ ...v, [f.key]: Number(e.target.value) }))}
+        >
+          <option value={1}>开启</option>
+          <option value={0}>关闭</option>
+        </select>
+      ) : (
+        <input
+          id={f.key}
+          type="number"
+          min={f.min}
+          max={f.max}
+          step={f.step}
+          value={draft[f.key] ?? ''}
+          disabled={pending || (!creating && f.initial)}
+          aria-describedby={`${f.key}-help`}
+          aria-invalid={error.startsWith(f.label) || undefined}
+          onChange={(e) =>
+            setDraft((v) => ({
+              ...v,
+              [f.key]: e.target.value === '' ? '' : Number(e.target.value),
+            }))
+          }
+        />
+      )}
       <small id={`${f.key}-help`}>{f.help}</small>
     </label>
   );
@@ -400,6 +414,13 @@ export default function App() {
               ? '暂时无法连接控制服务。保留当前读数，恢复连接后可继续操作。'
               : state?.message || '正在连接本地训练服务…')}
         </div>
+        {curriculum && (
+          <span className="curriculum-note" aria-label="训练阶段">
+            {curriculum.phase === 'warmup'
+              ? `冷启动 · ${curriculum.simulations} 模拟 · ${curriculum.finished_games}/${curriculum.target_games} 局 · ${curriculum.value_samples}/${curriculum.target_value_samples} 价值样本`
+              : `正式 · ${curriculum.simulations} 模拟`}
+          </span>
+        )}
         <span className="lifecycle-note">
           {number(stat.active_games, 0)} 局在途 · {number(stat.queued_games, 0)} 局待恢复 ·
           刷新或关闭页面不停止训练

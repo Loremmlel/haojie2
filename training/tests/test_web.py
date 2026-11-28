@@ -22,12 +22,18 @@ class WebTests(unittest.TestCase):
             {f["key"] for f in schema()} | {"device"}, set(asdict(Config()))
         )
         self.assertEqual(validate({})["max_ply"], 200)
+        self.assertEqual(validate({})["warmup"], 1)
+        self.assertEqual(validate({"warmup": 0})["warmup"], 0)
+        old = defaults()
+        del old["warmup"]
+        self.assertEqual(validate({}, old)["warmup"], 0)
         for changes in (
             {"batch": float("nan")},
             {"workers": True},
             {"inference_model_limit": 0},
             {"history_updates": 0},
             {"depth": 1},
+            {"warmup": 2},
             {"history_evaluation_games": 3},
             {"teacher_fraction": 0.2},
             {"workers": 128, "games_per_worker": 128},

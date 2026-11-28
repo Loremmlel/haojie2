@@ -1,6 +1,7 @@
 from collections import Counter
 
 import numpy as np
+import torch
 
 from training.haojie.model import ModelConfig, Network
 from training.haojie.runtime.compute import Compute
@@ -46,9 +47,11 @@ def tiny_trainer_config(**overrides):
     return Config(**defaults)
 
 
-def equal_tree(actual, expected, path="root"):
-    if isinstance(expected, np.ndarray):
-        if path.endswith((".targets", ".weights")):
+def equal_tree(actual, expected, path="root", *, exact=False):
+    if isinstance(expected, torch.Tensor):
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0, msg=path)
+    elif isinstance(expected, np.ndarray):
+        if not exact and path.endswith((".targets", ".weights")):
             np.testing.assert_allclose(
                 actual, expected, rtol=1e-6, atol=1e-7, err_msg=path
             )
@@ -58,11 +61,11 @@ def equal_tree(actual, expected, path="root"):
         if actual.keys() != expected.keys():
             raise AssertionError(f"{path}: 字段不同")
         for key in expected:
-            equal_tree(actual[key], expected[key], f"{path}.{key}")
+            equal_tree(actual[key], expected[key], f"{path}.{key}", exact=exact)
     elif isinstance(expected, (tuple, list)):
         if len(actual) != len(expected):
             raise AssertionError(f"{path}: 长度不同")
         for index, (left, right) in enumerate(zip(actual, expected)):
-            equal_tree(left, right, f"{path}.{index}")
+            equal_tree(left, right, f"{path}.{index}", exact=exact)
     elif actual != expected:
         raise AssertionError(f"{path}: {actual!r} != {expected!r}")

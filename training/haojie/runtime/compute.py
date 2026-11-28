@@ -16,6 +16,38 @@ from ..profiling import Profile
 from ..native_pool import PackedInputs
 
 
+def compact_rows(tensor, lengths):
+    # 每行独立持有，少数长搜索不会钉住整批显存。非空行共用一次批量复制。
+    empty = tensor.new_empty((0, tensor.shape[-1]))
+    rows, sources, targets = [], [], []
+    for i, n in enumerate(lengths):
+        if n:
+            source = tensor[i, :n]
+            row = torch.empty_like(source)
+            sources.append(source)
+            targets.append(row)
+        else:
+            row = empty
+        rows.append(row)
+    if targets:
+        torch._foreach_copy_(targets, sources)
+    return rows
+
+
+def pack_context(rows):
+    width = max(row.shape[0] for row in rows)
+    if all(row.shape[0] == width for row in rows):
+        return torch.stack(rows)
+    result = rows[0].new_zeros((len(rows), width, rows[0].shape[-1]))
+    sources, targets = [], []
+    for i, row in enumerate(rows):
+        if row.shape[0]:
+            sources.append(row)
+            targets.append(result[i, : row.shape[0]])
+    torch._foreach_copy_(targets, sources)
+    return result
+
+
 class Inference:
     def infer(self, jobs, *, slot=None, models=None):
         with self.profile.stage("inference.group"):
@@ -137,14 +169,19 @@ class Inference:
                         with self.profile.stage(
                             "inference.state.scatter_cache", cuda=cuda
                         ):
-                            for row, i in enumerate(selection[:roots]):
-                                _, request, owner = jobs[i]
-                                self.contexts.setdefault(owner, {})[
-                                    request.context, version
-                                ] = tuple(
-                                    t[row, :n].clone()
-                                    for t, n in zip(context, request.sizes)
-                                )
+                            encoded = selection[:roots]
+                            if encoded:
+                                columns = [
+                                    compact_rows(
+                                        t, [jobs[i][1].sizes[axis] for i in encoded]
+                                    )
+                                    for axis, t in enumerate(context)
+                                ]
+                                for i, row_context in zip(encoded, zip(*columns)):
+                                    _, request, owner = jobs[i]
+                                    self.contexts.setdefault(owner, {})[
+                                        request.context, version
+                                    ] = row_context
                         self.stats["inference_roots"] += roots
                         self.stats["inference_values"] += len(selection) - roots
                     else:
@@ -156,8 +193,7 @@ class Inference:
                                 for i in selection
                             ]
                             context = tuple(
-                                torch.nn.utils.rnn.pad_sequence(parts, batch_first=True)
-                                for parts in zip(*contexts)
+                                pack_context(rows) for rows in zip(*contexts)
                             )
                         tensors = native_tensors or collate_options(
                             [jobs[i][1].arrays for i in selection],
@@ -298,7 +334,10 @@ class Compute(Inference):
 
     def trim_inference_models(self, limit):
         while len(self.inference_models) > limit:
-            self.inference_models.pop(next(iter(self.inference_models)))
+            version = next(iter(self.inference_models))
+            if version in self.live_versions() and version not in self.weights.history:
+                self.weights.get(version)
+            del self.inference_models[version]
 
     def inference_model(self, version):
         if version not in self.inference_models:
@@ -446,6 +485,9 @@ class Compute(Inference):
             self.stats["trained_samples"] += len(batch)
             self.stats["value_samples"] += sum(b.terminal for b in batch)
             self.stats["soft_value_samples"] += sum(b.bootstrap for b in batch)
+            self.stats["weighted_value_samples"] += sum(
+                int(b.value_weight > 0) for b in batch
+            )
             self.stats["loss"] = {
                 "policy": policy_value,
                 "value": value_value,

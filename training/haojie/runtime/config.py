@@ -30,19 +30,20 @@ HOT_FIELDS = frozenset({"learning_rate", "temperature", "inference_model_limit"}
 @dataclass
 class Config:
     workers: int = 8
-    games_per_worker: int = 8
+    games_per_worker: int = 16
     simulations: int = 16
     depth: int = 2
     batch: int = 16
     inference_batch: int = 64
     inference_model_limit: int = 16
     sample_reuse: float = 4
-    publish_updates: int = 16
+    publish_updates: int = 64
     history_games: int = 64
     history_updates: int = 1024
     replay_games: int = 256
     replay_mib: int = 8192
-    chunk_commands: int = 32
+    chunk_commands: int = 8
+    warmup: int = 1
     max_commands: int = 20000
     max_ply: int = 200
     bootstrap_weight: float = 0.25
@@ -61,13 +62,13 @@ class Config:
     @classmethod
     def fresh(cls):
         workers = min(8, cpu_limit())
-        return cls(workers=workers, games_per_worker=(64 + workers - 1) // workers)
+        return cls(workers=workers, games_per_worker=(128 + workers - 1) // workers)
 
     @classmethod
     def from_checkpoint(cls, saved):
         if saved.get("format") != CHECKPOINT_FORMAT:
             raise ValueError("纯自对弈续训需要 v6 检查点，历史模型可用于独立评测")
-        return cls(**saved["config"])
+        return cls(**{"warmup": 0, **saved["config"]})
 
     def validate(self):
         for field in fields(self):
@@ -83,6 +84,8 @@ class Config:
                 raise ValueError(f"{field.name} 需要有效的非负数")
         if self.depth < 2:
             raise ValueError("搜索至少覆盖两个单方回合")
+        if self.warmup not in (0, 1):
+            raise ValueError("warmup 使用 1 开启或 0 关闭")
         for k in (
             "workers",
             "games_per_worker",

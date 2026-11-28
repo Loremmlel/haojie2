@@ -123,7 +123,7 @@ class Controller:
                     raise ValueError("请先保存并停止当前训练")
                 path = self.directory(name)
                 status = json.loads((path / "status.json").read_text(encoding="utf-8"))
-                self.config = validate(status["config"])
+                self.config = validate({}, status["config"])
                 self.name, self.stats = name, status
                 self.history.clear()
                 self.logs.clear()
@@ -238,6 +238,8 @@ class Controller:
             with self.lock:
                 if data.get("event") == "started":
                     self.config = data["config"]
+                    if "curriculum" in data:
+                        self.stats["curriculum"] = data["curriculum"]
                     if self.state == "starting":
                         self.state, self.message = "running", "训练已启动。"
                         self.logs.append(
@@ -333,9 +335,7 @@ class Controller:
                     timeout=3,
                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 )
-                gpu, used = [
-                    float(v.strip()) for v in result.stdout.strip().split(",")
-                ]
+                gpu, used = [float(v.strip()) for v in result.stdout.strip().split(",")]
                 resources.update(gpu=gpu, vram=used / 1024)
             except (OSError, ValueError, subprocess.TimeoutExpired):
                 pass

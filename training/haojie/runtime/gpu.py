@@ -16,11 +16,14 @@ GPU_KEYS = (
     "trained_samples",
     "value_samples",
     "soft_value_samples",
+    "weighted_value_samples",
     "inference_roots",
     "inference_values",
     "inference_decodes",
     "inference_batches",
     "inference_waves",
+    "overlapped_waves",
+    "reused_encodes",
     "inference_seconds",
     "learning_seconds",
     "loss",
@@ -43,27 +46,49 @@ class Executor(Compute):
         self.previous_encodings, self.current_encodings = {}, {}
         self.published = initial["published"]
         self.pending_versions = initial.get("pending_versions", {})
-        self.weights = Weights(self.models, initial["weights"], initial["history"])
+        self.weights = Weights(
+            self.models,
+            initial["weights"],
+            initial["history"],
+            resident=self.inference_models,
+        )
         if initial["optimizer"] is None:
-            self.weights.publish(self.published, self.model)
+            self.publish(self.published)
         self.queued_requests = initial["stats"].get("inference_queue_requests", 0)
 
     def resolve(self, owner, message):
         previous = self.bindings.get(owner)
-        if previous is not None and previous[0] != message["root"]:
-            self.contexts.pop(owner, None)
-            last = self.current_encodings.pop(owner, {})
-            self.previous_encodings[owner] = {
-                (key, previous[1]): last[key, previous[1]]
-                for key in message.get("retained", ())
-                if previous[0][0] == message["root"][0] and (key, previous[1]) in last
-            }
         if message["model"] != "current":
             version = int(message["model"])
         elif previous is not None and previous[0] == message["root"]:
             version = previous[1]
         else:
             version = self.published
+        if previous is not None and previous[0] != message["root"]:
+            self.contexts.pop(owner, None)
+            last = self.current_encodings.pop(owner, {})
+            older = self.previous_encodings.pop(owner, {})
+            retained = message.get("retained", ())
+            if previous[0][0] == message["root"][0] and previous[1] == version:
+                self.previous_encodings[owner] = {
+                    (key, version): item
+                    for key in retained
+                    if (item := last.get((key, version), older.get((key, version))))
+                    is not None
+                }
+                self.profile.observe("cache.retained_same_version", len(retained))
+                self.profile.observe(
+                    "cache.retained_encoded", len(self.previous_encodings[owner])
+                )
+            elif self.profile.enabled and previous[0][0] == message["root"][0]:
+                self.profile.observe("cache.retained_other_version", len(retained))
+                self.profile.observe(
+                    "cache.encoded_other_version",
+                    sum(
+                        (key, previous[1]) in last or (key, previous[1]) in older
+                        for key in retained
+                    ),
+                )
         self.bindings[owner] = message["root"], version
         self.pending_versions.pop(message["root"][0], None)
         if previous != self.bindings[owner]:
@@ -79,8 +104,6 @@ class Executor(Compute):
 
     def publish(self, version):
         self.published = version
-        self.weights.publish(version, self.model)
-        self.inference_models.pop(version, None)
         self.trim_inference_models(self.config.inference_model_limit - 1)
         self.inference_models[version] = copy.deepcopy(self.model).eval()
         self.prune_models()
@@ -304,12 +327,13 @@ class Local:
         except Empty:
             return
         try:
-            # 发布、释放和保存等操作拥有借用上下文或版本状态，先等在途波完成。
+            # 发布创建独立的冻结副本；已提交的波持有旧模型直到回调结束。
             if waves is not None and op not in (
                 "learn",
                 "stats",
                 "evaluation",
                 "archive",
+                "publish",
             ):
                 waves.drain()
             if op == "learn":

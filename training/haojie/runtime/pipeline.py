@@ -16,12 +16,14 @@ from .gpu import Executor, Local, InferenceWaves
 from .evaluation import EvaluationSchedule, HistoryEvaluationSchedule, SharedRounds
 from .storage import GameBuffer, atomic_json
 from .config import HOT_FIELDS
+from .trainer import WARMUP_GAMES, WARMUP_VALUE_SAMPLES
 
 
 class Coordinator:
     def __init__(self, trainer, pool, started):
         self.trainer, self.pool, self.started = trainer, pool, started
         self.initial = copy.deepcopy(trainer.stats)
+        self.ack_value_samples = trainer.stats.get("weighted_value_samples", 0)
         self.active, self.writers = {}, {}
         saved = trainer.saved_workers or {}
         ordered = sorted(
@@ -87,10 +89,25 @@ class Coordinator:
         while self.local.completed:
             result = self.local.completed.popleft()
             trainer.stats.update(result["stats"])
+            self.ack_value_samples = trainer.stats.get("weighted_value_samples", 0)
             trainer.credit = max(0, trainer.credit - result["samples"])
-            publish = trainer.stats["updates"] % config.publish_updates == 0
-            if publish:
+            if trainer.stats["updates"] % config.publish_updates == 0:
                 trainer.publish()
+        self.advance_curriculum()
+
+    def advance_curriculum(self):
+        trainer = self.trainer
+        if (
+            trainer.warmup_active
+            and trainer.stats["completed"] + trainer.stats["truncated"] >= WARMUP_GAMES
+            and self.ack_value_samples >= WARMUP_VALUE_SAMPLES
+        ):
+            self.pool.control("simulations", value=trainer.config.simulations)
+            trainer.warmup_active = False
+            if trainer.stats["updates"] > trainer.published:
+                trainer.publish()
+            elif trainer.published and not trainer.pool.entries:
+                trainer.archive()
 
     def consume(self, records):
         trainer, config = self.trainer, self.trainer.config
@@ -140,6 +157,7 @@ class Coordinator:
         if ended:
             with self.profile.stage("coordinator.gpu_control_wait"):
                 self.local.call("release", lanes=ended)
+            self.advance_curriculum()
 
     def read_controls(self):
         for line in self.trainer.control_input:
@@ -258,6 +276,7 @@ class Coordinator:
                         "directory": str(trainer.directory),
                         "config": asdict(config),
                         "runtime": "native-thread-pool",
+                        "curriculum": trainer.curriculum(),
                         **trainer.description,
                     },
                 ),
@@ -365,7 +384,7 @@ def run(trainer):
     del trainer.initial, initial
     trace = TraceWindow(executor.profile, executor.device)
     pool = NativePool(
-        trainer.config,
+        replace(trainer.config, simulations=trainer.simulations),
         record_window=2,
     )
     previous = signal.signal(

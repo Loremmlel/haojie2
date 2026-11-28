@@ -54,7 +54,7 @@ class PipelineTests(unittest.TestCase):
     def test_read_controls_leave_waves_running_and_release_waits_for_callbacks(self):
         pool, ex, waves = Mock(), Mock(), Mock()
         local = Local(pool)
-        for op in ("stats", "evaluation", "archive"):
+        for op in ("stats", "evaluation", "archive", "publish"):
             future = local.submit(op, version=4)
             local.execute_one(ex, waves)
             future.result()
@@ -66,7 +66,7 @@ class PipelineTests(unittest.TestCase):
         local.execute_one(ex, waves)
         future.result()
         self.assertEqual(order, ["回调完成", (0, 3)])
-        self.assertEqual(pool.wake.call_count, 4)
+        self.assertEqual(pool.wake.call_count, 5)
         # 评测权重快照失败后，同一控制通道仍须继续响应后续统计请求。
         failing = Mock(published=7)
         failing.weights.get.side_effect = RuntimeError("weights unavailable")
@@ -77,6 +77,76 @@ class PipelineTests(unittest.TestCase):
         stats = local.submit("stats")
         local.execute_one(failing)
         self.assertEqual(stats.result(), failing.report.return_value)
+
+    def test_warmup_upgrades_simulations_archives_on_exit_and_survives_save(self):
+        from collections import deque
+        from training.haojie.runtime.pipeline import Coordinator
+        from training.haojie.runtime.trainer import WARMUP_GAMES, WARMUP_VALUE_SAMPLES
+
+        with tempfile.TemporaryDirectory() as directory:
+            config = tiny_trainer_config(
+                simulations=16, max_ply=200, publish_updates=4
+            )
+            trainer = Trainer(directory, config)
+            coordinator = Coordinator(trainer, Mock(), time.monotonic())
+            self.addCleanup(coordinator.checkpoint_writer.shutdown)
+            trainer.remote = Mock()
+            self.assertEqual(
+                (trainer.simulations, trainer.game()["ply_limit"]), (4, 200)
+            )
+            trainer.stats["completed"] = WARMUP_GAMES
+            for update, labeled in [(3, 1), (4, 1), (5, WARMUP_VALUE_SAMPLES)]:
+                coordinator.local.completed = deque(
+                    [
+                        dict(
+                            stats=dict(updates=update, weighted_value_samples=labeled),
+                            samples=1,
+                        )
+                    ]
+                )
+                coordinator.complete_learning()
+                if update < 5:
+                    self.assertTrue(trainer.warmup_active)
+                    self.assertEqual(trainer.pool.entries, [])
+            self.assertEqual(
+                [call.args for call in trainer.remote.publish.call_args_list],
+                [(4,), (5,)],
+            )
+            self.assertEqual([e["version"] for e in trainer.pool.entries], [5])
+            coordinator.pool.control.assert_called_once_with("simulations", value=16)
+            self.assertEqual(
+                (trainer.simulations, trainer.game()["ply_limit"]), (16, 200)
+            )
+            # 恰好落在常规发布步退出冷启动时，直接归档而不重复发布。
+            aligned = Trainer(directory, config)
+            aligned_coord = Coordinator(aligned, Mock(), time.monotonic())
+            self.addCleanup(aligned_coord.checkpoint_writer.shutdown)
+            aligned.remote = Mock()
+            aligned.stats["completed"] = WARMUP_GAMES
+            aligned_coord.local.completed = deque(
+                [
+                    dict(
+                        stats=dict(
+                            updates=4, weighted_value_samples=WARMUP_VALUE_SAMPLES
+                        ),
+                        samples=1,
+                    )
+                ]
+            )
+            aligned_coord.complete_learning()
+            aligned.remote.publish.assert_called_once_with(4)
+            self.assertEqual([e["version"] for e in aligned.pool.entries], [4])
+            frozen = dict(trainer.initial, model=Network(tiny_config()).state_dict())
+            for active in (True, False):
+                trainer.warmup_active = active
+                trainer.write_checkpoint(trainer.checkpoint_snapshot({}, frozen))
+                restored = Trainer(directory, config, resume=True)
+                self.assertEqual(restored.curriculum(), trainer.curriculum())
+            legacy = trainer.checkpoint_snapshot({}, frozen)
+            del legacy["warmup_active"], legacy["config"]["warmup"]
+            trainer.write_checkpoint(legacy)
+            self.assertFalse(Config.from_checkpoint(legacy).warmup)
+            self.assertFalse(Trainer(directory, config, resume=True).warmup_active)
 
     def test_public_search_ignores_hidden_rng_and_labels_have_full_support(self):
         with Environment(713) as env:
@@ -129,6 +199,7 @@ class PipelineTests(unittest.TestCase):
             batch = pool.take_requests(1, wait_ms=1000)
             self.assertIsNotNone(batch)
             self.assertEqual(batch.requests[0].op, "decode")
+            pool.control("simulations", value=7)
             pool.pause()
             with batch:
                 batch.reply([feedback(r) for r in batch.requests], [17])
@@ -136,12 +207,20 @@ class PipelineTests(unittest.TestCase):
             while not pool.barrier()["ready"] and time.monotonic() < deadline:
                 time.sleep(0.001)
             lane = pool.snapshot()[0]
+            self.assertEqual(lane["root_simulations"], 4)
             pool.resume()
             expected = command(pool)
             self.assertEqual(expected["audit"]["visits"], 4)
-        with NativePool(self.config, audit=True) as pool:
+        with NativePool(dict(vars(self.config), simulations=7), audit=True) as pool:
             pool.assign(0, lane["game"], lane)
             actual = command(pool)
+            for _ in range(10):
+                following = command(pool)
+                if following["audit"]["visits"]:
+                    self.assertEqual(following["audit"]["visits"], 7)
+                    break
+            else:
+                self.fail("未走到升档后的新搜索根")
         equal_tree(actual["audit"], expected["audit"])
         equal_tree(actual["sample"], expected["sample"])
         self.assertEqual(actual["command"], expected["command"])

@@ -15,6 +15,9 @@ from .opponents import Opponents
 from .config import CHECKPOINT_FORMAT, Config
 from .storage import CheckpointPickle, Replay, atomic_json, replace_saved_file
 
+WARMUP_GAMES = 8
+WARMUP_VALUE_SAMPLES = 64
+
 
 class Trainer:
     def __init__(self, directory, config, resume=False, *, initial_weights=None):
@@ -32,6 +35,9 @@ class Trainer:
         self.next_game = self.published = 0
         self.credit = 0.0
         self.stop_requested = False
+        self.warmup_active = bool(
+            config.warmup and config.sample_reuse and initial_weights is None
+        )
         self.control_input = None
         self.initial = {
             "model": initial_weights,
@@ -45,6 +51,15 @@ class Trainer:
             Config.from_checkpoint(saved)
             self.initial = {k: saved[k] for k in self.initial}
             self.saved_workers = saved["workers"]
+            self.warmup_active = self.warmup_active and saved.get(
+                "warmup_active", False
+            )
+            for lanes in self.saved_workers.values():
+                for lane in lanes:
+                    if lane.get("root_temperature") is not None:
+                        lane.setdefault(
+                            "root_simulations", saved["config"]["simulations"]
+                        )
             self.stats.update(saved["stats"])
             self.pool = Opponents(saved["pool"])
             self.published, self.next_game = saved["published"], saved["next_game"]
@@ -61,6 +76,25 @@ class Trainer:
             contributions=self.stats.get("replay_sources"),
         )
         self.stats["replay_sources"] = self.replay.contributions
+
+    @property
+    def simulations(self):
+        return (
+            min(4, self.config.simulations)
+            if self.warmup_active
+            else self.config.simulations
+        )
+
+    def curriculum(self):
+        return dict(
+            phase="warmup" if self.warmup_active else "standard",
+            simulations=self.simulations,
+            max_ply=self.config.max_ply,
+            finished_games=self.stats["completed"] + self.stats["truncated"],
+            target_games=WARMUP_GAMES,
+            value_samples=self.stats.get("weighted_value_samples", 0),
+            target_value_samples=WARMUP_VALUE_SAMPLES,
+        )
 
     def game(self):
         number = self.next_game
@@ -93,6 +127,8 @@ class Trainer:
             self.archive()
 
     def archive(self):
+        if self.warmup_active:
+            return
         if any(e["version"] == self.published for e in self.pool.entries):
             return
         self.remote.call("archive", version=self.published)
@@ -168,6 +204,7 @@ class Trainer:
                 dict(
                     format=CHECKPOINT_FORMAT,
                     config=asdict(self.config),
+                    warmup_active=self.warmup_active,
                     workers=compact,
                     stats=dict(self.stats),
                     rng=self.rng.bit_generator.state,
@@ -207,6 +244,7 @@ class Trainer:
             replay_games=len(self.replay.games),
             replay_limit_bytes=self.replay.max_bytes,
             config=asdict(self.config),
+            curriculum=self.curriculum(),
             **extra
         )
         atomic_json(self.directory / "status.json", value)

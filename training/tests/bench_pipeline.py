@@ -22,7 +22,7 @@ from training.haojie.runtime.storage import atomic_json
 from training.tests.helpers import equal_tree
 
 
-def starting_positions(saved):
+def starting_positions(saved, *, midgame=False):
     import torch
     from training.haojie.native import Environment
     from training.haojie.evaluation import FrozenNetworks
@@ -45,6 +45,10 @@ def starting_positions(saved):
         (lane for group in saved.get("workers", {}).values() for lane in group),
         key=lambda x: x["game"]["id"],
     )
+    if midgame:
+        lanes = [lane for lane in lanes if lane["environment"]["state"]["ply"] >= 4]
+        if len(lanes) < 16:
+            raise ValueError("中盘基准需要至少 16 个已到第 4 ply 的真实在途局面")
     positions, games = [], {}
     boundaries = []
     with NativePool(config) as pool, torch.inference_mode():
@@ -206,7 +210,7 @@ class Feedback:
             self.path.write_bytes(pickle.dumps(self.values))
 
 
-def records(count, buffered):
+def records(count, buffered, *, exact=False):
     cases = {}
     for number in range(count):
         game = buffered[number]
@@ -218,7 +222,7 @@ def records(count, buffered):
             "chunks": chunks,
         }
         if number % 16 in cases:
-            equal_tree(case, cases[number % 16], f"repeated-case-{number}")
+            equal_tree(case, cases[number % 16], f"repeated-case-{number}", exact=exact)
         else:
             cases[number % 16] = case
     return {"cases": cases}
@@ -228,6 +232,10 @@ def execute(args):
     import torch
     from training.haojie.runtime.config import Config
 
+    numerical = args.save_numerics or args.compare_numerics
+    if numerical:
+        os.environ["CUBLAS_WORKSPACE_CONFIG"] = ":4096:8"
+        torch.use_deterministic_algorithms(True)
     output = Path(args.output).resolve()
     output.mkdir(parents=True, exist_ok=False)
     os.environ.update(
@@ -236,14 +244,19 @@ def execute(args):
     )
     saved = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
     original_config = Config.from_checkpoint(saved)
-    starts, replay = starting_positions(saved)
+    if args.midgame:
+        fixture = pickle.loads(Path(args.midgame).read_bytes())
+        starts, replay = fixture["starts"], fixture["replay"]
+    else:
+        starts, replay = starting_positions(saved)
     updates = args.tasks * args.commands // args.batch
     config = Config(
         device=original_config.device,
-        simulations=original_config.simulations,
+        simulations=args.simulations or original_config.simulations,
         depth=original_config.depth,
         workers=args.workers,
-        games_per_worker=64 // args.workers,
+        games_per_worker=args.games_per_worker or 64 // args.workers,
+        inference_batch=args.inference_batch,
         batch=args.batch,
         history_fraction=0,
         max_commands=args.commands,
@@ -253,6 +266,7 @@ def execute(args):
         history_evaluation_games=0,
         publish_updates=updates + 1,
     )
+    capacity = config.workers * config.games_per_worker
     state = {"assigned": 0, "completed": 0, "full_at": None, "last_write": 0.0}
     sampler = None
     feedback = None
@@ -286,12 +300,48 @@ def execute(args):
         patches.enter_context(patch.object(NativePool, "assign", seeded))
         patches.enter_context(patch.object(NativePool, "status", tracked_status))
         patches.enter_context(patch.object(pipeline.Coordinator, "run", coordinated))
+        commands = {}
+        if numerical:
+            consume = pipeline.Coordinator.consume
+
+            def observe_commands(coordinator, rows):
+                for row in rows:
+                    sample = row.get("sample")
+                    commands.setdefault(row["game"]["id"], []).append(
+                        (row["command"], sample["version"] if sample else None)
+                    )
+                return consume(coordinator, rows)
+
+            patches.enter_context(
+                patch.object(pipeline.Coordinator, "consume", observe_commands)
+            )
         feedback = Feedback(gpu.Executor, args.capture)
         patches.enter_context(patch.object(gpu.Executor, "infer", feedback.infer))
         trainer = Trainer(directory, config, initial_weights=saved["model"])
         role("gpu")
         trainer.initial["optimizer"] = saved["optimizer"]
         trainer.initial["weights"] = {0: saved["model"]}
+        history = None
+        if args.midgame:
+            from shutil import copyfile
+            from training.haojie.runtime.storage import Weights
+
+            source_models = Path(args.checkpoint).parent / "models"
+            weights = Weights(
+                source_models, saved["weights"], (e["version"] for e in saved["pool"])
+            )
+            trainer.published = saved["published"]
+            trainer.initial["weights"] = {
+                trainer.published: weights.get(trainer.published)
+            }
+            entry = next(
+                (e for e in saved["pool"] if e["version"] != trainer.published), None
+            )
+            if entry:
+                history = entry["version"]
+                filename = f"model-{history:08d}.pt"
+                copyfile(source_models / filename, trainer.models / filename)
+                trainer.pool.entries = [entry.copy()]
 
         class FixedReplay(Replay):
             def add(self, path):
@@ -312,6 +362,7 @@ def execute(args):
                         "assigned": state["assigned"],
                         "completed": state["completed"],
                         "live": state["assigned"] - state["completed"],
+                        "capacity": capacity,
                         "backlog": args.tasks - state["assigned"],
                         "full_at": state["full_at"],
                     },
@@ -333,26 +384,32 @@ def execute(args):
 
         trainer.stats = Stats(trainer.stats)
 
+        assigned_at, game_seconds = {}, []
+
         def game():
             if state["assigned"] == args.tasks:
                 return None
             number = state["assigned"]
+            assigned_at[number] = time.perf_counter()
             state["assigned"] += 1
             trainer.next_game = state["assigned"]
-            if state["assigned"] == 64:
+            if state["assigned"] == capacity:
                 state["full_at"] = time.perf_counter()
             # 完成事件可能刚记录短暂空位；补满后立即发布真实供给状态。
             progress(
-                state["assigned"] - state["completed"] == 64
+                state["assigned"] - state["completed"] == capacity
                 or state["assigned"] == args.tasks
             )
-            return {
+            assignment = {
                 "id": number,
                 "seed": 910001 + number % 16,
                 "learner": 1,
                 "opponent": "self",
                 "ply_limit": 0,
             }
+            if history is not None and (number % 16) % 5 == 0:
+                assignment.update(opponent="history", version=history)
+            return assignment
 
         old_event = trainer.event
         buffered = {}
@@ -361,6 +418,9 @@ def execute(args):
             credit = trainer.credit
             old_event(message)
             if message["type"] == "done":
+                game_seconds.append(
+                    time.perf_counter() - assigned_at.pop(message["game"]["id"])
+                )
                 buffered[message["game"]["id"]] = copy.deepcopy(message["data"])
                 # 基准的学习量固定，真实终局奖励仍通过冻结源回放进入学习。
                 trainer.credit = credit
@@ -387,7 +447,7 @@ def execute(args):
             elapsed = time.perf_counter() - started
             if trainer.stats["updates"] != updates:
                 raise AssertionError("学习更新数量改变")
-            signature = records(args.tasks, buffered)
+            signature = records(args.tasks, buffered, exact=bool(numerical))
             signature["learning_rng"] = trainer.rng.bit_generator.state
             signature["counts"] = {
                 k: trainer.stats[k]
@@ -402,6 +462,30 @@ def execute(args):
                 )
             }
             (output / "signature.pkl").write_bytes(pickle.dumps(signature))
+            if numerical:
+                frozen = torch.load(
+                    Path(directory) / "checkpoint.pt",
+                    map_location="cpu",
+                    weights_only=False,
+                )
+                reference = dict(
+                    signature=signature,
+                    commands=commands,
+                    loss=trainer.stats["loss"],
+                    **{
+                        k: frozen[k]
+                        for k in ("model", "optimizer", "torch_rng", "cuda_rng")
+                    },
+                )
+                if args.save_numerics:
+                    with Path(numerical).open("xb") as stream:
+                        torch.save(reference, stream)
+                else:
+                    equal_tree(
+                        reference,
+                        torch.load(numerical, map_location="cpu", weights_only=False),
+                        exact=True,
+                    )
             result = {
                 "backend": "native",
                 "profile_enabled": os.environ.get("HAOJIE_PROFILE", "0") == "1",
@@ -414,6 +498,25 @@ def execute(args):
                 "seconds": elapsed,
                 **trainer.stats,
                 "commands_per_second": trainer.stats["commands"] / elapsed,
+                "requests_per_second": trainer.stats["inference_queue_requests"]
+                / elapsed,
+                "updates_per_second": updates / elapsed,
+                "commands_per_lane_second": trainer.stats["commands"]
+                / elapsed
+                / capacity,
+                "commands_per_active_game_second": trainer.stats["commands"]
+                / sum(game_seconds),
+                "batch_mean": (
+                    trainer.stats["inference_queue_requests"]
+                    - trainer.stats.get("reused_encodes", 0)
+                )
+                / max(1, trainer.stats["inference_batches"]),
+                "groups_per_wave": trainer.stats["inference_batches"]
+                / max(1, trainer.stats["inference_waves"]),
+                "reuse_fraction": trainer.stats.get("reused_encodes", 0)
+                / max(1, trainer.stats["inference_roots"]),
+                "source_steps": [s["source_step"] for s in starts],
+                "source_ply": [s["environment"]["state"]["ply"] for s in starts],
                 "new_positions_per_second": trainer.stats["samples"] / elapsed,
                 "collected_replay_bytes": sum(
                     game["bytes"] for game in buffered.values()
@@ -589,7 +692,7 @@ def sample(directory):
             steady = bool(
                 state["full_at"]
                 and at >= state["full_at"] + 5
-                and state["live"] == 64
+                and state["live"] == state["capacity"]
                 and state["backlog"] > 0
             )
             rows.append(
@@ -622,6 +725,17 @@ def sample(directory):
         "samples": rows,
         "steady_samples": len(active),
         "steady_seconds": len(active) * 0.5,
+        "whole_run_gpu_percent": summarize(
+            [r["gpu"]["active_percent"] for r in rows if r["gpu"]]
+        ),
+        "minimum_free_mib": min(
+            (
+                r["gpu"]["memory_free_mib"]
+                for r in rows
+                if r["gpu"] and r["gpu"]["memory_free_mib"] is not None
+            ),
+            default=None,
+        ),
         "cpu_threads": {
             name: summarize([r["thread_cores"].get(name) for r in active])
             for name in names
@@ -665,6 +779,26 @@ def main():
     parser.add_argument("--commands", type=int, default=8)
     parser.add_argument("--trials", type=int)
     parser.add_argument("--workers", type=int, default=8)
+    parser.add_argument("--games-per-worker", type=int)
+    parser.add_argument("--inference-batch", type=int, default=64)
+    parser.add_argument("--simulations", type=int)
+    parser.add_argument(
+        "--prepare-midgame", metavar="FILE", help="从真实中盘准备固定局面与学习批来源"
+    )
+    parser.add_argument(
+        "--midgame", metavar="FILE", help="使用已准备的相同中盘局面与学习数据"
+    )
+    numerics = parser.add_mutually_exclusive_group()
+    numerics.add_argument(
+        "--save-numerics",
+        metavar="FILE",
+        help="确定性运行并保存命令、监督与完整学习状态",
+    )
+    numerics.add_argument(
+        "--compare-numerics",
+        metavar="FILE",
+        help="逐项核对确定性基准的命令、监督和学习状态",
+    )
     parser.add_argument("--batch", type=int, default=16)
     comparison = parser.add_mutually_exclusive_group()
     comparison.add_argument("--compare-workers", type=int, nargs=2, metavar=("A", "B"))
@@ -674,6 +808,20 @@ def main():
     parser.add_argument("--capture", action="store_true")
     parser.add_argument("--sample")
     args = parser.parse_args()
+    if (args.save_numerics or args.compare_numerics) and not (
+        args.execute and args.feedback and args.midgame
+    ):
+        parser.error("数值对照需要 --execute、--feedback 与 --midgame")
+    if args.prepare_midgame:
+        import torch
+
+        if not args.checkpoint:
+            parser.error("--prepare-midgame 需要指定 --checkpoint")
+        saved = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
+        starts, replay = starting_positions(saved, midgame=True)
+        with Path(args.prepare_midgame).open("xb") as stream:
+            pickle.dump(dict(starts=starts, replay=replay), stream)
+        return
     if args.sample:
         sample(args.sample)
         return
@@ -686,8 +834,21 @@ def main():
     if args.compare_profile and args.trials != 2:
         parser.error("--compare-profile uses two OFF/ON pairs")
     workers = args.compare_workers or [args.workers]
-    if any(value < 1 or 64 % value for value in workers):
-        parser.error("workers must be positive divisors of 64")
+    if any(
+        n is not None and n < 1
+        for n in (
+            args.games_per_worker,
+            args.simulations,
+            args.inference_batch,
+            args.tasks,
+            args.commands,
+        )
+    ):
+        parser.error("并行局数、模拟数、推理上限和固定工作量须为正")
+    if any(
+        value < 1 or (args.games_per_worker is None and 64 % value) for value in workers
+    ):
+        parser.error("线程数须为正，未指定每线程局数时须能整除 64")
     if args.compare_workers and workers[0] == workers[1]:
         parser.error("--compare-workers requires two different counts")
     if args.batch < 1 or args.tasks * args.commands % args.batch:
@@ -730,6 +891,9 @@ def main():
         ]
         if capture:
             command.append("--capture")
+        for key in ("midgame", "games_per_worker", "simulations", "inference_batch"):
+            if (value := getattr(args, key)) is not None:
+                command.extend(["--" + key.replace("_", "-"), str(value)])
         environment = {**os.environ, "HAOJIE_PROFILE": str(int(profile))}
         environment.pop("HAOJIE_TRACE", None)
         with (root / (target.name + ".log")).open("w", encoding="utf-8") as stream:
