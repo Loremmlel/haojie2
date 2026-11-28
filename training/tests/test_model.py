@@ -85,8 +85,14 @@ class ModelTests(unittest.TestCase):
         self.assertEqual(set(ex.current_encodings), {1})
         self.assertEqual(ex.profile.observations["state.encode_rows"]["sum"], 1)
         self.assertEqual(ex.profile.observations["state.value_rows"]["sum"], 2)
-        for cache, batch, n in zip(ex.contexts[1][2, 7], ctx, requests[1].sizes):
-            torch.testing.assert_close(cache, batch[0, :n], rtol=0, atol=0)
+        table, rec_len = ex.contexts[1][2, 7]
+        n_ent, n_rec = requests[1].sizes[:2]
+        self.assertEqual(rec_len, n_rec)
+        if n_rec:
+            torch.testing.assert_close(
+                table[:n_rec], ctx[1][0, :n_rec].flip(0), rtol=0, atol=0
+            )
+        torch.testing.assert_close(table[n_rec:], ctx[0][0, :n_ent], rtol=0, atol=0)
         self.assertEqual(
             (
                 ex.stats["inference_roots"],
@@ -377,14 +383,23 @@ class ModelTests(unittest.TestCase):
     def test_state_graphs_match_eager_across_padded_buckets_and_publish(self):
         if not torch.cuda.is_available():
             return
-        from training.haojie.runtime.state_graph import StateGraphs, bucket_shape
+        from training.haojie.runtime.compute import compact_tables
+        from training.haojie.runtime.state_graph import (
+            DecodeGraphs,
+            StateGraphs,
+            bucket_shape,
+            decode_bucket_size,
+        )
 
-        self.assertEqual(bucket_shape(18, 40, 96), (24, 48, 128))
+        self.assertEqual(bucket_shape(18, 40, 96), (20, 48, 128))
         self.assertEqual(bucket_shape(5, 8, 0), (8, 16, 0))
         self.assertIsNone(bucket_shape(65, 16, 0))
+        self.assertEqual(decode_bucket_size(130), 192)
+        self.assertIsNone(decode_bucket_size(1025))
         device = torch.device("cuda")
         model = Network(tiny_config(32)).to(device).eval()
         graphs = StateGraphs(model, max_graphs=2)
+        decode_graphs = DecodeGraphs(graphs)
         gen = torch.Generator(device=device).manual_seed(77)
 
         def make_inputs(b, n, m):
@@ -429,18 +444,86 @@ class ModelTests(unittest.TestCase):
                     got_ctx[1], ref_ctx[1][:roots], atol=1e-2, rtol=1e-2
                 )
             self.assertEqual(len(graphs.buckets), 2)
-            # 原地刷新发布权重，无需重捕图即可输出新权重结果。
-            captures_before = graphs.captures
+            # 验证 compact_tables + decode_packed + DecodeGraphs 与 2D Eager 完全等价（含变长记录与零污染）。
+            tensors = make_inputs(3, 16, 12)
+            ctx, _, _ = graphs.evaluate(tensors, 3)
+            ent_lens, rec_lens = [10, 14, 16], [0, 5, 12]
+            entries = compact_tables(ctx[0], ctx[1], ent_lens, rec_lens)
+            tables, bases, total_rows = [], [], 0
+            for tbl, rl in entries:
+                tables.append(tbl)
+                bases.append(total_rows + rl)
+                total_rows += tbl.shape[0]
+            opt_counts = [4, 18, 9]
+            max_k = max(opt_counts)
+            actions_2d = torch.zeros(3, max_k, 11, device=device, dtype=torch.bfloat16)
+            mask_2d = torch.zeros(3, max_k, device=device, dtype=torch.bool)
+            ids_2d = torch.zeros(3, max_k, 22, device=device, dtype=torch.long)
+            for i, (k, n_i, m_i) in enumerate(zip(opt_counts, ent_lens, rec_lens)):
+                actions_2d[i, :k] = torch.randn(
+                    k, 11, device=device, dtype=torch.bfloat16, generator=gen
+                )
+                mask_2d[i, :k] = True
+                ids_2d[i, :k, 7:9] = torch.randint(
+                    -m_i, n_i, (k, 2), device=device, generator=gen
+                )
+                ids_2d[i, :k, 9:] = torch.randint(
+                    -m_i, n_i, (k, 13), device=device, generator=gen
+                )
+            empty_paths = torch.empty((0, 4), device=device, dtype=torch.long)
+            padded_ent = torch.zeros(3, 16, 32, device=device, dtype=torch.bfloat16)
+            padded_rec = torch.zeros(3, 12, 32, device=device, dtype=torch.bfloat16)
+            for i, (n_i, m_i) in enumerate(zip(ent_lens, rec_lens)):
+                padded_ent[i, :n_i] = ctx[0][i, :n_i]
+                if m_i:
+                    padded_rec[i, :m_i] = ctx[1][i, :m_i]
+            ref_2d = model.decode(
+                (padded_ent, padded_rec), actions_2d, mask_2d, ids_2d, empty_paths
+            )
+            ref_flat = torch.cat([ref_2d[i, :k] for i, k in enumerate(opt_counts)])
+            p_actions = torch.cat([actions_2d[i, :k] for i, k in enumerate(opt_counts)])
+            p_ids = torch.cat([ids_2d[i, :k] for i, k in enumerate(opt_counts)])
+            p_base = torch.cat(
+                [
+                    torch.full((k,), base, device=device, dtype=torch.long)
+                    for base, k in zip(bases, opt_counts)
+                ]
+            )
+            got_dec = decode_graphs.decode(
+                tables, total_rows, p_base, p_actions, p_ids, empty_paths
+            )
+            torch.testing.assert_close(got_dec, ref_flat, atol=2e-2, rtol=2e-2)
+            # 先跑较满桶再跑更小批次，确认尾部索引清零不越界、无残留污染。
+            got_small = decode_graphs.decode(
+                tables[:1], tables[0].shape[0], p_base[:4], p_actions[:4], p_ids[:4], empty_paths
+            )
+            torch.testing.assert_close(got_small, ref_flat[:4], atol=2e-2, rtol=2e-2)
+            # 原地刷新发布权重，状态图与解码图同步生效，均无需重捕。
+            captures_before = (graphs.captures, decode_graphs.captures)
             for p in model.parameters():
                 p.add_(0.05)
             graphs.publish(model)
-            tensors = make_inputs(6, 16, 0)
+            tensors = make_inputs(3, 16, 12)
             ref_ctx, ref_v, ref_aux = model.evaluate(*tensors)
-            got_ctx, got_v, got_aux = graphs.evaluate(tensors, 4)
-            self.assertEqual(graphs.captures, captures_before)
+            got_ctx, got_v, got_aux = graphs.evaluate(tensors, 3)
+            self.assertEqual(
+                (graphs.captures, decode_graphs.captures), captures_before
+            )
             torch.testing.assert_close(got_v, ref_v, atol=1e-2, rtol=1e-2)
             torch.testing.assert_close(
-                got_ctx[0], ref_ctx[0][:4], atol=1e-2, rtol=1e-2
+                got_ctx[0], ref_ctx[0][:3], atol=1e-2, rtol=1e-2
+            )
+            ref_dec_after = model.decode(
+                (padded_ent, padded_rec), actions_2d, mask_2d, ids_2d, empty_paths
+            )
+            ref_flat_after = torch.cat(
+                [ref_dec_after[i, :k] for i, k in enumerate(opt_counts)]
+            )
+            got_dec_after = decode_graphs.decode(
+                tables, total_rows, p_base, p_actions, p_ids, empty_paths
+            )
+            torch.testing.assert_close(
+                got_dec_after, ref_flat_after, atol=2e-2, rtol=2e-2
             )
 
     def test_value_pools_only_live_units_and_hands(self):
@@ -534,6 +617,8 @@ class ModelTests(unittest.TestCase):
         self.assertEqual(batch[3][:, 0].tolist(), [2, 2, 10, 10])
 
     def test_native_packing_equals_python(self):
+        from training.haojie.model import collate_options_packed
+
         config = Config(
             workers=1,
             games_per_worker=1,
@@ -561,6 +646,13 @@ class ModelTests(unittest.TestCase):
                             strict=True,
                         ):
                             self.assertTrue(torch.equal(a, b))
+                        if req.op == "decode":
+                            for a, b in zip(
+                                packer.pack_decode_packed([req], [7]),
+                                collate_options_packed([req.arrays], [7], "cpu"),
+                                strict=True,
+                            ):
+                                self.assertTrue(torch.equal(a, b))
                         seen.add(req.op)
                         batch.reply(
                             [

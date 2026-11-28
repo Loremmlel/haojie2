@@ -63,7 +63,7 @@ class RequestView(C.Structure):
 class ReplyView(C.Structure):
     _fields_ = [
         ("id", C.c_uint64),
-        ("data", C.POINTER(C.c_float)),
+        ("data", C.c_void_p),
         ("length", C.c_size_t),
         ("version", C.c_int64),
     ]
@@ -176,8 +176,75 @@ class PackedInputs:
             device[lo:hi].view(dtype).reshape(shape) for lo, hi, dtype, shape in spans
         )
 
+    def pack_decode_packed(self, requests, bases):
+        import torch
 
-@dataclass
+        b = len(requests)
+        sizes = [r.sizes[0] for r in requests]
+        total_opts = sum(sizes)
+        total_paths = sum(r.sizes[2] for r in requests)
+        layout = (
+            (torch.bfloat16, (total_opts, 11)),
+            (torch.int64, (total_opts, 22)),
+            (torch.int64, (total_paths, 4)),
+            (torch.int64, (total_opts,)),
+        )
+        spans = []
+        size = 0
+        for dtype, shape in layout:
+            offset = (size + 7) // 8 * 8
+            size = offset + math.prod(shape) * dtype.itemsize
+            spans.append((offset, size, dtype, shape))
+        slot = self.slot
+        self.slot ^= 1
+        if self.events[slot] is not None and not self.events[slot].query():
+            self.events[slot].synchronize()
+        host = self.host[slot]
+        if host is None or host.numel() < size:
+            host = self.host[slot] = torch.zeros(
+                size, dtype=torch.uint8, pin_memory=self.stream is not None
+            )
+        host = host[:size]
+        buffers = (Buffer * 3)(
+            Buffer(host.data_ptr() + spans[0][0], total_opts * 11),
+            Buffer(host.data_ptr() + spans[1][0], total_opts * 22),
+            Buffer(host.data_ptr() + spans[2][0], total_paths * 4),
+        )
+        indices = (C.c_size_t * b)(*[r._index for r in requests])
+        batch = requests[0]._batch()
+        if batch is None or batch.pool is None:
+            raise ValueError("拼批请求必须来自同一个存活的借用槽")
+        pool = batch.pool
+        pool.check(
+            pool.lib.hc_pool_pack(
+                pool.handle, batch.slot, indices, b, total_opts, total_paths, buffers, 3
+            )
+        )
+        # 将每条选项的上下文表基准偏移直接写入同一锁页缓冲，与选项特征一次完成 H2D。
+        lo, hi, _, _ = spans[3]
+        base_out = host[lo:hi].view(torch.int64).numpy()
+        off = 0
+        for base, sz in zip(bases, sizes):
+            end = off + sz
+            base_out[off:end] = base
+            off = end
+        if self.stream is None:
+            device = host.clone()
+        else:
+            compute = torch.cuda.current_stream(self.device)
+            with torch.cuda.stream(self.stream):
+                device = host.to(self.device, non_blocking=True)
+                event = self.events[slot] or torch.cuda.Event()
+                event.record(self.stream)
+                self.events[slot] = event
+            compute.wait_event(event)
+            device.record_stream(compute)
+        return tuple(
+            device[lo:hi].view(dtype).reshape(shape) for lo, hi, dtype, shape in spans
+        )
+
+
+@dataclass(slots=True)
 class PoolRequest:
     op: str
     context: int
@@ -209,18 +276,33 @@ class PoolRequest:
         return self._arrays
 
 
+_OP_NAMES = ("encode", "decode", "value")
+
+
 class RequestBatch:
     def __init__(self, pool, slot, count):
         self.pool = pool
         self.slot = slot
         self.requests = []
-        self.views = (BatchView * count)()
-        pool.check(pool.lib.hc_pool_request_views(pool.handle, slot, self.views, count))
-        for index, item in enumerate(self.views):
+        views = pool._batch_views[slot]
+        if views is None or len(views) < count:
+            views = pool._batch_views[slot] = (BatchView * max(count, 64))()
+        self.views = views
+        pool.check(pool.lib.hc_pool_request_views(pool.handle, slot, views, count))
+        batch_ref = weakref.ref(self)
+        append = self.requests.append
+        for index in range(count):
+            item = views[index]
             view = item.request
-            self.requests.append(
+            rlen = item.retained_len
+            retained = (
+                tuple((item.retained[j][0], item.retained[j][1]) for j in range(rlen))
+                if rlen
+                else ()
+            )
+            append(
                 PoolRequest(
-                    ("encode", "decode", "value")[view.kind],
+                    _OP_NAMES[view.kind],
                     view.context,
                     (
                         view.arrays[0].shape[0],
@@ -232,10 +314,10 @@ class RequestBatch:
                     view.game_id,
                     view.step,
                     view.model,
-                    weakref.ref(self),
+                    batch_ref,
                     index,
-                    tuple(item.token),
-                    tuple(tuple(item.retained[i]) for i in range(item.retained_len)),
+                    (item.token[0], item.token[1]),
+                    retained,
                 )
             )
 
@@ -246,19 +328,39 @@ class RequestBatch:
             np.ascontiguousarray(value, dtype=np.float32).reshape(-1)
             for value in outputs
         ]
-        views = (ReplyView * len(buffers))(
-            *[
-                ReplyView(
-                    request.id,
-                    value.ctypes.data_as(C.POINTER(C.c_float)),
-                    value.size,
-                    version,
-                )
-                for request, value, version in zip(self.requests, buffers, versions)
-            ]
-        )
+        count = len(buffers)
+        views = self.pool._reply_views[self.slot]
+        if views is None or len(views) < count:
+            views = self.pool._reply_views[self.slot] = (ReplyView * max(count, 64))()
+        for idx, (request, value, version) in enumerate(
+            zip(self.requests, buffers, versions)
+        ):
+            row = views[idx]
+            row.id = request.id
+            row.data = value.ctypes.data
+            row.length = value.size
+            row.version = version
         self.pool.check(
-            self.pool.lib.hc_pool_reply(self.pool.handle, self.slot, views, len(views))
+            self.pool.lib.hc_pool_reply(self.pool.handle, self.slot, views, count)
+        )
+
+    def reply_flat(self, pointers, lengths, versions, keep_alive=()):
+        count = len(self.requests)
+        if len(pointers) != count or len(lengths) != count or len(versions) != count:
+            raise ValueError("神经回复数量与请求不一致")
+        views = self.pool._reply_views[self.slot]
+        if views is None or len(views) < count:
+            views = self.pool._reply_views[self.slot] = (ReplyView * max(count, 64))()
+        for idx, request in enumerate(self.requests):
+            row = views[idx]
+            row.id = request.id
+            row.data = pointers[idx]
+            row.length = lengths[idx]
+            row.version = versions[idx]
+        # keep_alive 确保底层锁页数组与缓存数组在同步复制回 Rust 期间保持存活。
+        _ = keep_alive
+        self.pool.check(
+            self.pool.lib.hc_pool_reply(self.pool.handle, self.slot, views, count)
         )
 
     def close(self):
@@ -285,6 +387,8 @@ class NativePool:
     def __init__(self, config, audit=False, *, record_window=1):
         self.lib = library()
         self.lock = threading.Lock()
+        self._batch_views = [None, None]
+        self._reply_views = [None, None]
         signatures = {
             "new": ([C.c_char_p, C.c_size_t], C.c_void_p),
             "control": ([C.c_void_p, C.c_char_p, C.c_size_t], C.c_void_p),

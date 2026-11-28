@@ -38,7 +38,7 @@ class V5Network(EntityWDLNetwork):
 
     def pool_slots(self, auxiliary, valid):
         if self.slot_roles is None:
-            return (auxiliary * valid[..., None]).sum(2)
+            return (auxiliary * valid[..., None]).sum(-2)
         return super().pool_slots(auxiliary, valid)
 
     def encode(

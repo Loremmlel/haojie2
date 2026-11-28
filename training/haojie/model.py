@@ -216,11 +216,11 @@ class EntityWDLNetwork(nn.Module):
         return self.evaluate(*collate_states(items, device, pinned))[1]
 
     def pool_slots(self, auxiliary, valid):
-        # 单槽分别学习各特征的权重，同一材料列表内保持排列不变。
+        # 单槽分别学习各特征的权重，同一材料列表内保持排列不变；兼容 4D 批与 3D 紧凑批。
         auxiliary.masked_fill_(~valid[..., None], 0)
         auxiliary.mul_(self.slot_roles(self.aux_roles))
         counts = valid.sum(-1, keepdim=True, dtype=auxiliary.dtype).clamp_min_(1)
-        return auxiliary.sum(2) / counts
+        return auxiliary.sum(-2) / counts
 
     def decode(self, context, actions, mask, ids, paths):
         entities, records = context
@@ -258,6 +258,33 @@ class EntityWDLNetwork(nn.Module):
             -1,
         )
         return self.policy(features).squeeze(-1).masked_fill(~mask, -torch.inf)
+
+    def decode_packed(self, flat_table, opt_base, actions, ids, paths):
+        # 紧凑 1D 选项批：消除 (B, K) 矩形填充，直接按每条选项的基准偏移查各自上下文表。
+        refs = ids[:, 7:]
+        positions = refs + opt_base[:, None]
+        tokens = flat_table[positions]
+        valid = refs[:, 2:] != 0
+        selected = self.pool_slots(tokens[:, 2:], valid)
+        a = self.action(actions) + self.categories(
+            ids[:, :7] + self.category_offsets
+        ).sum(1)
+        if paths.shape[0]:
+            coords = paths[:, 1:].to(a.dtype) / self.path_scale
+            points = self.path(coords)
+            total = a.new_zeros(a.shape).index_add_(0, paths[:, 0], points)
+            a = a + total / (actions[:, 10:] * 256).clamp_min(1)
+        features = torch.cat(
+            (
+                a,
+                tokens[:, 0],
+                tokens[:, 1],
+                selected,
+                flat_table[opt_base],
+            ),
+            -1,
+        )
+        return self.policy(features).squeeze(-1)
 
     def description(self):
         return dict(
@@ -370,6 +397,40 @@ def collate_options(items, device, pinned=False):
             (np.arange(k) < sizes[:, None], torch.bool),
             (ids, torch.long),
             (paths, torch.long),
+        ),
+        device,
+        pinned,
+    )
+
+
+def collate_options_packed(items, bases, device, pinned=False):
+    sizes = np.array([len(item[0]) for item in items], dtype=np.int64)
+    total = int(sizes.sum())
+    dtype = (
+        np.uint16 if any(item[0].dtype == np.uint16 for item in items) else np.float32
+    )
+    features = np.empty((total, ACTION_FEATURES), dtype)
+    ids = np.empty((total, ACTION_IDS), np.int32)
+    paths = np.empty((sum(len(item[2]) for item in items), 4), np.int64)
+    opt_offset = 0
+    path_offset = 0
+    for f, index, points in items:
+        count = len(f)
+        features[opt_offset : opt_offset + count] = _feature_rows(f, dtype)
+        ids[opt_offset : opt_offset + count] = index
+        if len(points):
+            part = paths[path_offset : path_offset + len(points)]
+            part[:] = points
+            part[:, 0] += opt_offset
+            path_offset += len(points)
+        opt_offset += count
+    opt_base = np.repeat(np.asarray(bases, dtype=np.int64), sizes)
+    return _batch(
+        (
+            (features, torch.bfloat16),
+            (ids, torch.long),
+            (paths, torch.long),
+            (opt_base, torch.long),
         ),
         device,
         pinned,

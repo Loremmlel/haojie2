@@ -9,7 +9,7 @@ from pathlib import Path
 import torch
 
 from .compute import Compute
-from .state_graph import StateGraphs
+from .state_graph import DecodeGraphs, StateGraphs
 from .storage import Weights
 
 GPU_KEYS = (
@@ -54,11 +54,13 @@ class Executor(Compute):
             resident=self.inference_models,
         )
         self.state_graphs = None
+        self.decode_graphs = None
         if initial["optimizer"] is None:
             self.publish(self.published)
         self.state_graphs = StateGraphs.create(
             self.inference_model(self.published), self.device
         )
+        self.decode_graphs = DecodeGraphs.create(self.state_graphs)
         self.queued_requests = initial["stats"].get("inference_queue_requests", 0)
 
     def resolve(self, owner, message):
@@ -209,7 +211,7 @@ class InferenceWaves:
             if event is not None and not event.query():
                 event.synchronize()
             with self.executor.profile.stage("inference.reply"):
-                batch.reply(complete(), versions)
+                complete(batch, versions)
         self.executor.queued_requests += len(versions)
 
     def drain(self):
@@ -250,8 +252,12 @@ class InferenceWaves:
             for model in models.values():
                 if not hasattr(model, "_weights_ready"):
                     model._weights_ready = self.streams[0].record_event()
-                if slot:
-                    stream.wait_event(model._weights_ready)
+                ready = model._weights_ready
+                if ready is not None:
+                    if ready.query():
+                        model._weights_ready = None
+                    elif slot:
+                        stream.wait_event(ready)
             with torch.cuda.stream(stream):
                 event, complete = ex.infer(jobs, slot=slot, models=models)
             self.pending[slot] = (event, complete, batch, versions, models)

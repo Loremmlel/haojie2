@@ -1,4 +1,4 @@
-"""活跃发布版本的状态评估自动分桶 CUDA Graph；共享中间显存池并按 LRU 有界缓存。"""
+"""活跃发布版本的状态评估与紧凑解码自动分桶 CUDA Graph；按 LRU 有界缓存并共享只读权重。"""
 
 from collections import OrderedDict
 import copy
@@ -6,8 +6,9 @@ import os
 
 import torch
 
-_BATCH_BUCKETS = (8, 16, 24, 32, 48, 64)
+_BATCH_BUCKETS = (4, 8, 12, 16, 20, 24, 32, 48, 64)
 _RECORD_BUCKETS = (16, 32, 64, 128, 192, 256, 384, 512)
+_DECODE_BUCKETS = (32, 64, 128, 192, 256, 384, 512, 768, 1024)
 _MAX_ENTITIES = 128
 
 
@@ -33,17 +34,23 @@ def bucket_shape(b, n, m):
     return bb, bn, bm
 
 
+def decode_bucket_size(total_options):
+    if total_options <= 0:
+        return None
+    return _bucket_size(total_options, _DECODE_BUCKETS)
+
+
 class StateGraphs:
     """为当前活跃发布版本按 (B, N, M) 分桶懒捕获 CUDA Graph，消除 Python Eager 逐算子发射开销。"""
 
     @classmethod
-    def create(cls, model, device, *, max_graphs=16):
+    def create(cls, model, device, *, max_graphs=24):
         if device.type != "cuda" or os.environ.get("HAOJIE_CUDA_GRAPH") == "0":
             return None
         return cls(model, max_graphs=max_graphs)
 
     @torch.inference_mode()
-    def __init__(self, model, *, max_graphs=16):
+    def __init__(self, model, *, max_graphs=24):
         self.model = copy.deepcopy(model).eval().requires_grad_(False)
         self.device = next(self.model.parameters()).device
         self.max_graphs = max(1, int(max_graphs))
@@ -58,14 +65,22 @@ class StateGraphs:
         self.weights_ready.record(current)
         self.consumed = torch.cuda.Event()
         self.consumed.record(current)
+        self._consumers = [self.consumed]
+
+    def register_consumer(self, event):
+        self._consumers.append(event)
 
     @torch.inference_mode()
     def publish(self, model):
         stream = torch.cuda.current_stream(self.device)
-        stream.wait_event(self.consumed)
-        # 图直接绑定这组参数显存地址；原地更新后无需重捕任何 CUDA Graph。
+        for event in self._consumers:
+            stream.wait_event(event)
+        # 状态图与解码图共享这组只读参数显存地址；原地更新后无需重捕任何 CUDA Graph。
         torch._foreach_copy_(list(self.model.parameters()), list(model.parameters()))
         self.weights_ready.record(stream)
+
+    def mark_consumed(self, stream=None):
+        self.consumed.record(stream or torch.cuda.current_stream(self.device))
 
     @torch.inference_mode()
     def _capture(self, key):
@@ -115,7 +130,7 @@ class StateGraphs:
             return None
 
     @torch.inference_mode()
-    def evaluate(self, tensors, roots):
+    def evaluate(self, tensors, roots, *, clone_context=True):
         b, n = tensors[0].shape[:2]
         m = tensors[2].shape[1]
         key = bucket_shape(b, n, m)
@@ -128,33 +143,149 @@ class StateGraphs:
                 return None
         else:
             self.buckets.move_to_end(key)
-        bb, _, _ = key
+        bb, bn, bm = key
         inputs, graph, (context, values, aux) = bucket
         stream = torch.cuda.current_stream(self.device)
         stream.wait_event(self.weights_ready)
         stream.wait_event(self.consumed)
-        inputs[0][:b, :n].copy_(tensors[0])
-        inputs[1].fill_(False)
-        inputs[1][:b, :n].copy_(tensors[1])
+        if b < bb or n < bn:
+            inputs[1].fill_(False)
+        dsts = [
+            inputs[0][:b, :n],
+            inputs[1][:b, :n],
+            inputs[5][:b, :n],
+            inputs[7][:b, :n, :n],
+        ]
+        srcs = [tensors[0], tensors[1], tensors[5], tensors[7]]
+        if m:
+            if b < bb or m < bm:
+                inputs[3].fill_(False)
+            dsts.extend(
+                (
+                    inputs[2][:b, :m],
+                    inputs[3][:b, :m],
+                    inputs[4][:b, :m],
+                    inputs[6][:b, :m],
+                )
+            )
+            srcs.extend((tensors[2], tensors[3], tensors[4], tensors[6]))
+        elif bm:
+            inputs[3].fill_(False)
+        torch._foreach_copy_(dsts, srcs)
         # 多余 batch 槽保留第 0 列有效，避免整行全 -inf 的 softmax 产生 NaN。
         if b < bb:
             inputs[1][b:, 0].fill_(True)
-        if m:
-            inputs[2][:b, :m].copy_(tensors[2])
-            inputs[3].fill_(False)
-            inputs[3][:b, :m].copy_(tensors[3])
-            inputs[4][:b, :m].copy_(tensors[4])
-            inputs[6][:b, :m].copy_(tensors[6])
-        inputs[5][:b, :n].copy_(tensors[5])
-        inputs[7][:b, :n, :n].copy_(tensors[7])
         graph.replay()
-        result_ctx = (
-            (context[0][:roots, :n].clone(), context[1][:roots, :m].clone())
-            if roots
-            else (context[0][:0, :n], context[1][:0, :m])
-        )
+        if clone_context:
+            result_ctx = (
+                (context[0][:roots, :n].clone(), context[1][:roots, :m].clone())
+                if roots
+                else (context[0][:0, :n], context[1][:0, :m])
+            )
+        else:
+            result_ctx = (context[0][:roots, :n], context[1][:roots, :m])
         result_values = values[:b].clone()
         result_aux = aux[:roots].clone() if roots else aux[:0]
-        self.consumed.record(stream)
+        if clone_context:
+            self.consumed.record(stream)
         self.hits += 1
         return result_ctx, result_values, result_aux
+
+
+class DecodeGraphs:
+    """紧凑 1D 策略解码的自动分桶 CUDA Graph；独立显存池支持与状态图双流并发，共享只读权重。"""
+
+    @classmethod
+    def create(cls, state_graphs, *, max_table_rows=8192):
+        if state_graphs is None:
+            return None
+        return cls(state_graphs, max_table_rows=max_table_rows)
+
+    @torch.inference_mode()
+    def __init__(self, state_graphs, *, max_table_rows=8192):
+        self.model = state_graphs.model
+        self.device = state_graphs.device
+        self.weights_ready = state_graphs.weights_ready
+        self.max_table_rows = int(max_table_rows)
+        self.pool = torch.cuda.graph_pool_handle()
+        self.capture_stream = torch.cuda.Stream(device=self.device)
+        width = self.model.config.width
+        self.flat_table = torch.zeros(
+            (self.max_table_rows, width), device=self.device, dtype=torch.bfloat16
+        )
+        self.empty_paths = torch.empty((0, 4), device=self.device, dtype=torch.long)
+        self.buckets = {}
+        self.disabled = set()
+        self.hits = 0
+        self.captures = 0
+        current = torch.cuda.current_stream(self.device)
+        self.consumed = torch.cuda.Event()
+        self.consumed.record(current)
+        state_graphs.register_consumer(self.consumed)
+
+    @torch.inference_mode()
+    def _capture(self, bt):
+        self.capture_stream.wait_event(self.weights_ready)
+        self.capture_stream.wait_event(self.consumed)
+        try:
+            with torch.cuda.stream(self.capture_stream):
+                opt_base = torch.zeros((bt,), device=self.device, dtype=torch.long)
+                actions = torch.zeros(
+                    (bt, 11), device=self.device, dtype=torch.bfloat16
+                )
+                ids = torch.zeros((bt, 22), device=self.device, dtype=torch.long)
+                for _ in range(2):
+                    self.model.decode_packed(
+                        self.flat_table, opt_base, actions, ids, self.empty_paths
+                    )
+                self.capture_stream.synchronize()
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(
+                    graph,
+                    pool=self.pool,
+                    stream=self.capture_stream,
+                    capture_error_mode="thread_local",
+                ):
+                    logits = self.model.decode_packed(
+                        self.flat_table, opt_base, actions, ids, self.empty_paths
+                    )
+                self.capture_stream.synchronize()
+            self.buckets[bt] = ((opt_base, actions, ids), graph, logits)
+            self.captures += 1
+            return self.buckets[bt]
+        except torch.cuda.OutOfMemoryError:
+            self.disabled.add(bt)
+            torch.cuda.empty_cache()
+            return None
+
+    @torch.inference_mode()
+    def decode(self, tables, total_rows, opt_base, actions, ids, paths):
+        t = actions.shape[0]
+        if paths.shape[0] or total_rows > self.max_table_rows:
+            return None
+        bt = decode_bucket_size(t)
+        if bt is None or bt in self.disabled:
+            return None
+        bucket = self.buckets.get(bt)
+        if bucket is None:
+            bucket = self._capture(bt)
+            if bucket is None:
+                return None
+        (buf_base, buf_actions, buf_ids), graph, logits = bucket
+        stream = torch.cuda.current_stream(self.device)
+        stream.wait_event(self.weights_ready)
+        stream.wait_event(self.consumed)
+        torch.cat(tables, dim=0, out=self.flat_table[:total_rows])
+        torch._foreach_copy_(
+            (buf_base[:t], buf_actions[:t], buf_ids[:t]),
+            (opt_base, actions, ids),
+        )
+        # 清理多余尾槽的索引，防止上一批的大偏移在图内查表越界。
+        if t < bt:
+            buf_base[t:].zero_()
+            buf_ids[t:].zero_()
+        graph.replay()
+        result = logits[:t].clone()
+        self.consumed.record(stream)
+        self.hits += 1
+        return result

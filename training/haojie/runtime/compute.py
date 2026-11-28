@@ -10,6 +10,7 @@ from ..model import (
     Network,
     collate_states,
     collate_options,
+    collate_options_packed,
     device_for_bf16,
 )
 from ..profiling import Profile
@@ -46,6 +47,26 @@ def pack_context(rows):
             targets.append(result[i, : row.shape[0]])
     torch._foreach_copy_(targets, sources)
     return result
+
+
+def compact_tables(entities, records, entity_lens, record_lens):
+    # 直接预拼单样本查找表 [records.flip(0), entities]，消除每次解码时的二次打包与翻转。
+    d = entities.shape[-1]
+    max_m = records.shape[1]
+    flipped = records.flip(1) if max_m else None
+    tables, sources, targets = [], [], []
+    for i, (n, m) in enumerate(zip(entity_lens, record_lens)):
+        table = entities.new_empty((m + n, d))
+        if m:
+            sources.append(flipped[i, max_m - m :])
+            targets.append(table[:m])
+        if n:
+            sources.append(entities[i, :n])
+            targets.append(table[m:])
+        tables.append((table, m))
+    if targets:
+        torch._foreach_copy_(targets, sources)
+    return tables
 
 
 class Inference:
@@ -86,8 +107,9 @@ class Inference:
         start = time.perf_counter()
         with torch.inference_mode():
             for (version, op), indices in grouped.items():
-                with self.profile.stage("inference.group_sort"):
-                    indices.sort(key=lambda i: jobs[i][1].sizes[0])
+                if op == "state":
+                    with self.profile.stage("inference.group_sort"):
+                        indices.sort(key=lambda i: jobs[i][1].sizes[0])
                 with self.profile.stage("inference.model_lookup"):
                     model = (
                         models[version]
@@ -104,12 +126,12 @@ class Inference:
                         requests = [jobs[i][1] for i in selection]
                         self.profile.observe(op + ".batch", len(selection))
                         sizes = [r.sizes[0] for r in requests]
-                        padded = (max(sizes) + 7) // 8 * 8
                         self.profile.observe(op + ".elements", sum(sizes))
-                        self.profile.observe(
-                            op + ".padded_elements", len(sizes) * padded
-                        )
                         if op == "state":
+                            padded = (max(sizes) + 7) // 8 * 8
+                            self.profile.observe(
+                                "state.padded_elements", len(sizes) * padded
+                            )
                             self.profile.observe("state.encode_rows", roots)
                             self.profile.observe(
                                 "state.value_rows", len(selection) - roots
@@ -127,34 +149,35 @@ class Inference:
                                 "state.padded_records",
                                 len(records) * ((max(records) + 7) // 8 * 8),
                             )
+                        else:
+                            self.profile.observe("decode.padded_elements", sum(sizes))
                     sampled = self.profile.select(op, 32, len(selection))
                     cuda = sampled and self.device.type == "cuda"
                     native = self.device.type == "cuda" and hasattr(
                         jobs[selection[0]][1], "_batch"
                     )
-                    if native:
-                        if not hasattr(self, "packed_inputs"):
-                            self.packed_inputs = PackedInputs(self.device)
-                        with self.profile.stage("inference." + op + ".native_pack"):
-                            native_tensors = self.packed_inputs.pack(
-                                [jobs[i][1] for i in selection]
-                            )
-                    else:
-                        native_tensors = None
                     if op == "state":
-                        tensors = native_tensors or collate_states(
-                            [jobs[i][1].arrays for i in selection],
-                            self.device,
-                            pinned=self.device.type == "cuda",
-                            profile=self.profile,
-                            scope="inference.state",
-                        )
+                        if native:
+                            if not hasattr(self, "packed_inputs"):
+                                self.packed_inputs = PackedInputs(self.device)
+                            with self.profile.stage("inference.state.native_pack"):
+                                tensors = self.packed_inputs.pack(
+                                    [jobs[i][1] for i in selection]
+                                )
+                        else:
+                            tensors = collate_states(
+                                [jobs[i][1].arrays for i in selection],
+                                self.device,
+                                pinned=self.device.type == "cuda",
+                                profile=self.profile,
+                                scope="inference.state",
+                            )
+                        graphs = getattr(self, "state_graphs", None)
                         with self.profile.stage(
                             "inference.state.network_submit", cuda=cuda
                         ):
-                            graphs = getattr(self, "state_graphs", None)
                             graphed = (
-                                graphs.evaluate(tensors, roots)
+                                graphs.evaluate(tensors, roots, clone_context=False)
                                 if graphs is not None
                                 and version == getattr(self, "published", None)
                                 else None
@@ -164,63 +187,106 @@ class Inference:
                             else:
                                 context, values, aux = model.evaluate(*tensors)
                         if self.profile.enabled:
-                            self.profile.observe("state.graph_hit", int(graphed is not None))
-                        with self.profile.stage(
-                            "inference.state.pack_submit", cuda=cuda
-                        ):
-                            if roots:
-                                parts.append(
-                                    torch.cat(
-                                        (values[:roots, None], aux[:roots]), 1
-                                    ).reshape(-1)
-                                )
-                                layouts.append((selection[:roots], 5))
-                            if roots < len(selection):
-                                parts.append(values[roots:])
-                                layouts.append((selection[roots:], 1))
-                        with self.profile.stage(
-                            "inference.state.scatter_cache", cuda=cuda
-                        ):
-                            encoded = selection[:roots]
-                            if encoded:
-                                columns = [
-                                    compact_rows(
-                                        t, [jobs[i][1].sizes[axis] for i in encoded]
+                            self.profile.observe(
+                                "state.graph_hit", int(graphed is not None)
+                            )
+                        try:
+                            with self.profile.stage(
+                                "inference.state.pack_submit", cuda=cuda
+                            ):
+                                if roots:
+                                    parts.append(
+                                        torch.cat(
+                                            (values[:roots, None], aux[:roots]), 1
+                                        ).reshape(-1)
                                     )
-                                    for axis, t in enumerate(context)
-                                ]
-                                for i, row_context in zip(encoded, zip(*columns)):
-                                    _, request, owner = jobs[i]
-                                    self.contexts.setdefault(owner, {})[
-                                        request.context, version
-                                    ] = row_context
+                                    layouts.append((selection[:roots], 5))
+                                if roots < len(selection):
+                                    parts.append(values[roots:])
+                                    layouts.append((selection[roots:], 1))
+                            with self.profile.stage(
+                                "inference.state.scatter_cache", cuda=cuda
+                            ):
+                                encoded = selection[:roots]
+                                if encoded:
+                                    rows = compact_tables(
+                                        context[0],
+                                        context[1],
+                                        [jobs[i][1].sizes[0] for i in encoded],
+                                        [jobs[i][1].sizes[1] for i in encoded],
+                                    )
+                                    for i, entry in zip(encoded, rows):
+                                        _, request, owner = jobs[i]
+                                        self.contexts.setdefault(owner, {})[
+                                            request.context, version
+                                        ] = entry
+                        finally:
+                            if graphed is not None:
+                                graphs.mark_consumed()
                         self.stats["inference_roots"] += roots
                         self.stats["inference_values"] += len(selection) - roots
                     else:
                         with self.profile.stage(
                             "inference.decode.context_pack", cuda=cuda
                         ):
-                            contexts = [
-                                self.contexts[jobs[i][2]][(jobs[i][1].context, version)]
-                                for i in selection
-                            ]
-                            context = tuple(
-                                pack_context(rows) for rows in zip(*contexts)
+                            tables, bases = [], []
+                            total_rows = 0
+                            for i in selection:
+                                table, rec_len = self.contexts[jobs[i][2]][
+                                    (jobs[i][1].context, version)
+                                ]
+                                tables.append(table)
+                                bases.append(total_rows + rec_len)
+                                total_rows += table.shape[0]
+                        if native:
+                            if not hasattr(self, "packed_inputs"):
+                                self.packed_inputs = PackedInputs(self.device)
+                            with self.profile.stage("inference.decode.native_pack"):
+                                actions, ids, paths, opt_base = (
+                                    self.packed_inputs.pack_decode_packed(
+                                        [jobs[i][1] for i in selection], bases
+                                    )
+                                )
+                        else:
+                            actions, ids, paths, opt_base = collate_options_packed(
+                                [jobs[i][1].arrays for i in selection],
+                                bases,
+                                self.device,
+                                pinned=self.device.type == "cuda",
                             )
-                        tensors = native_tensors or collate_options(
-                            [jobs[i][1].arrays for i in selection],
-                            self.device,
-                            pinned=self.device.type == "cuda",
-                        )
+                        decode_graphs = getattr(self, "decode_graphs", None)
                         with self.profile.stage(
                             "inference.decode.network_submit", cuda=cuda
                         ):
-                            packed_tensor = model.decode(context, *tensors)
+                            graphed_logits = (
+                                decode_graphs.decode(
+                                    tables, total_rows, opt_base, actions, ids, paths
+                                )
+                                if decode_graphs is not None
+                                and version == getattr(self, "published", None)
+                                else None
+                            )
+                            if graphed_logits is not None:
+                                packed_logits = graphed_logits
+                            else:
+                                flat_table = (
+                                    tables[0]
+                                    if len(tables) == 1
+                                    else torch.cat(tables, dim=0)
+                                )
+                                packed_logits = model.decode_packed(
+                                    flat_table, opt_base, actions, ids, paths
+                                )
+                        if self.profile.enabled:
+                            self.profile.observe(
+                                "decode.graph_hit", int(graphed_logits is not None)
+                            )
                         self.stats["inference_decodes"] += len(selection)
-                        parts.append(packed_tensor.reshape(-1))
-                        layouts.append((selection, packed_tensor.shape[1]))
+                        parts.append(packed_logits)
+                        layouts.append((selection, None))
                     self.stats["inference_batches"] += 1
             ready = None
+            flat = None
             if parts:
                 values = parts[0] if len(parts) == 1 else torch.cat(parts)
                 if slot is None:
@@ -240,7 +306,7 @@ class Inference:
                         flat = host.numpy()
                         ready = torch.cuda.current_stream(self.device).record_event()
 
-        def finish():
+        if slot is None:
             if parts:
                 self.stats["inference_waves"] += 1
                 self.profile.collect()
@@ -248,7 +314,7 @@ class Inference:
                 for selection, stride in layouts:
                     for i in selection:
                         version, req, owner = jobs[i]
-                        size = req.sizes[0] if req.op == "decode" else stride
+                        size = req.sizes[0] if stride is None else stride
                         output[i] = flat[offset : offset + size].copy()
                         if (
                             req.op == "encode"
@@ -258,11 +324,51 @@ class Inference:
                             self.current_encodings.setdefault(owner, {})[
                                 req.token, version
                             ] = (self.contexts[owner][req.context, version], output[i])
-                        offset += stride
+                        offset += size
             self.stats["inference_seconds"] += time.perf_counter() - start
             return output
 
-        return finish() if slot is None else (ready, finish)
+        def finish(batch, versions):
+            n_jobs = len(jobs)
+            pointers = [0] * n_jobs
+            lengths = [0] * n_jobs
+            keep_alive = [flat] if flat is not None else []
+            for i, cached in enumerate(output):
+                if cached is not None:
+                    pointers[i] = cached.ctypes.data
+                    lengths[i] = cached.size
+                    keep_alive.append(cached)
+            if parts:
+                self.stats["inference_waves"] += 1
+                self.profile.collect()
+                base_addr = flat.ctypes.data
+                has_cache = hasattr(self, "current_encodings")
+                offset = 0
+                for selection, stride in layouts:
+                    if stride is None:
+                        for i in selection:
+                            size = jobs[i][1].sizes[0]
+                            pointers[i] = base_addr + offset * 4
+                            lengths[i] = size
+                            offset += size
+                    else:
+                        for i in selection:
+                            pointers[i] = base_addr + offset * 4
+                            lengths[i] = stride
+                            if has_cache:
+                                version, req, owner = jobs[i]
+                                if req.op == "encode" and hasattr(req, "token"):
+                                    self.current_encodings.setdefault(owner, {})[
+                                        req.token, version
+                                    ] = (
+                                        self.contexts[owner][req.context, version],
+                                        flat[offset : offset + stride].copy(),
+                                    )
+                            offset += stride
+            self.stats["inference_seconds"] += time.perf_counter() - start
+            batch.reply_flat(pointers, lengths, versions, keep_alive)
+
+        return ready, finish
 
 
 class Compute(Inference):

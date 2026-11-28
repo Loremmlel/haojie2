@@ -70,10 +70,12 @@ pub unsafe extern "C" fn hc_pool_pack(
                 .checked_mul(22)
                 .and(m.checked_mul(4))
                 .and(count.checked_mul(n)),
+            3 => n.checked_mul(22).and(m.checked_mul(4)),
             0 if count == 0 => Some(0),
             _ => return Err("拼批缓冲布局无效".into()),
         };
         strides.ok_or("拼批形状溢出")?;
+        let mut opt_offset: usize = 0;
         let mut path_offset = 0;
         for (i, &slot) in indices.iter().enumerate() {
             let req = &requests.get(slot).ok_or("无效请求槽")?.request;
@@ -100,6 +102,41 @@ pub unsafe extern "C" fn hc_pool_pack(
                 for (j, row) in bundle.relations.chunks_exact(size * 8).enumerate() {
                     bf16(row, &mut dst[j * n * 8..(j + 1) * n * 8]);
                 }
+            } else if length == 3 {
+                use crate::learning::encoding::{ACTION_FEATURES, ACTION_IDS};
+                let size = req.option_count;
+                let end = opt_offset.checked_add(size).ok_or("紧凑候选偏移溢出")?;
+                if size == 0
+                    || end > n
+                    || req.options.features.len() != size * ACTION_FEATURES
+                    || req.options.ids.len() != size * ACTION_IDS
+                {
+                    return Err("紧凑候选拼批布局无效".into());
+                }
+                let features = out[0].row::<u16>(0, n * ACTION_FEATURES)?;
+                bf16(
+                    &req.options.features,
+                    &mut features[opt_offset * ACTION_FEATURES..end * ACTION_FEATURES],
+                );
+                let action_ids = out[1].row::<i64>(0, n * ACTION_IDS)?;
+                ids(
+                    &req.options.ids,
+                    &mut action_ids[opt_offset * ACTION_IDS..end * ACTION_IDS],
+                );
+                let paths = out[2].row::<i64>(0, m * 4)?;
+                for point in req.options.paths.as_chunks::<4>().0 {
+                    let dst = paths
+                        .get_mut(path_offset..path_offset + 4)
+                        .ok_or("路径拼批过短")?;
+                    dst.copy_from_slice(&[
+                        opt_offset as i64 + i64::from(point[0]),
+                        i64::from(point[1]),
+                        i64::from(point[2]),
+                        i64::from(point[3]),
+                    ]);
+                    path_offset += 4;
+                }
+                opt_offset = end;
             } else {
                 use crate::learning::encoding::{ACTION_FEATURES, ACTION_IDS};
                 let size = req.option_count;
@@ -131,6 +168,9 @@ pub unsafe extern "C" fn hc_pool_pack(
                     path_offset += 4;
                 }
             }
+        }
+        if length == 3 && (opt_offset != n || path_offset != m * 4) {
+            return Err("紧凑候选拼批长度与实际数据不符".into());
         }
         if length == 4 && path_offset != m * 4 {
             return Err("路径拼批长度与实际路径不符".into());
@@ -210,6 +250,72 @@ mod tests {
             unsafe { input(buffers[1].data.cast::<u8>(), n) }.unwrap()[0],
             1
         );
+    }
+
+    #[test]
+    fn packed_decode_concatenates_variable_options_and_rebases_paths() {
+        use crate::learning::ffi::Options;
+        let pool = Pool::new(json!({"workers":1})).unwrap();
+        let host = Host::new(713).unwrap();
+        let info = host.info_typed(0).unwrap();
+        let opt_a = Arc::new(Options {
+            features: Arc::from(vec![1.0_f32; 2 * 11]),
+            ids: Arc::from((0..2 * 22).collect::<Vec<i32>>()),
+            paths: Arc::from(vec![1_i32, 3, 4, 0]),
+        });
+        let opt_b = Arc::new(Options {
+            features: Arc::from(vec![2.0_f32; 3 * 11]),
+            ids: Arc::from((100..100 + 3 * 22).collect::<Vec<i32>>()),
+            paths: Arc::from(vec![2_i32, 5, 6, 1]),
+        });
+        let mut held = pool.request_batch(0).unwrap().lock().unwrap();
+        for (idx, (count, options)) in [(2, opt_a), (3, opt_b)].into_iter().enumerate() {
+            held.push(RequestEnvelope {
+                id: idx as u64 + 1,
+                lane: 0,
+                game_id: 0,
+                step: 0,
+                model: 1,
+                at: Instant::now(),
+                replied: false,
+                retained: vec![],
+                request: Request {
+                    kind: 1,
+                    context: 0,
+                    option_count: count,
+                    key: info.key.clone(),
+                    bundle: None,
+                    options,
+                },
+            });
+        }
+        drop(held);
+        let mut features = vec![0_u16; 5 * 11];
+        let mut ids_buf = vec![0_i64; 5 * 22];
+        let mut paths = vec![0_i64; 2 * 4];
+        let mut buffers = [
+            Buffer {
+                data: features.as_mut_ptr().cast(),
+                len: features.len(),
+            },
+            Buffer {
+                data: ids_buf.as_mut_ptr().cast(),
+                len: ids_buf.len(),
+            },
+            Buffer {
+                data: paths.as_mut_ptr().cast(),
+                len: paths.len(),
+            },
+        ];
+        let indices = [0_usize, 1];
+        assert_eq!(
+            unsafe { hc_pool_pack(&pool, 0, indices.as_ptr(), 2, 5, 2, buffers.as_mut_ptr(), 3) },
+            1
+        );
+        assert_eq!(ids_buf[0], 0);
+        assert_eq!(ids_buf[2 * 22], 100);
+        // 第二条请求有 2 个前置选项，因此其路径索引 2 重基为 4。
+        assert_eq!(paths, vec![1, 3, 4, 0, 4, 5, 6, 1]);
     }
 
     #[test]
