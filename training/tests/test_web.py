@@ -124,10 +124,36 @@ class WebTests(unittest.TestCase):
                         "start", "run", revision=0, session="previous-service"
                     )
                 self.assertIsNone(control.process)
+                # 同端口不能静默重复监听，防止旧控制台抢占本机请求。
+                with self.assertRaises(OSError):
+                    server(control, http.server_port)
             finally:
                 http.shutdown()
                 http.server_close()
                 thread.join()
+                control.close()
+
+    def test_deleted_selected_run_resets_controller_to_idle(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(
+            Controller, "_sample_loop"
+        ):
+            control = Controller(folder)
+            try:
+                path = control.directory("old-run")
+                path.mkdir()
+                (path / "status.json").write_text(
+                    json.dumps({"config": defaults(), "updates": 99}), encoding="utf-8"
+                )
+                control.control("select", name="old-run", revision=0, session=control.session)
+                self.assertEqual(control.name, "old-run")
+                (path / "status.json").unlink()
+                path.rmdir()
+                snap = control.snapshot()
+                self.assertIsNone(snap["run"])
+                self.assertEqual(snap["state"], "idle")
+                self.assertEqual(snap["stats"], {})
+                self.assertEqual(snap["history"], [])
+            finally:
                 control.close()
 
 

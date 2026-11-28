@@ -83,6 +83,17 @@ class Controller:
     def snapshot(self, since=0):
         with self.lock:
             alive = self.process is not None and self.process.poll() is None
+            if not alive and self.name and not self.directory(self.name).exists():
+                self.name = None
+                self.state = "idle"
+                self.message = "先前选中的训练目录已移除，请选择已有训练或新建训练。"
+                self.config = defaults()
+                self.stats = {}
+                self.history.clear()
+                self.logs.clear()
+                self.rates = {}
+                self.last_status = self.rate_base = self.loss_update = None
+                self.revision += 1
             return dict(
                 run=self.name,
                 state=self.state,

@@ -113,6 +113,7 @@ export default function App() {
     latest.current = data;
     if (previous?.run && !data.run) {
       setCreating(true);
+      setDraft(schema?.defaults || data.config);
       setName(freshName());
       setDrawerOpen(true);
     }

@@ -2,12 +2,23 @@
 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 from pathlib import Path
 import signal
+import socket
 from urllib.parse import urlsplit, parse_qs
 
 from .controller import Controller
 from .settings import defaults, schema
+
+
+class LocalServer(ThreadingHTTPServer):
+    allow_reuse_address = os.name != "nt"
+
+    def server_bind(self):
+        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
 
 
 def server(controller, port):
@@ -89,7 +100,7 @@ def server(controller, port):
             except (ValueError, TypeError, KeyError, OSError) as error:
                 self.reply(400, {"error": str(error)})
 
-    return ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    return LocalServer(("127.0.0.1", port), Handler)
 
 
 def serve(root, port):
