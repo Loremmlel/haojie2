@@ -152,7 +152,19 @@ class Inference:
                         with self.profile.stage(
                             "inference.state.network_submit", cuda=cuda
                         ):
-                            context, values, aux = model.evaluate(*tensors)
+                            graphs = getattr(self, "state_graphs", None)
+                            graphed = (
+                                graphs.evaluate(tensors, roots)
+                                if graphs is not None
+                                and version == getattr(self, "published", None)
+                                else None
+                            )
+                            if graphed is not None:
+                                context, values, aux = graphed
+                            else:
+                                context, values, aux = model.evaluate(*tensors)
+                        if self.profile.enabled:
+                            self.profile.observe("state.graph_hit", int(graphed is not None))
                         with self.profile.stage(
                             "inference.state.pack_submit", cuda=cuda
                         ):

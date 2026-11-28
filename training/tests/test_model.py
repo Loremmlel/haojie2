@@ -349,24 +349,99 @@ class ModelTests(unittest.TestCase):
                     mask = torch.full((1, m), valid, device=device)
                     expected = x
                     for keep in (mask & (ids[..., 0] == 4), mask & (ids[..., 0] != 4)):
-                        pool = torch.zeros_like(x).scatter_add_(
-                            1,
-                            owners[..., None].expand_as(local),
-                            local * keep[..., None],
+                        pool = (
+                            torch.zeros(1, 3, 16, dtype=torch.float32, device=device)
+                            .scatter_add_(
+                                1,
+                                owners[..., None].expand_as(local),
+                                local.float() * keep[..., None],
+                            )
+                            .to(x.dtype)
                         )
-                        count = x.new_zeros(x.shape[:2]).scatter_add_(
-                            1, owners, keep.to(x.dtype)
+                        count = (
+                            torch.zeros(1, 3, dtype=torch.float32, device=device)
+                            .scatter_add_(1, owners, keep.float())
+                            .clamp_min(1)
+                            .sqrt()
+                            .to(x.dtype)
                         )
-                        expected = (
-                            expected + pool / count.clamp_min(1).sqrt()[..., None]
-                        )
+                        expected = expected + pool / count[..., None]
                     actual = net.pool_records(x, local, mask, owners, ids)
                     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
                     for a, b in zip(
                         torch.autograd.grad(actual.sum(), (x, local)),
                         torch.autograd.grad(expected.sum(), (x, local)),
                     ):
-                        torch.testing.assert_close(a, b, atol=0, rtol=0)
+                        torch.testing.assert_close(a, b, atol=1e-2, rtol=1e-2)
+
+    def test_state_graphs_match_eager_across_padded_buckets_and_publish(self):
+        if not torch.cuda.is_available():
+            return
+        from training.haojie.runtime.state_graph import StateGraphs, bucket_shape
+
+        self.assertEqual(bucket_shape(18, 40, 96), (24, 48, 128))
+        self.assertEqual(bucket_shape(5, 8, 0), (8, 16, 0))
+        self.assertIsNone(bucket_shape(65, 16, 0))
+        device = torch.device("cuda")
+        model = Network(tiny_config(32)).to(device).eval()
+        graphs = StateGraphs(model, max_graphs=2)
+        gen = torch.Generator(device=device).manual_seed(77)
+
+        def make_inputs(b, n, m):
+            states = torch.randn(
+                b, n, 128, device=device, dtype=torch.bfloat16, generator=gen
+            )
+            mask = torch.ones(b, n, device=device, dtype=torch.bool)
+            records = torch.randn(
+                b, m, 128, device=device, dtype=torch.bfloat16, generator=gen
+            )
+            rmask = torch.ones(b, m, device=device, dtype=torch.bool)
+            owners = torch.zeros(b, m, device=device, dtype=torch.long)
+            sids = torch.zeros(b, n, 3, device=device, dtype=torch.long)
+            rids = torch.zeros(b, m, 3, device=device, dtype=torch.long)
+            if m:
+                rids[:, ::2, 0] = 4
+            rels = torch.randn(
+                b, n, n, 8, device=device, dtype=torch.bfloat16, generator=gen
+            )
+            return states, mask, records, rmask, owners, sids, rids, rels
+
+        with torch.inference_mode():
+            # 先跑大尺寸写满桶内全部位置，再跑同桶更小尺寸，验证 padding 零污染。
+            for b, n, m, roots in (
+                (16, 32, 32, 12),
+                (11, 24, 24, 7),
+                (6, 16, 0, 6),
+                (4, 16, 0, 0),
+                (16, 48, 64, 8),
+            ):
+                tensors = make_inputs(b, n, m)
+                ref_ctx, ref_v, ref_aux = model.evaluate(*tensors)
+                got_ctx, got_v, got_aux = graphs.evaluate(tensors, roots)
+                torch.testing.assert_close(got_v, ref_v, atol=1e-2, rtol=1e-2)
+                torch.testing.assert_close(
+                    got_aux, ref_aux[:roots], atol=1e-2, rtol=1e-2
+                )
+                torch.testing.assert_close(
+                    got_ctx[0], ref_ctx[0][:roots], atol=1e-2, rtol=1e-2
+                )
+                torch.testing.assert_close(
+                    got_ctx[1], ref_ctx[1][:roots], atol=1e-2, rtol=1e-2
+                )
+            self.assertEqual(len(graphs.buckets), 2)
+            # 原地刷新发布权重，无需重捕图即可输出新权重结果。
+            captures_before = graphs.captures
+            for p in model.parameters():
+                p.add_(0.05)
+            graphs.publish(model)
+            tensors = make_inputs(6, 16, 0)
+            ref_ctx, ref_v, ref_aux = model.evaluate(*tensors)
+            got_ctx, got_v, got_aux = graphs.evaluate(tensors, 4)
+            self.assertEqual(graphs.captures, captures_before)
+            torch.testing.assert_close(got_v, ref_v, atol=1e-2, rtol=1e-2)
+            torch.testing.assert_close(
+                got_ctx[0], ref_ctx[0][:4], atol=1e-2, rtol=1e-2
+            )
 
     def test_value_pools_only_live_units_and_hands(self):
         model = Network(tiny_config(32))

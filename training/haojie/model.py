@@ -181,28 +181,22 @@ class EntityWDLNetwork(nn.Module):
         if record_mask.device.type == "cpu" and not record_mask.any():
             return x + local[:, :0].sum() if torch.is_grad_enabled() else x
         grave = record_ids[..., 0] == 4
-        masks = (record_mask & grave, record_mask & ~grave)
-        denominators = None
-        if local.shape[1] <= 256:
-            counts = x.new_zeros((*x.shape[:2], 2), dtype=torch.float32)
-            counts.scatter_add_(
-                1, owners[..., None].expand(-1, -1, 2), torch.stack(masks, -1).float()
-            )
-            denominators = counts.clamp_min_(1).sqrt_().to(x.dtype)
-        for i, selected in enumerate(masks):
-            pooled = torch.zeros_like(x).scatter_add_(
-                1, owners[..., None].expand_as(local), local * selected[..., None]
-            )
-            if denominators is None:
-                # 长记录的 BF16 累加可能在 256 停止，保留基线对应设备的舍入。
-                counts = x.new_zeros(x.shape[:2]).scatter_add_(
-                    1, owners, selected.to(x.dtype)
-                )
-                divisor = counts.clamp_min_(1).sqrt_()
-            else:
-                divisor = denominators[..., i]
-            x = x + pooled / divisor[..., None]
-        return x
+        n = x.shape[1]
+        # 用稠密归约矩阵走单次 TensorCore bmm 替代 scatter_add_：
+        # 既消除大量墓地集中归约到全局槽 0 的原子锁拥堵，又保持确定性与精确计数。
+        one_hot = F.one_hot(owners, n).to(local.dtype)
+        weights = torch.cat(
+            (
+                one_hot * (record_mask & grave)[..., None],
+                one_hot * (record_mask & ~grave)[..., None],
+            ),
+            dim=2,
+        ).transpose(1, 2)
+        counts = (
+            weights.float().sum(-1, keepdim=True).clamp_min_(1).sqrt_().to(x.dtype)
+        )
+        pooled = (torch.bmm(weights, local) / counts).unflatten(1, (2, n))
+        return x + pooled[:, 0] + pooled[:, 1]
 
     def value_features(self, x, states, mask, state_ids):
         live = (

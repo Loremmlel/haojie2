@@ -9,6 +9,7 @@ from pathlib import Path
 import torch
 
 from .compute import Compute
+from .state_graph import StateGraphs
 from .storage import Weights
 
 GPU_KEYS = (
@@ -52,8 +53,12 @@ class Executor(Compute):
             initial["history"],
             resident=self.inference_models,
         )
+        self.state_graphs = None
         if initial["optimizer"] is None:
             self.publish(self.published)
+        self.state_graphs = StateGraphs.create(
+            self.inference_model(self.published), self.device
+        )
         self.queued_requests = initial["stats"].get("inference_queue_requests", 0)
 
     def resolve(self, owner, message):
@@ -106,6 +111,8 @@ class Executor(Compute):
         self.published = version
         self.trim_inference_models(self.config.inference_model_limit - 1)
         self.inference_models[version] = copy.deepcopy(self.model).eval()
+        if self.state_graphs is not None:
+            self.state_graphs.publish(self.model)
         self.prune_models()
 
     def report(self):
