@@ -4,7 +4,10 @@ use crate::{
     learning::{
         ffi::{Bundle, Host, Info},
         random::Random,
-        search::{Progress, Repetitions, Reply, Request, Search, SearchResult, Supervision, Tree},
+        search::{
+            DEFAULT_STEP_LIMIT, Progress, Repetitions, Reply, Request, Search, SearchResult,
+            Supervision, Tree,
+        },
         timing::{self, Phase},
     },
     model::Command,
@@ -31,6 +34,7 @@ pub struct Lane {
     root_rng: Option<Random>,
     root_temperature: Option<f64>,
     root_simulations: Option<usize>,
+    root_step_limit: Option<usize>,
     root_teacher: Option<Value>,
     tree: Tree,
     search: Option<Search>,
@@ -71,6 +75,7 @@ impl Lane {
             root_rng: None,
             root_temperature: restored["root_temperature"].as_f64(),
             root_simulations: restored["root_simulations"].as_u64().map(|n| n as usize),
+            root_step_limit: restored["root_step_limit"].as_u64().map(|n| n as usize),
             root_teacher: None,
             tree: serde_json::from_value(
                 restored
@@ -124,20 +129,30 @@ impl Lane {
                     .teacher_next(self.game["difficulty"].as_str().unwrap_or("easy"))?;
                 return Ok(Advanced::Record(self.commit(command, None, None)?));
             }
-            self.search = Some(Search::new(
-                *self
-                    .root_simulations
-                    .get_or_insert_with(|| self.config.simulations.load(Ordering::Relaxed)),
-                self.config.depth,
-                *self.root_temperature.get_or_insert_with(|| {
-                    if evaluation {
-                        0.
-                    } else {
-                        self.config.temperature.load()
-                    }
-                }),
-                self.config.audit,
-            ));
+            let step_limit = *self.root_step_limit.get_or_insert_with(|| {
+                if evaluation {
+                    DEFAULT_STEP_LIMIT
+                } else {
+                    self.config.step_limit.load(Ordering::Relaxed)
+                }
+            });
+            self.search = Some(
+                Search::new(
+                    *self
+                        .root_simulations
+                        .get_or_insert_with(|| self.config.simulations.load(Ordering::Relaxed)),
+                    self.config.depth,
+                    *self.root_temperature.get_or_insert_with(|| {
+                        if evaluation {
+                            0.
+                        } else {
+                            self.config.temperature.load()
+                        }
+                    }),
+                    self.config.audit,
+                )
+                .with_step_limit(step_limit),
+            );
         }
         match self.search.as_mut().unwrap().advance(
             &mut self.host,
@@ -228,6 +243,7 @@ impl Lane {
         self.root_rng = None;
         self.root_temperature = None;
         self.root_simulations = None;
+        self.root_step_limit = None;
         self.root_teacher = None;
         self.root_version = None;
         Ok(Record { metadata, arrays })
@@ -244,7 +260,7 @@ impl Lane {
         let snapshot = json!({"game":self.game,"environment":self.host.snapshot(),"steps":self.steps,
             "rng":self.root_rng.as_ref().unwrap_or(&self.rng).snapshot(),"root_version":self.root_version,"teacher":teacher,
             "tree":self.tree,"repetitions":self.repetitions,"root_temperature":self.root_temperature,
-            "root_simulations":self.root_simulations});
+            "root_simulations":self.root_simulations,"root_step_limit":self.root_step_limit});
         snapshot
     }
 }

@@ -17,6 +17,10 @@ from .storage import CheckpointPickle, Replay, atomic_json, replace_saved_file
 
 WARMUP_GAMES = 8
 WARMUP_VALUE_SAMPLES = 64
+WARMUP_SIMULATIONS = 4
+WARMUP_STEP_LIMIT = 1
+WARMUP_CONCURRENCY = 24
+DEFAULT_STEP_LIMIT = 96
 
 
 class Trainer:
@@ -60,6 +64,7 @@ class Trainer:
                         lane.setdefault(
                             "root_simulations", saved["config"]["simulations"]
                         )
+                        lane.setdefault("root_step_limit", DEFAULT_STEP_LIMIT)
             self.stats.update(saved["stats"])
             self.pool = Opponents(saved["pool"])
             self.published, self.next_game = saved["published"], saved["next_game"]
@@ -80,15 +85,26 @@ class Trainer:
     @property
     def simulations(self):
         return (
-            min(4, self.config.simulations)
+            min(WARMUP_SIMULATIONS, self.config.simulations)
             if self.warmup_active
             else self.config.simulations
         )
+
+    @property
+    def step_limit(self):
+        return WARMUP_STEP_LIMIT if self.warmup_active else DEFAULT_STEP_LIMIT
+
+    @property
+    def active_limit(self):
+        capacity = self.config.workers * self.config.games_per_worker
+        return min(capacity, WARMUP_CONCURRENCY) if self.warmup_active else capacity
 
     def curriculum(self):
         return dict(
             phase="warmup" if self.warmup_active else "standard",
             simulations=self.simulations,
+            step_limit=self.step_limit,
+            active_limit=self.active_limit,
             max_ply=self.config.max_ply,
             finished_games=self.stats["completed"] + self.stats["truncated"],
             target_games=WARMUP_GAMES,

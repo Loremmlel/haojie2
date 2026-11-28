@@ -16,7 +16,7 @@ from .gpu import Executor, Local, InferenceWaves
 from .evaluation import EvaluationSchedule, HistoryEvaluationSchedule, SharedRounds
 from .storage import GameBuffer, atomic_json
 from .config import HOT_FIELDS
-from .trainer import WARMUP_GAMES, WARMUP_VALUE_SAMPLES
+from .trainer import DEFAULT_STEP_LIMIT, WARMUP_GAMES, WARMUP_VALUE_SAMPLES
 
 
 class Coordinator:
@@ -103,6 +103,7 @@ class Coordinator:
             and self.ack_value_samples >= WARMUP_VALUE_SAMPLES
         ):
             self.pool.control("simulations", value=trainer.config.simulations)
+            self.pool.control("step_limit", value=DEFAULT_STEP_LIMIT)
             trainer.warmup_active = False
             if trainer.stats["updates"] > trainer.published:
                 trainer.publish()
@@ -265,7 +266,7 @@ class Coordinator:
         self.thread_id = threading.get_native_id()
         last_status = last_save = time.perf_counter()
         try:
-            for lane in self.lane_order:
+            for lane in self.lane_order[: trainer.active_limit]:
                 self.fill(lane)
             # 缓冲已转交在途局；恢复点不再额外延长旧回放的内存生命周期。
             trainer.saved_workers = None
@@ -317,7 +318,7 @@ class Coordinator:
                         break
                     last_save = time.perf_counter()
                 self.evaluation.tick(self.local)
-                for lane in self.lane_order:
+                for lane in self.lane_order[: trainer.active_limit]:
                     if lane not in self.active:
                         self.fill(lane)
                 if not self.local.learning and trainer.credit >= config.batch:
@@ -384,7 +385,11 @@ def run(trainer):
     del trainer.initial, initial
     trace = TraceWindow(executor.profile, executor.device)
     pool = NativePool(
-        replace(trainer.config, simulations=trainer.simulations),
+        {
+            **asdict(trainer.config),
+            "simulations": trainer.simulations,
+            "step_limit": trainer.step_limit,
+        },
         record_window=2,
     )
     previous = signal.signal(

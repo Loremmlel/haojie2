@@ -59,6 +59,8 @@ let state = {
     curriculum: {
       phase: 'warmup',
       simulations: 4,
+      step_limit: 1,
+      active_limit: 24,
       max_ply: 200,
       finished_games: 3,
       target_games: 8,
@@ -177,7 +179,7 @@ try {
   assert.match(await page.locator('.stage-track').innerText(), /纯自对弈/);
   assert.match(
     await page.getByLabel('训练阶段').innerText(),
-    /冷启动 · 4 模拟 · 3\/8 局 · 20\/64 价值样本/,
+    /冷启动 · 4 模拟 \/ 1 步 · 3\/8 局 · 20\/64 价值样本/,
   );
   const curriculumBox = await page.getByLabel('训练阶段').boundingBox();
   assert.ok(curriculumBox && curriculumBox.height <= 24, '桌面冷启动阶段提示应保持单行');

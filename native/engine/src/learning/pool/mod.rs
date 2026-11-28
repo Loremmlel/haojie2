@@ -5,7 +5,7 @@ mod packing;
 
 use crate::learning::{
     ffi::{Bundle, Options},
-    search::{Reply, Request},
+    search::{DEFAULT_STEP_LIMIT, Reply, Request},
     timing::{self, Phase},
 };
 use lane::{Advanced, Lane};
@@ -83,6 +83,7 @@ struct Config {
     games_per_worker: usize,
     simulations: AtomicUsize,
     depth: usize,
+    step_limit: AtomicUsize,
     temperature: Temperature,
     max_commands: u64,
     audit: bool,
@@ -96,6 +97,9 @@ impl Config {
             games_per_worker: v["games_per_worker"].as_u64().unwrap_or(16) as usize,
             simulations: AtomicUsize::new(v["simulations"].as_u64().unwrap_or(64) as usize),
             depth: v["depth"].as_u64().unwrap_or(2) as usize,
+            step_limit: AtomicUsize::new(
+                v["step_limit"].as_u64().unwrap_or(DEFAULT_STEP_LIMIT as u64) as usize,
+            ),
             temperature: Temperature(AtomicU64::new(
                 v["temperature"].as_f64().unwrap_or(1.).to_bits(),
             )),
@@ -106,6 +110,7 @@ impl Config {
         if result.workers == 0
             || result.games_per_worker == 0
             || result.depth == 0
+            || result.step_limit.load(Ordering::Relaxed) == 0
             || result.max_commands == 0
             || result.temperature.load() < 0.
         {
@@ -233,6 +238,7 @@ struct Shared {
     sequence: AtomicU64,
     requests_taken: AtomicU64,
     queue_nanoseconds: AtomicU64,
+    active_lanes: AtomicUsize,
     tids: Vec<AtomicU64>,
 }
 impl Shared {
@@ -333,6 +339,7 @@ fn worker(
                                     waiting: None,
                                     record_pending: 0,
                                 });
+                                shared.active_lanes.fetch_add(1, Ordering::Relaxed);
                                 ready.push_back(local);
                                 json!({"ok":true})
                             })
@@ -359,6 +366,7 @@ fn worker(
                         slot.record_pending -= 1;
                         if slot.lane.done && slot.record_pending == 0 {
                             slots[local] = None;
+                            shared.active_lanes.fetch_sub(1, Ordering::Relaxed);
                         } else if !slot.lane.done && was_full {
                             ready.push_back(local);
                         }
@@ -491,6 +499,7 @@ impl Pool {
             sequence: AtomicU64::new(1),
             requests_taken: AtomicU64::new(0),
             queue_nanoseconds: AtomicU64::new(0),
+            active_lanes: AtomicUsize::new(0),
             tids: (0..config.workers).map(|_| AtomicU64::new(0)).collect(),
         });
         let mut threads = vec![];
@@ -603,6 +612,15 @@ impl Pool {
                 self.config.simulations.store(value, Ordering::Relaxed);
                 Ok(json!(true))
             }
+            "step_limit" => {
+                let value = value["value"]
+                    .as_u64()
+                    .and_then(|n| usize::try_from(n).ok())
+                    .filter(|&n| n > 0)
+                    .ok_or("无效模拟步数上限")?;
+                self.config.step_limit.store(value, Ordering::Relaxed);
+                Ok(json!(true))
+            }
             "status" | "barrier" => {
                 let (error, batching) = {
                     let queues = self.shared.queues.lock().unwrap_or_else(|e| e.into_inner());
@@ -692,12 +710,18 @@ impl Pool {
             let flush = mode == Take::Drain;
             let available = queues.requests.values().map(VecDeque::len).sum::<usize>();
             let (quotas, full) = if let Some(version) = published {
+                let live = self.shared.active_lanes.load(Ordering::Relaxed);
+                let cap = if live > 0 {
+                    live
+                } else {
+                    self.config.workers * self.config.games_per_worker
+                };
                 ready_groups(
                     queues
                         .requests
                         .iter()
                         .map(|(&key, q)| (bound_key(key, version), q.len(), q[0].at)),
-                    maximum.min((self.config.workers * self.config.games_per_worker).div_ceil(2)),
+                    maximum.min(cap.div_ceil(2)),
                     now,
                     flush,
                 )

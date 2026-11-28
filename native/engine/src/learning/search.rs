@@ -323,9 +323,12 @@ enum Pending {
     Decode(Branch, Vec<usize>, Arc<Options>),
 }
 
+pub const DEFAULT_STEP_LIMIT: usize = 96;
+
 pub struct Search {
     budget: usize,
     ply_depth: usize,
+    step_limit: usize,
     temperature: f64,
     nodes: Vec<Node>,
     graph: HashMap<Arc<StateKey>, usize>,
@@ -352,6 +355,7 @@ impl Search {
         Self {
             budget: budget.max(1),
             ply_depth: depth.max(2),
+            step_limit: DEFAULT_STEP_LIMIT,
             temperature,
             nodes: vec![],
             graph: HashMap::new(),
@@ -373,6 +377,10 @@ impl Search {
             cutoffs: 0,
             audit,
         }
+    }
+    pub fn with_step_limit(mut self, limit: usize) -> Self {
+        self.step_limit = limit.max(1);
+        self
     }
     fn backup(&mut self, mut actor: usize, mut value: f64) {
         self.max_depth = self.max_depth.max(self.path.len());
@@ -448,8 +456,8 @@ impl Search {
             let root_ply = self.nodes[0].info.ply;
             let node = &mut self.nodes[self.node];
             let id = node.info.id;
-            let boundary =
-                node.info.ply >= root_ply + self.ply_depth as f64 || self.path.len() >= 96;
+            let boundary = node.info.ply >= root_ply + self.ply_depth as f64
+                || self.path.len() >= self.step_limit;
             if node.value.is_none() || (!boundary && !node.context_ready) {
                 let bundle = host.encode(id)?;
                 if self.node == 0 {
@@ -468,7 +476,7 @@ impl Search {
             if boundary {
                 let actor = node.info.actor;
                 let value = node.value.unwrap();
-                if self.path.len() >= 96 {
+                if self.path.len() >= self.step_limit {
                     self.cutoffs += 1;
                 } else {
                     self.boundaries += 1;

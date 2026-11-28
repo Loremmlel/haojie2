@@ -417,7 +417,7 @@ export default function App() {
         {curriculum && (
           <span className="curriculum-note" aria-label="训练阶段">
             {curriculum.phase === 'warmup'
-              ? `冷启动 · ${curriculum.simulations} 模拟 · ${curriculum.finished_games}/${curriculum.target_games} 局 · ${curriculum.value_samples}/${curriculum.target_value_samples} 价值样本`
+              ? `冷启动 · ${curriculum.simulations} 模拟${curriculum.step_limit && curriculum.step_limit < 96 ? ` / ${curriculum.step_limit} 步` : ''} · ${curriculum.finished_games}/${curriculum.target_games} 局 · ${curriculum.value_samples}/${curriculum.target_value_samples} 价值样本`
               : `正式 · ${curriculum.simulations} 模拟`}
           </span>
         )}

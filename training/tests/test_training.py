@@ -158,14 +158,21 @@ class TrainingTests(unittest.TestCase):
     def test_warmup_respects_config_and_imported_weights(self):
         with tempfile.TemporaryDirectory() as directory:
             for cfg, expected in (
-                (Config(simulations=2, max_ply=3), (2, 3)),
-                (Config(max_ply=0), (4, 0)),
-                (Config(max_ply=200), (4, 200)),
-                (Config(warmup=0), (16, 200)),
+                (Config(simulations=2, max_ply=3), (2, 1, 24, 3)),
+                (Config(max_ply=0), (4, 1, 24, 0)),
+                (Config(max_ply=200), (4, 1, 24, 200)),
+                (Config(workers=2, games_per_worker=4), (4, 1, 8, 200)),
+                (Config(warmup=0), (16, 96, 128, 200)),
             ):
                 trainer = Trainer(directory, cfg)
                 self.assertEqual(
-                    (trainer.simulations, trainer.game()["ply_limit"]), expected
+                    (
+                        trainer.simulations,
+                        trainer.step_limit,
+                        trainer.active_limit,
+                        trainer.game()["ply_limit"],
+                    ),
+                    expected,
                 )
             trainer = Trainer(directory, Config())
             trainer.remote = Mock()
@@ -177,6 +184,7 @@ class TrainingTests(unittest.TestCase):
                 directory, Config(), initial_weights=Network(tiny_config()).state_dict()
             )
             self.assertFalse(trainer.warmup_active)
+            self.assertEqual((trainer.step_limit, trainer.active_limit), (96, 128))
 
     def test_executor_alone_owns_model_and_changes_version_at_next_root(self):
         config = Config(device="cpu")
