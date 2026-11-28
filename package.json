@@ -37,7 +37,7 @@
     "@types/react": "19.2.2",
     "@types/react-dom": "19.2.2",
     "esbuild": "0.25.10",
-    "playwright": "1.55.1",
+    "playwright": "1.65.1",
     "prettier": "3.6.2",
     "tsx": "4.20.6",
     "typescript": "5.9.3"
