@@ -83,16 +83,24 @@ class Coordinator:
         if game is not None:
             self.assign(lane, game, restored)
 
+    def maybe_publish(self):
+        trainer, config = self.trainer, self.trainer.config
+        if trainer.stats["updates"] - trainer.published < config.publish_updates:
+            return
+        # 限制同时在途的未归档临时版本数，避免多版本碎片化打碎拼批并触发 GPU 权重抖动。
+        temp_limit = min(3, max(2, config.inference_model_limit // 2))
+        if trainer.stats.get("live_temp_versions", 0) < temp_limit:
+            trainer.publish()
+
     def complete_learning(self, block=False):
         self.local.collect(block)
-        trainer, config = self.trainer, self.trainer.config
+        trainer = self.trainer
         while self.local.completed:
             result = self.local.completed.popleft()
             trainer.stats.update(result["stats"])
             self.ack_value_samples = trainer.stats.get("weighted_value_samples", 0)
             trainer.credit = max(0, trainer.credit - result["samples"])
-            if trainer.stats["updates"] % config.publish_updates == 0:
-                trainer.publish()
+            self.maybe_publish()
         self.advance_curriculum()
 
     def advance_curriculum(self):
@@ -105,6 +113,8 @@ class Coordinator:
             self.pool.control("simulations", value=trainer.config.simulations)
             self.pool.control("step_limit", value=DEFAULT_STEP_LIMIT)
             trainer.warmup_active = False
+            # 切入正式深搜时清零冷启动期积压的采样信用，避免旧浅展样本空转刷版。
+            trainer.credit = 0.0
             if trainer.stats["updates"] > trainer.published:
                 trainer.publish()
             elif trainer.published and not trainer.pool.entries:
@@ -333,6 +343,7 @@ class Coordinator:
                         self.consume(records)
                 if now - last_status >= 5:
                     trainer.stats.update(self.local.call("stats"))
+                    self.maybe_publish()
                     self.native_stats()
                     trainer.status("running", self.started, self.initial)
                     last_status = now

@@ -127,6 +127,7 @@ class Executor(Compute):
             "pinned_host_bytes": host_stats.get("allocated_bytes.current"),
             "pinned_host_peak_bytes": host_stats.get("allocated_bytes.peak"),
             "cpu_weight_versions": len(self.weights.states),
+            "live_temp_versions": len(self.live_versions() - self.weights.history),
         }
         if self.profile.enabled:
             result["profile_gpu"] = self.profile.report()
@@ -260,6 +261,7 @@ class Local:
         self.error = None
         self.updating = None
         self.learn_stream = None
+        self.eval_stream = None
 
     @property
     def learning(self):
@@ -327,13 +329,15 @@ class Local:
         except Empty:
             return
         try:
-            # 发布创建独立的冻结副本；已提交的波持有旧模型直到回调结束。
+            # 发布创建独立的冻结副本，评测持有独立的模型与上下文，均不影响已提交的推理波。
             if waves is not None and op not in (
                 "learn",
                 "stats",
                 "evaluation",
                 "archive",
                 "publish",
+                "round_models",
+                "round_infer",
             ):
                 waves.drain()
             if op == "learn":
@@ -409,8 +413,20 @@ class Local:
                     result = [
                         load(path, executor.device) for _, path in payload["paths"]
                     ]
+                if executor.device.type == "cuda":
+                    if self.eval_stream is None:
+                        self.eval_stream = torch.cuda.Stream(device=executor.device)
+                    self.eval_stream.wait_stream(
+                        torch.cuda.current_stream(executor.device)
+                    )
             elif op == "round_infer":
-                result = payload["runner"].infer(payload["jobs"])
+                if executor.device.type == "cuda":
+                    if self.eval_stream is None:
+                        self.eval_stream = torch.cuda.Stream(device=executor.device)
+                    with torch.cuda.stream(self.eval_stream):
+                        result = payload["runner"].infer(payload["jobs"])
+                else:
+                    result = payload["runner"].infer(payload["jobs"])
             elif op == "stats":
                 result = executor.report()
             else:

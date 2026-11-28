@@ -54,8 +54,13 @@ class PipelineTests(unittest.TestCase):
     def test_read_controls_leave_waves_running_and_release_waits_for_callbacks(self):
         pool, ex, waves = Mock(), Mock(), Mock()
         local = Local(pool)
-        for op in ("stats", "evaluation", "archive", "publish"):
-            future = local.submit(op, version=4)
+        for op in ("stats", "evaluation", "archive", "publish", "round_infer"):
+            payload = (
+                dict(runner=Mock(), jobs=[])
+                if op == "round_infer"
+                else dict(version=4)
+            )
+            future = local.submit(op, **payload)
             local.execute_one(ex, waves)
             future.result()
         waves.drain.assert_not_called()
@@ -66,7 +71,7 @@ class PipelineTests(unittest.TestCase):
         local.execute_one(ex, waves)
         future.result()
         self.assertEqual(order, ["回调完成", (0, 3)])
-        self.assertEqual(pool.wake.call_count, 5)
+        self.assertEqual(pool.wake.call_count, 6)
         # 评测权重快照失败后，同一控制通道仍须继续响应后续统计请求。
         failing = Mock(published=7)
         failing.weights.get.side_effect = RuntimeError("weights unavailable")
@@ -95,6 +100,7 @@ class PipelineTests(unittest.TestCase):
                 (trainer.simulations, trainer.game()["ply_limit"]), (4, 200)
             )
             trainer.stats["completed"] = WARMUP_GAMES
+            trainer.credit = 5000.0
             for update, labeled in [(3, 1), (4, 1), (5, WARMUP_VALUE_SAMPLES)]:
                 coordinator.local.completed = deque(
                     [
@@ -108,6 +114,18 @@ class PipelineTests(unittest.TestCase):
                 if update < 5:
                     self.assertTrue(trainer.warmup_active)
                     self.assertEqual(trainer.pool.entries, [])
+            self.assertEqual(trainer.credit, 0.0)
+            # 在途临时版本达到上限时暂缓新发版，回落后立即补发最新更新。
+            trainer.stats["updates"] = 10
+            trainer.stats["live_temp_versions"] = 3
+            coordinator.maybe_publish()
+            self.assertEqual(trainer.published, 5)
+            trainer.stats["live_temp_versions"] = 2
+            coordinator.maybe_publish()
+            self.assertEqual(trainer.published, 10)
+            trainer.published = 5
+            trainer.stats["updates"] = 5
+            trainer.remote.publish.call_args_list.pop()
             self.assertEqual(
                 [call.args for call in trainer.remote.publish.call_args_list],
                 [(4,), (5,)],

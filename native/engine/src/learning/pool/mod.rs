@@ -152,8 +152,8 @@ enum Take {
 }
 
 const BATCH_WAIT: Duration = Duration::from_millis(2);
-const FAIR_WAIT: Duration = Duration::from_millis(12);
-/// 每波优先一个大组；长等待组按最早到达顺序服务。显式排空包含所有组。
+const FAIR_WAIT: Duration = Duration::from_millis(200);
+/// 每波优先一个大组；长等待按饥饿档位优先，同档仍优先大组。显式排空包含所有组。
 fn ready_groups(
     requests: impl Iterator<Item = (BatchKey, usize, Instant)>,
     batch: usize,
@@ -178,7 +178,7 @@ fn ready_groups(
         .filter(|(_, (n, at))| *n >= batch || now.duration_since(*at) >= BATCH_WAIT)
         .max_by_key(|(_, (n, at))| {
             let age = now.duration_since(*at);
-            (age >= FAIR_WAIT, if age >= FAIR_WAIT { 0 } else { *n }, age)
+            (age.as_nanos() / FAIR_WAIT.as_nanos(), *n, age)
         });
     let full = selected.is_some_and(|(_, (n, _))| n >= batch);
     (
@@ -1048,6 +1048,29 @@ mod wave_tests {
         assert_eq!(
             ready_groups(starved.into_iter(), 32, now, false).0[&history],
             1
+        );
+        // 共同超过一档等待（如学习暂停后）仍优先大组，只有领先整档的冷门组才插队。
+        let after_pause = [
+            (history, 1, now - FAIR_WAIT - Duration::from_millis(15)),
+            (encode, 32, now - FAIR_WAIT - Duration::from_millis(10)),
+        ];
+        assert_eq!(
+            ready_groups(after_pause.into_iter(), 32, now, false)
+                .0
+                .into_iter()
+                .collect::<Vec<_>>(),
+            [(encode, 32)]
+        );
+        let deeply_starved = [
+            (history, 1, now - FAIR_WAIT * 2 - Duration::from_millis(5)),
+            (encode, 32, now - FAIR_WAIT - Duration::from_millis(10)),
+        ];
+        assert_eq!(
+            ready_groups(deeply_starved.into_iter(), 32, now, false)
+                .0
+                .into_iter()
+                .collect::<Vec<_>>(),
+            [(history, 1)]
         );
         let (plan, _) = ready_groups(rows.into_iter(), 1, now, true);
         assert_eq!(

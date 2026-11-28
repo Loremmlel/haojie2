@@ -357,7 +357,9 @@ def play_frozen_pairs(
             if shared is not None and shared.stopping.is_set():
                 return
             batch = pool.take_requests(
-                min(config.inference_batch, len(active)), wait_ms=2
+                min(config.inference_batch, len(active)),
+                wait_ms=2,
+                published=0 if shared is not None else None,
             )
             if batch is not None:
                 with batch:

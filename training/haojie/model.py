@@ -112,24 +112,31 @@ class EntityWDLNetwork(nn.Module):
         self.auxiliary = nn.Sequential(nn.Linear(d, 64), nn.GELU(), ScalarLinear(64, 4))
         self.action = nn.Linear(ACTION_FEATURES, d)
         self.categories = nn.Embedding(7 * 128, d)
-        self.register_buffer(
-            "category_offsets", torch.arange(7) * 128, persistent=False
-        )
-        self.register_buffer(
-            "path_scale", torch.tensor([9.0, 13.0, 256.0]), persistent=False
-        )
         self.path = nn.Sequential(nn.Linear(3, 32), nn.GELU(), nn.Linear(32, d))
         self.policy = nn.Sequential(
             nn.Linear(d * 5, d), nn.GELU(), ScalarLinear(d, 1, bias=False)
         )
         self.slot_roles = nn.Embedding(7, d)
         nn.init.normal_(self.slot_roles.weight, mean=1.0, std=0.1)
+        self._init_static_buffers(dtype=dtype)
+        self.to(dtype=dtype)
+
+    def _init_static_buffers(self, *, device=None, dtype=torch.bfloat16):
         self.register_buffer(
-            "aux_roles",
-            torch.tensor([0, 1, 2, 3, 4, 4, 4, 5, 5, 5, 6, 6, 6]),
+            "category_offsets",
+            torch.arange(7, device=device) * 128,
             persistent=False,
         )
-        self.to(dtype=dtype)
+        self.register_buffer(
+            "path_scale",
+            torch.tensor([9.0, 13.0, 256.0], device=device, dtype=dtype),
+            persistent=False,
+        )
+        self.register_buffer(
+            "aux_roles",
+            torch.tensor([0, 1, 2, 3, 4, 4, 4, 5, 5, 5, 6, 6, 6], device=device),
+            persistent=False,
+        )
 
     def embed(self, features, ids):
         return (
@@ -277,9 +284,12 @@ class Network(EntityWDLNetwork):
     def from_weights(cls, weights, device):
         if cls.architecture_key not in weights:
             raise ValueError("当前训练只接受 v6 权重，历史权重可用于独立评测")
-        # 加载冻结棋手不消耗学习器的 Dropout 随机流。
-        with torch.random.fork_rng(devices=[]):
-            model = cls(ModelConfig(*weights[cls.architecture_key].tolist())).to(device)
+        target = torch.device(device)
+        # 在 meta 设备建骨架再直接按目标设备分配，跳过无用 CPU 随机初始化且不消耗 RNG。
+        with torch.device("meta"):
+            model = cls(ModelConfig(*weights[cls.architecture_key].tolist()))
+        model = model.to_empty(device=target)
+        model._init_static_buffers(device=target, dtype=torch.bfloat16)
         model.load_state_dict(weights)
         return model.eval()
 
