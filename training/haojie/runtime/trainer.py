@@ -128,6 +128,8 @@ class Trainer:
             opponent="history" if history else "self",
             ply_limit=self.config.max_ply,
         )
+        if self.warmup_active:
+            game["warmup"] = True
         if history:
             game["version"] = version
         return game

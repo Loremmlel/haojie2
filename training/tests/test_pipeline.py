@@ -244,6 +244,19 @@ class PipelineTests(unittest.TestCase):
         equal_tree(actual["audit"], expected["audit"])
         equal_tree(actual["sample"], expected["sample"])
         self.assertEqual(actual["command"], expected["command"])
+        # 冷启动期分配的对局即使在正式池参数下也保持 4 模拟 / 1 步浅展直到自然结束。
+        with NativePool(
+            dict(vars(self.config), simulations=16, step_limit=96), audit=True
+        ) as pool:
+            pool.assign(0, dict(self.game, warmup=True))
+            for _ in range(10):
+                row = command(pool)
+                if row["audit"]["visits"]:
+                    self.assertEqual(row["audit"]["visits"], 4)
+                    self.assertEqual(row["audit"]["max_depth"], 1)
+                    break
+            else:
+                self.fail("冷启动标记局未执行浅展搜索")
 
     def test_two_waves_own_independent_buffers(self):
         cfg = Config(workers=2, games_per_worker=1, simulations=2)

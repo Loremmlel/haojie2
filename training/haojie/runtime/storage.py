@@ -5,6 +5,7 @@ import json
 import os
 import pickle
 import time
+import zlib
 from bisect import bisect_left
 from collections import OrderedDict
 from operator import itemgetter
@@ -52,6 +53,27 @@ def atomic_json(path, value):
 
 def bf16_bits(array):
     return torch.from_numpy(array).to(torch.bfloat16).view(torch.uint16).numpy()
+
+
+def _pack_bf16_steps(arrays):
+    # 局部记录与关系矩阵含大量零值，按步无损压缩可缩小约 7 倍，抽样时只解单步。
+    blobs = [zlib.compress(bf16_bits(a).tobytes(), 1) for a in arrays]
+    offsets = np.cumsum([0] + [len(b) for b in blobs], dtype=np.int64)
+    packed = (
+        np.frombuffer(b"".join(blobs), dtype=np.uint8).copy()
+        if blobs
+        else np.empty(0, np.uint8)
+    )
+    return packed, offsets
+
+
+def _unpack_bf16_step(packed, offsets, index, shape):
+    raw = zlib.decompress(packed[offsets[index] : offsets[index + 1]])
+    return np.frombuffer(bytearray(raw), dtype=np.uint16).reshape(shape)
+
+
+def _chunk_bytes(chunk):
+    return sum(a.nbytes for a in chunk.values())
 
 
 @dataclass(slots=True)
@@ -124,18 +146,23 @@ class GameBuffer:
             options, targets, weights = (
                 zip(*all_decisions) if all_decisions else ((), (), ())
             )
+            packed_states, state_blob_offsets = _pack_bf16_steps(states)
+            packed_records, record_blob_offsets = _pack_bf16_steps(records)
+            packed_relations, relation_blob_offsets = _pack_bf16_steps(
+                [r.reshape(-1, 8) for r in relations]
+            )
             chunk = dict(
-                states=bf16_bits(np.concatenate(states)),
-                records=bf16_bits(np.concatenate(records)),
+                states=packed_states,
+                state_blob_offsets=state_blob_offsets,
+                records=packed_records,
+                record_blob_offsets=record_blob_offsets,
                 owners=np.concatenate(owners).astype(np.int32),
-                relations=bf16_bits(
-                    np.concatenate([r.reshape(-1, 8) for r in relations])
-                ),
+                relations=packed_relations,
+                relation_blob_offsets=relation_blob_offsets,
                 state_ids=np.concatenate(entity_ids),
                 record_ids=np.concatenate(record_ids),
                 state_offsets=offsets(states),
                 record_offsets=offsets(records),
-                relation_offsets=np.cumsum([0] + [len(s) ** 2 for s in states]),
                 decision_offsets=offsets(decisions),
                 option_offsets=offsets([o[0] for o in options]),
                 path_offsets=offsets([o[2] for o in options]),
@@ -163,7 +190,7 @@ class GameBuffer:
                 sampled_sources=np.zeros(len(steps), np.uint8),
             )
             self.data["chunks"].append(chunk)
-            self.data["bytes"] += sum(a.nbytes for a in chunk.values())
+            self.data["bytes"] += _chunk_bytes(chunk)
             self.metadata["samples"] += len(self.samples)
             self.samples.clear()
         return self.data
@@ -174,7 +201,7 @@ class Replay:
     bootstrap_gamma = 0.98
 
     def __init__(
-        self, capacity=256, games=None, max_bytes=8 * 1024**3, contributions=None
+        self, capacity=256, games=None, max_bytes=2 * 1024**3, contributions=None
     ):
         self.capacity = capacity
         self.max_bytes = max_bytes
@@ -196,15 +223,26 @@ class Replay:
             raise ValueError("回放格式不兼容，请使用 v6 轨迹")
         if not game["chunks"]:
             return
-        if any(
-            sum(a.nbytes for a in c.values()) > self.max_bytes for c in game["chunks"]
-        ):
+        if any(_chunk_bytes(c) > self.max_bytes for c in game["chunks"]):
             raise ValueError("单个回放片段超过内存预算，请增大 --replay-mib")
         if not any(g is game for g in self.games):
             self.games.append(game)
         self.bytes = sum(g["bytes"] for g in self.games)
-        while len(self.games) > self.capacity or self.bytes > self.max_bytes:
+        while len(self.games) > self.capacity:
             self._release(0)
+        while self.bytes > self.max_bytes:
+            # 优先按最老片段滑动裁剪最胖的长局，保留后段局面等待终局胜负标签。
+            fattest = max(
+                (g for g in self.games if len(g["chunks"]) > 1),
+                key=lambda g: g["bytes"],
+                default=None,
+            )
+            if fattest is None:
+                self._release(0)
+            else:
+                dropped = _chunk_bytes(fattest["chunks"].pop(0))
+                fattest["bytes"] -= dropped
+                self.bytes -= dropped
 
     def _release(self, index):
         game = self.games.pop(index)
@@ -227,12 +265,27 @@ class Replay:
             def segment(key, offsets, index=i):
                 return chunk[key][chunk[offsets][index] : chunk[offsets][index + 1]]
 
-            s = segment("states", "state_offsets")
+            n = int(chunk["state_offsets"][i + 1] - chunk["state_offsets"][i])
+            m = int(chunk["record_offsets"][i + 1] - chunk["record_offsets"][i])
+            if "state_blob_offsets" in chunk:
+                s = _unpack_bf16_step(
+                    chunk["states"], chunk["state_blob_offsets"], i, (n, 128)
+                )
+                r = _unpack_bf16_step(
+                    chunk["records"], chunk["record_blob_offsets"], i, (m, 128)
+                )
+                g = _unpack_bf16_step(
+                    chunk["relations"], chunk["relation_blob_offsets"], i, (n, n, 8)
+                )
+            else:
+                s = segment("states", "state_offsets")
+                r = segment("records", "record_offsets")
+                g = segment("relations", "relation_offsets").reshape(n, n, 8)
             state = (
                 s,
-                segment("records", "record_offsets"),
+                r,
                 segment("owners", "record_offsets"),
-                segment("relations", "relation_offsets").reshape(len(s), len(s), 8),
+                g,
                 segment("state_ids", "state_offsets"),
                 segment("record_ids", "record_offsets"),
             )

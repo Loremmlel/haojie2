@@ -41,7 +41,7 @@ class Config:
     history_games: int = 64
     history_updates: int = 1024
     replay_games: int = 256
-    replay_mib: int = 8192
+    replay_mib: int = 2048
     chunk_commands: int = 8
     warmup: int = 1
     max_commands: int = 20000

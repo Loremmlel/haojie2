@@ -129,18 +129,27 @@ impl Lane {
                     .teacher_next(self.game["difficulty"].as_str().unwrap_or("easy"))?;
                 return Ok(Advanced::Record(self.commit(command, None, None)?));
             }
+            let warmup_game = !evaluation && self.game["warmup"].as_bool().unwrap_or(false);
             let step_limit = *self.root_step_limit.get_or_insert_with(|| {
                 if evaluation {
                     DEFAULT_STEP_LIMIT
+                } else if warmup_game {
+                    1
                 } else {
                     self.config.step_limit.load(Ordering::Relaxed)
                 }
             });
+            let simulations = *self.root_simulations.get_or_insert_with(|| {
+                let configured = self.config.simulations.load(Ordering::Relaxed);
+                if warmup_game {
+                    configured.min(4)
+                } else {
+                    configured
+                }
+            });
             self.search = Some(
                 Search::new(
-                    *self
-                        .root_simulations
-                        .get_or_insert_with(|| self.config.simulations.load(Ordering::Relaxed)),
+                    simulations,
                     self.config.depth,
                     *self.root_temperature.get_or_insert_with(|| {
                         if evaluation {

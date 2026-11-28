@@ -165,15 +165,17 @@ class TrainingTests(unittest.TestCase):
                 (Config(warmup=0), (16, 96, 128, 200)),
             ):
                 trainer = Trainer(directory, cfg)
+                game = trainer.game()
                 self.assertEqual(
                     (
                         trainer.simulations,
                         trainer.step_limit,
                         trainer.active_limit,
-                        trainer.game()["ply_limit"],
+                        game["ply_limit"],
                     ),
                     expected,
                 )
+                self.assertEqual(bool(game.get("warmup")), trainer.warmup_active)
             trainer = Trainer(directory, Config())
             trainer.remote = Mock()
             trainer.stats["updates"] = 64

@@ -108,6 +108,45 @@ class StorageTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "单个回放片段"):
                 Replay(games=bounded.games, max_bytes=1)
 
+    def test_compressed_replay_shrinks_sparse_states_and_trims_oldest_chunk(self):
+        from training.haojie.runtime.storage import bf16_bits
+
+        states = np.zeros((64, 128), np.float32)
+        states[:, :16] = np.arange(64 * 16, dtype=np.float32).reshape(64, 16) / 16
+        records = np.zeros((200, 128), np.float32)
+        records[:, :8] = 1.5
+        owners = np.zeros(200, np.int32)
+        relations = np.zeros((64, 64, 8), np.float32)
+        relations[:, :, 0] = 0.25
+        bundle = (
+            states,
+            records,
+            owners,
+            relations,
+            np.zeros((64, 3), np.int32),
+            np.zeros((200, 3), np.int32),
+        )
+        raw_step_bytes = (
+            states.size + records.size + relations.size
+        ) * np.dtype(np.uint16).itemsize
+        writer = GameBuffer({"id": 42, "opponent": "self"})
+        for step in (1, 2, 3):
+            writer.sample(bundle, [], 1, step)
+            writer.transition({"ply": step, "winner": None, "metrics": [0.0] * 4})
+            data = writer.flush()
+        self.assertLess(data["bytes"], raw_step_bytes * 3 // 4)
+        replay = Replay(games=[data])
+        row = replay.batch(1, np.random.default_rng(7))[0]
+        np.testing.assert_array_equal(row.state[0], bf16_bits(states))
+        np.testing.assert_array_equal(row.state[1], bf16_bits(records))
+        np.testing.assert_array_equal(row.state[3], bf16_bits(relations))
+        # 超限时优先裁掉最老单片，保留该局后段局面等待终局标签。
+        two_chunk_budget = data["bytes"] - 1
+        trimmed = Replay(games=[data], max_bytes=two_chunk_budget)
+        self.assertEqual(len(trimmed.games), 1)
+        self.assertEqual(len(data["chunks"]), 2)
+        self.assertEqual([int(c["steps"][0]) for c in data["chunks"]], [1, 2])
+
     def test_history_current_seat_wdl_reuse_cap_and_discounted_unknown(self):
         writer = GameBuffer(dict(id=1, opponent="history", learner=1))
         data = sample(writer, winner=2)
