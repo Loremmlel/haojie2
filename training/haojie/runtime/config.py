@@ -30,19 +30,19 @@ HOT_FIELDS = frozenset({"learning_rate", "temperature", "inference_model_limit"}
 @dataclass
 class Config:
     workers: int = 8
-    games_per_worker: int = 16
+    games_per_worker: int = 8
     simulations: int = 16
     depth: int = 2
-    batch: int = 16
+    batch: int = 32
     inference_batch: int = 64
     inference_model_limit: int = 16
-    sample_reuse: float = 4
-    publish_updates: int = 64
+    sample_reuse: float = 2
+    publish_updates: int = 128
     history_games: int = 64
-    history_updates: int = 1024
+    history_updates: int = 8192
     replay_games: int = 256
     replay_mib: int = 2048
-    chunk_commands: int = 8
+    chunk_commands: int = 32
     warmup: int = 1
     max_commands: int = 20000
     max_ply: int = 200
@@ -55,14 +55,14 @@ class Config:
     games: int = 0
     updates: int = 0
     save_seconds: float = 3600
-    evaluation_seconds: float = 7200
-    history_evaluation_games: int = 32
+    evaluation_seconds: float = 14400
+    history_evaluation_games: int = 0
     temperature: float = 1
 
     @classmethod
     def fresh(cls):
         workers = min(8, cpu_limit())
-        return cls(workers=workers, games_per_worker=(128 + workers - 1) // workers)
+        return cls(workers=workers, games_per_worker=(64 + workers - 1) // workers)
 
     @classmethod
     def from_checkpoint(cls, saved):

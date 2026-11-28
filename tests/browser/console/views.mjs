@@ -336,7 +336,7 @@ try {
   assert.equal(await page.getByRole('button', { name: '开始训练', exact: true }).isEnabled(), true);
   assert.equal(await page.locator('.trend-line').count(), 0);
   await page.getByRole('alert').filter({ hasText: '合成评测失败' }).waitFor();
-  assert.match(await historical.innerText(), /下一次历史归档后开始对比/);
+  assert.match(await historical.innerText(), /历史对弈已关闭/);
   console.log(
     '图表平滑、原始线、时间范围、键盘读数、桌面/手机布局、参数草稿和服务重启重连：通过（合成数据）。',
   );

@@ -588,7 +588,7 @@ export default function App() {
           <Evaluation
             status={state?.evaluation}
             interval={Number(
-              state?.config.evaluation_seconds ?? schema?.defaults.evaluation_seconds ?? 7200,
+              state?.config.evaluation_seconds ?? schema?.defaults.evaluation_seconds ?? 14400,
             )}
           />
           <Evaluation
@@ -597,7 +597,7 @@ export default function App() {
             games={Number(
               state?.config.history_evaluation_games ??
                 schema?.defaults.history_evaluation_games ??
-                32,
+                0,
             )}
             interval={0}
           />

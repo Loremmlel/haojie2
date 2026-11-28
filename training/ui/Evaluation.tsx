@@ -65,7 +65,7 @@ export function Evaluation({
   status,
   interval,
   kind = 'manual',
-  games = 32,
+  games = 0,
 }: {
   status?: EvaluationStatus | null;
   interval: number;
@@ -108,7 +108,11 @@ export function Evaluation({
                 )}
               </>
             ) : history ? (
-              `归档后对比基线与上一版 · 各 ${games} 局`
+              games ? (
+                `归档后对比基线与上一版 · 各 ${games} 局`
+              ) : (
+                '历史对弈已关闭'
+              )
             ) : interval ? (
               `每 ${Number((interval / 60).toFixed(2))} 分钟一轮 · 三档各 4 局`
             ) : (
@@ -218,7 +222,9 @@ export function Evaluation({
       ) : (
         <p className="eval-empty">
           {history
-            ? '首个训练后版本保存为基线，下一次历史归档后开始对比。停止后未开始轮次在续训时继续。'
+            ? games
+              ? '首个训练后版本保存为基线，下一次历史归档后开始对比。停止后未开始轮次在续训时继续。'
+              : '默认关闭后台自动历史对弈；需要时可在参数配置中设为正偶数开启，或离线独立评测。'
             : '训练启动后按间隔冻结权重，镜像对换边对弈；停止训练后已开始轮次继续完成。'}
         </p>
       )}

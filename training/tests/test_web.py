@@ -74,7 +74,7 @@ class WebTests(unittest.TestCase):
                 self.assertFalse((path / "STOP").exists())
                 control.state = "running"
                 control.control(
-                    "apply", config={"batch": 32}, revision=1, session=control.session
+                    "apply", config={"batch": 64}, revision=1, session=control.session
                 )
                 self.assertEqual(control.state, "restarting")
                 self.assertTrue((path / "STOP").is_file())

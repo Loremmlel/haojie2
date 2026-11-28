@@ -162,7 +162,7 @@ class TrainingTests(unittest.TestCase):
                 (Config(max_ply=0), (4, 1, 24, 0)),
                 (Config(max_ply=200), (4, 1, 24, 200)),
                 (Config(workers=2, games_per_worker=4), (4, 1, 8, 200)),
-                (Config(warmup=0), (16, 96, 128, 200)),
+                (Config(warmup=0), (16, 96, 64, 200)),
             ):
                 trainer = Trainer(directory, cfg)
                 game = trainer.game()
@@ -186,13 +186,25 @@ class TrainingTests(unittest.TestCase):
                 directory, Config(), initial_weights=Network(tiny_config()).state_dict()
             )
             self.assertFalse(trainer.warmup_active)
-            self.assertEqual((trainer.step_limit, trainer.active_limit), (96, 128))
+            self.assertEqual((trainer.step_limit, trainer.active_limit), (96, 64))
 
     def test_executor_alone_owns_model_and_changes_version_at_next_root(self):
         config = Config(device="cpu")
-        self.assertEqual(config.workers * config.games_per_worker, 128)
+        self.assertEqual(config.workers * config.games_per_worker, 64)
         self.assertEqual(config.max_ply, 200)
         self.assertEqual(config.inference_model_limit, 16)
+        self.assertEqual(
+            (
+                config.batch,
+                config.sample_reuse,
+                config.publish_updates,
+                config.history_updates,
+                config.chunk_commands,
+                config.evaluation_seconds,
+                config.history_evaluation_games,
+            ),
+            (32, 2, 128, 8192, 32, 14400, 0),
+        )
         config.inference_model_limit = 2
         with tempfile.TemporaryDirectory() as tmp:
             t = Trainer(

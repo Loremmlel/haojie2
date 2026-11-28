@@ -204,7 +204,9 @@ class EvaluationTests(unittest.TestCase):
             models.mkdir()
             for v in (16, 32, 48):
                 (models / f"model-{v:08d}.pt").write_bytes(str(v).encode())
-            config = Config(device="cpu", depth=7, simulations=3)
+            config = Config(
+                device="cpu", depth=7, simulations=3, history_evaluation_games=32
+            )
             schedule = HistoryEvaluationSchedule(directory, config)
             entries = [{"version": v} for v in (0, 16, 32, 48)]
             with patch(
