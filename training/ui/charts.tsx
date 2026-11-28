@@ -61,12 +61,22 @@ export const number = (value: number | undefined | null, digits = 1) =>
   value == null || !Number.isFinite(value)
     ? '—'
     : new Intl.NumberFormat('zh-CN', { maximumFractionDigits: digits }).format(value);
+
 const clock = (t: number, seconds = false) =>
   new Date(t * 1000).toLocaleTimeString('zh-CN', {
     hour: '2-digit',
     minute: '2-digit',
     ...(seconds ? { second: '2-digit' as const } : {}),
   });
+
+function nearestSample(samples: Sample[], target: number) {
+  let best: Exclude<Sample, null> | undefined;
+  for (const p of samples) {
+    if (!p) continue;
+    if (!best || Math.abs(p.t - target) < Math.abs(best.t - target)) best = p;
+  }
+  return best && Math.abs(best.t - target) <= 15 ? best : undefined;
+}
 
 export function Chart({
   title,
@@ -77,27 +87,48 @@ export function Chart({
   raw,
   unit = '',
   ceiling,
+  cursor: controlledCursor,
+  onCursorChange,
+  showTooltip = true,
 }: {
   title: string;
-  subtitle: string;
+  subtitle?: string;
   points: Point[];
   series: Series[];
   seconds: number;
   raw: boolean;
   unit?: string;
   ceiling?: number;
+  cursor?: number | null;
+  onCursorChange?: (cursor: number | null) => void;
+  showTooltip?: boolean;
 }) {
   const container = useRef<HTMLDivElement>(null);
-  const [width, setWidth] = useState(600);
-  const [cursor, setCursor] = useState<number | null>(null);
+  const [size, setSize] = useState({ width: 520, height: 175 });
+  const [localCursor, setLocalCursor] = useState<number | null>(null);
   const [hidden, setHidden] = useState<string[]>([]);
+  const cursor = onCursorChange ? (controlledCursor ?? null) : localCursor;
+  const setCursor = (next: number | null | ((prev: number | null) => number | null)) => {
+    const resolved = typeof next === 'function' ? next(cursor) : next;
+    if (onCursorChange) onCursorChange(resolved);
+    else setLocalCursor(resolved);
+  };
+
   useEffect(() => {
-    const observer = new ResizeObserver(([entry]) =>
-      setWidth(Math.max(260, entry.contentRect.width)),
-    );
+    const observer = new ResizeObserver(([entry]) => {
+      const nextWidth = Math.max(240, Math.round(entry.contentRect.width));
+      const measuredHeight = Math.round(entry.contentRect.height);
+      const nextHeight = measuredHeight >= 110 ? Math.min(320, measuredHeight) : 175;
+      setSize((prev) =>
+        prev.width === nextWidth && prev.height === nextHeight
+          ? prev
+          : { width: nextWidth, height: nextHeight },
+      );
+    });
     if (container.current) observer.observe(container.current);
     return () => observer.disconnect();
   }, []);
+
   const data = useMemo(
     () => series.map((s) => ({ ...s, samples: smooth(points, s.key, seconds) })),
     [points, series, seconds],
@@ -110,14 +141,15 @@ export function Chart({
   const target = (magnitude || 1) * 1.1;
   const step = 10 ** Math.floor(Math.log10(target)) / 2;
   const max = ceiling || (magnitude ? Math.ceil(target / step) * step : 1);
-  const start = points[0]?.t || 0,
-    end = Math.max(points.at(-1)?.t || 0, start + 1);
-  const height = 220,
-    left = 44,
-    right = width - 12,
-    bottom = height - 28;
+  const start = points[0]?.t || 0;
+  const end = Math.max(points.at(-1)?.t || 0, start + 1);
+  const { width, height } = size;
+  const left = 42;
+  const right = width - 10;
+  const bottom = height - 22;
+  const topPad = 10;
   const x = (t: number) => left + ((t - start) / (end - start)) * (right - left);
-  const y = (v: number) => bottom - (Math.max(0, v) / max) * (bottom - 16);
+  const y = (v: number) => bottom - (Math.max(0, v) / max) * (bottom - topPad);
   const paths = (samples: Sample[], original: boolean) => {
     const groups: [number, number][][] = [[]];
     const stride = Math.max(1, Math.ceil(samples.length / 600));
@@ -132,30 +164,39 @@ export function Chart({
       .map((g) => (original ? `M${g.map((p) => p.join(',')).join('L')}` : curve(g)));
   };
   const activeTime = cursor == null ? null : start + cursor * (end - start);
+
   return (
     <section className="chart-panel" aria-label={title}>
       <div className="chart-heading">
-        <div>
+        <div className="chart-title-row">
           <h2>{title}</h2>
-          <p>{subtitle}</p>
+          {subtitle && <span className="chart-sub">{subtitle}</span>}
         </div>
-        <span className="unit">{unit}</span>
+        <span className="unit">
+          {activeTime != null && values.length > 0 ? clock(activeTime, true) : unit}
+        </span>
       </div>
       <div className="legend">
-        {data.map((s) => (
-          <button
-            key={s.key}
-            type="button"
-            aria-pressed={!hidden.includes(s.key)}
-            onClick={() =>
-              setHidden((v) => (v.includes(s.key) ? v.filter((k) => k !== s.key) : [...v, s.key]))
-            }
-          >
-            <i style={{ background: s.color }} />
-            {s.label}
-            <strong>{number(s.samples.filter((p) => p !== null).at(-1)?.value, 3)}</strong>
-          </button>
-        ))}
+        {data.map((s) => {
+          const read =
+            activeTime != null
+              ? nearestSample(s.samples, activeTime)?.value
+              : s.samples.filter((p) => p !== null).at(-1)?.value;
+          return (
+            <button
+              key={s.key}
+              type="button"
+              aria-pressed={!hidden.includes(s.key)}
+              onClick={() =>
+                setHidden((v) => (v.includes(s.key) ? v.filter((k) => k !== s.key) : [...v, s.key]))
+              }
+            >
+              <i style={{ background: s.color }} />
+              {s.label}
+              <strong>{number(read, 3)}</strong>
+            </button>
+          );
+        })}
       </div>
       <div
         className="plot"
@@ -170,7 +211,10 @@ export function Chart({
         onPointerLeave={() => setCursor(null)}
         onBlur={() => setCursor(null)}
         onKeyDown={(e) => {
-          if (e.key === 'Escape') setCursor(null);
+          if (e.key === 'Escape' && cursor != null) {
+            e.stopPropagation();
+            setCursor(null);
+          }
           if (['ArrowLeft', 'ArrowRight'].includes(e.key)) {
             e.preventDefault();
             setCursor((v) =>
@@ -189,7 +233,7 @@ export function Chart({
                 y2={y((max * i) / 4)}
                 className="grid-line"
               />
-              <text x={left - 10} y={y((max * i) / 4) + 4} textAnchor="end">
+              <text x={left - 8} y={y((max * i) / 4) + 3.5} textAnchor="end">
                 {number((max * i) / 4, max < 1 ? 4 : 2)}
               </text>
             </g>
@@ -219,7 +263,7 @@ export function Chart({
             <line
               x1={x(activeTime)}
               x2={x(activeTime)}
-              y1={12}
+              y1={topPad}
               y2={bottom}
               className="cursor-line"
             />
@@ -231,26 +275,18 @@ export function Chart({
             <small>仅展示真实采样</small>
           </div>
         )}
-        {activeTime != null && values.length > 0 && (
+        {showTooltip && activeTime != null && values.length > 0 && (
           <div
             className="chart-tooltip"
-            style={{ left: Math.max(8, Math.min(width - 195, x(activeTime) + 12)) }}
+            style={{ left: Math.max(8, Math.min(width - 190, x(activeTime) + 12)) }}
           >
             <strong>{clock(activeTime, true)} · 原始 / 趋势</strong>
             {visible.map((s) => {
-              const nearest = s.samples
-                .filter((p) => p != null)
-                .reduce<
-                  Exclude<Sample, null> | undefined
-                >((best, p) => (!best || Math.abs(p.t - activeTime) < Math.abs(best.t - activeTime) ? p : best), undefined);
+              const nearest = nearestSample(s.samples, activeTime);
               return (
                 <div key={s.key}>
                   {s.label}
-                  <b>
-                    {nearest && Math.abs(nearest.t - activeTime) <= 15
-                      ? `${number(nearest.raw, 3)} / ${number(nearest.value, 3)}`
-                      : '—'}
-                  </b>
+                  <b>{nearest ? `${number(nearest.raw, 3)} / ${number(nearest.value, 3)}` : '—'}</b>
                 </div>
               );
             })}

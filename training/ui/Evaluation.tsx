@@ -83,48 +83,55 @@ export function Evaluation({
       )
     : difficulty;
   const label = (key: string) => opponents[key] ?? `v${key}`;
+  const stateLabel = status
+    ? states[status.state] || status.state
+    : (history ? games : interval)
+      ? '等待首轮'
+      : '已关闭';
+
   return (
     <section className="evaluation" aria-labelledby={id}>
       <div className="evaluation-heading">
-        <h2 id={id}>{history ? '历史模型对弈' : '手工 AI 对弈'}</h2>
-        <span>
-          {status
-            ? states[status.state] || status.state
-            : (history ? games : interval)
-              ? '等待首轮'
-              : '已关闭'}
-        </span>
+        <div>
+          <h2 id={id}>{history ? '历史模型对弈' : '手工 AI 对弈'}</h2>
+          <span className="eval-meta">
+            {status ? (
+              <>
+                v{status.version ?? '—'} · {status.completed ?? 0} /{' '}
+                {status.total ?? (history ? 0 : 12)} 局
+                {history && (
+                  <>
+                    {' '}
+                    · MCTS {status.simulations ?? '—'}/深{status.depth ?? '—'} · 排队{' '}
+                    {status.pending ?? 0} 轮
+                  </>
+                )}
+              </>
+            ) : history ? (
+              `归档后对比基线与上一版 · 各 ${games} 局`
+            ) : interval ? (
+              `每 ${Number((interval / 60).toFixed(2))} 分钟一轮 · 三档各 4 局`
+            ) : (
+              '定时评测已关闭'
+            )}
+          </span>
+        </div>
+        <span className={`eval-badge ${status?.state || 'idle'}`}>{stateLabel}</span>
       </div>
-      <p>
-        {history
-          ? `每次历史归档对比基线与上一版 · 每个对手 ${status?.games ?? games} 局`
-          : interval
-            ? `训练启动后每 ${Number((interval / 60).toFixed(2))} 分钟一轮`
-            : '不再启动新一轮'}{' '}
-        {history ? ' · 按归档顺序逐轮执行' : ' · 三档各 4 局 · 独立运行，上一轮结束后才启动下一轮'}
-      </p>
+
       {status ? (
         <>
-          <p className="evaluation-progress" role="status">
-            冻结版本 {status.version ?? '—'} · {status.completed ?? 0} /{' '}
-            {status.total ?? (history ? 0 : 12)} 局{' · '}
-            {new Date(status.started_at * 1000).toLocaleString('zh-CN')}
-            {status.current && status.state === 'running' && (
-              <>
-                <br />
-                当前：{label(status.current.difficulty)} · 第 {status.current.pair + 1} 对 · 模型
-                {status.current.learner === 1 ? '先手' : '后手'} · {status.current.steps ?? 0} 步
-              </>
-            )}
-          </p>
-          {status.error && <p role="alert">{status.error}</p>}
-          {history && (
-            <p>
-              双方 MCTS {status.simulations ?? '—'} 次 / 深度 {status.depth ?? '—'} · 排队{' '}
-              {status.pending ?? 0} 轮
+          {status.current && status.state === 'running' && (
+            <p className="evaluation-progress" role="status">
+              进行中：{label(status.current.difficulty)} · 第 {status.current.pair + 1} 对 · 模型
+              {status.current.learner === 1 ? '先手' : '后手'} · {status.current.steps ?? 0} 步
             </p>
           )}
-          <p>胜负只统计完整镜像对；超限保留未知，错误单独列出。</p>
+          {status.error && (
+            <p className="eval-error" role="alert">
+              {status.error}
+            </p>
+          )}
           <div
             className="evaluation-table"
             tabIndex={0}
@@ -137,22 +144,22 @@ export function Evaluation({
                   <th scope="col">{history ? '对手' : '难度'}</th>
                   <th scope="col">完整对</th>
                   <th scope="col">胜 / 负 / 平</th>
-                  <th scope="col">未知 / 失败</th>
+                  <th scope="col">未知 / 错</th>
                   {history && (
                     <>
                       <th scope="col">胜率 / 得分率</th>
-                      <th scope="col">得分率 95% 区间</th>
-                      <th scope="col">进步判断</th>
+                      <th scope="col">95% 区间</th>
+                      <th scope="col">判断</th>
                     </>
                   )}
                 </tr>
               </thead>
               <tbody>
-                {Object.entries(opponents).map(([key, label]) => {
+                {Object.entries(opponents).map(([key, rowLabel]) => {
                   const score = status.summary?.[key];
                   return (
                     <tr key={key}>
-                      <th scope="row">{label}</th>
+                      <th scope="row">{rowLabel}</th>
                       <td>
                         {score?.pairs ?? 0} / {history ? (status.games ?? games) / 2 : 2}
                       </td>
@@ -169,10 +176,12 @@ export function Evaluation({
                           </td>
                           <td>
                             {score?.score_interval
-                              ? score.score_interval.map(percent).join(' – ')
+                              ? score.score_interval.map(percent).join('–')
                               : '—'}
                           </td>
-                          <td>{verdicts[score?.verdict ?? 'incomplete']}</td>
+                          <td className={`verdict-${score?.verdict ?? 'incomplete'}`}>
+                            {verdicts[score?.verdict ?? 'incomplete']}
+                          </td>
                         </>
                       )}
                     </tr>
@@ -181,37 +190,37 @@ export function Evaluation({
               </tbody>
             </table>
           </div>
-          {history && <p>平局计半分；区间按独立镜像对计算，仅完整一轮给出领先或落后判断。</p>}
-          {!!status.results?.length && (
-            <details className="evaluation-games">
-              <summary>逐局记录与镜像种子</summary>
-              <ul>
-                {status.results.map((game) => (
-                  <li key={`${game.difficulty}-${game.pair}-${game.learner}`}>
-                    <strong>
-                      {label(game.difficulty)} · 第 {game.pair + 1} 对 ·{' '}
-                      {game.learner === 1 ? '先手' : '后手'}：{outcome(game)}
-                    </strong>
-                    <span>
-                      种子 {game.seed} · {game.steps ?? '—'} 步{game.error && ` · ${game.error}`}
-                    </span>
-                  </li>
-                ))}
-              </ul>
-            </details>
-          )}
+          <div className="eval-foot">
+            <span>
+              冻结 {new Date(status.started_at * 1000).toLocaleTimeString('zh-CN')} ·
+              仅统计完整镜像对{history ? '，平局计半分' : ''}
+            </span>
+            {!!status.results?.length && (
+              <details className="evaluation-games">
+                <summary>逐局记录与镜像种子 ({status.results.length})</summary>
+                <ul>
+                  {status.results.map((game) => (
+                    <li key={`${game.difficulty}-${game.pair}-${game.learner}`}>
+                      <strong>
+                        {label(game.difficulty)} · 第 {game.pair + 1} 对 ·{' '}
+                        {game.learner === 1 ? '先手' : '后手'}：{outcome(game)}
+                      </strong>
+                      <span>
+                        种子 {game.seed} · {game.steps ?? '—'} 步{game.error && ` · ${game.error}`}
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              </details>
+            )}
+          </div>
         </>
       ) : (
-        <p>
+        <p className="eval-empty">
           {history
-            ? '首个训练后版本保存为基线，下一次历史归档后开始对比。'
-            : '训练启动后按配置间隔计时。'}
-          每轮冻结权重，镜像对共享种子并交换先后手。
+            ? '首个训练后版本保存为基线，下一次历史归档后开始对比。停止后未开始轮次在续训时继续。'
+            : '训练启动后按间隔冻结权重，镜像对换边对弈；停止训练后已开始轮次继续完成。'}
         </p>
-      )}
-      <p>停止训练后，已开始的评测继续完成。评测共用本机 CPU / GPU。</p>
-      {history && (
-        <p>尚未开始的轮次在继续训练后依次执行。完整记录保存在训练目录 history-evaluations。</p>
       )}
     </section>
   );

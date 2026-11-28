@@ -171,14 +171,35 @@ try {
     await page.getByRole('region', { name: '手工 AI 对弈', exact: true }).innerText(),
     /12 \/ 12/,
   );
+  // 桌面运行态默认收起参数抽屉，整屏无主文档滚动即可同览四图、回放与两类评测。
+  const toggle = page.getByRole('button', { name: /参数配置/ });
+  assert.equal(await toggle.getAttribute('aria-expanded'), 'false');
+  for (const [w, h] of [
+    [1440, 1080],
+    [1440, 900],
+  ]) {
+    await page.setViewportSize({ width: w, height: h });
+    const box = await page.evaluate(() => ({
+      sw: document.documentElement.scrollWidth,
+      sh: document.documentElement.scrollHeight,
+      iw: window.innerWidth,
+      ih: window.innerHeight,
+    }));
+    assert.ok(
+      box.sw <= box.iw + 1 && box.sh <= box.ih + 1,
+      `一屏溢出 ${w}x${h}: ${JSON.stringify(box)}`,
+    );
+  }
+  await page.setViewportSize({ width: 1440, height: 1080 });
   const manual = page.getByRole('region', { name: '手工 AI 对弈', exact: true });
   const historical = page.getByRole('region', { name: '历史模型对弈', exact: true });
   assert.match(await historical.innerText(), /75.0% \/ 78.1%/);
   assert.match(await historical.innerText(), /差异未明/);
   assert.match(await historical.innerText(), /排队 1 轮/);
-  await manual.getByText('逐局记录与镜像种子', { exact: true }).focus();
+  await manual.getByText(/^逐局记录与镜像种子/).focus();
   await page.keyboard.press('Enter');
   await page.getByText('种子 12345 · 200 步', { exact: true }).waitFor();
+  await page.keyboard.press('Enter');
   assert.ok((await page.locator('.trend-line').first().getAttribute('d')).includes('C'));
   await page.getByLabel('图表时间范围').focus();
   await page.keyboard.press('ArrowDown');
@@ -191,8 +212,11 @@ try {
   await page.getByRole('group', { name: /学习损失，左右/ }).focus();
   await page.keyboard.press('ArrowLeft');
   await page.locator('.chart-tooltip').waitFor();
+  assert.equal(await page.locator('.cursor-line').count(), 4);
+  assert.equal(await page.locator('.chart-tooltip').count(), 1);
   await page.keyboard.press('Escape');
   assert.equal(await page.locator('.chart-tooltip').count(), 0);
+  assert.equal(await page.locator('.cursor-line').count(), 0);
   if (screenshotDir) {
     await mkdir(screenshotDir, { recursive: true });
     await page.screenshot({
@@ -200,9 +224,24 @@ try {
       fullPage: true,
     });
   }
+  // 打开参数抽屉，分别验证热调项文案区分、冷参数重启提交及 Escape 收起。
+  await toggle.click();
+  assert.equal(await toggle.getAttribute('aria-expanded'), 'true');
+  await page.locator('#learning_rate').fill('0.0005');
+  assert.equal(
+    await page.getByRole('button', { name: '在线热应用', exact: true }).isEnabled(),
+    true,
+  );
+  if (screenshotDir) {
+    await page.screenshot({
+      path: join(screenshotDir, 'fixture-drawer.png'),
+      fullPage: true,
+    });
+  }
+  await page.getByRole('button', { name: '撤销未应用修改', exact: true }).click();
   const changedWorkers = schema.defaults.workers === 1 ? '2' : '1';
   await page.locator('#workers').fill(changedWorkers);
-  await page.getByRole('button', { name: '应用参数' }).click();
+  await page.getByRole('button', { name: '保存并重启应用', exact: true }).click();
   // 等待模拟重启回到运行态，并确认新配置已通过状态轮询送达且草稿未回跳。
   await page.waitForResponse(
     async (response) => {
@@ -224,10 +263,24 @@ try {
     { timeout: 10000 },
   );
   assert.equal(await page.locator('#workers').inputValue(), changedWorkers);
-  assert.equal(await page.getByRole('button', { name: '应用参数' }).isDisabled(), true);
+  assert.equal(
+    await page.getByRole('button', { name: '应用参数', exact: true }).isDisabled(),
+    true,
+  );
+  await page.keyboard.press('Escape');
+  assert.equal(await toggle.getAttribute('aria-expanded'), 'false');
   await page.setViewportSize({ width: 390, height: 844 });
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
-  await historical.getByText('逐局记录与镜像种子', { exact: true }).focus();
+  const mobileFlow = await page.evaluate(() => {
+    const charts = document.querySelector('.charts-pane').getBoundingClientRect();
+    const overview = document.querySelector('.overview-pane').getBoundingClientRect();
+    return { chartsBottom: charts.bottom, overviewTop: overview.top, chartsHeight: charts.height };
+  });
+  assert.ok(
+    mobileFlow.chartsHeight > 600 && mobileFlow.chartsBottom <= mobileFlow.overviewTop + 1,
+    `移动端图表区塌陷或与总览重叠: ${JSON.stringify(mobileFlow)}`,
+  );
+  await historical.getByText(/^逐局记录与镜像种子/).focus();
   await page.keyboard.press('Enter');
   await historical.getByText('种子 71 · 1600 步', { exact: true }).waitFor();
   if (screenshotDir) {

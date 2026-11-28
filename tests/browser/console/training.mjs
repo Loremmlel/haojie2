@@ -75,9 +75,10 @@ try {
     '刷新保留训练',
   );
   assert.equal((await state()).run, before.run);
+  await page.getByRole('button', { name: /参数配置/ }).click();
   await page.locator('#workers').fill('1');
   await page.locator('#games_per_worker').fill('1');
-  await page.getByRole('button', { name: '应用参数' }).click();
+  await page.getByRole('button', { name: '保存并重启应用' }).click();
   await wait(async () => {
     const s = await state();
     return s.state === 'running' && s.config.workers === 1 && s.stats.queued_games === 3;

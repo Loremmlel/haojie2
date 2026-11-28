@@ -34,6 +34,10 @@ type Snapshot = {
   evaluation?: EvaluationStatus | null;
   history_evaluation?: EvaluationStatus | null;
 };
+
+/** 与 training/haojie/runtime/config.py 的 HOT_FIELDS 保持一致。 */
+const HOT_KEYS = new Set(['learning_rate', 'temperature', 'inference_model_limit']);
+
 const names: Record<string, string> = {
   idle: '待开始',
   starting: '正在启动',
@@ -54,12 +58,12 @@ const throughput: Series[] = [
   { key: 'sps', label: '训练样本', color: 'var(--ember)' },
 ];
 const utilization: Series[] = [
-  { key: 'cpu', label: '训练及评测 CPU', color: 'var(--teal)' },
+  { key: 'cpu', label: '训练 CPU', color: 'var(--teal)' },
   { key: 'gpu', label: '整卡 GPU', color: 'var(--ember)' },
 ];
 const memory: Series[] = [
-  { key: 'ram', label: '训练及评测 RAM', color: 'var(--teal)' },
-  { key: 'vram', label: '整卡显存', color: 'var(--ember)' },
+  { key: 'ram', label: 'RAM', color: 'var(--teal)' },
+  { key: 'vram', label: '显存', color: 'var(--ember)' },
   { key: 'replay', label: '回放', color: 'var(--gold)' },
 ];
 const freshName = () =>
@@ -97,8 +101,11 @@ export default function App() {
   const [range, setRange] = useState(3600);
   const [smoothing, setSmoothing] = useState(60);
   const [raw, setRaw] = useState(false);
+  const [drawerOpen, setDrawerOpen] = useState(true);
+  const [sharedCursor, setSharedCursor] = useState<{ chart: string; value: number } | null>(null);
   const latest = useRef<Snapshot | undefined>(undefined);
   const initialized = useRef(false);
+  const drawerToggleRef = useRef<HTMLButtonElement>(null);
 
   const accept = (data: Snapshot) => {
     if (latest.current?.session === data.session && data.revision < latest.current.revision) return;
@@ -107,6 +114,7 @@ export default function App() {
     if (previous?.run && !data.run) {
       setCreating(true);
       setName(freshName());
+      setDrawerOpen(true);
     }
     setState(data);
     setPoints((old) =>
@@ -119,6 +127,8 @@ export default function App() {
     if (!initialized.current) {
       initialized.current = true;
       setCreating(!data.run);
+      // 正在训练时默认收起参数抽屉，让一屏完整呈现监控与评测；未启动时展开以便配置。
+      setDrawerOpen(!data.running);
       let saved: {
         run?: string;
         draft?: Config;
@@ -141,9 +151,10 @@ export default function App() {
       }
     }
   };
+
   useEffect(() => {
-    let cancelled = false,
-      timer: ReturnType<typeof setTimeout>;
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout>;
     const poll = async () => {
       try {
         const [data, definitions] = await Promise.all([
@@ -165,6 +176,7 @@ export default function App() {
       clearTimeout(timer);
     };
   }, [!!schema]);
+
   useEffect(() => {
     if (initialized.current) {
       try {
@@ -178,10 +190,25 @@ export default function App() {
     }
   }, [draft, creating, name, state?.run]);
 
+  useEffect(() => {
+    if (!drawerOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && state?.running) {
+        setDrawerOpen(false);
+        drawerToggleRef.current?.focus();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [drawerOpen, state?.running]);
+
   const pending =
     busy || ['starting', 'stopping', 'restarting', 'updating'].includes(state?.state || '');
   const baseline = creating ? schema?.defaults : state?.config;
-  const changed = baseline && Object.keys(draft).some((k) => draft[k] !== baseline[k]);
+  const changedKeys = baseline ? Object.keys(draft).filter((k) => draft[k] !== baseline[k]) : [];
+  const changed = changedKeys.length > 0;
+  const onlyHotChanged = changed && changedKeys.every((k) => HOT_KEYS.has(k));
+
   const act = async (action: string, selected?: string) => {
     setError('');
     if (['start', 'resume', 'apply'].includes(action) && schema) {
@@ -194,10 +221,11 @@ export default function App() {
           (f.integer && !Number.isInteger(Number(draft[f.key]))),
       );
       if (invalid) {
+        setDrawerOpen(true);
         setError(
           `${invalid.label}须在 ${invalid.min}–${invalid.max} 之间${invalid.integer ? '且为整数' : ''}`,
         );
-        document.getElementById(invalid.key)?.focus();
+        requestAnimationFrame(() => document.getElementById(invalid.key)?.focus());
         return;
       }
     }
@@ -211,23 +239,68 @@ export default function App() {
         session: latest.current?.session,
       });
       accept(data);
-      if (action !== 'stop') {
+      if (action === 'stop') {
+        setDrawerOpen(true);
+      } else {
         if (action !== 'apply') setDraft(data.config);
         setCreating(false);
+        if (action === 'start' || action === 'resume') setDrawerOpen(false);
       }
     } catch (e) {
       const message = e instanceof Error ? e.message : '操作失败，请重试';
       setError(message);
       const field = schema?.fields.find((f) => message.startsWith(f.label));
-      if (field) document.getElementById(field.key)?.focus();
+      if (field) {
+        setDrawerOpen(true);
+        requestAnimationFrame(() => document.getElementById(field.key)?.focus());
+      }
     } finally {
       setBusy(false);
     }
   };
+
   const activePoints = points.filter((p) => p.t >= (points.at(-1)?.t || Date.now() / 1000) - range);
   const recent = points.at(-1);
   const stat = state?.stats || {};
-  const groups = [...new Set(schema?.fields.map((f) => f.group))];
+  const allGroups = [...new Set(schema?.fields.map((f) => f.group))];
+  const hotFields = schema?.fields.filter((f) => HOT_KEYS.has(f.key)) || [];
+  const cursorValue = sharedCursor?.value ?? null;
+  const bindCursor = (chartId: string) => ({
+    cursor: cursorValue,
+    showTooltip: sharedCursor?.chart === chartId,
+    onCursorChange: (value: number | null) =>
+      setSharedCursor(value == null ? null : { chart: chartId, value }),
+  });
+
+  const renderField = (f: Field) => (
+    <label className="field" key={f.key} htmlFor={f.key}>
+      <span className="field-label">
+        {f.label}
+        {HOT_KEYS.has(f.key) && <em className="hot-tag">热调</em>}
+      </span>
+      <input
+        id={f.key}
+        type="number"
+        min={f.min}
+        max={f.max}
+        step={f.step}
+        value={draft[f.key] ?? ''}
+        disabled={pending || (!creating && f.initial)}
+        aria-describedby={`${f.key}-help`}
+        aria-invalid={error.startsWith(f.label) || undefined}
+        onChange={(e) =>
+          setDraft((v) => ({
+            ...v,
+            [f.key]: e.target.value === '' ? '' : Number(e.target.value),
+          }))
+        }
+      />
+      <small id={`${f.key}-help`}>{f.help}</small>
+    </label>
+  );
+
+  const targetGames = Number(draft.workers || 0) * Number(draft.games_per_worker || 0);
+  const applyLabel = !changed ? '应用参数' : onlyHotChanged ? '在线热应用' : '保存并重启应用';
 
   return (
     <div className="console-shell">
@@ -255,6 +328,7 @@ export default function App() {
                 setCreating(true);
                 setDraft(schema?.defaults || {});
                 setName(freshName());
+                setDrawerOpen(true);
               } else void act('select', e.target.value);
             }}
           >
@@ -266,11 +340,33 @@ export default function App() {
             ))}
           </select>
         </div>
+        <div className="stage-track" aria-label="训练方式">
+          <span>
+            纯自对弈 · v6 ·{' '}
+            {!creating && stat.parameters ? `${(stat.parameters / 1e6).toFixed(2)}M` : '12.33M'} ·
+            BF16
+          </span>
+          <small>
+            {state?.cpu_count || '—'} 核 / {state?.memory_gib || '—'} GiB
+          </small>
+        </div>
         <span className={`state-pill ${state?.state || 'idle'}`}>
           <i />
           {connected ? names[state?.state || 'idle'] : state ? '连接中断' : '正在连接'}
         </span>
         <div className="main-actions">
+          <button
+            ref={drawerToggleRef}
+            className={`button ghost drawer-toggle ${drawerOpen ? 'active' : ''}`}
+            type="button"
+            aria-expanded={drawerOpen}
+            aria-controls="parameters-drawer"
+            onClick={() => setDrawerOpen((v) => !v)}
+          >
+            参数配置
+            <span className="toggle-meta">{targetGames || '—'} 局</span>
+            {changed && <i className="dirty-dot" aria-label="存在未应用修改" />}
+          </button>
           {state?.running ? (
             <button
               className="button outline"
@@ -292,71 +388,62 @@ export default function App() {
           )}
         </div>
       </header>
-      <div className="page-heading">
-        <div>
-          <div className="eyebrow">
-            普通局 ·{' '}
-            {!creating && stat.parameters ? `${(stat.parameters / 1e6).toFixed(2)}M` : '实体网络'} ·
-            原生 BF16
-          </div>
-          <h1>看见每一步学习。</h1>
-          <p>观测训练进度，让算力落在合适的位置。</p>
+
+      <div className="status-strip">
+        <div
+          className={`feedback ${error || (!connected && state) ? 'failure' : ''}`}
+          role={error ? 'alert' : 'status'}
+          aria-live="polite"
+        >
+          {error ||
+            (!connected && state
+              ? '暂时无法连接控制服务。保留当前读数，恢复连接后可继续操作。'
+              : state?.message || '正在连接本地训练服务…')}
         </div>
-        <div className="machine">
-          <span>
-            {state?.cpu_count || '—'} 逻辑核心 / {state?.memory_gib || '—'} GiB
-          </span>
-          <small>单训练进程 · Rust 线程池 · PyTorch</small>
-        </div>
+        <span className="lifecycle-note">
+          {number(stat.active_games, 0)} 局在途 · {number(stat.queued_games, 0)} 局待恢复 ·
+          刷新或关闭页面不停止训练
+        </span>
       </div>
-      <div
-        className={`feedback ${error || (!connected && state) ? 'failure' : ''}`}
-        role={error ? 'alert' : 'status'}
-        aria-live="polite"
-      >
-        {error ||
-          (!connected && state
-            ? '暂时无法连接控制服务。保留当前读数，恢复连接后可继续操作。'
-            : state?.message || '正在连接本地训练服务…')}
-      </div>
-      <div className="workspace">
-        <main className="monitor">
-          <div className="stage-track" aria-label="训练方式">
-            <div className="current">
-              <span>
-                纯自对弈 · v6<small>当前与历史权重对弈，WDL 价值监督</small>
-              </span>
-            </div>
-          </div>
-          <div className="metrics">
-            <Metric
-              label="累计更新"
-              value={number(stat.updates, 0)}
-              unit="次"
-              hint={`${number(stat.trained_samples, 0)} 个样本已消费`}
-            />
-            <Metric
-              label="自然终局"
-              value={number(stat.completed, 0)}
-              unit="局"
-              hint={`${number(stat.truncated, 0)} 局截断，保持未知`}
-            />
-            <Metric
-              label="命令吞吐"
-              value={number(recent?.cps as number)}
-              unit="/ 秒"
-              hint="相邻真实快照计数差"
-            />
-            <Metric
-              label="样本吞吐"
-              value={number(recent?.sps as number)}
-              unit="/ 秒"
-              hint="实际训练消费速度"
-            />
-          </div>
+
+      <section className="metrics" aria-label="核心运行指标">
+        <Metric
+          label="累计更新"
+          value={number(stat.updates, 0)}
+          unit="次"
+          hint={`${number(stat.trained_samples, 0)} 样本已消费`}
+        />
+        <Metric
+          label="自然终局"
+          value={number(stat.completed, 0)}
+          unit="局"
+          hint={`${number(stat.truncated, 0)} 截断（未知）`}
+        />
+        <Metric
+          label="命令吞吐"
+          value={number(recent?.cps as number)}
+          unit="/ 秒"
+          hint="相邻快照计数差"
+        />
+        <Metric
+          label="样本吞吐"
+          value={number(recent?.sps as number)}
+          unit="/ 秒"
+          hint="实际训练消费速度"
+        />
+        <Metric
+          label="GPU / 显存"
+          value={recent?.gpu != null ? `${number(recent.gpu as number, 0)}%` : '—'}
+          unit={recent?.vram != null ? `${number(recent.vram as number, 2)} GiB` : ''}
+          hint={`CPU ${number(recent?.cpu as number, 0)}% · RAM ${number(recent?.ram as number, 2)} GiB`}
+        />
+      </section>
+
+      <div className="cockpit">
+        <main className="charts-pane">
           <div className="chart-controls">
             <h2>
-              训练趋势 <small>服务内存 · 最多 24 小时</small>
+              训练趋势 <small>四图联动读数 · 最多 24 小时</small>
             </h2>
             <div>
               <label>
@@ -395,53 +482,61 @@ export default function App() {
           <div className="charts">
             <Chart
               title="学习损失"
-              subtitle="按真实更新采样 · 时间加权 EMA"
+              subtitle="EMA"
               points={activePoints}
               series={loss}
               seconds={smoothing}
               raw={raw}
+              {...bindCursor('loss')}
             />
             <Chart
               title="采集与学习"
-              subtitle="消费速度与决策速度"
+              subtitle="决策 / 消费"
               unit="每秒"
               points={activePoints}
               series={throughput}
               seconds={smoothing}
               raw={raw}
+              {...bindCursor('throughput')}
             />
             <Chart
               title="计算资源"
-              subtitle="CPU 含训练与子进程 / 整机容量，GPU 为整卡"
+              subtitle="CPU / 整卡 GPU"
               unit="%"
               ceiling={100}
               points={activePoints}
               series={utilization}
               seconds={smoothing}
               raw={raw}
+              {...bindCursor('utilization')}
             />
             <Chart
               title="内存与显存"
-              subtitle="回放内存随窗口自动回收"
+              subtitle="RAM / 显存 / 回放"
               unit="GiB"
               points={activePoints}
               series={memory}
               seconds={smoothing}
               raw={raw}
+              {...bindCursor('memory')}
             />
           </div>
+        </main>
+
+        <section className="overview-pane" aria-label="回放、评测与运行记录">
           {stat.replay_sources && (
-            <section className="evaluation" aria-labelledby="replay-heading">
+            <section className="evaluation replay-card" aria-labelledby="replay-heading">
               <div className="evaluation-heading">
                 <h2 id="replay-heading">回放贡献</h2>
+                <span className="eval-meta">按抽样时来源去重</span>
               </div>
               <div className="evaluation-table">
                 <table>
                   <thead>
                     <tr>
-                      <th>抽样时来源</th>
-                      <th>不同棋局</th>
-                      <th>不同位置</th>
+                      <th>来源</th>
+                      <th>棋局</th>
+                      <th>位置</th>
                       <th>抽样次数</th>
                       <th>累计价值权重</th>
                     </tr>
@@ -490,19 +585,34 @@ export default function App() {
             </summary>
             <pre>{state?.logs.join('\n') || '暂无异常或额外运行消息。'}</pre>
           </details>
-          <p className="lifecycle-note">
-            刷新或关闭页面不停止训练。服务重启后从最近恢复点继续，曲线重新采集。
-          </p>
-        </main>
-        <aside className="parameters">
+        </section>
+
+        <aside
+          id="parameters-drawer"
+          className={`parameters ${drawerOpen ? 'open' : 'closed'}`}
+          aria-label="训练参数"
+          hidden={!drawerOpen}
+        >
           <div className="parameter-title">
-            <h2>训练参数</h2>
-            <span>{state?.running ? '运行参数' : '启动配置'}</span>
+            <div>
+              <h2>训练参数</h2>
+              <span>{state?.running ? '运行中调参' : creating ? '新建启动配置' : '续训配置'}</span>
+            </div>
+            <button
+              className="button ghost close-drawer"
+              type="button"
+              onClick={() => {
+                setDrawerOpen(false);
+                drawerToggleRef.current?.focus();
+              }}
+            >
+              收起
+            </button>
           </div>
           <div className="concurrency">
             <span>并行对局</span>
             <strong>
-              {Number(draft.workers || 0) * Number(draft.games_per_worker || 0)}
+              {targetGames}
               <small>目标</small>
             </strong>
             <p>
@@ -533,46 +643,39 @@ export default function App() {
                 <small>新建独立目录，保存点不会覆盖其他训练。</small>
               </label>
             )}
-            {groups.map((group, index) => (
-              <details key={group} open={index === 0} className="parameter-group">
+            {state?.running && hotFields.length > 0 && (
+              <details open className="parameter-group hot-group">
                 <summary>
-                  {group}
+                  在线热调 <small>不停训生效</small>
                   <span aria-hidden="true">＋</span>
                 </summary>
-                <div className="fields">
-                  {schema?.fields
-                    .filter((f) => f.group === group)
-                    .map((f) => (
-                      <label className="field" key={f.key} htmlFor={f.key}>
-                        {f.label}
-                        <input
-                          id={f.key}
-                          type="number"
-                          min={f.min}
-                          max={f.max}
-                          step={f.step}
-                          value={draft[f.key] ?? ''}
-                          disabled={pending || (!creating && f.initial)}
-                          aria-describedby={`${f.key}-help`}
-                          aria-invalid={error.startsWith(f.label) || undefined}
-                          onChange={(e) =>
-                            setDraft((v) => ({
-                              ...v,
-                              [f.key]: e.target.value === '' ? '' : Number(e.target.value),
-                            }))
-                          }
-                        />
-                        <small id={`${f.key}-help`}>{f.help}</small>
-                      </label>
-                    ))}
-                </div>
+                <div className="fields">{hotFields.map(renderField)}</div>
               </details>
-            ))}
+            )}
+            {allGroups.map((group, index) => {
+              const items = (schema?.fields || []).filter(
+                (f) => f.group === group && (!state?.running || !HOT_KEYS.has(f.key)),
+              );
+              if (!items.length) return null;
+              return (
+                <details key={group} open={index === 0} className="parameter-group">
+                  <summary>
+                    {group}
+                    <span aria-hidden="true">＋</span>
+                  </summary>
+                  <div className="fields">{items.map(renderField)}</div>
+                </details>
+              );
+            })}
             <div className="parameter-footer">
               <p>
                 {state?.running
-                  ? '学习率、温度和冻结推理模型上限可在线应用。其他参数将保存并重启。在途对局与优化器恢复，内存回放重新采集。'
-                  : '配置从同一训练引擎读取，主干使用 BF16，学习器使用 FP32 主权重。'}
+                  ? changed
+                    ? onlyHotChanged
+                      ? '本次仅修改热调项，点击后直接在线生效，不中断训练和回放。'
+                      : '本次包含并发/搜索等冷参数，点击后将先保存恢复点再重启续训。'
+                    : '标有“热调”的参数在线生效；其余参数应用时会保存并重启。'
+                  : '配置与命令行引擎共用校验；主干 BF16，学习器 FP32 主权重。'}
               </p>
               {state?.running && (
                 <button
@@ -580,13 +683,13 @@ export default function App() {
                   type="submit"
                   disabled={!connected || pending || !changed}
                 >
-                  应用参数
+                  {applyLabel}
                 </button>
               )}
               <button
                 className="button ghost"
                 type="button"
-                disabled={pending || !schema}
+                disabled={pending || !schema || !changed}
                 onClick={() => {
                   setDraft(creating ? schema!.defaults : state!.config);
                   setError('');
@@ -598,10 +701,6 @@ export default function App() {
           </form>
         </aside>
       </div>
-      <footer className="footer">
-        <span>浩劫 / TRAINING STUDIO</span>
-        <span>内存回放 · 历史权重归档 · 单个滚动恢复点</span>
-      </footer>
     </div>
   );
 }
@@ -622,7 +721,7 @@ function Metric({
       <span>{label}</span>
       <div>
         <strong>{value}</strong>
-        <small>{unit}</small>
+        {unit && <small>{unit}</small>}
       </div>
       <p>{hint}</p>
     </div>
