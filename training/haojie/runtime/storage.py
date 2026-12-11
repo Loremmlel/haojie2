@@ -87,6 +87,10 @@ class TrainingSample:
     aux_valid: bool
     terminal: bool
     bootstrap: bool
+    consistency: bool = False
+    version: int = 0
+    slow: bool = True
+    decision: bool = False
 
     def supervised(self):
         return (
@@ -114,6 +118,7 @@ class GameBuffer:
                     "game": game,
                     "samples": 0,
                     "timeline": [],
+                    "predictions": {},
                     "winner": None,
                     "steps": 0,
                     "status": "running",
@@ -124,8 +129,12 @@ class GameBuffer:
         if self.metadata.get("format") != self.format:
             raise ValueError("轨迹格式不兼容，请新建训练目录")
 
-    def sample(self, bundle, decisions, actor, ply):
-        self.samples.append((bundle, decisions, actor, ply, self.metadata["steps"]))
+    def sample(self, bundle, decisions, actor, ply, *, version=0, slow=True, decision=None, wdl=None):
+        # 只取该回合首次公开学习根的冻结预测，不请求额外推理或读取对手私有状态。
+        if wdl is not None:
+            self.metadata["predictions"].setdefault(int(ply), (actor, wdl))
+        self.samples.append((bundle, decisions, actor, ply, self.metadata["steps"],
+                             version, slow, bool(decisions) if decision is None else decision))
 
     def transition(self, info):
         self.metadata["steps"] += 1
@@ -137,7 +146,7 @@ class GameBuffer:
 
     def flush(self):
         if self.samples:
-            bundles, decisions, actors, plies, steps = zip(*self.samples)
+            bundles, decisions, actors, plies, steps, versions, slow, choices = zip(*self.samples)
             states, records, owners, relations, entity_ids, record_ids = zip(*bundles)
 
             def offsets(arrays):
@@ -187,6 +196,9 @@ class GameBuffer:
                 actors=np.asarray(actors),
                 plies=np.asarray(plies),
                 steps=np.asarray(steps),
+                versions=np.asarray(versions, dtype=np.int64),
+                slow=np.asarray(slow, dtype=bool),
+                choices=np.asarray(choices, dtype=bool),
                 # 同一步可先在途、再按终局抽样。去重位随片段释放，无需常驻全局位置表。
                 sampled_sources=np.zeros(len(steps), np.uint8),
             )
@@ -202,9 +214,11 @@ class Replay:
     bootstrap_gamma = 0.98
 
     def __init__(
-        self, capacity=256, games=None, max_bytes=2 * 1024**3, contributions=None
+        self, capacity=256, games=None, max_bytes=2 * 1024**3, contributions=None,
+        consistency_weight=0.05
     ):
         self.capacity = capacity
+        self.consistency_weight = consistency_weight
         self.max_bytes = max_bytes
         self.games = []
         self.bytes = 0
@@ -252,7 +266,39 @@ class Replay:
         game["bytes"] = 0
 
     # 终局确认后，同一盘棋最多再向学习器贡献这么多个样本。
-    terminal_reuse = 64
+    terminal_reuse = 128
+    truncated_reuse = 32
+
+    @staticmethod
+    def _position(game, rng):
+        chunks, meta = game["chunks"], game["metadata"]
+        sizes = [len(c["actors"]) for c in chunks]
+        if meta["winner"] is None:
+            index = int(rng.integers(sum(sizes)))
+        else:
+            # 轮换全局、非强制、收官、全局。所有留存位置走完一遍再开始下一轮。
+            used = meta.setdefault("terminal_seen", set())
+            eligible = np.ones(sum(sizes), dtype=bool)
+            if used:
+                steps = np.concatenate([c["steps"] for c in chunks])
+                eligible = ~np.isin(steps, list(used))
+                if not eligible.any():
+                    used.clear()
+                    eligible[:] = True
+            turn = meta.get("terminal_draws", 0) % 4
+            if turn in (1, 2):
+                selected = (np.concatenate([c["choices"] for c in chunks]) if turn == 1
+                            else np.concatenate([c["plies"] for c in chunks]) >= meta["timeline"][-1][0] - 3)
+                if (eligible & selected).any():
+                    eligible &= selected
+            index = int(rng.choice(np.flatnonzero(eligible)))
+        for chunk, count in zip(chunks, sizes):
+            if index < count:
+                if meta["winner"] is not None:
+                    meta["terminal_seen"].add(int(chunk["steps"][index]))
+                return chunk, index
+            index -= count
+        raise RuntimeError("回放位置越界")
 
     def batch(self, size, rng):
         result = []
@@ -260,8 +306,7 @@ class Replay:
             choice = int(rng.integers(len(self.games)))
             game = self.games[choice]
             meta = game["metadata"]
-            chunk = game["chunks"][int(rng.integers(len(game["chunks"])))]
-            i = int(rng.integers(len(chunk["actors"])))
+            chunk, i = self._position(game, rng)
 
             def segment(key, offsets, index=i):
                 return chunk[key][chunk[offsets][index] : chunk[offsets][index + 1]]
@@ -303,6 +348,7 @@ class Replay:
             soft = meta.get("soft_target") if not terminal else None
             target = np.array([0.0, 1.0, 0.0], np.float32)
             weight = 0.0
+            consistency = False
             if terminal:
                 target = np.eye(3, dtype=np.float32)[
                     1 if winner == "draw" else (0 if actor == winner else 2)
@@ -311,11 +357,20 @@ class Replay:
                 meta["terminal_draws"] = meta.get("terminal_draws", 0) + 1
                 if meta["terminal_draws"] >= self.terminal_reuse:
                     self._release(choice)
-            elif soft:
-                boundary = np.asarray(soft["wdl"], np.float32)
-                target = boundary if actor == soft["actor"] else boundary[::-1]
-                discount = self.bootstrap_gamma ** max(0, soft["ply"] - ply)
-                weight = soft["weight"] * discount
+            elif soft or meta["status"] == "truncated":
+                if soft:
+                    boundary = np.asarray(soft["wdl"], np.float32)
+                    target = boundary if actor == soft["actor"] else boundary[::-1]
+                    discount = self.bootstrap_gamma ** max(0, soft["ply"] - ply)
+                    weight = soft["weight"] * discount
+                meta["truncated_draws"] = meta.get("truncated_draws", 0) + 1
+                if meta["truncated_draws"] >= self.truncated_reuse:
+                    self._release(choice)
+            elif self.consistency_weight and (prediction := meta["predictions"].get(ply + 2)):
+                viewer, wdl = prediction
+                target = np.asarray(wdl if actor == viewer else wdl[::-1], np.float32)
+                weight = self.consistency_weight
+                consistency = True
             timeline = meta["timeline"]
             index = bisect_left(timeline, ply + 2, lo=step, key=itemgetter(0))
             future = timeline[index] if index < len(timeline) else None
@@ -332,6 +387,10 @@ class Replay:
                 future is not None,
                 terminal,
                 soft is not None,
+                consistency,
+                int(chunk["versions"][i]),
+                bool(chunk["slow"][i]),
+                bool(chunk["choices"][i]),
             )
             if sample.supervised():
                 source = (

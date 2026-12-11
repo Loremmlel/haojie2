@@ -25,7 +25,7 @@ def feedback(req):
     if req.op == "decode":
         return (np.arange(len(req.arrays[0]), dtype=np.float32) % 7 - 3) / 16
     return (
-        np.array([0.125, 0, 0, 0, 0], np.float32)
+        np.array([0.125, 0.5, 0.125, 0.375], np.float32)
         if req.op == "encode"
         else np.array([0.375], np.float32)
     )
@@ -86,11 +86,10 @@ class PipelineTests(unittest.TestCase):
     def test_warmup_upgrades_simulations_archives_on_exit_and_survives_save(self):
         from collections import deque
         from training.haojie.runtime.pipeline import Coordinator
-        from training.haojie.runtime.trainer import WARMUP_GAMES, WARMUP_VALUE_SAMPLES
 
         with tempfile.TemporaryDirectory() as directory:
             config = tiny_trainer_config(
-                simulations=16, max_ply=200, publish_updates=4
+                simulations=16, max_ply=200, publish_updates=4, warmup_games=3, warmup_positions=10
             )
             trainer = Trainer(directory, config)
             coordinator = Coordinator(trainer, Mock(), time.monotonic())
@@ -99,9 +98,13 @@ class PipelineTests(unittest.TestCase):
             self.assertEqual(
                 (trainer.simulations, trainer.game()["ply_limit"]), (4, 200)
             )
-            trainer.stats["completed"] = WARMUP_GAMES
+            trainer.stats.update(truncated=100, weighted_value_samples=1000, learned_terminal_positions=10)
+            coordinator.advance_curriculum()
+            self.assertTrue(trainer.warmup_active)
+            trainer.stats.update(completed=config.warmup_games, learned_terminal_positions=0)
             trainer.credit = 5000.0
-            for update, labeled in [(3, 1), (4, 1), (5, WARMUP_VALUE_SAMPLES)]:
+            for update, labeled in [(3, 1), (4, 1), (5, config.warmup_positions)]:
+                trainer.replay.contributions["terminal"]["positions"] = labeled
                 coordinator.local.completed = deque(
                     [
                         dict(
@@ -154,12 +157,13 @@ class PipelineTests(unittest.TestCase):
             aligned_coord = Coordinator(aligned, Mock(), time.monotonic())
             self.addCleanup(aligned_coord.checkpoint_writer.shutdown)
             aligned.remote = Mock()
-            aligned.stats["completed"] = WARMUP_GAMES
+            aligned.stats["completed"] = config.warmup_games
+            aligned.replay.contributions["terminal"]["positions"] = config.warmup_positions
             aligned_coord.local.completed = deque(
                 [
                     dict(
                         stats=dict(
-                            updates=4, weighted_value_samples=WARMUP_VALUE_SAMPLES
+                            updates=4, weighted_value_samples=config.warmup_positions
                         ),
                         samples=1,
                     )

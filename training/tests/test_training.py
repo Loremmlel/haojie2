@@ -56,6 +56,9 @@ class TrainingTests(unittest.TestCase):
 
     def test_old_models_remain_reachable(self):
         pool = Opponents()
+        pool.entries = [dict(version=1, wins=1, matches=1), dict(version=2, wins=36, matches=60)]
+        self.assertEqual([e["version"] for e in pool.challengers()], [2])
+        pool = Opponents()
         for i in range(1, 100):
             pool.add(i, i * 64)
         rng = np.random.default_rng(7)
@@ -133,6 +136,24 @@ class TrainingTests(unittest.TestCase):
             self.assertAlmostEqual(
                 sparse["gradient_norm"] * 4, unit["gradient_norm"], places=4
             )
+
+    def test_independent_value_denominators_and_schedule(self):
+        c = make_compute()
+        for step, lr in [(0,3e-4), (100000,1e-4), (300000,3e-5)]:
+            c.stats["updates"] = step
+            self.assertAlmostEqual(c.scheduled_lr(), lr)
+        c.config.lr_decay = 0
+        self.assertEqual(c.scheduled_lr(), 3e-4)
+        true = TrainingSample(empty_bundle(), [], np.array([1,0,0]), 1., np.zeros(4), False, True, False)
+        soft = replace(true, terminal=False, bootstrap=True, value_weight=0.02)
+        future = replace(soft, bootstrap=False, consistency=True, value_weight=0.05)
+        with torch.no_grad():
+            c.model.value[-1].weight.zero_()
+            c.model.value[-1].bias.zero_()
+        c.update([true] + [soft]*23 + [future]*8)
+        losses = c.stats["loss"]
+        for key, weight in (("terminal",1), ("bootstrap",0.02), ("consistency",0.05), ("value",1.07)):
+            self.assertAlmostEqual(losses[key], np.log(3)*weight, places=5)
 
     def test_archive_after_updates_and_after_natural_wins(self):
         with tempfile.TemporaryDirectory() as directory:

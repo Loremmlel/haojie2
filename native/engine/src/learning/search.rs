@@ -81,6 +81,8 @@ pub struct Supervision {
     pub weight: f64,
 }
 pub struct SearchResult {
+    pub root_wdl: Option<[f32; 3]>,
+    pub decision: bool,
     pub info: Info,
     pub bundle: Option<Arc<Bundle>>,
     pub command: Command,
@@ -246,18 +248,22 @@ impl Node {
     }
     fn targets(&self, completion: f64) -> Vec<Supervision> {
         let mut delta: IndexMap<usize, Vec<f64>> = IndexMap::new();
+        let mut log_reach = HashMap::new();
         // 所有合法命令以混合完成值为基线，只回投实测叶相对基线的增量。
         for edge in &self.edges {
             let gain = (4. * (edge.stats.q(completion) - completion)).exp_m1();
             for path in &edge.paths {
                 // 先按原路径顺序登记标签，再从叶向根累乘条件质量，深前缀无需相除。
-                for &(p, _) in &path.path {
+                let mut log_mass = 0.;
+                for &(p, i) in &path.path {
                     let prefix = &self.prefixes[&p];
                     if prefix.prior.len() > 1 {
+                        log_reach.insert(p, log_mass);
                         delta
                             .entry(p)
                             .or_insert_with(|| vec![0.; prefix.prior.len()]);
                     }
+                    log_mass += prefix.prior[i].max(f64::MIN_POSITIVE).ln();
                 }
                 let mut change = gain;
                 for &(p, i) in path.path.iter().rev() {
@@ -268,7 +274,8 @@ impl Node {
                 }
             }
         }
-        delta
+        // 前缀的目标质量正比于先验到达概率乘局部归一常数，公共根分母在步内约去。
+        let mut labels: Vec<_> = delta
             .into_iter()
             .filter_map(|(p, d)| {
                 let prefix = &self.prefixes[&p];
@@ -284,11 +291,38 @@ impl Node {
                     .iter()
                     .zip(&prefix.prior)
                     .any(|(a, b)| (*a - *b as f32).abs() > 1e-7)
-                    .then(|| Supervision {
-                        options: prefix.options.clone(),
-                        target: target.into(),
-                        weight: 1.,
+                    .then(|| {
+                        (
+                            p,
+                            Supervision {
+                                options: prefix.options.clone(),
+                                target: target.into(),
+                                weight: 0.5 * (log_reach[&p] + sum.ln()),
+                            },
+                        )
                     })
+            })
+            .collect();
+        let max = labels
+            .iter()
+            .map(|(_, r)| r.weight)
+            .fold(f64::NEG_INFINITY, f64::max);
+        for (_, row) in &mut labels {
+            row.weight = (row.weight - max).exp().max(1e-12);
+        }
+        // 根分布确有变化时，归一化后至少占本步策略梯度的三分之一。
+        let suffix: f64 = labels
+            .iter()
+            .filter(|(p, _)| *p != 0)
+            .map(|(_, r)| r.weight)
+            .sum();
+        labels
+            .into_iter()
+            .map(|(p, mut r)| {
+                if p == 0 {
+                    r.weight = r.weight.max(suffix * 0.5);
+                }
+                r
             })
             .collect()
     }
@@ -338,6 +372,7 @@ pub struct Search {
     pending: Option<Pending>,
     plan: Option<Halving>,
     root_bundle: Option<Arc<Bundle>>,
+    root_wdl: Option<[f32; 3]>,
     version: i64,
     completed: usize,
     max_depth: usize,
@@ -365,6 +400,7 @@ impl Search {
             pending: None,
             plan: None,
             root_bundle: None,
+            root_wdl: None,
             version: -1,
             completed: 0,
             max_depth: 0,
@@ -423,6 +459,9 @@ impl Search {
             let node = &mut self.nodes[self.node];
             match pending {
                 Pending::Encode(context) => {
+                    if self.node == 0 {
+                        self.root_wdl = answer.values.get(1..4).map(|v| v.try_into().unwrap());
+                    }
                     node.context_ready = context;
                     let value = *answer.values.first().ok_or("缺少真实估值")? as f64;
                     if !value.is_finite() {
@@ -672,6 +711,8 @@ impl Search {
             serde_json::Value::Null
         };
         Progress::Done(Box::new(SearchResult {
+            root_wdl: self.root_wdl,
+            decision: self.completed > 0,
             info: root.info.clone(),
             command: root.edges[choice].command.clone(),
             bundle: self.root_bundle.take(),

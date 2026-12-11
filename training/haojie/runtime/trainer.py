@@ -16,8 +16,6 @@ from .opponents import Opponents
 from .config import CHECKPOINT_FORMAT, Config
 from .storage import CheckpointPickle, Replay, atomic_json, replace_saved_file
 
-WARMUP_GAMES = 8
-WARMUP_VALUE_SAMPLES = 64
 WARMUP_SIMULATIONS = 4
 WARMUP_STEP_LIMIT = 1
 WARMUP_CONCURRENCY = 24
@@ -78,6 +76,7 @@ class Trainer:
             config.replay_games,
             max_bytes=config.replay_mib * 1024**2,
             contributions=self.stats.get("replay_sources"),
+            consistency_weight=config.consistency_weight,
         )
         self.stats["replay_sources"] = self.replay.contributions
 
@@ -105,10 +104,10 @@ class Trainer:
             step_limit=self.step_limit,
             active_limit=self.active_limit,
             max_ply=self.config.max_ply,
-            finished_games=self.stats["completed"] + self.stats["truncated"],
-            target_games=WARMUP_GAMES,
-            value_samples=self.stats.get("weighted_value_samples", 0),
-            target_value_samples=WARMUP_VALUE_SAMPLES,
+            finished_games=self.stats["completed"],
+            target_games=self.config.warmup_games,
+            value_samples=self.stats.get("learned_terminal_positions", 0),
+            target_value_samples=self.config.warmup_positions,
         )
 
     def game(self):
@@ -199,7 +198,7 @@ class Trainer:
             if game["opponent"] == "self":
                 self.stats["selfplay_terminal"] += 1
             else:
-                self.pool.record(game["version"], winner == 3 - game["learner"])
+                self.pool.record(game["version"], 0.5 if winner == "draw" else int(winner == 3 - game["learner"]))
             if (
                 self.published
                 and self.stats["completed"] % self.config.history_games == 0

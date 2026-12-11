@@ -20,17 +20,21 @@ class Opponents:
         for entry in self.entries:
             bucket = max(1, entry["games"]).bit_length()
             anchors.setdefault(bucket, entry)
-        challenging = sorted(
-            self.entries,
-            key=lambda e: (e["wins"] + 1) / (e["matches"] + 2),
-            reverse=True,
-        )[:8]
+        challenging = self.challengers() or recent
         bucket = int(rng.choice(3, p=[0.4, 0.4, 0.2]))
         choices = [recent, list(anchors.values()), challenging][bucket]
         return choices[int(rng.integers(len(choices)))]["version"]
 
-    def record(self, version, won):
+    def challengers(self):
+        # 至少八局才进入挑战组，等效十六局的对称先验抑制小样本波动。
+        return sorted(
+            (e for e in self.entries if e["matches"] >= 8),
+            key=lambda e: (e["wins"] + 8) / (e["matches"] + 16),
+            reverse=True,
+        )[:8]
+
+    def record(self, version, score):
         for entry in self.entries:
             if entry["version"] == version:
                 entry["matches"] += 1
-                entry["wins"] += int(won)
+                entry["wins"] += score

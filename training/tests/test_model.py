@@ -598,7 +598,7 @@ class ModelTests(unittest.TestCase):
                         batch.reply(
                             [
                                 np.zeros(
-                                    {"decode": req.sizes[0], "value": 1, "encode": 5}[
+                                    {"decode": req.sizes[0], "value": 1, "encode": 4}[
                                         req.op
                                     ],
                                     np.float32,

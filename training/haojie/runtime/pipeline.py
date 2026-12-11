@@ -16,14 +16,13 @@ from .gpu import Executor, Local, InferenceWaves
 from .evaluation import EvaluationSchedule, HistoryEvaluationSchedule, SharedRounds
 from .storage import GameBuffer, atomic_json
 from .config import HOT_FIELDS
-from .trainer import DEFAULT_STEP_LIMIT, WARMUP_GAMES, WARMUP_VALUE_SAMPLES
+from .trainer import DEFAULT_STEP_LIMIT
 
 
 class Coordinator:
     def __init__(self, trainer, pool, started):
         self.trainer, self.pool, self.started = trainer, pool, started
         self.initial = copy.deepcopy(trainer.stats)
-        self.ack_value_samples = trainer.stats.get("weighted_value_samples", 0)
         self.active, self.writers = {}, {}
         saved = trainer.saved_workers or {}
         ordered = sorted(
@@ -98,7 +97,7 @@ class Coordinator:
         while self.local.completed:
             result = self.local.completed.popleft()
             trainer.stats.update(result["stats"])
-            self.ack_value_samples = trainer.stats.get("weighted_value_samples", 0)
+            trainer.stats["learned_terminal_positions"] = trainer.replay.contributions["terminal"]["positions"]
             trainer.credit = max(0, trainer.credit - result["samples"])
             self.maybe_publish()
         self.advance_curriculum()
@@ -107,8 +106,8 @@ class Coordinator:
         trainer = self.trainer
         if (
             trainer.warmup_active
-            and trainer.stats["completed"] + trainer.stats["truncated"] >= WARMUP_GAMES
-            and self.ack_value_samples >= WARMUP_VALUE_SAMPLES
+            and trainer.stats["completed"] >= trainer.config.warmup_games
+            and trainer.stats.get("learned_terminal_positions", 0) >= trainer.config.warmup_positions
         ):
             self.pool.control("simulations", value=trainer.config.simulations)
             self.pool.control("step_limit", value=DEFAULT_STEP_LIMIT)
@@ -140,6 +139,8 @@ class Coordinator:
                     sample["decisions"],
                     sample["actor"],
                     sample["ply"],
+                    version=sample["version"], slow=sample["slow"],
+                    decision=sample["decision"], wdl=sample["wdl"],
                 )
             info = record["info"]
             writer.transition(info)

@@ -295,6 +295,19 @@ class EvaluationTests(unittest.TestCase):
             self.assertEqual(status["summary"]["16"]["unknown"], 2)
             self.assertTrue(all(not r.get("error") for r in status["results"]))
 
+    def test_scheduled_rounds_rotate_seeds_and_record_budget(self):
+        with tempfile.TemporaryDirectory() as directory:
+            shared = Mock()
+            schedule = EvaluationSchedule(directory, Config(simulations=16), shared)
+            try:
+                for _ in range(2):
+                    schedule.start(dict(version=5, model={}))
+                manifests = [c.args[1] for c in shared.launch.call_args_list]
+                self.assertNotEqual(manifests[0]["seed"], manifests[1]["seed"])
+                self.assertEqual([m["simulations"] for m in manifests], [16,16])
+            finally:
+                schedule.close()
+
     def test_balanced_seeds_and_complete_pairs_only(self):
         rows = list(paired_games(12345))
         self.assertEqual(rows, list(paired_games(12345)))

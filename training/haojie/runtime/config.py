@@ -47,11 +47,15 @@ class Config:
     replay_mib: int = 2048
     chunk_commands: int = 32
     warmup: int = 1
+    warmup_games: int = 32
+    warmup_positions: int = 512
     max_commands: int = 20000
     max_ply: int = 200
     bootstrap_weight: float = 0.25
+    consistency_weight: float = 0.05
     history_fraction: float = 0.2
     learning_rate: float = 0.0003
+    lr_decay: int = 1
     device: str = "cuda"
     seed: int = 12345
     seconds: float = 0
@@ -89,10 +93,14 @@ class Config:
             raise ValueError("网络宽度、层数和头数须为正，宽度须能被头数整除")
         if self.depth < 2:
             raise ValueError("搜索至少覆盖两个单方回合")
-        if self.warmup not in (0, 1):
-            raise ValueError("warmup 使用 1 开启或 0 关闭")
+        if self.warmup not in (0, 1) or self.lr_decay not in (0, 1):
+            raise ValueError("warmup 和 lr_decay 使用 1 开启或 0 关闭")
+        if self.consistency_weight > 0.2:
+            raise ValueError("一致性系数须在 0 到 0.2 内")
         for k in (
             "workers",
+            "warmup_games",
+            "warmup_positions",
             "games_per_worker",
             "simulations",
             "batch",

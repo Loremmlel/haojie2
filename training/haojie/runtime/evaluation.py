@@ -164,6 +164,7 @@ class EvaluationSchedule:
         self.directory = Path(directory)
         self.config = config
         previous = read_evaluation(directory)
+        self.round_index = previous.get("round_index", 0) if previous else 0
         self.next_at = (
             previous["started_at"] + config.evaluation_seconds if previous else None
         )
@@ -227,10 +228,12 @@ class EvaluationSchedule:
         directory = new_round_directory(self.directory / "evaluations")
         checkpoint = directory / "model.pt"
         torch.save(frozen["model"], checkpoint)
+        self.round_index += 1
         manifest = {
+            "round_index": self.round_index,
             "version": frozen["version"],
             "started_at": time.time(),
-            "seed": self.config.seed ^ 0xE7A1,
+            "seed": (self.config.seed ^ 0xE7A1) + self.round_index,
             "games": 4,
             "simulations": self.config.simulations,
             "depth": self.config.depth,
@@ -276,7 +279,7 @@ class HistoryEvaluationSchedule:
             version=version,
             opponents=opponents,
             started_at=time.time(),
-            seed=self.config.seed ^ 0xA17E,
+            seed=(self.config.seed ^ 0xA17E) + version,
             games=self.config.history_evaluation_games,
             simulations=max(1, self.config.simulations),
             depth=self.config.depth,

@@ -101,7 +101,8 @@ def starting_positions(saved, *, midgame=False):
             for r in records:
                 writer = games[r["lane"]]
                 a = r["sample"]
-                writer.sample(a["bundle"], a["decisions"], a["actor"], a["ply"])
+                writer.sample(a["bundle"], a["decisions"], a["actor"], a["ply"],
+                              version=a["version"], slow=a["slow"], decision=a["decision"], wdl=a["wdl"])
                 writer.transition(r["info"])
                 if r["done"] and r["info"]["winner"] is None:
                     with Environment(writer.game["seed"]) as env:

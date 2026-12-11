@@ -18,6 +18,11 @@ GPU_KEYS = (
     "value_samples",
     "soft_value_samples",
     "weighted_value_samples",
+    "consistency_samples",
+    "source_labels",
+    "action_labels",
+    "parameter_labels",
+    "effective_lr",
     "inference_roots",
     "inference_values",
     "inference_decodes",
@@ -376,8 +381,9 @@ class Local:
                 executor.config.inference_model_limit = payload["value"]
                 result = None
             elif op == "learning_rate":
+                executor.config.learning_rate = payload["value"]
                 for group in executor.optimizer.param_groups:
-                    group["lr"] = payload["value"]
+                    group["lr"] = executor.scheduled_lr()
                 result = None
             elif op == "bootstrap":
                 from ..model import collate_states

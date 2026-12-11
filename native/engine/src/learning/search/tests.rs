@@ -280,6 +280,11 @@ fn completed_q_preserves_unseen_mass_and_skips_unchanged_ancestors() {
     assert_eq!(rows[0].weight, 1.);
     let p = &rows[0].target;
     assert!((p.iter().sum::<f32>() - 1.).abs() < 1e-6 && p[0] > 0.2 && p[1] < 0.3 && p[2] > 0.49);
+    n.edges[1].stats.total = 0.;
+    let rows = n.targets(0.);
+    assert_eq!(rows.len(), 2);
+    assert!(rows[1].weight < rows[0].weight);
+    assert!((rows[1].weight / rows[0].weight - (rows[0].target[0] as f64).sqrt()).abs() < 1e-6);
 }
 #[test]
 fn mixed_value_weights_aliases_and_preserves_unvisited_conditional_mass() {

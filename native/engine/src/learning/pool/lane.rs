@@ -235,7 +235,10 @@ impl Lane {
                 arrays.push(Array::floats(&decision.target,vec![count]));
                 metadata.push(json!({"options":[index,index+1,index+2],"target":index+3,"weight":decision.weight}));
             }
-            json!({"actor":root.actor,"ply":root.ply,"version":version,"bundle":[0,1,2,3,4,5],"decisions":metadata})
+            let result = result.expect("学习行必有根搜索结果");
+            json!({"actor":root.actor,"ply":root.ply,"version":version,"bundle":[0,1,2,3,4,5],"decisions":metadata,
+                "decision":result.decision, "slow":self.root_step_limit == Some(DEFAULT_STEP_LIMIT),
+                "wdl":result.root_wdl})
         });
         let mut metadata = json!({"game":self.game,"info":info.value(),"command":command,
             "steps":self.steps,"done":self.done,"truncation":truncation,"sample":sample});

@@ -213,8 +213,9 @@ class EntityWDLNetwork(nn.Module):
         return torch.cat((x[:, 0], masked_mean(x, live), masked_mean(x, hands), focused), -1)
 
     def evaluate(self, *inputs):
-        context, logits, aux = self.encode(*inputs)
-        return context, expectation(logits), aux
+        context, logits, _ = self.encode(*inputs)
+        probabilities = logits.float().softmax(-1)
+        return context, probabilities[:, 0] - probabilities[:, 2], probabilities
 
     def leaf_value(self, items, device, pinned=False):
         return self.evaluate(*collate_states(items, device, pinned))[1]

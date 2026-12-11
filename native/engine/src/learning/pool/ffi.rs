@@ -263,7 +263,7 @@ pub unsafe extern "C" fn hc_pool_reply(
                 return Err("重复神经回应".into());
             }
             let expected = match item.request.kind {
-                0 => 5,
+                0 => 4,
                 1 => item.request.option_count,
                 2 => 1,
                 _ => return Err("未知神经操作".into()),
@@ -462,7 +462,7 @@ mod tests {
                 vec![
                     0.;
                     match v.kind {
-                        0 => 5,
+                        0 => 4,
                         2 => 1,
                         _ => v.arrays[0].shape[0],
                     }

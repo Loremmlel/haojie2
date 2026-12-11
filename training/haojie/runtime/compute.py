@@ -205,7 +205,7 @@ class Inference:
                                             (values[:roots, None], aux[:roots]), 1
                                         ).reshape(-1)
                                     )
-                                    layouts.append((selection[:roots], 5))
+                                    layouts.append((selection[:roots], 4))
                                 if roots < len(selection):
                                     parts.append(values[roots:])
                                     layouts.append((selection[roots:], 1))
@@ -378,6 +378,11 @@ class Inference:
 
 
 class Compute(Inference):
+    def scheduled_lr(self):
+        steps = self.stats.get("updates", 0)
+        divisor = (10 if steps >= 300000 else 3 if steps >= 100000 else 1) if self.config.lr_decay else 1
+        return self.config.learning_rate / divisor
+
     def initialize_network(self, device, weights=None):
         self.profile = Profile()
         torch.set_num_threads(1)
@@ -506,13 +511,14 @@ class Compute(Inference):
             )
             pinned = self.device.type == "cuda"
             # WDL、价值权重、辅助目标与有效位一次上传，CPU 路径复用同一布局。
-            host = torch.empty((len(batch), 9), dtype=torch.float32, pin_memory=pinned)
+            host = torch.empty((len(batch), 10), dtype=torch.float32, pin_memory=pinned)
             host_rows = host.numpy()
             for i, sample in enumerate(batch):
                 host_rows[i, :3] = sample.wdl
                 host_rows[i, 3] = sample.value_weight
                 host_rows[i, 4:8] = sample.auxiliary
                 host_rows[i, 8] = sample.aux_valid
+                host_rows[i, 9] = 2 if sample.consistency else 1 if sample.bootstrap else 0
             labels = host.to(self.device, non_blocking=pinned)
             returns, value_weight, auxiliary, aux_mask = (
                 labels[:, :3],
@@ -526,8 +532,10 @@ class Compute(Inference):
         with self.profile.stage("training.forward_loss", cuda=cuda):
             context, values, predicted_aux = self.model.encode(*tensors)
             groups = {}
+            stages = [0, 0, 0]
             for sample, row in enumerate(batch):
                 for options, target, weight in row.decisions:
+                    stages[int(options[1][0, 6])] += 1
                     groups.setdefault(max(1, len(options[0])).bit_length(), []).append(
                         (sample, options, target, weight)
                     )
@@ -566,9 +574,13 @@ class Compute(Inference):
             policy_loss = (policy_losses / policy_weights.clamp_min(1e-12)).sum() / (
                 policy_weights > 0
             ).sum().clamp_min(1)
-            value_loss = (
-                F.cross_entropy(values, returns, reduction="none") * value_weight
-            ).sum() / (value_weight > 0).sum().clamp_min(1)
+            # 三种来源共享交叉熵，但各自按有效行数归一，距离折扣只作用于分子。
+            ce = F.cross_entropy(values, returns, reduction="none") * value_weight
+            def value_term(kind):
+                active = (labels[:, 9] == kind) & (value_weight > 0)
+                return (ce * active).sum() / active.sum().clamp_min(1)
+            true_loss, soft_loss, consistency_loss = (value_term(k) for k in range(3))
+            value_loss = true_loss + soft_loss + consistency_loss
             aux_loss = (
                 F.smooth_l1_loss(predicted_aux, auxiliary, reduction="none").mean(-1)
                 * aux_mask
@@ -589,6 +601,9 @@ class Compute(Inference):
                 policy_loss.detach(),
                 value_loss.detach(),
                 aux_loss.detach(),
+                true_loss.detach(),
+                soft_loss.detach(),
+                consistency_loss.detach(),
             )
         )
         if self.device.type == "cuda":
@@ -597,10 +612,13 @@ class Compute(Inference):
             yield torch.cuda.current_stream(self.device).record_event()
         else:
             host = scalars
-        total, gradient, policy_value, value_value, aux_value = host.tolist()
+        total, gradient, policy_value, value_value, aux_value, true, soft, consistency = host.tolist()
         if not math.isfinite(total) or not math.isfinite(gradient):
             raise FloatingPointError("非有限损失或梯度")
         with self.profile.stage("training.optimizer", cuda=cuda):
+            lr = self.scheduled_lr()
+            for group in self.optimizer.param_groups:
+                group["lr"] = lr
             self.optimizer.step()
             self.sync_compute_weights()
         if self.device.type == "cuda":
@@ -608,6 +626,10 @@ class Compute(Inference):
         with self.profile.stage("training.report_sync"):
             self.stats["updates"] += 1
             self.stats["trained_samples"] += len(batch)
+            self.stats["effective_lr"] = lr
+            for k, count in zip(("source_labels", "action_labels", "parameter_labels"), stages):
+                self.stats[k] = self.stats.get(k, 0) + count
+            self.stats["consistency_samples"] = self.stats.get("consistency_samples", 0) + sum(b.consistency for b in batch)
             self.stats["value_samples"] += sum(b.terminal for b in batch)
             self.stats["soft_value_samples"] += sum(b.bootstrap for b in batch)
             self.stats["weighted_value_samples"] += sum(
@@ -616,6 +638,9 @@ class Compute(Inference):
             self.stats["loss"] = {
                 "policy": policy_value,
                 "value": value_value,
+                "terminal": true,
+                "bootstrap": soft,
+                "consistency": consistency,
                 "auxiliary": aux_value,
                 "gradient_norm": gradient,
             }

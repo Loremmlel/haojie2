@@ -522,7 +522,7 @@ def evaluate_round(directory, shared=None):
                         record = {
                             k: v for k, v in row.items() if k not in ("left", "right")
                         }
-                        record.update(result, version=manifest["version"])
+                        record.update(result, version=manifest["version"], simulations=manifest["simulations"])
                         output.write(json.dumps(record) + "\n")
                         output.flush()
                         status["results"].append(record)
@@ -568,7 +568,7 @@ def evaluate_round(directory, shared=None):
                     )
                 except Exception as error:
                     result = {"winner": None, "error": str(error)}
-                record = {**row, **result, "version": manifest["version"]}
+                record = {**row, **result, "version": manifest["version"], "simulations": manifest["simulations"]}
                 output.write(json.dumps(record) + "\n")
                 output.flush()
                 status["results"].append(record)
@@ -606,7 +606,7 @@ def evaluate(args):
     if other is not None:
         with frozen_other.open("xb") as stream:
             torch.save(other.state_dict(), stream)
-    summary = {"wins": 0, "losses": 0, "draws": 0, "unknown": 0}
+    results = []
     rows = list(paired_games(args.seed, args.games, (args.opponent,)))
     seconds = getattr(args, "seconds", 0)
     if seconds or device.type == "cuda":
@@ -638,17 +638,7 @@ def evaluate(args):
         )
     with path.open("x", encoding="utf-8") as output:
         for row, result in matches:
-            winner = result["winner"]
-            category = (
-                "unknown"
-                if winner is None
-                else (
-                    "draws"
-                    if winner == "draw"
-                    else "wins" if winner == row["learner"] else "losses"
-                )
-            )
-            summary[category] += 1
+            results.append(dict(row, winner=result.get("winner"), error=result.get("error")))
             record = {
                 **row,
                 **result,
@@ -665,4 +655,5 @@ def evaluate(args):
                 json.dumps({k: v for k, v in record.items() if k != "commands"}),
                 flush=True,
             )
-    print(json.dumps(summary), flush=True)
+    summary = paired_summary(results, (args.opponent,))[args.opponent]
+    print(json.dumps(dict(summary, simulations=args.simulations, depth=args.depth)), flush=True)
