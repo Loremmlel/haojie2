@@ -257,6 +257,30 @@ impl Host {
                "state":self.positions[&0].state})
     }
 
+    pub fn public_opening(&self) -> Result<Value, String> {
+        let root = &self.positions[&0].public;
+        runtime::observe(root.position(), root.viewer)
+    }
+
+    pub fn start_from_public(&mut self, observation: &Value) -> Result<(), String> {
+        let mut state = crate::options::position(observation)?;
+        if state.mode.is_some()
+            || state.winner.is_some_and(crate::model::Winner::terminal)
+            || state.version != 2
+        {
+            return Err("残局必须是未结束的普通局".into());
+        }
+        // 重新经过公开白名单，再绑定新局的裁判种子。严禁沿用来源局的随机状态。
+        state = runtime::public_view(&state, runtime::viewer(&state))?
+            .position()
+            .fork();
+        let fresh = &self.positions[&0].state;
+        state.seed = fresh.seed;
+        state.rng = fresh.rng;
+        self.positions.insert(0, Position::new(state)?);
+        Ok(())
+    }
+
     pub fn repetition_key(&self, id: u64) -> Result<u128, String> {
         let p = self.positions.get(&id).ok_or("重复检测的局面不存在")?;
         Ok(*p
@@ -605,6 +629,22 @@ pub unsafe extern "C" fn hc_close(host: *mut Host) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn public_endgame_has_independent_referee_and_no_private_fields() {
+        let source = Host::new(7).unwrap();
+        let mut opening = source.public_opening().unwrap();
+        let mut fork = Host::new(888).unwrap();
+        for key in ["seed", "rng", "events", "log"] {
+            assert!(opening.get(key).is_none());
+        }
+        fork.start_from_public(&opening).unwrap();
+        assert_eq!(fork.public_opening().unwrap(), opening);
+        assert_eq!(fork.snapshot()["state"]["rng"], 888);
+        opening["rng"] = json!(1);
+        assert!(fork.start_from_public(&opening).is_err());
+        assert_eq!(fork.snapshot()["state"]["rng"], 888);
+    }
 
     #[test]
     fn v7_reaction_leaf_metrics_and_tactical_features() {

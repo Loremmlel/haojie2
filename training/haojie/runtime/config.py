@@ -35,6 +35,10 @@ class Config:
     workers: int = 8
     games_per_worker: int = 8
     simulations: int = 16
+    slow_search_fraction: float = 0.25
+    fast_simulations: int = 4
+    fast_step_limit: int = 4
+    endgame_fraction: float = 0.2
     depth: int = 2
     batch: int = 32
     inference_batch: int = 64
@@ -97,12 +101,16 @@ class Config:
             raise ValueError("warmup 和 lr_decay 使用 1 开启或 0 关闭")
         if self.consistency_weight > 0.2:
             raise ValueError("一致性系数须在 0 到 0.2 内")
+        if max(self.slow_search_fraction, self.endgame_fraction) > 1 or self.fast_step_limit > 96:
+            raise ValueError("快慢搜与残局比例须在 0 到 1 内，快搜步数至多 96")
         for k in (
             "workers",
             "warmup_games",
             "warmup_positions",
             "games_per_worker",
             "simulations",
+            "fast_simulations",
+            "fast_step_limit",
             "batch",
             "inference_batch",
             "inference_model_limit",

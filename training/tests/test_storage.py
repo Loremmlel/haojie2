@@ -210,7 +210,7 @@ class StorageTests(unittest.TestCase):
     def test_uniform_positions_strata_and_frozen_consistency(self):
         writer = GameBuffer({"id": 7})
         for i in range(33):
-            writer.sample(empty_bundle(), [], 1 if i == 0 else 2, i+1, version=i, slow=i != 0,
+            writer.sample(empty_bundle(), [], 1 if i == 0 else 2, i+1, version=i, slow=i != 1,
                           decision=i == 6, wdl=[0.75, 0.25, 0])
             writer.transition(dict(ply=i+1, metrics=[0]*4, winner=None))
             if i == 31:
@@ -220,7 +220,10 @@ class StorageTests(unittest.TestCase):
         rows = replay.batch(600, rng)
         self.assertLess(sum(r.version == 32 for r in rows), 45)
         first = next(r for r in rows if r.version == 0)
-        self.assertFalse(first.slow)
+        self.assertTrue(first.slow)
+        fast = next(r for r in rows if r.version == 1)
+        self.assertFalse(fast.slow)
+        self.assertFalse(fast.consistency)
         self.assertTrue(first.consistency)
         np.testing.assert_array_equal(first.wdl, [0, 0.25, 0.75])
         self.assertEqual(first.value_weight, 0.05)
@@ -232,6 +235,27 @@ class StorageTests(unittest.TestCase):
         self.assertTrue(any(r.decision for r in rows[:2]))
         self.assertGreaterEqual(rows[2].version, 29)
         self.assertFalse(any(r.consistency for r in rows))
+
+    def test_endgame_auxiliary_subtracts_public_start(self):
+        writer = GameBuffer(dict(id=3, endgame=True))
+        writer.metadata["initial_metrics"] = [2, 1, 0, 0]
+        writer.sample(empty_bundle(), [], 2, 30, slow=False)
+        writer.transition(dict(ply=32, metrics=[3, 1, 0, 1], winner=2))
+        sample, = Replay(games=[writer.flush()]).batch(1, np.random.default_rng(25))
+        np.testing.assert_array_equal(sample.auxiliary, [-1, 0, 0, -1])
+
+    def test_balanced_batch_reserves_slow_policy_and_terminal(self):
+        running = GameBuffer(dict(id=1))
+        for step in range(12):
+            sample(running, step)
+        terminal = GameBuffer(dict(id=2))
+        sample(terminal, 1, 1)
+        replay = Replay(games=[running.data, terminal.data])
+        batch = replay.batch(16, np.random.default_rng(25), balance=True)
+        self.assertTrue(all(s.terminal for s in batch[:2]))
+        self.assertTrue(all(s.slow and s.decisions for s in batch[2:6]))
+        with self.assertRaisesRegex(ValueError, "短展"):
+            running.sample(empty_bundle(), batch[0].decisions, 1, 1, slow=False)
 
     def test_v7_checkpoint_resume_restores_fp32_and_starts_with_empty_replay(self):
         record = GameBuffer(dict(id=7)).flush()

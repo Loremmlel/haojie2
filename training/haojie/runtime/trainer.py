@@ -20,6 +20,7 @@ WARMUP_SIMULATIONS = 4
 WARMUP_STEP_LIMIT = 1
 WARMUP_CONCURRENCY = 24
 DEFAULT_STEP_LIMIT = 96
+ENDGAME_CAPACITY = 128
 
 
 class Trainer:
@@ -35,6 +36,9 @@ class Trainer:
         self.saved_workers = {}
         self.stats = defaultdict(int, commands=0, updates=0, completed=0, truncated=0)
         self.pool = Opponents()
+        self.endgames = []
+        self.stats.update(full_completed=0, endgame_completed=0, full_truncated=0, endgame_truncated=0,
+                          slow_commands=0, fast_commands=0, warmup_commands=0, policy_positions=0)
         self.next_game = self.published = 0
         self.credit = 0.0
         self.stop_requested = False
@@ -59,6 +63,7 @@ class Trainer:
             self.warmup_active = saved["warmup_active"]
             self.stats.update(saved["stats"])
             self.pool = Opponents(saved["pool"])
+            self.endgames = saved["endgames"]
             self.published, self.next_game = saved["published"], saved["next_game"]
             self.rng.bit_generator.state = saved["rng"]
         elif path.exists() or any(self.models.iterdir()):
@@ -113,9 +118,11 @@ class Trainer:
     def game(self):
         number = self.next_game
         self.next_game += 1
+        endgame = bool(not self.warmup_active and self.endgames
+                       and self.rng.random() < self.config.endgame_fraction)
         version = (
             self.pool.choose(self.rng)
-            if self.rng.random() < self.config.history_fraction
+            if not endgame and self.rng.random() < self.config.history_fraction
             else None
         )
         history = version is not None and version != self.published
@@ -125,6 +132,8 @@ class Trainer:
             learner=1 + number % 2,
             opponent="history" if history else "self",
             ply_limit=self.config.max_ply,
+            endgame=endgame,
+            collect_endgame=bool(self.config.endgame_fraction and not history and not endgame),
         )
         if self.warmup_active:
             game["warmup"] = True
@@ -156,7 +165,7 @@ class Trainer:
             4, cfg.batch, cfg.replay_games, cfg.workers * cfg.games_per_worker
         ):
             return []
-        batch = self.replay.batch(self.config.batch, self.rng)
+        batch = self.replay.batch(self.config.batch, self.rng, balance=not self.warmup_active)
         return batch if any(s.supervised() for s in batch) else []
 
     def event(self, event):
@@ -167,11 +176,24 @@ class Trainer:
                 self.replay.add(data)
             fresh = meta["samples"] - data["credited"]
             data["credited"] = meta["samples"]
-            self.credit += fresh * self.config.sample_reuse
+            fast = meta.get("fast", 0) - data.get("fast_credited", 0)
+            data["fast_credited"] = meta.get("fast", 0)
+            # 快根仅供价值和辅助，降低其学习信用，避免按廉价命令刷更新。
+            self.credit += (fresh - 0.75 * fast) * self.config.sample_reuse
             self.stats["samples"] += fresh
             return
         game = event["game"]
         winner = event["winner"]
+        source = "endgame" if game.get("endgame") else "full"
+        self.stats[source + ("_truncated" if winner is None else "_completed")] += 1
+        recent = meta.pop("recent", [])
+        if winner is not None and game.get("collect_endgame") and recent:
+            final_ply = meta["timeline"][-1][0]
+            for position in recent:
+                if 2 <= final_ply - position["observation"]["ply"] <= 16 and position not in self.endgames:
+                    self.endgames.append(position)
+            del self.endgames[:-ENDGAME_CAPACITY]
+            self.stats["endgame_pool"] = len(self.endgames)
         if winner is None:
             self.stats["truncated"] += 1
             self.stats[
@@ -225,6 +247,7 @@ class Trainer:
                     stats=dict(self.stats),
                     rng=self.rng.bit_generator.state,
                     pool=self.pool.entries,
+                    endgames=self.endgames,
                     published=self.published,
                     next_game=self.next_game,
                 )

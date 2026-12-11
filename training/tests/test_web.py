@@ -24,6 +24,8 @@ class WebTests(unittest.TestCase):
         self.assertEqual(validate({})["max_ply"], 200)
         self.assertEqual(validate({})["warmup"], 1)
         self.assertEqual(validate({})["width"], 256)
+        self.assertEqual(validate({})["slow_search_fraction"], 0.25)
+        self.assertEqual(validate({"endgame_fraction":0})["endgame_fraction"], 0)
         self.assertEqual(validate({"width": 384})["width"], 384)
         with self.assertRaises(ValueError):
             validate({"width": 255})
@@ -37,6 +39,10 @@ class WebTests(unittest.TestCase):
             {"history_updates": 0},
             {"depth": 1},
             {"warmup": 2},
+            {"slow_search_fraction":1.1},
+            {"fast_step_limit":97},
+            {"fast_simulations":0},
+            {"endgame_fraction":-1},
             {"history_evaluation_games": 3},
             {"teacher_fraction": 0.2},
             {"workers": 128, "games_per_worker": 128},

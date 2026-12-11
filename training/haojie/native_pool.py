@@ -459,7 +459,7 @@ class NativePool:
             status = self.control("status")
             raise RuntimeError(f"原生线程池操作失败: {status}")
 
-    def assign(self, lane, game, restored=None, rng=None):
+    def assign(self, lane, game, restored=None, rng=None, *, opening=None):
         # 回放缓冲只属于 Python；不得复制数组或将其送入原生 JSON 控制协议。
         previous = (
             {k: v for k, v in restored.items() if k != "buffer"} if restored else None
@@ -475,7 +475,7 @@ class NativePool:
         rng = rng_transport(rng, True)
         if previous is not None:
             previous["rng"] = rng
-        return self.control("assign", lane=lane, game=game, rng=rng, restored=previous)
+        return self.control("assign", lane=lane, game=game, rng=rng, restored=previous, opening=opening)
 
     def take_requests(
         self,

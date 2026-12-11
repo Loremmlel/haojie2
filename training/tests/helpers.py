@@ -40,6 +40,7 @@ def tiny_trainer_config(**overrides):
         workers=1,
         games_per_worker=1,
         simulations=1,
+        slow_search_fraction=1,
         chunk_commands=1,
         evaluation_seconds=0,
         history_evaluation_games=0,

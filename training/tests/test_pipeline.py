@@ -48,7 +48,7 @@ def command(pool):
 
 
 class PipelineTests(unittest.TestCase):
-    config = Config(workers=1, games_per_worker=1, simulations=4, depth=2)
+    config = Config(workers=1, games_per_worker=1, simulations=4, depth=2, slow_search_fraction=1)
     game = dict(id=0, seed=713, learner=1, opponent="self", ply_limit=200)
 
     def test_read_controls_leave_waves_running_and_release_waits_for_callbacks(self):
@@ -276,6 +276,49 @@ class PipelineTests(unittest.TestCase):
                     break
             else:
                 self.fail("冷启动标记局未执行浅展搜索")
+
+    def test_mixed_roots_and_no_fast_policy(self):
+        settings = dict(vars(self.config), fast_simulations=2, fast_step_limit=2, slow_search_fraction=0.5)
+        with NativePool(settings, audit=True) as pool:
+            pool.assign(0,self.game)
+            seen = set()
+            for _ in range(25):
+                row = command(pool)
+                s = row["sample"]
+                self.assertEqual(s["slow"], row["slow"])
+                self.assertEqual(s["decision"], row["audit"]["visits"] > 0)
+                if s["decision"]:
+                    seen.add(s["slow"])
+                    self.assertEqual(row["audit"]["visits"], 4 if s["slow"] else 2)
+                if not s["slow"]:
+                    self.assertEqual(s["decisions"], [])
+                    self.assertLessEqual(row["audit"]["max_depth"], 2)
+            self.assertEqual(seen, {False, True})
+
+    def test_public_endgame_pool_only_after_natural_results(self):
+        with tempfile.TemporaryDirectory() as directory:
+            t = Trainer(directory, tiny_trainer_config(warmup=0, endgame_fraction=1))
+            with Environment(17) as env:
+                public = env.call("observe")
+            positions = [dict(observation=dict(public, ply=p), metrics=[2, 1, 0, 0]) for p in (1,2,2,16,17)]
+            def finish(win):
+                data = dict(metadata=dict(recent=positions, timeline=[[18,0,0,0,0]]), chunks=[])
+                t.event(dict(type="done",game=t.game(),data=data,winner=win,truncation="ply_limit"))
+            finish(None)
+            self.assertEqual(t.endgames, [])
+            finish(1)
+            self.assertEqual([p["observation"]["ply"] for p in t.endgames], [2, 16])
+            game = t.game()
+            self.assertTrue(game["endgame"])
+            self.assertFalse(game["collect_endgame"])
+            finish(2)
+            self.assertEqual((t.stats["full_completed"], t.stats["endgame_completed"]), (1,1))
+            self.assertEqual(t.stats["completed"],2)
+            frozen = dict(t.initial, model=Network(tiny_config()).state_dict())
+            t.write_checkpoint(t.checkpoint_snapshot({}, frozen))
+            restored = Trainer(directory, t.config, resume=True)
+            self.assertEqual(restored.endgames,t.endgames)
+            self.assertEqual(restored.game(),t.game())
 
     def test_two_waves_own_independent_buffers(self):
         cfg = Config(workers=2, games_per_worker=1, simulations=2)

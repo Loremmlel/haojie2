@@ -38,6 +38,8 @@ def starting_positions(saved, *, midgame=False):
         games_per_worker=16,
         device=original.device,
         simulations=4,
+        slow_search_fraction=1,
+        endgame_fraction=0,
         max_commands=8,
     )
     network = Network.from_weights(saved["model"], config.device).eval()
@@ -266,6 +268,8 @@ def execute(args):
     config = Config(
         device=original_config.device,
         simulations=args.simulations or original_config.simulations,
+        slow_search_fraction=1,
+        endgame_fraction=0,
         depth=original_config.depth,
         workers=args.workers,
         games_per_worker=args.games_per_worker or 64 // args.workers,

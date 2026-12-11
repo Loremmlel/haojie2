@@ -84,6 +84,9 @@ struct Config {
     simulations: AtomicUsize,
     depth: usize,
     step_limit: AtomicUsize,
+    slow_search_fraction: f64,
+    fast_simulations: usize,
+    fast_step_limit: usize,
     temperature: Temperature,
     max_commands: u64,
     audit: bool,
@@ -97,8 +100,13 @@ impl Config {
             games_per_worker: v["games_per_worker"].as_u64().unwrap_or(16) as usize,
             simulations: AtomicUsize::new(v["simulations"].as_u64().unwrap_or(64) as usize),
             depth: v["depth"].as_u64().unwrap_or(2) as usize,
+            slow_search_fraction: v["slow_search_fraction"].as_f64().unwrap_or(1.),
+            fast_simulations: v["fast_simulations"].as_u64().unwrap_or(4) as usize,
+            fast_step_limit: v["fast_step_limit"].as_u64().unwrap_or(4) as usize,
             step_limit: AtomicUsize::new(
-                v["step_limit"].as_u64().unwrap_or(DEFAULT_STEP_LIMIT as u64) as usize,
+                v["step_limit"]
+                    .as_u64()
+                    .unwrap_or(DEFAULT_STEP_LIMIT as u64) as usize,
             ),
             temperature: Temperature(AtomicU64::new(
                 v["temperature"].as_f64().unwrap_or(1.).to_bits(),
@@ -110,6 +118,9 @@ impl Config {
         if result.workers == 0
             || result.games_per_worker == 0
             || result.depth == 0
+            || !(0.0..=1.0).contains(&result.slow_search_fraction)
+            || result.fast_simulations == 0
+            || !(1..=DEFAULT_STEP_LIMIT).contains(&result.fast_step_limit)
             || result.step_limit.load(Ordering::Relaxed) == 0
             || result.max_commands == 0
             || result.temperature.load() < 0.

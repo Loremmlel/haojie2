@@ -133,6 +133,11 @@ class GameBuffer:
         # 只取该回合首次公开学习根的冻结预测，不请求额外推理或读取对手私有状态。
         if wdl is not None:
             self.metadata["predictions"].setdefault(int(ply), (actor, wdl))
+        if not slow:
+            if decisions:
+                raise ValueError("短展不允许写入策略标签")
+            if not self.game.get("warmup"):
+                self.metadata["fast"] = self.metadata.get("fast", 0) + 1
         self.samples.append((bundle, decisions, actor, ply, self.metadata["steps"],
                              version, slow, bool(decisions) if decision is None else decision))
 
@@ -199,6 +204,7 @@ class GameBuffer:
                 versions=np.asarray(versions, dtype=np.int64),
                 slow=np.asarray(slow, dtype=bool),
                 choices=np.asarray(choices, dtype=bool),
+                policy_rows=np.flatnonzero([bool(d) for d in decisions]),
                 # 同一步可先在途、再按终局抽样。去重位随片段释放，无需常驻全局位置表。
                 sampled_sources=np.zeros(len(steps), np.uint8),
             )
@@ -300,13 +306,45 @@ class Replay:
             index -= count
         raise RuntimeError("回放位置越界")
 
-    def batch(self, size, rng):
+    def batch(self, size, rng, *, balance=False):
         result = []
+        # 有库存时优先取最多两条真终局，另留四分之一批给不同的慢搜策略位置。
+        policy = []
+        counts = []
+        total = 0
+        terminal_slots = 0
+        if balance and size >= 4:
+            terminal_slots = min(2, size // 4)
+            for g in self.games:
+                if g["metadata"]["status"] == "running" and "soft_target" not in g["metadata"]:
+                    for c in g["chunks"]:
+                        if len(c["policy_rows"]):
+                            total += len(c["policy_rows"])
+                            policy.append((g, c))
+                            counts.append(total)
+        selected = set()
         while self.games and len(result) < size:
             choice = int(rng.integers(len(self.games)))
+            picked = None
+            if len(result) < terminal_slots:
+                available = [j for j, g in enumerate(self.games) if g["metadata"]["winner"] is not None]
+                if available:
+                    choice = int(rng.choice(available))
+            elif len(result) < terminal_slots + size // 4 and policy:
+                for _ in range(8):
+                    rank = int(rng.integers(total))
+                    j = bisect_left(counts, rank + 1)
+                    g, c = policy[j]
+                    i = int(c["policy_rows"][rank - counts[j]])
+                    key = (id(c), i)
+                    if key not in selected:
+                        selected.add(key)
+                        choice = next(j for j, item in enumerate(self.games) if item is g)
+                        picked = (c, i)
+                        break
             game = self.games[choice]
             meta = game["metadata"]
-            chunk, i = self._position(game, rng)
+            chunk, i = picked or self._position(game, rng)
 
             def segment(key, offsets, index=i):
                 return chunk[key][chunk[offsets][index] : chunk[offsets][index + 1]]
@@ -345,7 +383,8 @@ class Replay:
             )
             winner = meta["winner"]
             terminal = winner is not None
-            soft = meta.get("soft_target") if not terminal else None
+            fast = not chunk["slow"][i] and not meta["game"].get("warmup")
+            soft = meta.get("soft_target") if not terminal and not fast else None
             target = np.array([0.0, 1.0, 0.0], np.float32)
             weight = 0.0
             consistency = False
@@ -366,7 +405,7 @@ class Replay:
                 meta["truncated_draws"] = meta.get("truncated_draws", 0) + 1
                 if meta["truncated_draws"] >= self.truncated_reuse:
                     self._release(choice)
-            elif self.consistency_weight and (prediction := meta["predictions"].get(ply + 2)):
+            elif not fast and self.consistency_weight and (prediction := meta["predictions"].get(ply + 2)):
                 viewer, wdl = prediction
                 target = np.asarray(wdl if actor == viewer else wdl[::-1], np.float32)
                 weight = self.consistency_weight
@@ -376,7 +415,7 @@ class Replay:
             future = timeline[index] if index < len(timeline) else None
             aux = np.zeros(4, np.float32)
             if future:
-                current = timeline[step - 1][1:] if step else [0.0] * 4
+                current = timeline[step - 1][1:] if step else meta.get("initial_metrics", [0.0] * 4)
                 aux[:] = (np.asarray(future[1:]) - current) * (1 if actor == 1 else -1)
             sample = TrainingSample(
                 state,

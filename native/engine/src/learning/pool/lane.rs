@@ -34,6 +34,7 @@ pub struct Lane {
     root_rng: Option<Random>,
     root_temperature: Option<f64>,
     root_simulations: Option<usize>,
+    root_slow: Option<bool>,
     root_step_limit: Option<usize>,
     root_teacher: Option<Value>,
     tree: Tree,
@@ -58,6 +59,13 @@ impl Lane {
             if !restored["teacher"].is_null() {
                 host.teacher_restore(&restored["teacher"]);
             }
+        } else if let Some(opening) = input.get("opening").filter(|v| !v.is_null()) {
+            if game["endgame"] != true || game["opponent"] != "self" || game["evaluation"] == true {
+                return Err("只有自产残局自对弈可使用公开起点".into());
+            }
+            host.start_from_public(opening)?;
+        } else if game["endgame"] == true {
+            return Err("缺少残局公开起点".into());
         }
         let rng = Random::from_value(if restored.is_null() {
             &input["rng"]
@@ -75,6 +83,7 @@ impl Lane {
             root_rng: None,
             root_temperature: restored["root_temperature"].as_f64(),
             root_simulations: restored["root_simulations"].as_u64().map(|n| n as usize),
+            root_slow: restored["root_slow"].as_bool(),
             root_step_limit: restored["root_step_limit"].as_u64().map(|n| n as usize),
             root_teacher: None,
             tree: serde_json::from_value(
@@ -118,7 +127,6 @@ impl Lane {
     pub fn advance(&mut self) -> Result<Advanced, String> {
         let evaluation = self.game["evaluation"].as_bool().unwrap_or(false);
         if self.search.is_none() {
-            self.root_rng = Some(self.rng.clone());
             if evaluation
                 && self.game["opponent"] == "teacher"
                 && self.info.actor as u64 != self.game["learner"].as_u64().unwrap_or(1)
@@ -130,11 +138,21 @@ impl Lane {
                 return Ok(Advanced::Record(self.commit(command, None, None)?));
             }
             let warmup_game = !evaluation && self.game["warmup"].as_bool().unwrap_or(false);
+            let slow = *self.root_slow.get_or_insert_with(|| {
+                evaluation
+                    || (!warmup_game
+                        && (self.config.slow_search_fraction == 1.
+                            || self.rng.random() < self.config.slow_search_fraction))
+            });
+            // 快慢签只抽一次，暂停重算从签后、搜索前的 PCG64 状态开始。
+            self.root_rng = Some(self.rng.clone());
             let step_limit = *self.root_step_limit.get_or_insert_with(|| {
                 if evaluation {
                     DEFAULT_STEP_LIMIT
                 } else if warmup_game {
                     1
+                } else if !slow {
+                    self.config.fast_step_limit
                 } else {
                     self.config.step_limit.load(Ordering::Relaxed)
                 }
@@ -143,6 +161,8 @@ impl Lane {
                 let configured = self.config.simulations.load(Ordering::Relaxed);
                 if warmup_game {
                     configured.min(4)
+                } else if !slow {
+                    self.config.fast_simulations.min(configured)
                 } else {
                     configured
                 }
@@ -160,7 +180,8 @@ impl Lane {
                     }),
                     self.config.audit,
                 )
-                .with_step_limit(step_limit),
+                .with_step_limit(step_limit)
+                .with_policy(slow && !evaluation),
             );
         }
         match self.search.as_mut().unwrap().advance(
@@ -237,7 +258,7 @@ impl Lane {
             }
             let result = result.expect("学习行必有根搜索结果");
             json!({"actor":root.actor,"ply":root.ply,"version":version,"bundle":[0,1,2,3,4,5],"decisions":metadata,
-                "decision":result.decision, "slow":self.root_step_limit == Some(DEFAULT_STEP_LIMIT),
+                "decision":result.decision, "slow":self.root_slow,
                 "wdl":result.root_wdl})
         });
         let mut metadata = json!({"game":self.game,"info":info.value(),"command":command,
@@ -245,6 +266,10 @@ impl Lane {
         if truncation.is_some() {
             metadata["environment"] = self.host.snapshot();
         }
+        if self.game["collect_endgame"] == true && !self.done && info.ply != self.info.ply {
+            metadata["opening"] = self.host.public_opening()?;
+        }
+        metadata["slow"] = json!(self.root_slow);
         if self.config.audit {
             let mut audit = result.map(|r| r.audit.clone()).unwrap_or_else(|| json!({}));
             audit["rng_after"] = self.rng.snapshot();
@@ -255,6 +280,7 @@ impl Lane {
         self.root_rng = None;
         self.root_temperature = None;
         self.root_simulations = None;
+        self.root_slow = None;
         self.root_step_limit = None;
         self.root_teacher = None;
         self.root_version = None;
@@ -272,7 +298,8 @@ impl Lane {
         let snapshot = json!({"game":self.game,"environment":self.host.snapshot(),"steps":self.steps,
             "rng":self.root_rng.as_ref().unwrap_or(&self.rng).snapshot(),"root_version":self.root_version,"teacher":teacher,
             "tree":self.tree,"repetitions":self.repetitions,"root_temperature":self.root_temperature,
-            "root_simulations":self.root_simulations,"root_step_limit":self.root_step_limit});
+            "root_simulations":self.root_simulations,"root_step_limit":self.root_step_limit,
+            "root_slow":self.root_slow});
         snapshot
     }
 }
@@ -299,7 +326,7 @@ mod tests {
         let ply = lane.info.ply;
         let mut parent = 0;
         let mut key = format!("{:032x}", lane.info.key.short);
-        let mut tree = json!({"root": key, "version": 17, "nodes": {}});
+        let mut tree = json!({"root": key, "version": 17, "nodes": {}, "budget":[16,2,96,true]});
         let [begin, end, skip] = ["begin", "end", "skip-synthesis"].map(Command::new);
         let [
             (play_key, _, _),
@@ -328,7 +355,7 @@ mod tests {
         assert_eq!(lane.info.ply, ply + 1.);
         assert_eq!(
             serde_json::to_value(&lane.tree).unwrap(),
-            json!({"root": next_key, "version": 17, "nodes": {}})
+            json!({"root": next_key, "version": 17, "nodes": {}, "budget":[16,2,96,true]})
         );
         assert!(Arc::ptr_eq(
             &next_encoding,

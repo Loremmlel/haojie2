@@ -669,6 +669,17 @@ fn reroot_retains_q_only_for_matching_deterministic_child_and_version() {
     let (r, _) = run(&mut env, 8, &past, &history);
     assert!(r.audit["inherited"].as_u64().unwrap() > 0);
     assert!(r.audit["inherited_edges"].as_u64().unwrap() > 0);
+    for mut other in [
+        Search::new(4, 2, 1., true),
+        Search::new(8, 2, 1., true).with_step_limit(2),
+        Search::new(8, 2, 1., true).with_policy(false),
+    ] {
+        let (result, _) = drive(&mut other, &mut env, &past, &history);
+        assert_eq!(result.audit["inherited"], 0);
+        if !other.policy {
+            assert!(result.supervision.is_empty());
+        }
+    }
     past.version = 9;
     let (fresh, _) = run(&mut env, 8, &past, &history);
     assert_eq!(fresh.audit["inherited"], 0);

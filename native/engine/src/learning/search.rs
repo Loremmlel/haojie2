@@ -395,6 +395,7 @@ impl RootScenarios {
 }
 
 pub struct Search {
+    policy: bool,
     budget: usize,
     ply_depth: usize,
     step_limit: usize,
@@ -425,6 +426,7 @@ impl Search {
     pub fn new(budget: usize, depth: usize, temperature: f64, audit: bool) -> Self {
         Self {
             budget: budget.max(1),
+            policy: true,
             ply_depth: depth.max(2),
             step_limit: DEFAULT_STEP_LIMIT,
             temperature,
@@ -454,6 +456,13 @@ impl Search {
     pub fn with_step_limit(mut self, limit: usize) -> Self {
         self.step_limit = limit.max(1);
         self
+    }
+    pub fn with_policy(mut self, policy: bool) -> Self {
+        self.policy = policy;
+        self
+    }
+    fn budget_key(&self) -> (usize, usize, usize, bool) {
+        (self.budget, self.ply_depth, self.step_limit, self.policy)
     }
     fn backup(&mut self, mut actor: usize, mut value: f64) {
         self.max_depth = self.max_depth.max(self.path.len());
@@ -527,7 +536,9 @@ impl Search {
                 return Err("搜索中途切换权重".into());
             }
         }
-        let reuse = past.version == self.version && past.root == self.nodes[0].key;
+        let reuse = past.version == self.version
+            && past.root == self.nodes[0].key
+            && past.budget == self.budget_key();
         loop {
             let root_ply = self.nodes[0].info.ply;
             let node = &mut self.nodes[self.node];
@@ -644,7 +655,11 @@ impl Search {
                     Some(i) => i,
                     None => {
                         let i = plan.winner();
-                        let supervision = node.targets(completion);
+                        let supervision = if self.policy {
+                            node.targets(completion)
+                        } else {
+                            vec![]
+                        };
                         return Ok(self.finish(i, supervision, past, reuse));
                     }
                 }
@@ -785,6 +800,7 @@ impl Search {
         let mut tree = if reuse { past.clone() } else { Tree::default() };
         tree.root.clone_from(&self.nodes[0].key);
         tree.version = self.version;
+        tree.budget = self.budget_key();
         for node in &self.nodes {
             let edges = tree.nodes.entry(node.key.clone()).or_default();
             for e in &node.edges {

@@ -74,7 +74,13 @@ class Coordinator:
                 game,
                 restored["buffer"] if restored else None,
             )
-            self.pool.assign(lane, game, restored)
+            opening = None
+            if restored is None and game.get("endgame"):
+                pool = self.trainer.endgames
+                entry = pool[int(self.trainer.rng.integers(len(pool)))]
+                opening = entry["observation"]
+                self.writers[lane].metadata["initial_metrics"] = entry["metrics"]
+            self.pool.assign(lane, game, restored, opening=opening)
 
     def fill(self, lane):
         restored = self.pending.popleft() if self.pending else None
@@ -133,7 +139,15 @@ class Coordinator:
             ):
                 raise RuntimeError("原生正式命令顺序与记录不一致")
             sample = record.get("sample")
+            kind = "warmup" if writer.game.get("warmup") else "slow" if record["slow"] else "fast"
+            trainer.stats[kind + "_commands"] += 1
+            if "opening" in record:
+                recent = writer.metadata.setdefault("recent", [])
+                recent.append(dict(observation=record["opening"], metrics=record["info"]["metrics"]))
+                del recent[:-16]
             if sample:
+                if sample["decisions"]:
+                    trainer.stats["policy_positions"] += 1
                 writer.sample(
                     sample["bundle"],
                     sample["decisions"],
