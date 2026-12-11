@@ -35,6 +35,7 @@ def make_compute(weights=None, device="cpu", width=32, layers=1):
 
 def tiny_trainer_config(**overrides):
     defaults = dict(
+        width=16, layers=1, heads=4,
         device="cpu",
         workers=1,
         games_per_worker=1,

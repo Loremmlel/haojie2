@@ -82,7 +82,12 @@ def main():
         if args.init_weights:
             from .evaluation import read_weights
 
-            initial = read_weights(args.init_weights, training=True)
+            initial = read_weights(args.init_weights)
+            from .model import Network
+            for name, size in zip(("width", "layers", "heads"), initial[Network.architecture_key].tolist()):
+                if getattr(args, name) not in (None, size):
+                    parser.error(f"--{name} 与导入权重不匹配")
+                setattr(config, name, size)
         trainer = Trainer(args.directory, config, args.resume, initial_weights=initial)
         if args.control_stdin:
             import sys

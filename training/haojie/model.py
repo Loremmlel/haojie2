@@ -8,10 +8,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-STATE_WIDTH = 128
-ACTION_FEATURES = 11
-ACTION_IDS = 22
-RELATION_WIDTH = 8
+from .native import STATE_WIDTH, ACTION_FEATURES, ACTION_IDS, RELATION_WIDTH
 
 
 def device_for_bf16(name):
@@ -26,7 +23,7 @@ def device_for_bf16(name):
 
 @dataclass
 class ModelConfig:
-    width: int = 384
+    width: int = 256
     layers: int = 6
     heads: int = 8
     expansion: int = 4
@@ -99,10 +96,11 @@ class EntityWDLNetwork(nn.Module):
             Block(self.config) for _ in range(self.config.layers)
         )
         self.norm = nn.LayerNorm(d)
+        self.live_query = nn.Linear(d, 1, bias=False)
         self.value = nn.Sequential(
             OrderedDict(
                 [
-                    ("0", nn.Linear(d * 3, 128)),
+                    ("0", nn.Linear(d * 4, 128)),
                     ("1", nn.GELU()),
                     ("dropout", nn.Dropout(0.1)),
                     ("2", ScalarLinear(128, 3)),
@@ -181,6 +179,7 @@ class EntityWDLNetwork(nn.Module):
         if record_mask.device.type == "cpu" and not record_mask.any():
             return x + local[:, :0].sum() if torch.is_grad_enabled() else x
         grave = record_ids[..., 0] == 4
+        record_mask = record_mask & (record_ids[..., 0] != 15)
         n = x.shape[1]
         # 用稠密归约矩阵走单次 TensorCore bmm 替代 scatter_add_：
         # 既消除大量墓地集中归约到全局槽 0 的原子锁拥堵，又保持确定性与精确计数。
@@ -202,11 +201,16 @@ class EntityWDLNetwork(nn.Module):
         live = (
             mask
             & (state_ids[..., 0] == 2)
+            & (states[..., 2] != 0)
             & (states[..., 4] == 0)
             & (states[..., 14] > 0)
         )
         hands = mask & (state_ids[..., 0] == 3)
-        return torch.cat((x[:, 0], masked_mean(x, live), masked_mean(x, hands)), -1)
+        # 无存活单位时用有限下界，掩码清零后读出全零向量。
+        scores = self.live_query(x).squeeze(-1).float()
+        weights = scores.masked_fill(~live, torch.finfo(scores.dtype).min).softmax(-1)
+        focused = ((weights * live).to(x.dtype)[..., None] * x).sum(1)
+        return torch.cat((x[:, 0], masked_mean(x, live), masked_mean(x, hands), focused), -1)
 
     def evaluate(self, *inputs):
         context, logits, aux = self.encode(*inputs)
@@ -246,7 +250,7 @@ class EntityWDLNetwork(nn.Module):
             coords = paths[:, 1:].to(a.dtype) / self.path_scale
             points = self.path(coords)
             total = a.new_zeros((b * k, d)).index_add_(0, paths[:, 0], points)
-            a = a + total.reshape_as(a) / (actions[..., 10:] * 256).clamp_min(1)
+            a = a + total.reshape_as(a) / (actions[..., 10:11] * 256).clamp_min(1)
         features = torch.cat(
             (
                 a,
@@ -273,7 +277,7 @@ class EntityWDLNetwork(nn.Module):
             coords = paths[:, 1:].to(a.dtype) / self.path_scale
             points = self.path(coords)
             total = a.new_zeros(a.shape).index_add_(0, paths[:, 0], points)
-            a = a + total / (actions[:, 10:] * 256).clamp_min(1)
+            a = a + total / (actions[:, 10:11] * 256).clamp_min(1)
         features = torch.cat(
             (
                 a,
@@ -298,13 +302,13 @@ class EntityWDLNetwork(nn.Module):
 
 
 class Network(EntityWDLNetwork):
-    architecture_key = "architecture_v6"
-    format = "entity-wdl-v6"
+    architecture_key = "architecture_v7"
+    format = "entity-wdl-v7"
 
     @classmethod
     def from_weights(cls, weights, device):
         if cls.architecture_key not in weights:
-            raise ValueError("当前训练只接受 v6 权重，历史权重可用于独立评测")
+            raise ValueError("仅支持 v7 权重")
         target = torch.device(device)
         # 在 meta 设备建骨架再直接按目标设备分配，跳过无用 CPU 随机初始化且不消耗 RNG。
         with torch.device("meta"):

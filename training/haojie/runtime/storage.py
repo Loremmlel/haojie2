@@ -13,6 +13,7 @@ from pathlib import Path
 from dataclasses import dataclass
 import numpy as np
 import torch
+from ..native import ACTION_FEATURES
 
 
 def _array_storage(array):
@@ -96,7 +97,7 @@ class TrainingSample:
 
 
 class GameBuffer:
-    format = "entity-wdl-v6"
+    format = "entity-wdl-v7"
 
     def __init__(self, game, previous=None):
         self.game = game
@@ -169,7 +170,7 @@ class GameBuffer:
                 options=(
                     bf16_bits(np.concatenate([o[0] for o in options]))
                     if options
-                    else np.empty((0, 11), np.uint16)
+                    else np.empty((0, ACTION_FEATURES), np.uint16)
                 ),
                 option_ids=(
                     np.concatenate([o[1] for o in options])
@@ -220,7 +221,7 @@ class Replay:
 
     def add(self, game):
         if game["metadata"].get("format") != GameBuffer.format:
-            raise ValueError("回放格式不兼容，请使用 v6 轨迹")
+            raise ValueError("回放格式不兼容，请使用 v7 轨迹")
         if not game["chunks"]:
             return
         if any(_chunk_bytes(c) > self.max_bytes for c in game["chunks"]):
@@ -267,20 +268,9 @@ class Replay:
 
             n = int(chunk["state_offsets"][i + 1] - chunk["state_offsets"][i])
             m = int(chunk["record_offsets"][i + 1] - chunk["record_offsets"][i])
-            if "state_blob_offsets" in chunk:
-                s = _unpack_bf16_step(
-                    chunk["states"], chunk["state_blob_offsets"], i, (n, 128)
-                )
-                r = _unpack_bf16_step(
-                    chunk["records"], chunk["record_blob_offsets"], i, (m, 128)
-                )
-                g = _unpack_bf16_step(
-                    chunk["relations"], chunk["relation_blob_offsets"], i, (n, n, 8)
-                )
-            else:
-                s = segment("states", "state_offsets")
-                r = segment("records", "record_offsets")
-                g = segment("relations", "relation_offsets").reshape(n, n, 8)
+            s = _unpack_bf16_step(chunk["states"], chunk["state_blob_offsets"], i, (n, 128))
+            r = _unpack_bf16_step(chunk["records"], chunk["record_blob_offsets"], i, (m, 128))
+            g = _unpack_bf16_step(chunk["relations"], chunk["relation_blob_offsets"], i, (n, n, 8))
             state = (
                 s,
                 r,

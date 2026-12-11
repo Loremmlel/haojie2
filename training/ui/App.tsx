@@ -137,7 +137,7 @@ export default function App() {
         name?: string;
       } = {};
       try {
-        saved = JSON.parse(sessionStorage.getItem('haojie-training-v6-draft') || '{}');
+        saved = JSON.parse(sessionStorage.getItem('haojie-training-v7-draft') || '{}');
       } catch {
         /* 损坏草稿不影响服务端训练。 */
       }
@@ -182,7 +182,7 @@ export default function App() {
     if (initialized.current) {
       try {
         sessionStorage.setItem(
-          'haojie-training-v6-draft',
+          'haojie-training-v7-draft',
           JSON.stringify({ run: state?.run || '', draft, creating, name }),
         );
       } catch {
@@ -357,8 +357,10 @@ export default function App() {
         </div>
         <div className="stage-track" aria-label="训练方式">
           <span>
-            纯自对弈 · v6 ·{' '}
-            {!creating && stat.parameters ? `${(stat.parameters / 1e6).toFixed(2)}M` : '12.33M'} ·
+            纯自对弈 · v7 ·{' '}
+            {!creating && stat.parameters
+              ? `${(stat.parameters / 1e6).toFixed(2)}M`
+              : `${draft.width}×${draft.layers}×${draft.heads}`} ·
             BF16
           </span>
           <small>

@@ -2,6 +2,7 @@
 
 import argparse
 import copy
+import ctypes
 from contextlib import ExitStack
 from dataclasses import asdict
 import json
@@ -201,7 +202,18 @@ class Feedback:
             if slot is None:
                 return apply_feedback(original(executor, jobs))
             ready, finish = original(executor, jobs, slot=slot, models=models)
-            return ready, lambda: apply_feedback(finish())
+            def complete(batch, versions):
+                # 锁页回复仅在回调内借用，冻结记录在 apply_feedback 内复制。
+                class FeedbackBatch:
+                    def reply_flat(self, pointers, lengths, versions, keep_alive):
+                        outputs = [
+                            np.ctypeslib.as_array((ctypes.c_float * n).from_address(ptr))
+                            for ptr, n in zip(pointers, lengths, strict=True)
+                        ]
+                        batch.reply(apply_feedback(outputs), versions)
+                finish(FeedbackBatch(), versions)
+
+            return ready, complete
 
         self.infer = controlled
 

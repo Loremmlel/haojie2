@@ -57,6 +57,7 @@ pub struct Choices {
     pub command: Option<Command>,
     pub children: Vec<usize>,
     pub commands: Vec<Command>,
+    pub leaves: Vec<bool>,
     pub stage: usize,
     pub focus: &'static str,
 }
@@ -237,6 +238,7 @@ impl Decoder {
                 command: Some(node.command),
                 children: vec![],
                 commands: vec![],
+                leaves: vec![],
                 stage,
                 focus,
             });
@@ -306,6 +308,10 @@ impl Decoder {
         Ok(Choices {
             command: None,
             children: children.clone(),
+            leaves: children
+                .iter()
+                .map(|&id| matches!(self.nodes[id].stage, Stage::Leaf))
+                .collect(),
             commands: children
                 .iter()
                 .map(|id| self.nodes[*id].command.clone())

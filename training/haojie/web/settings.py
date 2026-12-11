@@ -54,6 +54,9 @@ FIELDS = [
         "与内存预算共同限制回放窗口",
     ),
     ("simulations", "每步模拟预算", "搜索", 1, 4096, 1, "根候选共用的连续减半预算"),
+    ("width", "网络宽度", "新训练初始化", 1, 4096, 1, "须能被注意力头数整除"),
+    ("layers", "编码层数", "新训练初始化", 1, 64, 1, "实体主干层数"),
+    ("heads", "注意力头数", "新训练初始化", 1, 128, 1, "每层注意力头数"),
     (
         "warmup",
         "自动冷启动",
@@ -171,7 +174,7 @@ FIELDS = [
     ),
     ("seed", "训练随机种子", "新训练初始化", 0, 2**32 - 1, 1, "仅新建时可调整"),
 ]
-INITIAL = {"seed", "device", "warmup"}
+INITIAL = {"seed", "device", "warmup", "width", "layers", "heads"}
 
 
 def defaults():
@@ -200,8 +203,6 @@ def validate(values, previous=None):
     unknown = set(values) - set(base)
     if unknown:
         raise ValueError("未知参数：" + ", ".join(sorted(unknown)))
-    if previous is not None:
-        previous = {**base, "warmup": 0, **previous}
     config = {**base, **(previous or {}), **values}
     for field in schema():
         value = config[field["key"]]
@@ -222,7 +223,7 @@ def validate(values, previous=None):
     if config["device"] not in ("cuda", "cpu"):
         raise ValueError("设备仅支持 cuda 或 cpu")
     if previous and any(config[k] != previous[k] for k in INITIAL):
-        raise ValueError("随机种子、设备和冷启动开关仅能在新建训练时修改")
+        raise ValueError("网络架构、随机种子、设备和冷启动开关仅能在新建训练时修改")
     if config["workers"] * config["games_per_worker"] > 1024:
         raise ValueError("并行对局总数不能超过 1024")
     Config(**config).validate()

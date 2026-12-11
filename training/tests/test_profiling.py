@@ -13,6 +13,45 @@ from training.haojie.runtime import pipeline
 
 
 class ProfilingTests(unittest.TestCase):
+    def test_graph_reuse_excludes_captures_and_fallbacks(self):
+        from training.haojie.profiling import GraphStats
+        stats = GraphStats()
+        for hit in (False, True, False):
+            stats.executed((4, 16, 0), hit)
+        stats.miss("shape")
+        result = stats.report()
+        self.assertEqual(result["reuse_rate"], 0.25)
+        self.assertEqual(result["recapture"], 1)
+        self.assertEqual(result["shape"]["bucket_pairs"], 3072)
+
+    def test_bench_feedback_with_and_without_slots(self):
+        import numpy as np
+        from training.tests.bench_pipeline import Feedback
+        values = np.array([1., 2.], np.float32)
+        class Stub:
+            bindings = {0: ((3, 1), 2)}
+            def infer(self, jobs, *, slot=None, models=None):
+                if slot is None:
+                    return [values]
+                return None, lambda batch, versions: batch.reply_flat(
+                    [values.ctypes.data], [len(values)], versions, [values])
+        jobs = [(2, SimpleNamespace(op="decode", context=1, arrays=(values,)), 0)]
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {
+            "HAOJIE_BENCH_FEEDBACK": str(Path(folder) / "f.pkl")
+        }):
+            record = Feedback(Stub, True)
+            _, finish = record.infer(Stub(), jobs, slot=1)
+            batch = Mock()
+            finish(batch, [2])
+            np.testing.assert_array_equal(batch.reply.call_args.args[0][0], [1, 2])
+            record.finish()
+            values[:] = 3
+            replay = Feedback(Stub, False)
+            np.testing.assert_array_equal(replay.infer(Stub(), jobs)[0], [1, 2])
+            _, finish = Feedback(Stub, False).infer(Stub(), jobs, slot=0)
+            finish(batch, [2])
+            np.testing.assert_array_equal(batch.reply.call_args.args[0][0], [1, 2])
+
     def test_disabled_never_reads_clock_or_creates_cuda_event(self):
         with (
             patch.dict(os.environ, {"HAOJIE_PROFILE": "0"}),

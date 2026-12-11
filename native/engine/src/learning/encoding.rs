@@ -1,14 +1,14 @@
 //! 普通局实体行与完整命令行；公开状态之外的数据不得进入网络缓冲。
 use super::timing::{self, Phase};
 use crate::{
-    model::{Catalog, Command, State, Winner},
+    model::{Catalog, Point, State, Winner},
     options::{array, text},
 };
 use serde_json::Value;
 use std::{collections::HashMap, sync::Arc};
 
 pub const STATE_WIDTH: usize = 128;
-pub const ACTION_FEATURES: usize = 11;
+pub const ACTION_FEATURES: usize = 18;
 pub const ACTION_IDS: usize = 22;
 const UNIT_EXTRA: &[(usize, &str)] = &[
     (25, "rerollUsedPly"),
@@ -162,7 +162,7 @@ impl Encoder<'_> {
         }
         row
     }
-    fn effect(&mut self, effect: &crate::model::Effect, parent: &str, order: usize) {
+    fn effect(&mut self, effect: &crate::model::Effect, parent: &str, order: usize, clock: f64) {
         let mut row = self.row(5., Some(effect.owner), "", parent, order);
         row[5] = self.reference(effect.source_id.as_deref().unwrap_or(""));
         for (i, v) in [
@@ -177,6 +177,8 @@ impl Encoder<'_> {
         {
             scalar(&mut row, i, v);
         }
+        row[116] = ((effect.from - clock).clamp(-32., 32.) / 32.) as f32;
+        row[117] = ((effect.until - clock).clamp(-32., 32.) / 32.) as f32;
         self.push(row, "");
     }
     fn unit(&mut self, u: &crate::model::Unit, parent: &str, order: usize, state: &State) {
@@ -250,9 +252,18 @@ impl Encoder<'_> {
                 scalar(&mut row, 36 + i, Some(n));
             }
         }
+        row[116] = (u.hp / u.max_hp.max(1.)) as f32;
+        row[117] = f32::from(u.hp >= u.max_hp);
+        row[118] = (u.hp / 128.) as f32;
+        row[119] = ((state.ply - u.deployed_at).clamp(0., 32.) / 32.) as f32;
         self.push(row, id);
         for (i, e) in u.effects.iter().enumerate() {
-            self.effect(e, id, i);
+            self.effect(
+                e,
+                id,
+                i,
+                state.ply + if e.global == Some(true) { 0. } else { u.offset },
+            );
         }
         for (i, target) in u.attacked.iter().enumerate() {
             let mut row = self.row(7., Some(u.owner), "", id, i);
@@ -309,6 +320,8 @@ fn detailed(
     {
         scalar(&mut e.rows[0], i, Some(n));
     }
+    e.rows[0][116] = (s.ply / 256.) as f32;
+    e.rows[0][117] = (s.ply.rem_euclid(16.) / 16.) as f32;
     for side in [viewer, 3 - viewer] {
         let id = format!("base-{side}");
         let mut row = e.row(1., Some(side), &id, "", side);
@@ -318,9 +331,11 @@ fn detailed(
         {
             scalar(&mut row, i, Some(v));
         }
+        row[116] = (s.bases[side] / 300.) as f32;
+        row[117] = f32::from(s.bases[side] == 300.);
         e.push(row, &id);
         for (i, eff) in s.base_effects[side].iter().enumerate() {
-            e.effect(eff, &id, i);
+            e.effect(eff, &id, i, s.ply);
         }
     }
     for (i, u) in s.units.iter().enumerate() {
@@ -355,11 +370,25 @@ fn detailed(
                     &["normal", "ultimate"],
                 ) as f64),
             );
+            if let Some(t) = card.expires_at.as_ref() {
+                row[116] = ((*t - s.turn(side)).clamp(-1., 128.) / 128.) as f32;
+            }
             e.push(row, &card.id);
         }
     }
     for (i, d) in s.deaths.iter().enumerate() {
-        let row = e.json_row(4., d, "", i, &["ply", "revived"], None);
+        // 保留负索引查表。超过窗口或已经使用的记录不再汇入全局槽。
+        let age = s.ply - d["ply"].as_f64().unwrap_or(f64::NEG_INFINITY);
+        let recent = (1.0..=4.0).contains(&age) && d["revived"] != true && d["kind"] != "grave";
+        let mut row = e.json_row(
+            if recent { 4. } else { 15. },
+            d,
+            "",
+            i,
+            &["ply", "revived"],
+            None,
+        );
+        row[116] = (age.clamp(0., 5.) / 5.) as f32;
         e.push(row, text(&d["id"]));
     }
     for (i, h) in s.hazards.iter().enumerate() {
@@ -486,6 +515,7 @@ pub struct Bundle {
 pub struct Compact {
     indices: HashMap<String, usize>,
     mapping: Vec<i32>,
+    attacks: Vec<f64>,
 }
 impl Compact {
     pub fn new(
@@ -590,10 +620,12 @@ impl Compact {
                     .is_some_and(|t| crate::geometry::top_target(public, t, catalog))
             })
             .collect();
+        let mut attacks = Vec::with_capacity(n);
         for i in 0..n {
             let attributes = units[i]
                 .as_ref()
                 .map(|u| queries.attributes(public, u, catalog));
+            attacks.push(attributes.as_ref().map_or(0., |a| a.attack));
             let ready = can_act
                 && units[i]
                     .as_ref()
@@ -726,16 +758,26 @@ impl Compact {
             relations: relations.into(),
             relation_shape: [columns, channels],
         };
-        Ok((Self { indices, mapping }, bundle))
+        Ok((
+            Self {
+                indices,
+                mapping,
+                attacks,
+            },
+            bundle,
+        ))
     }
     pub fn options(
         &self,
         catalog: &Catalog,
-        commands: &[Command],
-        stage: usize,
-        focus: &str,
+        view: &crate::runtime::PublicPosition,
+        front: &super::decoder::Choices,
     ) -> Result<Options, String> {
         let _scope = timing::scope(Phase::OptionEncoding);
+        let commands = &front.commands;
+        let stage = front.stage;
+        let focus = front.focus;
+        let s = view.position();
         let index = |id: Option<&str>| {
             id.and_then(|s| self.indices.get(s))
                 .map_or(0, |&i| self.mapping[i])
@@ -768,8 +810,53 @@ impl Compact {
                     paths.extend([j as i32, p.x as i32, p.y as i32, step as i32]);
                 }
             }
-            features.extend(f);
             let source = c.unit_id.as_deref().or(c.card_id.as_deref());
+            f[11] = f32::from(front.leaves[j]);
+            let target = c
+                .target_id
+                .as_deref()
+                .and_then(|id| crate::geometry::find_target(s, id));
+            if let Some(at) =
+                c.x.zip(c.y)
+                    .map(|(x, y)| Point { x, y })
+                    .or_else(|| target.as_ref().map(|t| t.at))
+            {
+                for (i, side) in [view.viewer, 3 - view.viewer].into_iter().enumerate() {
+                    f[12 + i] = (crate::geometry::distance(at, crate::geometry::base_point(side))
+                        / 22.) as f32;
+                }
+            }
+            // 爆弹按实际覆盖格计数，风暴按行列，其他选点只看该格。
+            if c.x.is_some() || c.row.is_some() || c.column.is_some() {
+                let blast = c.kind == "cast"
+                    && crate::preparation::card(s, c).is_some_and(|v| v.kind.is("8"));
+                let span = if blast { 2. } else { 1. };
+                for u in &s.units {
+                    if u.side() == 0 {
+                        continue;
+                    }
+                    for p in crate::geometry::cell_iter(u, u.at()) {
+                        if c.row == Some(p.y)
+                            || c.column == Some(p.x)
+                            || c.x.zip(c.y).is_some_and(|(x, y)| {
+                                (0.0..span).contains(&(p.x - x)) && (0.0..span).contains(&(p.y - y))
+                            })
+                        {
+                            f[14 + usize::from(u.side() == view.viewer)] += 0.125;
+                        }
+                    }
+                }
+            }
+            if c.kind == "attack"
+                && let Some(t) = &target
+            {
+                let hp = t.unit.as_ref().map_or_else(|| s.bases[t.owner], |u| u.hp);
+                // 只提示面板差值，不预言随机伤害、免疫和连锁结算。
+                let margin = self.attacks[index(source) as usize] - hp;
+                f[16] = (margin.clamp(-128., 128.) / 128.) as f32;
+                f[17] = f32::from(margin >= 0.);
+            }
+            features.extend(f);
             let selected = match focus {
                 "source" => source,
                 "material" => c

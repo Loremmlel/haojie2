@@ -10,6 +10,38 @@ import time
 import torch
 
 
+class GraphStats:
+    """按微批统计。捕获后的首次执行不计为已有桶复用。"""
+
+    def __init__(self):
+        self.seen = set()
+        self.counts = dict(reuse=0, first=0, recapture=0, eviction=0)
+        self.fallback = {}
+        self.shape = {}
+
+    def miss(self, reason):
+        self.fallback[reason] = self.fallback.get(reason, 0) + 1
+
+    def executed(self, key, reused):
+        kind = "reuse" if reused else "recapture" if key in self.seen else "first"
+        self.counts[kind] += 1
+        self.seen.add(key)
+        if isinstance(key, tuple):
+            b, n, m = key
+            self.add_shape(bucket_entities=b*n, bucket_records=b*m, bucket_pairs=b*n*n)
+        else:
+            self.add_shape(bucket_options=key)
+
+    def add_shape(self, **sizes):
+        for name, value in sizes.items():
+            self.shape[name] = self.shape.get(name, 0) + value
+
+    def report(self):
+        total = sum(self.counts[k] for k in ("reuse", "first", "recapture")) + sum(self.fallback.values())
+        return dict(self.counts, batches=total, reuse_rate=self.counts["reuse"]/max(1, total),
+                    fallback=self.fallback.copy(), shape=self.shape.copy())
+
+
 class Profile:
     """每个实例只由所属线程使用；嵌套主机段同时记录包含和排除子段的时间。"""
 

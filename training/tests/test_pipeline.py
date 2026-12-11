@@ -174,11 +174,8 @@ class PipelineTests(unittest.TestCase):
                 trainer.write_checkpoint(trainer.checkpoint_snapshot({}, frozen))
                 restored = Trainer(directory, config, resume=True)
                 self.assertEqual(restored.curriculum(), trainer.curriculum())
-            legacy = trainer.checkpoint_snapshot({}, frozen)
-            del legacy["warmup_active"], legacy["config"]["warmup"]
-            trainer.write_checkpoint(legacy)
-            self.assertFalse(Config.from_checkpoint(legacy).warmup)
-            self.assertFalse(Trainer(directory, config, resume=True).warmup_active)
+            with self.assertRaisesRegex(ValueError, "架构"):
+                Trainer(directory, tiny_trainer_config(width=32), resume=True)
 
     def test_public_search_ignores_hidden_rng_and_labels_have_full_support(self):
         with Environment(713) as env:

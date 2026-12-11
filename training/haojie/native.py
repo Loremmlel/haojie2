@@ -8,7 +8,7 @@ from pathlib import Path
 import numpy as np
 
 STATE_WIDTH = 128
-ACTION_FEATURES = 11
+ACTION_FEATURES = 18
 ACTION_IDS = 22
 RELATION_WIDTH = 8
 _library = None

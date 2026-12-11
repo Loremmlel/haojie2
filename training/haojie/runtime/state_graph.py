@@ -5,6 +5,8 @@ import copy
 import os
 
 import torch
+from ..native import ACTION_FEATURES
+from ..profiling import GraphStats
 
 _BATCH_BUCKETS = (4, 8, 12, 16, 20, 24, 32, 48, 64)
 _RECORD_BUCKETS = (16, 32, 64, 128, 192, 256, 384, 512)
@@ -58,7 +60,7 @@ class StateGraphs:
         self.capture_stream = torch.cuda.Stream(device=self.device)
         self.buckets = OrderedDict()
         self.disabled = set()
-        self.hits = 0
+        self.stats = GraphStats()
         self.captures = 0
         current = torch.cuda.current_stream(self.device)
         self.weights_ready = torch.cuda.Event()
@@ -91,6 +93,7 @@ class StateGraphs:
         if len(self.buckets) >= self.max_graphs:
             self.capture_stream.synchronize()
             self.buckets.popitem(last=False)
+            self.stats.counts["eviction"] += 1
         bf, mask, ids = torch.bfloat16, torch.bool, torch.long
         layout = (
             ((bb, bn, 128), bf),
@@ -135,11 +138,14 @@ class StateGraphs:
         m = tensors[2].shape[1]
         key = bucket_shape(b, n, m)
         if key is None or key in self.disabled:
+            self.stats.miss("shape" if key is None else "disabled_oom")
             return None
         bucket = self.buckets.get(key)
+        reused = bucket is not None
         if bucket is None:
             bucket = self._capture(key)
             if bucket is None:
+                self.stats.miss("oom")
                 return None
         else:
             self.buckets.move_to_end(key)
@@ -188,7 +194,7 @@ class StateGraphs:
         result_aux = aux[:roots].clone() if roots else aux[:0]
         if clone_context:
             self.consumed.record(stream)
-        self.hits += 1
+        self.stats.executed(key, reused)
         return result_ctx, result_values, result_aux
 
 
@@ -216,7 +222,7 @@ class DecodeGraphs:
         self.empty_paths = torch.empty((0, 4), device=self.device, dtype=torch.long)
         self.buckets = {}
         self.disabled = set()
-        self.hits = 0
+        self.stats = GraphStats()
         self.captures = 0
         current = torch.cuda.current_stream(self.device)
         self.consumed = torch.cuda.Event()
@@ -231,7 +237,7 @@ class DecodeGraphs:
             with torch.cuda.stream(self.capture_stream):
                 opt_base = torch.zeros((bt,), device=self.device, dtype=torch.long)
                 actions = torch.zeros(
-                    (bt, 11), device=self.device, dtype=torch.bfloat16
+                    (bt, ACTION_FEATURES), device=self.device, dtype=torch.bfloat16
                 )
                 ids = torch.zeros((bt, 22), device=self.device, dtype=torch.long)
                 for _ in range(2):
@@ -262,14 +268,18 @@ class DecodeGraphs:
     def decode(self, tables, total_rows, opt_base, actions, ids, paths):
         t = actions.shape[0]
         if paths.shape[0] or total_rows > self.max_table_rows:
+            self.stats.miss("paths" if paths.shape[0] else "table")
             return None
         bt = decode_bucket_size(t)
         if bt is None or bt in self.disabled:
+            self.stats.miss("shape" if bt is None else "disabled_oom")
             return None
         bucket = self.buckets.get(bt)
+        reused = bucket is not None
         if bucket is None:
             bucket = self._capture(bt)
             if bucket is None:
+                self.stats.miss("oom")
                 return None
         (buf_base, buf_actions, buf_ids), graph, logits = bucket
         stream = torch.cuda.current_stream(self.device)
@@ -287,5 +297,5 @@ class DecodeGraphs:
         graph.replay()
         result = logits[:t].clone()
         self.consumed.record(stream)
-        self.hits += 1
+        self.stats.executed(bt, reused)
         return result

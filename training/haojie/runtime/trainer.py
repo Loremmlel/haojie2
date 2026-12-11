@@ -11,6 +11,7 @@ import numpy as np
 import torch
 
 from ..native import Environment
+from ..model import Network, ModelConfig
 from .opponents import Opponents
 from .config import CHECKPOINT_FORMAT, Config
 from .storage import CheckpointPickle, Replay, atomic_json, replace_saved_file
@@ -52,19 +53,12 @@ class Trainer:
         }
         if resume:
             saved = torch.load(path, map_location="cpu", weights_only=False)
-            Config.from_checkpoint(saved)
+            saved_config = Config.from_checkpoint(saved)
+            if any(getattr(config, k) != getattr(saved_config, k) for k in ("width", "layers", "heads")):
+                raise ValueError("续训架构必须与检查点一致")
             self.initial = {k: saved[k] for k in self.initial}
             self.saved_workers = saved["workers"]
-            self.warmup_active = self.warmup_active and saved.get(
-                "warmup_active", False
-            )
-            for lanes in self.saved_workers.values():
-                for lane in lanes:
-                    if lane.get("root_temperature") is not None:
-                        lane.setdefault(
-                            "root_simulations", saved["config"]["simulations"]
-                        )
-                        lane.setdefault("root_step_limit", DEFAULT_STEP_LIMIT)
+            self.warmup_active = saved["warmup_active"]
             self.stats.update(saved["stats"])
             self.pool = Opponents(saved["pool"])
             self.published, self.next_game = saved["published"], saved["next_game"]
@@ -73,8 +67,13 @@ class Trainer:
             raise ValueError("目录已有训练，请使用 --resume 或新目录")
         if resume or initial_weights is not None:
             weights = self.initial["model"]
-            if not isinstance(weights, dict) or "architecture_v6" not in weights:
-                raise ValueError("训练初始化需要 v6 权重")
+            if not isinstance(weights, dict) or Network.architecture_key not in weights:
+                raise ValueError("训练初始化需要 v7 权重")
+            arch = ModelConfig(*weights[Network.architecture_key].tolist())
+            if resume and (config.width, config.layers, config.heads) != (arch.width, arch.layers, arch.heads):
+                raise ValueError("检查点权重与配置架构不一致")
+            config.width, config.layers, config.heads = arch.width, arch.layers, arch.heads
+            config.validate()
         self.replay = Replay(
             config.replay_games,
             max_bytes=config.replay_mib * 1024**2,

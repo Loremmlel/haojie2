@@ -138,6 +138,8 @@ class Executor(Compute):
             "cpu_weight_versions": len(self.weights.states),
             "live_temp_versions": len(self.live_versions() - self.weights.history),
         }
+        if self.state_graphs is not None:
+            result["cuda_graphs"] = dict(state=self.state_graphs.stats.report(), decode=self.decode_graphs.stats.report())
         if self.profile.enabled:
             result["profile_gpu"] = self.profile.report()
         return result

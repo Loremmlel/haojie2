@@ -157,6 +157,15 @@ class TrainingTests(unittest.TestCase):
 
     def test_warmup_respects_config_and_imported_weights(self):
         with tempfile.TemporaryDirectory() as directory:
+            cfg = Config(width=48, layers=2, heads=3, device="cpu")
+            trainer = Trainer(directory, cfg)
+            self.assertTrue(trainer.warmup_active)
+            compute = make_compute()
+            compute.config = cfg
+            compute.initialize_network("cpu")
+            self.assertEqual(compute.model.architecture_v7.tolist(), [48, 2, 3, 4])
+            self.assertEqual(Config().width, 256)
+        with tempfile.TemporaryDirectory() as directory:
             for cfg, expected in (
                 (Config(simulations=2, max_ply=3), (2, 1, 24, 3)),
                 (Config(max_ply=0), (4, 1, 24, 0)),

@@ -1,4 +1,4 @@
-"""内存回放、历史权重和 v6 恢复点的完整生命周期验收。"""
+"""内存回放、历史权重和 v7 恢复点的完整生命周期验收。"""
 
 import gc
 import os
@@ -22,7 +22,7 @@ from training.tests.helpers import empty_bundle, tiny_config, tiny_trainer_confi
 
 def sample(writer, step=1, winner=None):
     options = (
-        np.zeros((2, 11), np.float32),
+        np.zeros((2, 18), np.float32),
         np.zeros((2, 22), np.int32),
         np.zeros((0, 4), np.int32),
     )
@@ -199,7 +199,7 @@ class StorageTests(unittest.TestCase):
             ),
         )
 
-    def test_v6_checkpoint_resume_restores_fp32_and_starts_with_empty_replay(self):
+    def test_v7_checkpoint_resume_restores_fp32_and_starts_with_empty_replay(self):
         record = GameBuffer(dict(id=7)).flush()
         record["metadata"]["format"] = "entity-wdl-v5"
         with self.assertRaisesRegex(ValueError, "轨迹格式"):
@@ -229,7 +229,7 @@ class StorageTests(unittest.TestCase):
             self.assertEqual(b["config"]["learning_rate"], cfg.learning_rate)
             self.assertEqual(t.replay.contributions, b["stats"]["replay_sources"])
             for old in ("haojie-classic-training-v4", "haojie-selfplay-training-v5"):
-                with self.assertRaisesRegex(ValueError, "v6"):
+                with self.assertRaisesRegex(ValueError, "v7"):
                     Config.from_checkpoint({"format": old})
 
             archive = Path(tmp) / "transfer.zip"
@@ -241,4 +241,5 @@ class StorageTests(unittest.TestCase):
                     z.read("rust-toolchain.toml"),
                     Path("rust-toolchain.toml").read_bytes(),
                 )
-                self.assertIn("training/haojie/legacy_model.py", z.namelist())
+                self.assertNotIn("training/haojie/legacy_model.py", z.namelist())
+                self.assertIn("training/haojie/model.py", z.namelist())

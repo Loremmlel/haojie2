@@ -172,9 +172,10 @@ impl Host {
                 let mut hp = [0., 0.];
                 let mut count = [0., 0.];
                 for u in &s.units {
-                    if u.owner == 1 || u.owner == 2 {
-                        hp[u.owner - 1] += u.hp;
-                        count[u.owner - 1] += 1.;
+                    let side = u.side();
+                    if matches!(side, 1 | 2) && u.live() {
+                        hp[side - 1] += u.hp;
+                        count[side - 1] += 1.;
                     }
                 }
                 let h = &s.heads;
@@ -187,10 +188,10 @@ impl Host {
                         StateKey::new(crate::canonical::bytes(s))
                     }),
                     metrics: [
-                        (s.bases[1] - s.bases[2]) / 300.,
-                        (count[0] - count[1]) / 32.,
-                        (hp[0] - hp[1]) / 512.,
-                        (h[1] - h[2]) / 20.,
+                        (s.bases[1] - s.bases[2]) / 40.,
+                        (count[0] - count[1]) / 4.,
+                        (hp[0] - hp[1]) / 80.,
+                        (h[1] - h[2]) / 4.,
                     ],
                 }
             })
@@ -230,12 +231,12 @@ impl Host {
                 focus: front.focus,
             });
         }
-        let options = p.encoding(&self.catalog)?.options(
-            &self.catalog,
-            &front.commands,
-            front.stage,
-            front.focus,
-        )?;
+        p.encoding(&self.catalog)?;
+        let options = p
+            .encoding
+            .as_ref()
+            .unwrap()
+            .options(&self.catalog, &p.public, &front)?;
         Ok(Front {
             command: None,
             next: front.children,
@@ -600,6 +601,74 @@ mod tests {
     use super::*;
 
     #[test]
+    fn v7_reaction_leaf_metrics_and_tactical_features() {
+        use crate::{
+            model::Reaction,
+            runtime::{place_unit, play_state},
+        };
+        for kind in ["death-shot", "reflect", "hut-spawn"] {
+            let (catalog, mut state) = play_state(33);
+            let u = place_unit(
+                &mut state,
+                if kind == "hut-spawn" { "u22" } else { "2" },
+                1,
+                4.,
+                5.,
+                "unit",
+                &catalog,
+            );
+            let reaction = Reaction::new(kind, u, 20.);
+            place_unit(&mut state, "1", 2, 4., 6., "enemy", &catalog);
+            place_unit(&mut state, "grave", 1, 3., 6., "neutral", &catalog);
+            state.pending.push(reaction);
+            let mut host = Host::new(33).unwrap();
+            host.positions.insert(0, Position::new(state).unwrap());
+            assert_eq!(host.info_typed(0).unwrap().metrics[1], 0.);
+            let group = host.decode_typed(0, 0).unwrap().next[0];
+            let front = host.decode_typed(0, group).unwrap();
+            let flags: Vec<_> = front
+                .options
+                .features
+                .chunks_exact(encoding::ACTION_FEATURES)
+                .map(|r| r[11])
+                .collect();
+            assert_eq!(flags, [0., 1.], "{kind}");
+        }
+    }
+
+    #[test]
+    fn v7_linear_features_and_revival_window() {
+        use crate::runtime::{place_unit, play_state};
+        let (catalog, mut s) = play_state(12);
+        s.ply = 150.;
+        s.bases[1] = 290.;
+        s.bases[2] = 295.;
+        for (i, id) in ["a", "b", "c"].into_iter().enumerate() {
+            let u = place_unit(&mut s, "1", 1, 2. + i as f64, 5., id, &catalog);
+            u.max_hp = 102.;
+            u.hp = 100. + i as f64;
+        }
+        for (i, ply) in [146, 145, 149, 150].into_iter().enumerate() {
+            std::rc::Rc::make_mut(&mut s.deaths).push(std::rc::Rc::new(
+                json!({"kind":1,"ply":ply,"owner":1,"revived":i==2}),
+            ));
+        }
+        let view = runtime::public_view(&s, 1).unwrap();
+        let (_, b) = encoding::Compact::new(&view, &catalog).unwrap();
+        let rows: Vec<_> = b.states.chunks_exact(128).collect();
+        assert_ne!(rows[1][116], rows[2][116]);
+        assert!(rows[3][118] < rows[4][118] && rows[4][118] < rows[5][118]);
+        assert_eq!(rows[5][117], 1.);
+        assert_eq!(
+            b.record_ids
+                .chunks_exact(3)
+                .map(|r| r[0])
+                .collect::<Vec<_>>(),
+            [4, 15, 15, 15]
+        );
+    }
+
+    #[test]
     fn host_ffi_handles_empty_input_and_output_size_queries() {
         unsafe {
             assert!(hc_call(std::ptr::null_mut(), std::ptr::null(), 0).is_null());
@@ -621,6 +690,8 @@ mod tests {
     fn sparse_paths_and_grave_indices_are_independent() {
         let host = Host::new(739).unwrap();
         let mut s = host.positions[&0].state.fork();
+        // 第 1 回合阵亡的记录从第 2 回合起才在可复活窗口内。
+        s.ply = 2.;
         s.deaths = (0..300)
             .map(|i| {
                 std::rc::Rc::new(json!({"id":format!("grave-{i}"),"kind":1,"owner":1,"ply":1}))
@@ -637,7 +708,18 @@ mod tests {
         let mut revive = Command::new("skill");
         revive.death_id = Some("grave-299".into());
         let o = encoded
-            .options(&host.catalog, &[attack, revive], 2, "target")
+            .options(
+                &host.catalog,
+                &public,
+                &crate::learning::decoder::Choices {
+                    commands: vec![attack, revive],
+                    leaves: vec![true, true],
+                    command: None,
+                    children: vec![],
+                    stage: 2,
+                    focus: "target",
+                },
+            )
             .unwrap();
         assert_eq!(o.features.len(), 2 * encoding::ACTION_FEATURES);
         assert_eq!(o.ids.len(), 2 * encoding::ACTION_IDS);

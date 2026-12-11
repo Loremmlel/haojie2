@@ -23,12 +23,15 @@ def cpu_limit():
     return affinity
 
 
-CHECKPOINT_FORMAT = "haojie-selfplay-training-v6"
+CHECKPOINT_FORMAT = "haojie-selfplay-training-v7"
 HOT_FIELDS = frozenset({"learning_rate", "temperature", "inference_model_limit"})
 
 
 @dataclass
 class Config:
+    width: int = 256
+    layers: int = 6
+    heads: int = 8
     workers: int = 8
     games_per_worker: int = 8
     simulations: int = 16
@@ -67,8 +70,8 @@ class Config:
     @classmethod
     def from_checkpoint(cls, saved):
         if saved.get("format") != CHECKPOINT_FORMAT:
-            raise ValueError("纯自对弈续训需要 v6 检查点，历史模型可用于独立评测")
-        return cls(**{"warmup": 0, **saved["config"]})
+            raise ValueError("仅支持 v7 检查点")
+        return cls(**saved["config"])
 
     def validate(self):
         for field in fields(self):
@@ -82,6 +85,8 @@ class Config:
                 and not isinstance(v, int)
             ):
                 raise ValueError(f"{field.name} 需要有效的非负数")
+        if min(self.width, self.layers, self.heads) < 1 or self.width % self.heads:
+            raise ValueError("网络宽度、层数和头数须为正，宽度须能被头数整除")
         if self.depth < 2:
             raise ValueError("搜索至少覆盖两个单方回合")
         if self.warmup not in (0, 1):

@@ -182,7 +182,9 @@ pub unsafe extern "C" fn hc_pool_pack(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::learning::{ffi::Host, pool::RequestEnvelope, search::Request};
+    use crate::learning::{
+        encoding::ACTION_FEATURES, ffi::Host, pool::RequestEnvelope, search::Request,
+    };
     use serde_json::json;
     use std::{sync::Arc, time::Instant};
 
@@ -259,12 +261,12 @@ mod tests {
         let host = Host::new(713).unwrap();
         let info = host.info_typed(0).unwrap();
         let opt_a = Arc::new(Options {
-            features: Arc::from(vec![1.0_f32; 2 * 11]),
+            features: Arc::from(vec![1.0_f32; 2 * ACTION_FEATURES]),
             ids: Arc::from((0..2 * 22).collect::<Vec<i32>>()),
             paths: Arc::from(vec![1_i32, 3, 4, 0]),
         });
         let opt_b = Arc::new(Options {
-            features: Arc::from(vec![2.0_f32; 3 * 11]),
+            features: Arc::from(vec![2.0_f32; 3 * ACTION_FEATURES]),
             ids: Arc::from((100..100 + 3 * 22).collect::<Vec<i32>>()),
             paths: Arc::from(vec![2_i32, 5, 6, 1]),
         });
@@ -290,7 +292,7 @@ mod tests {
             });
         }
         drop(held);
-        let mut features = vec![0_u16; 5 * 11];
+        let mut features = vec![0_u16; 5 * ACTION_FEATURES];
         let mut ids_buf = vec![0_i64; 5 * 22];
         let mut paths = vec![0_i64; 2 * 4];
         let mut buffers = [

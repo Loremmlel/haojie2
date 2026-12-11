@@ -17,16 +17,19 @@ from training.haojie.web.settings import defaults, schema, validate
 
 
 class WebTests(unittest.TestCase):
-    def test_v6_fields_and_invalid_controls(self):
+    def test_v7_fields_and_invalid_controls(self):
         self.assertEqual(
             {f["key"] for f in schema()} | {"device"}, set(asdict(Config()))
         )
         self.assertEqual(validate({})["max_ply"], 200)
         self.assertEqual(validate({})["warmup"], 1)
+        self.assertEqual(validate({})["width"], 256)
+        self.assertEqual(validate({"width": 384})["width"], 384)
+        with self.assertRaises(ValueError):
+            validate({"width": 255})
+        with self.assertRaises(ValueError):
+            validate({"heads": 4}, defaults())
         self.assertEqual(validate({"warmup": 0})["warmup"], 0)
-        old = defaults()
-        del old["warmup"]
-        self.assertEqual(validate({}, old)["warmup"], 0)
         for changes in (
             {"batch": float("nan")},
             {"workers": True},

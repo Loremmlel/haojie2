@@ -20,38 +20,24 @@ from .runtime.storage import atomic_json
 
 def checkpoint_weights(saved):
     fmt = saved.get("format")
-    if fmt == "haojie-selfplay-training-v5":
-        marker = "architecture_v5"
-    elif fmt == CHECKPOINT_FORMAT:
-        marker = Network.architecture_key
-    else:
-        raise ValueError(f"仅支持 v5 或 v6 评测检查点格式: {fmt}")
+    if fmt != CHECKPOINT_FORMAT:
+        raise ValueError(f"仅支持 v7 评测检查点格式: {fmt}")
     weights = saved["model"]
-    for key in ("architecture_v5", Network.architecture_key):
-        if (key in weights) != (key == marker):
-            raise ValueError(f"检查点格式与权重架构不符 {fmt}")
+    if Network.architecture_key not in weights:
+        raise ValueError(f"检查点格式与权重架构不符 {fmt}")
     return weights
 
 
-def read_weights(path, *, training=False):
+def read_weights(path):
     saved = torch.load(path, map_location="cpu", weights_only=False)
-    if training and "format" in saved and saved["format"] != CHECKPOINT_FORMAT:
-        raise ValueError("训练初始化需要 v6 检查点")
     weights = checkpoint_weights(saved) if "format" in saved else saved
-    if training and Network.architecture_key not in weights:
-        raise ValueError("训练初始化需要 v6 权重")
+    if Network.architecture_key not in weights:
+        raise ValueError("仅支持 v7 权重")
     return weights
 
 
 def load(path, device):
-    weights = read_weights(path)
-    if "architecture_v6" in weights:
-        return Network.from_weights(weights, device)
-    if "architecture_v5" in weights:
-        from .legacy_model import V5Network
-
-        return V5Network.from_weights(weights, device)
-    raise ValueError("仅支持 v5 或 v6 冻结权重")
+    return Network.from_weights(read_weights(path), device)
 
 
 def average_recent_weights(directory, output, count=4):

@@ -7,6 +7,7 @@ import torch
 from torch.nn import functional as F
 
 from ..model import (
+    ModelConfig,
     Network,
     collate_states,
     collate_options,
@@ -186,10 +187,14 @@ class Inference:
                                 context, values, aux = graphed
                             else:
                                 context, values, aux = model.evaluate(*tensors)
-                        if self.profile.enabled:
-                            self.profile.observe(
-                                "state.graph_hit", int(graphed is not None)
-                            )
+                        if graphs is not None:
+                            if version != self.published:
+                                graphs.stats.miss("other_version")
+                            elif graphed is not None:
+                                ns = [jobs[i][1].sizes[0] for i in selection]
+                                graphs.stats.add_shape(real_entities=sum(ns),
+                                    real_records=sum(jobs[i][1].sizes[1] for i in selection),
+                                    real_pairs=sum(n*n for n in ns))
                         try:
                             with self.profile.stage(
                                 "inference.state.pack_submit", cuda=cuda
@@ -277,10 +282,11 @@ class Inference:
                                 packed_logits = model.decode_packed(
                                     flat_table, opt_base, actions, ids, paths
                                 )
-                        if self.profile.enabled:
-                            self.profile.observe(
-                                "decode.graph_hit", int(graphed_logits is not None)
-                            )
+                        if decode_graphs is not None:
+                            if version != self.published:
+                                decode_graphs.stats.miss("other_version")
+                            elif graphed_logits is not None:
+                                decode_graphs.stats.add_shape(real_options=actions.shape[0])
                         self.stats["inference_decodes"] += len(selection)
                         parts.append(packed_logits)
                         layouts.append((selection, None))
@@ -378,7 +384,8 @@ class Compute(Inference):
         torch.manual_seed(self.config.seed)
         self.device = device_for_bf16(device)
         self.model = (
-            Network(dtype=torch.float32).to(self.device)
+            Network(ModelConfig(self.config.width, self.config.layers, self.config.heads),
+                    dtype=torch.float32).to(self.device)
             if weights is None
             else Network.from_weights(weights, self.device)
         )
@@ -566,7 +573,7 @@ class Compute(Inference):
                 F.smooth_l1_loss(predicted_aux, auxiliary, reduction="none").mean(-1)
                 * aux_mask
             ).sum() / aux_mask.sum().clamp_min(1).to(torch.float32)
-            loss = policy_loss + value_loss + 0.1 * aux_loss
+            loss = policy_loss + value_loss + 0.2 * aux_loss
         self.profile.collect()
         with self.profile.stage("training.backward", cuda=cuda):
             loss.backward()

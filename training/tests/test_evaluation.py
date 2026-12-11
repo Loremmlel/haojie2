@@ -22,7 +22,6 @@ from training.haojie.evaluation import (
     play_frozen_pairs,
 )
 from training.haojie.native import Environment
-from training.haojie.legacy_model import V5Network
 from training.haojie.model import Network
 from training.haojie.runtime.config import Config
 from training.haojie.runtime.evaluation import (
@@ -93,20 +92,19 @@ class EvaluationTests(unittest.TestCase):
             self.assertEqual({r["learner"] for r in status["results"]}, {1, 2})
             self.assertIn("round_infer", calls)
 
-    def test_v5_v6_average_counts_and_single_bf16_rounding(self):
-        for generation, network in [(5, V5Network), (6, Network)]:
-            with self.subTest(generation=generation):
-                self.check_average(generation, network)
+    def test_v7_average_counts_and_single_bf16_rounding(self):
+        self.check_average()
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "old.pt"
-            for old in ("haojie-classic-training-v3", "haojie-classic-training-v4"):
+            for old in ("haojie-selfplay-training-v5", "haojie-selfplay-training-v6"):
                 torch.save(dict(format=old, model={}), path)
-                with self.assertRaisesRegex(ValueError, "v5 或 v6"):
+                with self.assertRaisesRegex(ValueError, "v7"):
                     load(path, "cpu")
-                with self.assertRaisesRegex(ValueError, "v6"):
-                    read_weights(path, training=True)
+                with self.assertRaisesRegex(ValueError, "v7"):
+                    read_weights(path)
 
-    def check_average(self, generation, network):
+    def check_average(self):
+        network = Network
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             (root / "models").mkdir()
@@ -117,7 +115,7 @@ class EvaluationTests(unittest.TestCase):
                 torch.save(weights, root / "models" / f"model-{step:08}.pt")
             torch.save(
                 dict(
-                    format=f"haojie-selfplay-training-v{generation}",
+                    format="haojie-selfplay-training-v7",
                     config={},
                     stats={"updates": 5},
                     model=weights,
@@ -125,11 +123,6 @@ class EvaluationTests(unittest.TestCase):
                 root / "checkpoint.pt",
             )
             self.assertIs(type(load(root / "checkpoint.pt", "cpu")), network)
-            if generation == 5:
-                with self.assertRaisesRegex(ValueError, "v6"):
-                    read_weights(root / "checkpoint.pt", training=True)
-                with self.assertRaisesRegex(ValueError, "v6"):
-                    read_weights(root / "models/model-00000001.pt", training=True)
             for count in (1, 2, 3, 4, 5):
                 out = root / f"avg-{count}.pt"
                 self.assertEqual(

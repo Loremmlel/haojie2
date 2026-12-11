@@ -10,7 +10,7 @@ import weakref
 
 import numpy as np
 
-from .native import library
+from .native import ACTION_FEATURES, library
 
 
 def rng_transport(state, to_native):
@@ -108,7 +108,7 @@ class PackedInputs:
         if op == "decode":
             m = sum(r.sizes[2] for r in requests)
             layout = [
-                (bf, (b, n, 11)),
+                (bf, (b, n, ACTION_FEATURES)),
                 (mask, (b, n)),
                 (ids, (b, n, 22)),
                 (ids, (m, 4)),
@@ -184,7 +184,7 @@ class PackedInputs:
         total_opts = sum(sizes)
         total_paths = sum(r.sizes[2] for r in requests)
         layout = (
-            (torch.bfloat16, (total_opts, 11)),
+            (torch.bfloat16, (total_opts, ACTION_FEATURES)),
             (torch.int64, (total_opts, 22)),
             (torch.int64, (total_paths, 4)),
             (torch.int64, (total_opts,)),
@@ -206,7 +206,7 @@ class PackedInputs:
             )
         host = host[:size]
         buffers = (Buffer * 3)(
-            Buffer(host.data_ptr() + spans[0][0], total_opts * 11),
+            Buffer(host.data_ptr() + spans[0][0], total_opts * ACTION_FEATURES),
             Buffer(host.data_ptr() + spans[1][0], total_opts * 22),
             Buffer(host.data_ptr() + spans[2][0], total_paths * 4),
         )
