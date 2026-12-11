@@ -11,6 +11,7 @@ import torch
 
 from training.haojie.native import ACTION_FEATURES
 from training.haojie.model import (
+    EntityWDLNetwork,
     Network,
     collate_states,
     collate_options,
@@ -209,7 +210,8 @@ class ModelTests(unittest.TestCase):
         self.assertTrue(all(p.dtype == torch.bfloat16 for p in frozen.parameters()))
 
     def test_slot_roles_mask_counts_dropout(self):
-        net = Network(tiny_config(32)).eval()
+        net = EntityWDLNetwork(tiny_config(32)).eval()
+        self.assertEqual(net.description()["format"], "entity-wdl-v7")
         self.assertNotIn("path_scale", net.state_dict())
         self.assertEqual(net.path_scale.dtype, net.action.weight.dtype)
         frozen = Network.from_weights(net.state_dict(), "cpu")

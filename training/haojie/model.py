@@ -76,6 +76,9 @@ def masked_mean(values, mask):
 
 
 class EntityWDLNetwork(nn.Module):
+    architecture_key = "architecture_v7"
+    format = "entity-wdl-v7"
+
     def __init__(self, config=None, *, dtype=torch.bfloat16):
         super().__init__()
         self.config = config or ModelConfig()
@@ -301,11 +304,6 @@ class EntityWDLNetwork(nn.Module):
             format=self.format,
         )
 
-
-class Network(EntityWDLNetwork):
-    architecture_key = "architecture_v7"
-    format = "entity-wdl-v7"
-
     @classmethod
     def from_weights(cls, weights, device):
         if cls.architecture_key not in weights:
@@ -318,6 +316,9 @@ class Network(EntityWDLNetwork):
         model._init_static_buffers(device=target, dtype=torch.bfloat16)
         model.load_state_dict(weights)
         return model.eval()
+
+
+Network = EntityWDLNetwork
 
 
 def _batch(arrays, device, pinned):

@@ -13,6 +13,22 @@ from training.haojie.runtime import pipeline
 
 
 class ProfilingTests(unittest.TestCase):
+    def test_midgame_fixture_obeys_short_source_budget(self):
+        from training.tests import bench_pipeline
+
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "midgame.pkl"
+            argv = ["bench_pipeline", "--checkpoint", "v7.pt", "--prepare-midgame", str(path),
+                    "--commands", "1", "--simulations", "2"]
+            with (
+                patch("sys.argv", argv),
+                patch("torch.load", return_value={}),
+                patch.object(bench_pipeline, "starting_positions", return_value=([], [])) as prepare,
+            ):
+                bench_pipeline.main()
+                prepare.assert_called_once_with({}, midgame=True, commands=1, simulations=2)
+                self.assertTrue(path.is_file())
+
     def test_graph_reuse_excludes_captures_and_fallbacks(self):
         from training.haojie.profiling import GraphStats
         stats = GraphStats()

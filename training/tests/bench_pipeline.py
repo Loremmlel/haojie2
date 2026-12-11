@@ -23,7 +23,7 @@ from training.haojie.runtime.storage import atomic_json
 from training.tests.helpers import equal_tree
 
 
-def starting_positions(saved, *, midgame=False):
+def starting_positions(saved, *, midgame=False, commands=8, simulations=4):
     import torch
     from training.haojie.native import Environment
     from training.haojie.evaluation import FrozenNetworks
@@ -37,10 +37,10 @@ def starting_positions(saved, *, midgame=False):
         workers=1,
         games_per_worker=16,
         device=original.device,
-        simulations=4,
+        simulations=simulations,
         slow_search_fraction=1,
         endgame_fraction=0,
-        max_commands=8,
+        max_commands=commands,
     )
     network = Network.from_weights(saved["model"], config.device).eval()
     runner = FrozenNetworks(config, [network])
@@ -839,7 +839,11 @@ def main():
         if not args.checkpoint:
             parser.error("--prepare-midgame 需要指定 --checkpoint")
         saved = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
-        starts, replay = starting_positions(saved, midgame=True)
+        if args.commands < 1 or (args.simulations is not None and args.simulations < 1):
+            parser.error("中盘来源命令和模拟次数须为正")
+        starts, replay = starting_positions(
+            saved, midgame=True, commands=args.commands, simulations=args.simulations or 4
+        )
         with Path(args.prepare_midgame).open("xb") as stream:
             pickle.dump(dict(starts=starts, replay=replay), stream)
         return

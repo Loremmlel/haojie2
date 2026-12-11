@@ -681,7 +681,9 @@ mod tests {
             let flags: Vec<_> = front
                 .options
                 .features
-                .chunks_exact(encoding::ACTION_FEATURES)
+                .as_chunks::<{ encoding::ACTION_FEATURES }>()
+                .0
+                .iter()
                 .map(|r| r[11])
                 .collect();
             assert_eq!(flags, [0., 1.], "{kind}");
@@ -707,13 +709,16 @@ mod tests {
         }
         let view = runtime::public_view(&s, 1).unwrap();
         let (_, b) = encoding::Compact::new(&view, &catalog).unwrap();
-        let rows: Vec<_> = b.states.chunks_exact(128).collect();
+        let (rows, tail) = b.states.as_chunks::<{ encoding::STATE_WIDTH }>();
+        assert!(tail.is_empty());
         assert_ne!(rows[1][116], rows[2][116]);
         assert!(rows[3][118] < rows[4][118] && rows[4][118] < rows[5][118]);
         assert_eq!(rows[5][117], 1.);
         assert_eq!(
             b.record_ids
-                .chunks_exact(3)
+                .as_chunks::<3>()
+                .0
+                .iter()
                 .map(|r| r[0])
                 .collect::<Vec<_>>(),
             [4, 15, 15, 15]
