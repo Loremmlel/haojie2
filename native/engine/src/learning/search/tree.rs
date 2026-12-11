@@ -57,8 +57,9 @@ pub(super) struct Halving {
     used: usize,
 }
 impl Halving {
+    pub const MAX_CANDIDATES: usize = 16;
     pub fn candidates(budget: usize) -> usize {
-        [16, 8, 4, 2, 1]
+        [Self::MAX_CANDIDATES, 8, 4, 2, 1]
             .into_iter()
             .find(|&k| 2 * k - 2 <= budget)
             .unwrap()

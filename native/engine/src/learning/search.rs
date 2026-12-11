@@ -15,6 +15,9 @@ use std::{
 pub(crate) use tree::Tree;
 use tree::{Halving, Stats};
 
+// 排名与策略改进必须使用同一个尺度。
+const ROOT_Q_SCALE: f64 = 4.0;
+
 pub(crate) trait Environment {
     fn info(&self, id: u64) -> Result<Info, String>;
     fn encode(&mut self, id: u64) -> Result<Arc<Bundle>, String>;
@@ -37,7 +40,7 @@ impl Environment for Host {
         Ok(self.encode_typed(id)?.1)
     }
     fn decode(&mut self, id: u64, p: usize) -> Result<Front, String> {
-        self.decode_typed(id, p)
+        self.decode_search(id, p)
     }
     fn transition(
         &mut self,
@@ -140,7 +143,7 @@ impl Edge {
             (temperature - 1.).mul_add(first - logp, first)
         };
         let penalty = if winning && self.repeats { 100. } else { 0. };
-        let rank = prior_score + 4. * self.stats.q(completion) - penalty;
+        let rank = prior_score + ROOT_Q_SCALE * self.stats.q(completion) - penalty;
         if rank.is_finite() {
             rank
         } else {
@@ -156,6 +159,7 @@ struct Node {
     key: String,
     value: Option<f64>,
     context_ready: bool,
+    deferred: Option<Front>,
     agenda: Vec<Branch>,
     prefixes: IndexMap<usize, Prefix>,
     edges: Vec<Edge>,
@@ -175,13 +179,30 @@ impl Node {
             key,
             value: None,
             context_ready: false,
+            deferred: None,
             agenda: vec![branch],
             prefixes: IndexMap::new(),
             edges: vec![],
             visits: 0,
         }
     }
+    fn root_rank(&self, i: usize, completion: f64, temperature: f64, winning: bool) -> f64 {
+        let edge = &self.edges[i];
+        if let Some(Child::Terminal { actor, value }) = edge.cached
+            && (if actor == self.info.actor {
+                value
+            } else {
+                -value
+            }) > 0.
+        {
+            return f64::INFINITY;
+        }
+        edge.rank(completion, temperature, winning)
+    }
     fn select(&self) -> usize {
+        if self.edges.len() == 1 {
+            return 0;
+        }
         let prior: f64 = self
             .edges
             .iter()
@@ -251,7 +272,7 @@ impl Node {
         let mut log_reach = HashMap::new();
         // 所有合法命令以混合完成值为基线，只回投实测叶相对基线的增量。
         for edge in &self.edges {
-            let gain = (4. * (edge.stats.q(completion) - completion)).exp_m1();
+            let gain = (ROOT_Q_SCALE * (edge.stats.q(completion) - completion)).exp_m1();
             for path in &edge.paths {
                 // 先按原路径顺序登记标签，再从叶向根累乘条件质量，深前缀无需相除。
                 let mut log_mass = 0.;
@@ -359,6 +380,20 @@ enum Pending {
 
 pub const DEFAULT_STEP_LIMIT: usize = 96;
 
+#[derive(Default)]
+struct RootScenarios {
+    visits: [usize; Halving::MAX_CANDIDATES],
+    seeds: HashMap<(crate::command::CommandKind, usize), u32>,
+}
+impl RootScenarios {
+    fn paired(&mut self, choice: usize, command: &Command, fresh: u32) -> u32 {
+        // 根内同类命令的第 k 次新转移共用场景，继承访问不占本轮名额。
+        let index = self.visits[choice];
+        self.visits[choice] += 1;
+        *self.seeds.entry((command.kind, index)).or_insert(fresh)
+    }
+}
+
 pub struct Search {
     budget: usize,
     ply_depth: usize,
@@ -371,6 +406,7 @@ pub struct Search {
     seen: HashSet<u128>,
     pending: Option<Pending>,
     plan: Option<Halving>,
+    scenarios: RootScenarios,
     root_bundle: Option<Arc<Bundle>>,
     root_wdl: Option<[f32; 3]>,
     version: i64,
@@ -399,6 +435,7 @@ impl Search {
             seen: HashSet::new(),
             pending: None,
             plan: None,
+            scenarios: RootScenarios::default(),
             root_bundle: None,
             root_wdl: None,
             version: -1,
@@ -497,7 +534,10 @@ impl Search {
             let id = node.info.id;
             let boundary = node.info.ply >= root_ply + self.ply_depth as f64
                 || self.path.len() >= self.step_limit;
-            if node.value.is_none() || (!boundary && !node.context_ready) {
+            // 内部先沿唯一前缀走到底。只有出现分支才需要上下文，视野边界始终读取真实估值。
+            if (boundary && node.value.is_none())
+                || (!boundary && !node.context_ready && (self.node == 0 || node.deferred.is_some()))
+            {
                 let bundle = host.encode(id)?;
                 if self.node == 0 {
                     self.root_bundle = Some(bundle.clone());
@@ -531,7 +571,10 @@ impl Search {
             if node.edges.len() < width && !node.agenda.is_empty() {
                 let index = best(node.agenda.len(), |i| node.agenda[i].score);
                 let branch = node.agenda.swap_remove(index);
-                let front = host.decode(id, branch.prefix)?;
+                let front = match node.deferred.take() {
+                    Some(front) => front,
+                    None => host.decode(id, branch.prefix)?,
+                };
                 if let Some(command) = front.command {
                     let key = serde_json::to_string(&command).map_err(|e| e.to_string())?;
                     if let Some(edge) = node.edges.iter_mut().find(|e| e.key == key) {
@@ -566,6 +609,11 @@ impl Search {
                     if front.next.is_empty() {
                         return Err("合法前缀没有后继".into());
                     }
+                    if !node.context_ready {
+                        node.deferred = Some(front);
+                        node.agenda.push(branch);
+                        continue;
+                    }
                     let n = front.next.len();
                     self.pending = Some(Pending::Decode(branch, front.next, front.options.clone()));
                     return Ok(Progress::Request(Request {
@@ -592,7 +640,7 @@ impl Search {
                 let completion = node.mixed_value();
                 // 重复惩罚沿用网络对当前根的胜势判断。
                 let winning = node.value.unwrap() > 0.;
-                match plan.next(|i| node.edges[i].rank(completion, self.temperature, winning)) {
+                match plan.next(|i| node.root_rank(i, completion, self.temperature, winning)) {
                     Some(i) => i,
                     None => {
                         let i = plan.winner();
@@ -625,8 +673,19 @@ impl Search {
                 return Ok(());
             }
             Some(Child::Node(n)) => (self.nodes[n].info.clone(), TransitionOrigin::Retained),
-            None => host.transition(id, &edge.command, rng.simulation_seed())?,
+            None => {
+                let seed = rng.simulation_seed();
+                let seed = if parent == 0 {
+                    self.scenarios.paired(choice, &edge.command, seed)
+                } else {
+                    seed
+                };
+                host.transition(id, &edge.command, seed)?
+            }
         };
+        if parent == 0 {
+            self.nodes[parent].edges[choice].repeats = false;
+        }
         let fresh = origin != TransitionOrigin::Retained;
         if let Some(winner) = &next.winner {
             let actor = next.actor;

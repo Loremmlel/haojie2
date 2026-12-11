@@ -207,6 +207,12 @@ impl Host {
     }
 
     pub fn decode_typed(&mut self, id: u64, prefix: usize) -> Result<Front, String> {
+        self.decode_front(id, prefix, false)
+    }
+    pub fn decode_search(&mut self, id: u64, prefix: usize) -> Result<Front, String> {
+        self.decode_front(id, prefix, true)
+    }
+    fn decode_front(&mut self, id: u64, prefix: usize, search: bool) -> Result<Front, String> {
         let _scope = timing::scope(Phase::HostDecode);
         let p = self.positions.get_mut(&id).ok_or("unknown position")?;
         let view = &p.public;
@@ -222,10 +228,10 @@ impl Host {
                 .unwrap()
                 .front(view.position(), &self.catalog, prefix)
         })?;
-        if let Some(command) = front.command {
+        if front.command.is_some() || (search && front.children.len() == 1) {
             return Ok(Front {
-                command: Some(command),
-                next: vec![],
+                command: front.command,
+                next: front.children,
                 options: Arc::default(),
                 stage: front.stage,
                 focus: front.focus,

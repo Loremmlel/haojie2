@@ -536,6 +536,75 @@ fn aliases_rank_by_joint_log_mass_at_zero_temperature_and_never_sort_nan_first()
 }
 
 #[test]
+fn paired_random_roots_refresh_repetition_and_only_encode_boundaries() {
+    struct Forced {
+        line: Line,
+        seeds: Vec<u32>,
+    }
+    impl Environment for Forced {
+        fn info(&self, id: u64) -> Result<Info, String> {
+            self.line.info(id)
+        }
+        fn encode(&mut self, id: u64) -> Result<Arc<Bundle>, String> {
+            self.line.encode(id)
+        }
+        fn decode(&mut self, id: u64, p: usize) -> Result<Front, String> {
+            self.line.width = if id == 0 { 2 } else { 1 };
+            self.line.decode(id, p)
+        }
+        fn transition(
+            &mut self,
+            id: u64,
+            _: &Command,
+            seed: u32,
+        ) -> Result<(Info, TransitionOrigin), String> {
+            if id == 0 {
+                self.seeds.push(seed);
+                Ok((
+                    self.info(if self.seeds.len() <= 2 { 1 } else { 2 })?,
+                    TransitionOrigin::Stochastic,
+                ))
+            } else {
+                Ok((self.info(id + 1)?, TransitionOrigin::Deterministic))
+            }
+        }
+        fn retain_child(&mut self, _: u64, _: &str, _: u64) {}
+        fn discard_sample(&mut self, _: u64) {}
+        fn repetition(&self, id: u64) -> Result<u128, String> {
+            self.line.repetition(id)
+        }
+    }
+    let mut history = Repetitions::default();
+    history.push(1);
+    let mut env = Forced {
+        line: Line {
+            width: 2,
+            ply_every: 3,
+            cycle: false,
+            start: 0,
+        },
+        seeds: vec![],
+    };
+    let (result, encoded) = run(&mut env, 4, &Tree::default(), &history);
+    assert_eq!(encoded, [0, 6]);
+    assert_eq!(result.audit["boundaries"], 4);
+    assert_eq!(result.audit["root_return_sum"], 3.);
+    assert_eq!(env.seeds[0], env.seeds[1]);
+    assert_eq!(env.seeds[2], env.seeds[3]);
+    assert_ne!(env.seeds[0], env.seeds[2]);
+    assert!(
+        result.audit["edges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|e| e["repeat"] == false)
+    );
+    let mut scenarios = RootScenarios::default();
+    assert_eq!(scenarios.paired(0, &Command::new("summon"), 1), 1);
+    assert_eq!(scenarios.paired(1, &Command::new("attack"), 2), 2);
+}
+
+#[test]
 fn halving_spends_exact_budget_and_prior_rounds_count() {
     for budget in 1..100 {
         let n = Halving::candidates(budget);
@@ -643,4 +712,17 @@ fn advantageous_root_penalizes_repeated_successor_and_fpu_uses_visited_prior() {
     assert_eq!(n.select(), 1);
     n.value = Some(-0.8);
     assert_eq!(n.select(), 0);
+    n.edges[1].paths[0].log_prior = -1000.;
+    n.edges[1].stats.total = 1.;
+    assert!(n.root_rank(1, 0., 0., false) < n.root_rank(0, 0., 0., false));
+    n.edges[1].cached = Some(Child::Terminal {
+        actor: 2,
+        value: -1.,
+    });
+    assert!(n.root_rank(1, 0., 0., false) > n.root_rank(0, 0., 0., false));
+    n.edges[1].cached = Some(Child::Terminal {
+        actor: 2,
+        value: 1.,
+    });
+    assert!(n.root_rank(1, 0., 0., false) < n.root_rank(0, 0., 0., false));
 }
