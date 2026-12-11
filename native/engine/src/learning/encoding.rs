@@ -866,7 +866,12 @@ impl Compact {
             {
                 let hp = t.unit.as_ref().map_or_else(|| s.bases[t.owner], |u| u.hp);
                 // 只提示面板差值，不预言随机伤害、免疫和连锁结算。
-                let margin = self.attacks[index(source) as usize] - hp;
+                let attack = usize::try_from(index(source))
+                    .ok()
+                    .and_then(|i| self.attacks.get(i))
+                    .copied()
+                    .unwrap_or(0.);
+                let margin = attack - hp;
                 f[16] = (margin.clamp(-128., 128.) / 128.) as f32;
                 f[17] = f32::from(margin >= 0.);
             }

@@ -99,11 +99,11 @@ def average_recent_weights(directory, output, count=4):
 def infer(network, request, device, contexts):
     with torch.inference_mode():
         if request.op == "encode":
-            context, value, aux = network.evaluate(
+            context, value, wdl = network.evaluate(
                 *collate_states([request.arrays], device)
             )
             contexts[request.context] = context
-            output = torch.cat((value[:, None], aux), 1)[0]
+            output = torch.cat((value[:, None], wdl), 1)[0]
         elif request.op == "value":
             output = network.leaf_value([request.arrays], device)
         else:

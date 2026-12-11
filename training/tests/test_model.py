@@ -19,7 +19,7 @@ from training.haojie.model import (
 )
 from training.haojie.native import Environment
 from training.haojie.native_pool import NativePool, PackedInputs
-from training.haojie.runtime.compute import Compute, compact_rows, pack_context
+from training.haojie.runtime.compute import Compute, compact_tables
 from training.haojie.runtime.config import Config
 from training.haojie.runtime.gpu import Local
 from training.haojie.runtime.storage import GameBuffer, Replay, TrainingSample
@@ -41,19 +41,25 @@ class ModelTests(unittest.TestCase):
     def setUp(self):
         torch.set_num_threads(1)
 
-    def test_cached_contexts_own_exact_rows_and_zero_ragged_padding(self):
+    def test_cached_contexts_own_exact_rows_and_flip_records(self):
         for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
-            original = (
-                torch.arange(48, device=device).to(torch.bfloat16).reshape(3, 4, 4)
+            entities = (
+                torch.arange(32, device=device).to(torch.bfloat16).reshape(2, 4, 4)
             )
-            for lengths in ([3, 1, 0], [2, 2, 2], [0, 0, 0]):
-                source = original.clone()
-                rows = compact_rows(source, lengths)
-                source.zero_()
-                expected = torch.nn.utils.rnn.pad_sequence(
-                    [original[i, :n] for i, n in enumerate(lengths)], batch_first=True
-                )
-                torch.testing.assert_close(pack_context(rows), expected, rtol=0, atol=0)
+            records = (
+                torch.arange(100, 124, device=device)
+                .to(torch.bfloat16)
+                .reshape(2, 3, 4)
+            )
+            e_src, r_src = entities.clone(), records.clone()
+            tables = compact_tables(e_src, r_src, [3, 2], [2, 0])
+            e_src.zero_()
+            r_src.zero_()
+            expected_0 = torch.cat((records[0, :2].flip(0), entities[0, :3]), 0)
+            torch.testing.assert_close(tables[0][0], expected_0, rtol=0, atol=0)
+            self.assertEqual(tables[0][1], 2)
+            torch.testing.assert_close(tables[1][0], entities[1, :2], rtol=0, atol=0)
+            self.assertEqual(tables[1][1], 0)
 
     def test_mixed_state_batch_preserves_reply_order_lengths_and_encode_cache(self):
         with Environment(713) as env:
@@ -79,8 +85,8 @@ class ModelTests(unittest.TestCase):
                 [(7, r, i) for i, r in enumerate(requests)], models={7: ex.model}
             )
             self.assertEqual(forward.call_count, 1)
-            ctx, v, aux = ex.model.evaluate(*collate_states([b, a, b], "cpu"))
-        for row, expected in zip(result, (v[1:2], torch.cat((v[:1], aux[0])), v[2:3])):
+            ctx, v, wdl = ex.model.evaluate(*collate_states([b, a, b], "cpu"))
+        for row, expected in zip(result, (v[1:2], torch.cat((v[:1], wdl[0])), v[2:3])):
             np.testing.assert_array_equal(row, expected.numpy())
         self.assertEqual(set(ex.contexts), {1})
         self.assertEqual(set(ex.current_encodings), {1})

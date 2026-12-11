@@ -229,6 +229,13 @@ class StorageTests(unittest.TestCase):
         self.assertEqual(first.value_weight, 0.05)
         replay.consistency_weight = 0
         self.assertFalse(any(r.consistency for r in replay.batch(16, rng)))
+        # 冷启动对局在未校准前不启用在途一致性自举，避免随机价值头自我坍塌。
+        warmup = GameBuffer({"id": 8, "warmup": True})
+        for ply in (1, 3):
+            warmup.sample(empty_bundle(), [], 1, ply, slow=False, wdl=[0.8, 0.1, 0.1])
+            warmup.transition(dict(ply=ply, metrics=[0] * 4, winner=None))
+        warmup_rows = Replay(games=[warmup.flush()]).batch(8, rng)
+        self.assertFalse(any(r.consistency or r.value_weight > 0 for r in warmup_rows))
         writer.metadata["winner"] = 1
         rows = replay.batch(33, rng)
         self.assertEqual(len({r.version for r in rows}), 33)

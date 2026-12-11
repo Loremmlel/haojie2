@@ -335,7 +335,8 @@ class Replay:
                     rank = int(rng.integers(total))
                     j = bisect_left(counts, rank + 1)
                     g, c = policy[j]
-                    i = int(c["policy_rows"][rank - counts[j]])
+                    base = counts[j - 1] if j else 0
+                    i = int(c["policy_rows"][rank - base])
                     key = (id(c), i)
                     if key not in selected:
                         selected.add(key)
@@ -405,7 +406,12 @@ class Replay:
                 meta["truncated_draws"] = meta.get("truncated_draws", 0) + 1
                 if meta["truncated_draws"] >= self.truncated_reuse:
                     self._release(choice)
-            elif not fast and self.consistency_weight and (prediction := meta["predictions"].get(ply + 2)):
+            elif (
+                not fast
+                and not meta["game"].get("warmup")
+                and self.consistency_weight
+                and (prediction := meta["predictions"].get(ply + 2))
+            ):
                 viewer, wdl = prediction
                 target = np.asarray(wdl if actor == viewer else wdl[::-1], np.float32)
                 weight = self.consistency_weight

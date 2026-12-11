@@ -52,7 +52,7 @@ training/.venv/Scripts/python.exe -B -m training.haojie evaluate --checkpoint ar
 
 ```powershell
 npm run native:test
-npm.cmd run native:validate -- --classic
+npm run native:validate -- --classic
 npm run training:web:build
 npm run test:training-ui
 training/.venv/Scripts/python.exe -B -m unittest discover -s training/tests -v
@@ -78,4 +78,4 @@ foreach ($budget in 16,4) {
 
 使用 `--execute --feedback <文件>` 可运行单组，`--save-numerics <文件>` 与 `--compare-numerics <文件>` 分别记录、核对确定性 CUDA 下的正式命令、监督、随机状态、网络与完整优化器状态。普通吞吐使用正常的 CUDA 算子。独立剖析可在真实检查点副本上设置 `HAOJIE_PROFILE=1`、`HAOJIE_TRACE=<trace.json>` 后运行限时续训。
 
-学习步使用 Eager，活跃发布版推理默认自动分桶，重复出现的形状才捕获 CUDA Graph。训练用 Python 桥与原生库须来自同一版源码，批量 ABI 改动后需要重新构建原生库。固定更新混跑数据见[训练状态](../docs/ai/STATUS.md#训练流水线固定更新混跑2026-11-27)。
+学习步使用 Eager，活跃发布版推理默认自动分桶，重复出现的形状才捕获 CUDA Graph。训练用 Python 桥与原生库须来自同一版源码，批量 ABI 改动后需要重新构建原生库。本机验收数据见[训练状态](../docs/ai/STATUS.md)。

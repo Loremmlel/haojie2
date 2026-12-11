@@ -133,7 +133,12 @@ class Trainer:
             opponent="history" if history else "self",
             ply_limit=self.config.max_ply,
             endgame=endgame,
-            collect_endgame=bool(self.config.endgame_fraction and not history and not endgame),
+            collect_endgame=bool(
+                self.config.endgame_fraction
+                and not self.warmup_active
+                and not history
+                and not endgame
+            ),
         )
         if self.warmup_active:
             game["warmup"] = True

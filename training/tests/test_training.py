@@ -206,6 +206,16 @@ class TrainingTests(unittest.TestCase):
                     expected,
                 )
                 self.assertEqual(bool(game.get("warmup")), trainer.warmup_active)
+                self.assertEqual(game["collect_endgame"], not trainer.warmup_active)
+            # 晚盘残局分叉须保留足够续走回合，避免刚开局即被 max_ply 截断。
+            from training.haojie.runtime.pipeline import Coordinator
+
+            trainer = Trainer(directory, Config(warmup=0, max_ply=200, endgame_fraction=1.0))
+            trainer.endgames = [dict(observation={"ply": 195}, metrics=[0.0] * 4)]
+            coord = Coordinator(trainer, Mock(), 0.0)
+            game = trainer.game()
+            coord.assign(0, game)
+            self.assertGreaterEqual(game["ply_limit"], 195 + 48)
             trainer = Trainer(directory, Config())
             trainer.remote = Mock()
             trainer.stats["updates"] = 64

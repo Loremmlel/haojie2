@@ -18,38 +18,6 @@ from ..profiling import Profile
 from ..native_pool import PackedInputs
 
 
-def compact_rows(tensor, lengths):
-    # 每行独立持有，少数长搜索不会钉住整批显存。非空行共用一次批量复制。
-    empty = tensor.new_empty((0, tensor.shape[-1]))
-    rows, sources, targets = [], [], []
-    for i, n in enumerate(lengths):
-        if n:
-            source = tensor[i, :n]
-            row = torch.empty_like(source)
-            sources.append(source)
-            targets.append(row)
-        else:
-            row = empty
-        rows.append(row)
-    if targets:
-        torch._foreach_copy_(targets, sources)
-    return rows
-
-
-def pack_context(rows):
-    width = max(row.shape[0] for row in rows)
-    if all(row.shape[0] == width for row in rows):
-        return torch.stack(rows)
-    result = rows[0].new_zeros((len(rows), width, rows[0].shape[-1]))
-    sources, targets = [], []
-    for i, row in enumerate(rows):
-        if row.shape[0]:
-            sources.append(row)
-            targets.append(result[i, : row.shape[0]])
-    torch._foreach_copy_(targets, sources)
-    return result
-
-
 def compact_tables(entities, records, entity_lens, record_lens):
     # 直接预拼单样本查找表 [records.flip(0), entities]，消除每次解码时的二次打包与翻转。
     d = entities.shape[-1]
@@ -200,9 +168,9 @@ class Inference:
                                 else None
                             )
                             if graphed is not None:
-                                context, values, aux = graphed
+                                context, values, wdl = graphed
                             else:
-                                context, values, aux = model.evaluate(*tensors)
+                                context, values, wdl = model.evaluate(*tensors)
                         if graphs is not None:
                             if version != self.published:
                                 graphs.stats.miss("other_version")
@@ -218,7 +186,7 @@ class Inference:
                                 if roots:
                                     parts.append(
                                         torch.cat(
-                                            (values[:roots, None], aux[:roots]), 1
+                                            (values[:roots, None], wdl[:roots]), 1
                                         ).reshape(-1)
                                     )
                                     layouts.append((selection[:roots], 4))

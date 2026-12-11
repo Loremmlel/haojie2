@@ -79,6 +79,10 @@ class Coordinator:
                 pool = self.trainer.endgames
                 entry = pool[int(self.trainer.rng.integers(len(pool)))]
                 opening = entry["observation"]
+                if game["ply_limit"]:
+                    game["ply_limit"] = max(
+                        game["ply_limit"], int(opening["ply"]) + 48
+                    )
                 self.writers[lane].metadata["initial_metrics"] = entry["metrics"]
             self.pool.assign(lane, game, restored, opening=opening)
 
