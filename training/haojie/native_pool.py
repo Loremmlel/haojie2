@@ -10,7 +10,7 @@ import weakref
 
 import numpy as np
 
-from .native import ACTION_FEATURES, library
+from .native import ACTION_FEATURES, ACTION_IDS, check_state_indices, check_option_indices, library
 
 
 def rng_transport(state, to_native):
@@ -161,6 +161,12 @@ class PackedInputs:
                 pool.handle, batch.slot, indices, b, n, m, buffers, len(buffers)
             )
         )
+        if op != "decode":
+            def integers(index):
+                lo, hi, dtype, shape = spans[index]
+                return host[lo:hi].view(dtype).view(shape).numpy()
+
+            check_state_indices(integers(4), integers(5), integers(6), [r.sizes[0] for r in requests])
         if self.stream is None:
             device = host.clone()
         else:
@@ -176,7 +182,7 @@ class PackedInputs:
             device[lo:hi].view(dtype).reshape(shape) for lo, hi, dtype, shape in spans
         )
 
-    def pack_decode_packed(self, requests, bases):
+    def pack_decode_packed(self, requests, bases, *, bounds=None):
         import torch
 
         b = len(requests)
@@ -212,7 +218,7 @@ class PackedInputs:
         )
         indices = (C.c_size_t * b)(*[r._index for r in requests])
         batch = requests[0]._batch()
-        if batch is None or batch.pool is None:
+        if batch is None or batch.pool is None or any(r._batch() is not batch for r in requests):
             raise ValueError("拼批请求必须来自同一个存活的借用槽")
         pool = batch.pool
         pool.check(
@@ -223,9 +229,18 @@ class PackedInputs:
         # 将每条选项的上下文表基准偏移直接写入同一锁页缓冲，与选项特征一次完成 H2D。
         lo, hi, _, _ = spans[3]
         base_out = host[lo:hi].view(torch.int64).numpy()
+        if bounds is not None:
+            lo, hi, _, _ = spans[1]
+            ids = host[lo:hi].view(torch.int64).view(total_opts, ACTION_IDS).numpy()
+            lo, hi, _, _ = spans[2]
+            paths = host[lo:hi].view(torch.int64).view(total_paths, 4).numpy()
+            if paths.size and (paths[:, 0].min() < 0 or paths[:, 0].max() >= total_opts):
+                raise ValueError("紧凑路径所属候选索引越界")
         off = 0
-        for base, sz in zip(bases, sizes):
+        for i, (base, sz) in enumerate(zip(bases, sizes, strict=True)):
             end = off + sz
+            if bounds is not None:
+                check_option_indices(ids[off:end], *bounds[i])
             base_out[off:end] = base
             off = end
         if self.stream is None:
@@ -283,6 +298,7 @@ class RequestBatch:
     def __init__(self, pool, slot, count):
         self.pool = pool
         self.slot = slot
+        self.replied = False
         self.requests = []
         views = pool._batch_views[slot]
         if views is None or len(views) < count:
@@ -343,6 +359,7 @@ class RequestBatch:
         self.pool.check(
             self.pool.lib.hc_pool_reply(self.pool.handle, self.slot, views, count)
         )
+        self.replied = True
 
     def reply_flat(self, pointers, lengths, versions, keep_alive=()):
         count = len(self.requests)
@@ -362,6 +379,7 @@ class RequestBatch:
         self.pool.check(
             self.pool.lib.hc_pool_reply(self.pool.handle, self.slot, views, count)
         )
+        self.replied = True
 
     def close(self):
         if self.pool is not None:
@@ -374,6 +392,10 @@ class RequestBatch:
         return self
 
     def __exit__(self, exc_type, exc, traceback):
+        if exc is not None and not self.replied:
+            # 失败批次没有可提交的结果。保留原生借用直至池关闭，避免释放失败覆盖首错。
+            self.pool = None
+            return
         try:
             self.close()
         except RuntimeError as cleanup_error:

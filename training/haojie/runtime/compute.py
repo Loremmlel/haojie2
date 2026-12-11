@@ -15,6 +15,7 @@ from ..model import (
     device_for_bf16,
 )
 from ..profiling import Profile
+from ..native import check_option_indices
 from ..native_pool import PackedInputs
 
 
@@ -216,13 +217,18 @@ class Inference:
                         with self.profile.stage(
                             "inference.decode.context_pack", cuda=cuda
                         ):
-                            tables, bases = [], []
+                            tables, bases, bounds = [], [], []
                             total_rows = 0
+                            stream = torch.cuda.current_stream(self.device) if self.device.type == "cuda" else None
                             for i in selection:
                                 table, rec_len = self.contexts[jobs[i][2]][
                                     (jobs[i][1].context, version)
                                 ]
+                                if stream is not None:
+                                    # 编码表在状态流分配，解码流读完之前不得被缓存分配器回收。
+                                    table.record_stream(stream)
                                 tables.append(table)
+                                bounds.append((table.shape[0] - rec_len, rec_len))
                                 bases.append(total_rows + rec_len)
                                 total_rows += table.shape[0]
                         if native:
@@ -231,7 +237,7 @@ class Inference:
                             with self.profile.stage("inference.decode.native_pack"):
                                 actions, ids, paths, opt_base = (
                                     self.packed_inputs.pack_decode_packed(
-                                        [jobs[i][1] for i in selection], bases
+                                        [jobs[i][1] for i in selection], bases, bounds=bounds
                                     )
                                 )
                         else:
@@ -240,6 +246,7 @@ class Inference:
                                 bases,
                                 self.device,
                                 pinned=self.device.type == "cuda",
+                                bounds=bounds,
                             )
                         decode_graphs = getattr(self, "decode_graphs", None)
                         with self.profile.stage(
@@ -519,6 +526,7 @@ class Compute(Inference):
             stages = [0, 0, 0]
             for sample, row in enumerate(batch):
                 for options, target, weight in row.decisions:
+                    check_option_indices(options[1], len(row.state[0]), len(row.state[1]), options[2])
                     stages[int(options[1][0, 6])] += 1
                     groups.setdefault(max(1, len(options[0])).bit_length(), []).append(
                         (sample, options, target, weight)

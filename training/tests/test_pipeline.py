@@ -2,6 +2,7 @@
 
 import copy
 import io
+import json
 import tempfile
 import threading
 from pathlib import Path
@@ -333,6 +334,70 @@ class PipelineTests(unittest.TestCase):
                     second.reply([feedback(second.requests[0])], [17])
                 np.testing.assert_array_equal(first.requests[0].arrays[0], copied)
                 first.reply([feedback(first.requests[0])], [17])
+
+    def test_failed_wave_does_not_release_unanswered_native_requests(self):
+        from training.haojie.runtime.gpu import InferenceWaves
+
+        with NativePool(self.config) as pool:
+            pool.assign(0, self.game)
+            batch = pool.take_requests(1, wait_ms=1000)
+            event = Mock()
+            event.query.return_value = False
+            event.synchronize.side_effect = RuntimeError("CUDA error: illegal memory access")
+            waves = InferenceWaves(Mock(device=torch.device("cpu")), pool)
+            callback = Mock()
+            waves.pending[0] = event, callback, batch, [0], {}
+            with self.assertRaisesRegex(RuntimeError, "CUDA error") as caught:
+                waves.finish(0)
+            callback.assert_not_called()
+            self.assertFalse(getattr(caught.exception, "__notes__", ()))
+            self.assertIsNone(pool.status().get("error"))
+            self.assertEqual(waves.diagnostic()[0]["requests"][0]["op"], "encode")
+            with self.assertRaisesRegex(RuntimeError, "已释放"):
+                batch.requests[0].batch()
+
+    def test_decode_waits_for_published_weights_even_in_slot_zero(self):
+        from contextlib import nullcontext
+        from training.haojie.profiling import Profile
+        from training.haojie.runtime.gpu import InferenceWaves
+
+        executor = Mock(device=torch.device("cpu"), profile=Profile(), stats={})
+        executor.resolve.return_value = 7
+        weights = executor.inference_model.return_value._weights_ready
+        weights.query.return_value = False
+        incomplete = Mock()
+        incomplete.query.return_value = False
+        executor.infer.return_value = (incomplete, Mock())
+        pool = Mock()
+        pool.take_requests.side_effect = [
+            Mock(requests=[Mock(op=op, lane=i)]) for i, op in enumerate(("decode", "encode"))
+        ]
+        waves = InferenceWaves(executor, pool)
+        state, decode = waves.streams = (Mock(), Mock())
+        with patch.object(torch.cuda, "stream", side_effect=lambda stream: nullcontext()) as select:
+            waves.step(0)
+            waves.step(0)
+        self.assertEqual([call.args[0] for call in select.call_args_list], [decode, state])
+        self.assertEqual([call.kwargs["slot"] for call in executor.infer.call_args_list], [0, 1])
+        decode.wait_event.assert_called_once_with(weights)
+        state.wait_event.assert_not_called()
+
+    def test_gpu_failure_records_original_error_without_checkpoint(self):
+        from training.haojie.runtime.gpu import Executor
+
+        detail = "CUDA error: an illegal memory access was encountered"
+        with tempfile.TemporaryDirectory() as directory:
+            trainer = Trainer(directory, tiny_trainer_config(seconds=5))
+            with patch.object(Executor, "infer", side_effect=RuntimeError(detail)):
+                with self.assertRaisesRegex(RuntimeError, "illegal memory access"):
+                    trainer.run()
+            root = Path(directory)
+            status = json.loads((root / "status.json").read_text(encoding="utf-8"))
+            report = json.loads((root / "failed-native.json").read_text(encoding="utf-8"))
+            self.assertEqual(status["error"], detail)
+            self.assertIn(detail, report["traceback"])
+            self.assertEqual(report["gpu"]["batches"][0]["requests"][0]["op"], "encode")
+            self.assertFalse((root / "checkpoint.pt").exists())
 
     def test_collection_continues_during_checkpoint_write_and_stop_saves_latest(self):
         with tempfile.TemporaryDirectory() as directory:

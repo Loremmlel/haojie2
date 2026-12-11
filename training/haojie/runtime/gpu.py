@@ -219,14 +219,33 @@ class InferenceWaves:
             else ()
         )
         self.pending = {}
+        self.submitting = None
+
+    def diagnostic(self):
+        # 异步故障只能定位到候选批次。只读请求描述，不再查询已故障的设备或借用数组。
+        batches = [item[2] for item in self.pending.values()]
+        if self.submitting is not None:
+            batches.append(self.submitting)
+        return [
+            dict(
+                slot=batch.slot,
+                requests=[
+                    dict(op=r.op, sizes=r.sizes, lane=r.lane, game=r.game_id,
+                         step=r.step, context=r.context, model=r.model)
+                    for r in batch.requests
+                ],
+            )
+            for batch in batches
+        ]
 
     def finish(self, slot):
-        event, complete, batch, versions, _models = self.pending.pop(slot)
+        event, complete, batch, versions, _models = self.pending[slot]
         with batch:
             if event is not None and not event.query():
                 event.synchronize()
             with self.executor.profile.stage("inference.reply"):
                 complete(batch, versions)
+        del self.pending[slot]
         self.executor.queued_requests += len(versions)
 
     def drain(self):
@@ -253,15 +272,19 @@ class InferenceWaves:
             if self.pending:
                 self.finish(next(iter(self.pending)))
             return
+        self.submitting = batch
         with ex.profile.stage("runtime.inference"):
             if not self.streams:
                 with batch:
                     infer_batch(ex, batch)
+                self.submitting = None
                 return
             jobs, versions = resolve_batch(ex, batch)
             # 权重在主流上加载和发布。两波可同时借用同一冻结版本。
             models = {v: ex.inference_model(v) for v in dict.fromkeys(versions)}
-            stream = self.streams[slot]
+            # 借用槽按空闲次序轮换，图与静态缓冲始终在各自的流上使用。
+            decode = jobs[0][1].op == "decode"
+            stream = self.streams[int(decode)]
             if self.pending:
                 ex.stats["overlapped_waves"] = ex.stats.get("overlapped_waves", 0) + 1
             for model in models.values():
@@ -271,11 +294,12 @@ class InferenceWaves:
                 if ready is not None:
                     if ready.query():
                         model._weights_ready = None
-                    elif slot:
+                    elif decode:
                         stream.wait_event(ready)
             with torch.cuda.stream(stream):
                 event, complete = ex.infer(jobs, slot=slot, models=models)
             self.pending[slot] = (event, complete, batch, versions, models)
+            self.submitting = None
 
 
 class Local:
@@ -300,6 +324,8 @@ class Local:
             raise RuntimeError("GPU 执行已停止") from self.error
         future = Future()
         self.commands.put((op, payload, future))
+        if self.error is not None:
+            raise RuntimeError("GPU 执行已停止") from self.error
         self.pool.wake()
         return future
 
@@ -322,9 +348,8 @@ class Local:
     def fail(self, error):
         self.error = error
         if self.updating is not None:
-            steps, _, future, _ = self.updating
-            self.updating = None
-            steps.close()
+            # 挂起生成器持有锁页张量。先唤醒协调器提交错误记录，避免清理时再次触碰失效的 CUDA。
+            _, _, future, _ = self.updating
             future.set_exception(error)
         while True:
             try:

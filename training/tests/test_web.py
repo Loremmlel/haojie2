@@ -56,6 +56,21 @@ class WebTests(unittest.TestCase):
             validate({"inference_model_limit": 8})["inference_model_limit"], 8
         )
 
+    def test_native_abort_stack_does_not_overwrite_device_error(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(Controller, "_sample_loop"):
+            control = Controller(folder)
+            detail = "CUDA error: an illegal memory access was encountered"
+            process = Mock()
+            process.wait.return_value = 3221226505
+            process.stdout = io.StringIO(json.dumps(dict(status="failed", error=detail))
+                                         + "\nCachingHostAllocator.cpp\nunknown frame\n")
+            try:
+                control._read(process)
+                self.assertIn(detail, control.message)
+                self.assertNotIn("unknown frame", control.message)
+            finally:
+                control.close()
+
     def test_hot_update_uses_child_input_while_resize_requests_save(self):
         with tempfile.TemporaryDirectory() as folder, patch.object(
             Controller, "_sample_loop"

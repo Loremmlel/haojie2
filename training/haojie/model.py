@@ -8,7 +8,10 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from .native import STATE_WIDTH, ACTION_FEATURES, ACTION_IDS, RELATION_WIDTH
+from .native import (
+    STATE_WIDTH, ACTION_FEATURES, ACTION_IDS, RELATION_WIDTH, ROLE_COUNT, KIND_COUNT,
+    check_state_indices, check_option_indices,
+)
 
 
 def device_for_bf16(name):
@@ -87,8 +90,8 @@ class EntityWDLNetwork(nn.Module):
             self.architecture_key, torch.tensor(list(asdict(self.config).values()))
         )
         self.state = nn.Linear(STATE_WIDTH - 2, d)
-        self.roles = nn.Embedding(32, d)
-        self.kinds = nn.Embedding(128, d)
+        self.roles = nn.Embedding(ROLE_COUNT, d)
+        self.kinds = nn.Embedding(KIND_COUNT, d)
         self.records = nn.Sequential(nn.Linear(d, d), nn.GELU(), nn.Linear(d, d))
         self.relations = nn.Sequential(
             nn.Linear(8, 32),
@@ -112,7 +115,7 @@ class EntityWDLNetwork(nn.Module):
         )
         self.auxiliary = nn.Sequential(nn.Linear(d, 64), nn.GELU(), ScalarLinear(64, 4))
         self.action = nn.Linear(ACTION_FEATURES, d)
-        self.categories = nn.Embedding(7 * 128, d)
+        self.categories = nn.Embedding(7 * KIND_COUNT, d)
         self.path = nn.Sequential(nn.Linear(3, 32), nn.GELU(), nn.Linear(32, d))
         self.policy = nn.Sequential(
             nn.Linear(d * 5, d), nn.GELU(), ScalarLinear(d, 1, bias=False)
@@ -125,7 +128,7 @@ class EntityWDLNetwork(nn.Module):
     def _init_static_buffers(self, *, device=None, dtype=torch.bfloat16):
         self.register_buffer(
             "category_offsets",
-            torch.arange(7, device=device) * 128,
+            torch.arange(7, device=device) * KIND_COUNT,
             persistent=False,
         )
         self.register_buffer(
@@ -365,6 +368,7 @@ def collate_states(items, device, pinned=False, profile=None, scope="states"):
             owners[i, : len(o)] = o
             relations[i, : len(s), : len(s)] = _feature_rows(g, dtype)
             entity_ids[i, : len(s)], record_ids[i, : len(r)] = si, ri
+        check_state_indices(owners, entity_ids, record_ids, ns)
     return _batch(
         (
             (states, torch.bfloat16),
@@ -409,7 +413,7 @@ def collate_options(items, device, pinned=False):
     )
 
 
-def collate_options_packed(items, bases, device, pinned=False):
+def collate_options_packed(items, bases, device, pinned=False, *, bounds=None):
     sizes = np.array([len(item[0]) for item in items], dtype=np.int64)
     total = int(sizes.sum())
     dtype = (
@@ -420,7 +424,9 @@ def collate_options_packed(items, bases, device, pinned=False):
     paths = np.empty((sum(len(item[2]) for item in items), 4), np.int64)
     opt_offset = 0
     path_offset = 0
-    for f, index, points in items:
+    for i, (f, index, points) in enumerate(items):
+        if bounds is not None:
+            check_option_indices(index, *bounds[i], points)
         count = len(f)
         features[opt_offset : opt_offset + count] = _feature_rows(f, dtype)
         ids[opt_offset : opt_offset + count] = index

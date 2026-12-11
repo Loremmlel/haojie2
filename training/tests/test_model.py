@@ -608,6 +608,8 @@ class ModelTests(unittest.TestCase):
                         ):
                             self.assertTrue(torch.equal(a, b))
                         if req.op == "decode":
+                            with self.assertRaisesRegex(ValueError, "候选引用"):
+                                packer.pack_decode_packed([req], [0], bounds=[(0, 0)])
                             for a, b in zip(
                                 packer.pack_decode_packed([req], [7]),
                                 collate_options_packed([req.arrays], [7], "cpu"),
@@ -631,3 +633,31 @@ class ModelTests(unittest.TestCase):
                 if seen == {"encode", "decode", "value"}:
                     break
         self.assertEqual(seen, {"encode", "decode", "value"})
+
+    def test_host_rejects_cross_request_indices_before_device_upload(self):
+        from training.haojie.model import collate_options_packed
+        from training.haojie.native import check_state_indices
+
+        owners = np.array([[1], [3]], dtype=np.int64)
+        ids = np.zeros((2, 4, 3), np.int64)
+        records = np.zeros((2, 1, 3), np.int64)
+        check_state_indices(owners, ids, records, [2, 4])
+        owners[0, 0] = 2
+        with self.assertRaisesRegex(ValueError, "所属实体"):
+            check_state_indices(owners, ids, records, [2, 4])
+        owners[0, 0] = 1
+        records[1, 0, 1] = 128
+        with self.assertRaisesRegex(ValueError, "角色或种类"):
+            check_state_indices(owners, ids, records, [2, 4])
+
+        def option(ref):
+            fields = np.zeros((1, 22), np.int32)
+            fields[0, 7] = ref
+            return np.zeros((1, ACTION_FEATURES), np.float32), fields, np.empty((0, 4), np.int32)
+
+        sizes = [(2, 1), (3, 2)]
+        collate_options_packed([option(1), option(-2)], [1, 5], "cpu", bounds=sizes)
+        for refs in [(2, 0), (0, -3)]:
+            # 这两种偏移仍在拼接后的大表内，却已读到相邻请求。
+            with self.assertRaisesRegex(ValueError, "候选引用"):
+                collate_options_packed([option(r) for r in refs], [1, 5], "cuda", bounds=sizes)

@@ -11,7 +11,33 @@ STATE_WIDTH = 128
 ACTION_FEATURES = 18
 ACTION_IDS = 22
 RELATION_WIDTH = 8
+ROLE_COUNT = 32
+KIND_COUNT = 128
 _library = None
+
+
+def check_state_indices(owners, entity_ids, record_ids, lengths):
+    # 掩码在嵌入和 one_hot 之后才生效，连填充行也必须可寻址。
+    for ids in (entity_ids, record_ids):
+        if ids.size and (
+            ids[..., :2].min() < 0
+            or ids[..., 0].max() >= ROLE_COUNT
+            or ids[..., 1].max() >= KIND_COUNT
+        ):
+            raise ValueError("状态角色或种类索引越界")
+    if owners.size and (owners.min() < 0 or (owners.max(axis=1) >= lengths).any()):
+        raise ValueError("局部记录所属实体索引越界")
+
+
+def check_option_indices(ids, n, m, paths=None):
+    # 逐请求限制到自己的表，负引用不得绕到前一个局面的尾部。
+    categories, refs = ids[:, :7], ids[:, 7:]
+    if categories.size and (categories.min() < 0 or categories.max() >= KIND_COUNT):
+        raise ValueError("候选类别索引越界")
+    if refs.size and (refs.min() < -m or refs.max() >= n):
+        raise ValueError(f"候选引用越界，合法范围 [{-m}, {n})，实际 [{refs.min()}, {refs.max()}]")
+    if paths is not None and paths.size and (paths[:, 0].min() < 0 or paths[:, 0].max() >= len(ids)):
+        raise ValueError("路径所属候选索引越界")
 
 
 def library():

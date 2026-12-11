@@ -5,6 +5,7 @@ import json
 import signal
 import threading
 import time
+import traceback
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, replace
@@ -43,6 +44,7 @@ class Coordinator:
         self.finished = threading.Event()
         self.hot = SimpleQueue()
         self.error = None
+        self.gpu_failure = None
         self.thread_id = None
         self.profile = Profile()
         self.local = Local(pool)
@@ -315,6 +317,8 @@ class Coordinator:
             if trainer.control_input is not None:
                 threading.Thread(target=self.read_controls, daemon=True).start()
             while True:
+                if self.local.error is not None:
+                    raise RuntimeError("设备执行已停止") from self.local.error
                 self.apply_controls()
                 self.finish_checkpoint()
                 self.complete_learning()
@@ -370,13 +374,20 @@ class Coordinator:
                 trainer.stats["profile_coordinator"] = self.profile.report()
             trainer.status("saved", self.started, self.initial)
         except BaseException as error:
-            self.error = error
+            self.error = self.local.error or error
             trainer.stop_requested = True
-            trainer.status("failed", self.started, self.initial, error=str(error))
             # 故障时不以缺失原生状态的快照覆盖上一次完整检查点。
             atomic_json(
-                trainer.directory / "failed-native.json", {"error": repr(error)}
+                trainer.directory / "failed-native.json",
+                dict(
+                    error=repr(self.error),
+                    traceback="".join(traceback.format_exception(self.error)),
+                    gpu=self.gpu_failure,
+                    commands=trainer.stats["commands"],
+                    updates=trainer.stats["updates"],
+                ),
             )
+            trainer.status("failed", self.started, self.initial, error=str(self.error))
         finally:
             try:
                 self.evaluate_archives()
@@ -446,8 +457,14 @@ def run(trainer):
             trainer.stats["profile_gpu"] = executor.profile.report()
         return trainer.stats
     except BaseException as error:
-        trainer.stop_requested = True
+        coordinator.gpu_failure = dict(
+            learning=coordinator.local.updating is not None,
+            graphs=executor.state_graphs is not None,
+            batches=waves.diagnostic(),
+        )
         coordinator.local.fail(error)
+        trainer.stop_requested = True
+        pool.wake_records()
         pool.wake()
         raise
     finally:

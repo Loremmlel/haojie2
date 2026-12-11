@@ -128,4 +128,20 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    import sys
+
+    try:
+        main()
+    except RuntimeError as error:
+        message = str(error).lower()
+        if sys.argv[1:2] != ["run"] or "cuda" not in message or "illegal memory access" not in message:
+            raise
+        # 设备非法访存后 CUDA 上下文已失效。训练线程与保存任务已收尾，
+        # 仅在命令行进程跳过会再次调用 CUDA 的锁页分配器析构。
+        import os
+        import traceback
+
+        traceback.print_exc()
+        sys.stderr.flush()
+        sys.stdout.flush()
+        os._exit(1)

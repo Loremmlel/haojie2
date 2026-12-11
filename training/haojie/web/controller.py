@@ -297,7 +297,10 @@ class Controller:
                     "已保存，可继续训练。"
                     if code == 0
                     else f"训练退出（代码 {code}）。"
-                    + (self.logs[-1] if self.logs else "查看运行记录定位原因。")
+                    + (
+                        self.stats.get("error")
+                        or (self.logs[-1] if self.logs else "查看运行记录定位原因。")
+                    )
                 )
                 self.logs.append(datetime.now().strftime("%H:%M:%S ") + self.message)
             self.revision += 1
