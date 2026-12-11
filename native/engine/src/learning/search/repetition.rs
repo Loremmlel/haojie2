@@ -5,7 +5,6 @@ use crate::runtime::PublicPosition;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
-use std::rc::Rc;
 
 fn remaining(stamp: f64, now: f64) -> f64 {
     (stamp - now).max(0.)
@@ -71,6 +70,60 @@ fn normalize_unit(u: &mut Unit, ply: f64, turns: &[f64; 3], deployments: &[f64])
     }
 }
 
+// 仅遍历本进程 canonical 刚写出的类型化字节。按结构跳过嵌套值，不能搜索字段名，
+// 否则单位快照里的同名 ply 或字符串会被误改。只改键的临时缓冲，公开记录保持共享。
+fn size(bytes: &[u8]) -> usize {
+    u64::from_le_bytes(bytes[1..9].try_into().unwrap()) as usize
+}
+
+fn skip(bytes: &[u8]) -> usize {
+    match bytes[0] {
+        0 => 1,
+        1 => 2,
+        2 => 9,
+        3 => 9 + size(bytes),
+        tag @ (4 | 5) => {
+            let mut offset = 9;
+            for _ in 0..size(bytes) * if tag == 5 { 2 } else { 1 } {
+                offset += skip(&bytes[offset..]);
+            }
+            offset
+        }
+        _ => unreachable!("未知的规范编码类型"),
+    }
+}
+
+fn field(bytes: &[u8], name: &[u8]) -> Option<usize> {
+    if bytes[0] != 5 {
+        return None;
+    }
+    let mut offset = 9;
+    for _ in 0..size(bytes) {
+        let end = offset + skip(&bytes[offset..]);
+        if &bytes[offset + 9..end] == name {
+            return Some(end);
+        }
+        offset = end + skip(&bytes[end..]);
+    }
+    None
+}
+
+fn project_deaths(bytes: &mut [u8], ply: f64) {
+    let start = field(bytes, b"deaths").expect("公开局面有阵亡记录表");
+    let mut offset = start + 9;
+    for _ in 0..size(&bytes[start..]) {
+        let record = &mut bytes[offset..];
+        if let Some(at) = field(record, b"ply")
+            && record[at] == 2
+        {
+            let value = &mut record[at + 1..at + 9];
+            let age = (ply - f64::from_le_bytes(value.try_into().unwrap())).min(5.);
+            value.copy_from_slice(&(if age == 0. { 0. } else { age }).to_le_bytes());
+        }
+        offset += skip(record);
+    }
+}
+
 pub(crate) fn repetition_key(view: &PublicPosition) -> u128 {
     let state = view.position();
     let ply = state.ply;
@@ -78,7 +131,7 @@ pub(crate) fn repetition_key(view: &PublicPosition) -> u128 {
     let mut public = state.fork();
     public.serial = 0;
     public.ply = 0.;
-    // v5 的重复历史仅写入影响当前改判的席位，保留已有检查点中的键。
+    // 仅写入影响当前改判的席位。
     let mut relevant_turns = std::collections::BTreeMap::new();
     let mut deployments: Vec<_> = state.units.iter().map(|u| u.deployed_at).collect();
     deployments.sort_unstable_by(f64::total_cmp);
@@ -96,12 +149,6 @@ pub(crate) fn repetition_key(view: &PublicPosition) -> u128 {
     }
     for effect in public.base_effects.values_mut().flatten() {
         normalize_effect(effect, ply);
-    }
-    if !public.deaths.is_empty() {
-        for record in Rc::make_mut(&mut public.deaths) {
-            // 复活只读取此前四个单方回合的阵亡记录。
-            map_time(Rc::make_mut(record).get_mut("ply"), |t| (ply - t).min(5.));
-        }
     }
     for (owner, &turn) in turns.iter().enumerate().skip(1) {
         for card in public.hands[owner].iter_mut() {
@@ -134,7 +181,34 @@ pub(crate) fn repetition_key(view: &PublicPosition) -> u128 {
         let offset = state.unit(&m.source_id).map_or(0., |u| u.offset);
         m.due = remaining(m.due, ply + offset);
     }
-    StateKey::new(public.repetition_bytes(&relevant_turns)).short
+    let mut bytes = public.repetition_bytes(&relevant_turns);
+    if !public.deaths.is_empty() {
+        project_deaths(&mut bytes, ply);
+    }
+    StateKey::new(bytes).short
+}
+
+#[test]
+fn death_projection_matches_normalized_records_byte_for_byte() {
+    use std::rc::Rc;
+    let (_, mut state) = crate::runtime::play_state(17);
+    let mut deaths: Vec<_> = (0..240)
+        .map(|i| {
+            Rc::new(json!({"id":format!("ply{i}"), "ply":i, "revived":i%2==1,
+            "extra":[{"ply":19}, null, true], "unit":{"ply":42}}))
+        })
+        .collect();
+    deaths.extend([Rc::new(json!({})), Rc::new(json!({"ply":"unknown"}))]);
+    state.deaths = Rc::new(deaths);
+    let turns = Default::default();
+    let mut bytes = state.repetition_bytes(&turns);
+    project_deaths(&mut bytes, 238.);
+    let mut expected = state.fork();
+    for d in Rc::make_mut(&mut expected.deaths) {
+        map_time(Rc::make_mut(d).get_mut("ply"), |t| (238. - t).min(5.));
+    }
+    assert_eq!(state.deaths[1]["ply"], 1);
+    assert!(bytes == expected.repetition_bytes(&turns));
 }
 
 #[derive(Default, Clone, Deserialize, Serialize)]

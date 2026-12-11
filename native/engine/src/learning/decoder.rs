@@ -138,18 +138,29 @@ impl Decoder {
         if let Some(branches) = &self.completions[p.memo].branches {
             return Ok(branches.clone());
         }
+        let last = p.offset + 1 == self.steps[p.action].len();
         let choices = super::parameters::expand(
             s,
             c,
             &self.actions[p.action],
             self.steps[p.action][p.offset],
-            p.offset + 1 == self.steps[p.action].len(),
+            last,
             catalog,
             &mut self.queries,
         )?;
         let first = self.completions.len();
         self.completions
             .resize_with(first + choices.len(), Completion::default);
+        // 最后一个普通参数已经过滤无效项。路径可能继续延伸，移动还需枚举随机落脚。
+        if last
+            && self.steps[p.action][p.offset].kind != "path"
+            && c.kind != "move"
+            && p.depth < 256
+        {
+            for memo in &mut self.completions[first..] {
+                memo.legal = Some(true);
+            }
+        }
         let branches: Branches = (first, choices.into());
         self.completions[p.memo].branches = Some(branches.clone());
         Ok(branches)

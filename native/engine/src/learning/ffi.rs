@@ -106,9 +106,13 @@ impl Position {
         })
     }
 
-    fn encoding(&mut self, catalog: &Catalog) -> Result<&encoding::Compact, String> {
+    fn encoding(
+        &mut self,
+        catalog: &Catalog,
+        kinds: &encoding::KindIds,
+    ) -> Result<&encoding::Compact, String> {
         if self.encoding.is_none() {
-            let (encoding, bundle) = encoding::Compact::new(&self.public, catalog)?;
+            let (encoding, bundle) = encoding::Compact::with_kinds(&self.public, catalog, kinds)?;
             self.encoding = Some(encoding);
             self.bundle = Some(Arc::new(bundle));
         }
@@ -118,6 +122,7 @@ impl Position {
 
 pub struct Host {
     catalog: Catalog,
+    kinds: encoding::KindIds,
     positions: BTreeMap<u64, Position>,
     next: u64,
     tensor: Vec<f32>,
@@ -142,6 +147,7 @@ impl Host {
         let catalog = crate::catalog::embedded()?;
         let state = runtime::create(seed, false, &catalog)?;
         Ok(Self {
+            kinds: encoding::kind_ids(&catalog),
             catalog,
             positions: BTreeMap::from([(0, Position::new(state)?)]),
             next: 1,
@@ -201,7 +207,7 @@ impl Host {
     pub fn encode_typed(&mut self, id: u64) -> Result<(Info, Arc<Bundle>), String> {
         let _scope = timing::scope(Phase::HostEncode);
         let p = self.positions.get_mut(&id).ok_or("unknown position")?;
-        p.encoding(&self.catalog)?;
+        p.encoding(&self.catalog, &self.kinds)?;
         let bundle = Arc::clone(p.bundle.as_ref().unwrap());
         Ok((self.info_typed(id)?, bundle))
     }
@@ -237,7 +243,7 @@ impl Host {
                 focus: front.focus,
             });
         }
-        p.encoding(&self.catalog)?;
+        p.encoding(&self.catalog, &self.kinds)?;
         let options = p
             .encoding
             .as_ref()
@@ -427,11 +433,11 @@ impl Host {
         &mut self,
         id: u64,
         command: &Command,
+        key: &str,
         seed: u32,
     ) -> Result<(Info, TransitionOrigin), String> {
-        let key = serde_json::to_string(command).map_err(|e| e.to_string())?;
         let children = &self.positions.get(&id).ok_or("unknown position")?.children;
-        if let Some(child) = children.get(&key) {
+        if let Some(child) = children.get(key) {
             return Ok((self.info_typed(*child)?, TransitionOrigin::Retained));
         }
         let (result, random) = crate::chance::track_draws(|| self.sample(id, command, seed));
@@ -907,7 +913,9 @@ mod tests {
         let mut host = Host::new(739).unwrap();
         let summon = Command::new("summon");
         let seed = host.positions[&0].state.rng.unwrap();
-        let (random, origin) = host.search_transition(0, &summon, seed).unwrap();
+        let (random, origin) = host
+            .search_transition(0, &summon, &serde_json::to_string(&summon).unwrap(), seed)
+            .unwrap();
         assert_eq!(origin, TransitionOrigin::Stochastic);
         assert!(host.positions[&0].children.is_empty());
         let sampled_bundle = host.encode_typed(random.id).unwrap().1;
@@ -928,15 +936,22 @@ mod tests {
         state.summon_slots = 0.;
         host.positions.insert(0, Position::new(state).unwrap());
         let end = Command::new("end");
-        let (sample, origin) = host.search_transition(0, &end, 91).unwrap();
+        let key = serde_json::to_string(&end).unwrap();
+        let (sample, origin) = host.search_transition(0, &end, &key, 91).unwrap();
         assert_eq!(origin, TransitionOrigin::Deterministic);
         assert!(host.positions[&0].children.is_empty());
-        host.retain_child(0, &serde_json::to_string(&end).unwrap(), sample.id);
-        let (again, origin) = host.search_transition(0, &end, 19).unwrap();
+        host.retain_child(0, &key, sample.id);
+        let (again, origin) = host.search_transition(0, &end, &key, 19).unwrap();
         assert_eq!((again.id, origin), (sample.id, TransitionOrigin::Retained));
         let cached = host.encode_typed(sample.id).unwrap().1;
+        let summon = Command::new("summon");
         let (random_grandchild, origin) = host
-            .search_transition(sample.id, &Command::new("summon"), 91)
+            .search_transition(
+                sample.id,
+                &summon,
+                &serde_json::to_string(&summon).unwrap(),
+                91,
+            )
             .unwrap();
         assert_eq!(origin, TransitionOrigin::Stochastic);
         assert!(host.positions[&sample.id].children.is_empty());

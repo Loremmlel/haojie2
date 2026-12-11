@@ -50,6 +50,7 @@ impl Environment for Line {
         &mut self,
         id: u64,
         _: &Command,
+        _: &str,
         _: u32,
     ) -> Result<(Info, TransitionOrigin), String> {
         Ok((self.info(id + 1)?, TransitionOrigin::Deterministic))
@@ -168,9 +169,10 @@ fn only_graph_nodes_outlive_terminal_cycle_and_transposition_samples() {
             &mut self,
             id: u64,
             c: &Command,
+            key: &str,
             _: u32,
         ) -> Result<(Info, TransitionOrigin), String> {
-            if let Some(child) = self.retained.get(&(id, serde_json::to_string(c).unwrap())) {
+            if let Some(child) = self.retained.get(&(id, key.to_owned())) {
                 return Ok((self.info(*child)?, TransitionOrigin::Retained));
             }
             let (label, origin) = match (self.live[&id], c.x.unwrap() as u64) {
@@ -556,6 +558,7 @@ fn paired_random_roots_refresh_repetition_and_only_encode_boundaries() {
             &mut self,
             id: u64,
             _: &Command,
+            _: &str,
             seed: u32,
         ) -> Result<(Info, TransitionOrigin), String> {
             if id == 0 {

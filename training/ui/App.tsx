@@ -420,8 +420,8 @@ export default function App() {
         {curriculum && (
           <span className="curriculum-note" aria-label="训练阶段">
             {curriculum.phase === 'warmup'
-              ? `冷启动 · ${curriculum.simulations} 模拟${curriculum.step_limit && curriculum.step_limit < 96 ? ` / ${curriculum.step_limit} 步` : ''} · ${curriculum.finished_games}/${curriculum.target_games} 局 · ${curriculum.value_samples}/${curriculum.target_value_samples} 价值样本`
-              : `正式 · ${curriculum.simulations} 模拟`}
+              ? `冷启动 · ${curriculum.simulations} 模拟${curriculum.step_limit && curriculum.step_limit < 96 ? ` / ${curriculum.step_limit} 步` : ''} · ${curriculum.finished_games}/${curriculum.target_games} 终局 · ${curriculum.value_samples}/${curriculum.target_value_samples} 真值位置`
+              : `正式 · ${curriculum.simulations} 模拟 · 慢 ${number(stat.slow_commands, 0)} / 快 ${number(stat.fast_commands, 0)}`}
           </span>
         )}
         <span className="lifecycle-note">
@@ -441,7 +441,7 @@ export default function App() {
           label="自然终局"
           value={number(stat.completed, 0)}
           unit="局"
-          hint={`${number(stat.truncated, 0)} 截断（未知）`}
+          hint={`开局 ${number(stat.full_completed, 0)} · 分叉 ${number(stat.endgame_completed, 0)} · 截断 ${number(stat.truncated, 0)}`}
         />
         <Metric
           label="命令吞吐"

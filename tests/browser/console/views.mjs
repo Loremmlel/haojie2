@@ -53,6 +53,10 @@ let state = {
   stats: {
     updates: 1840,
     completed: 128,
+    full_completed: 100,
+    endgame_completed: 28,
+    slow_commands: 25,
+    fast_commands: 75,
     truncated: 16,
     trained_samples: 29440,
     active_games: 64,
@@ -179,8 +183,9 @@ try {
   assert.match(await page.locator('.stage-track').innerText(), /纯自对弈/);
   assert.match(
     await page.getByLabel('训练阶段').innerText(),
-    /冷启动 · 4 模拟 \/ 1 步 · 3\/8 局 · 20\/64 价值样本/,
+    /冷启动 · 4 模拟 \/ 1 步 · 3\/8 终局 · 20\/64 真值位置/,
   );
+  assert.match(await page.getByLabel('核心运行指标').innerText(), /开局 100 · 分叉 28 · 截断 16/);
   const curriculumBox = await page.getByLabel('训练阶段').boundingBox();
   assert.ok(curriculumBox && curriculumBox.height <= 24, '桌面冷启动阶段提示应保持单行');
   state.stats.curriculum = {
@@ -191,7 +196,7 @@ try {
   };
   await page
     .getByLabel('训练阶段')
-    .filter({ hasText: /正式 · 16 模拟/ })
+    .filter({ hasText: /正式 · 16 模拟 · 慢 25 \/ 快 75/ })
     .waitFor();
   assert.match(await page.getByRole('row', { name: /截断局/ }).innerText(), /13\.25/);
   assert.match(

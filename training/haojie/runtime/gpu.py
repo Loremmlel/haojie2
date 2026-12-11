@@ -49,7 +49,7 @@ class Executor(Compute):
             torch.cuda.set_rng_state_all(initial["cuda_rng"])
         self.stats = {k: initial["stats"].get(k, 0) for k in GPU_KEYS if k != "loss"}
         self.contexts, self.inference_models, self.bindings = {}, {}, {}
-        self.previous_encodings, self.current_encodings = {}, {}
+        self.current_encodings = {}
         self.published = initial["published"]
         self.pending_versions = initial.get("pending_versions", {})
         self.weights = Weights(
@@ -80,6 +80,7 @@ class Executor(Compute):
             self.contexts.pop(owner, None)
             last = self.current_encodings.pop(owner, {})
             older = self.previous_encodings.pop(owner, {})
+            self.encoding_bytes.pop(owner, None)
             retained = message.get("retained", ())
             if previous[0][0] == message["root"][0] and previous[1] == version:
                 self.previous_encodings[owner] = {
@@ -88,6 +89,9 @@ class Executor(Compute):
                     if (item := last.get((key, version), older.get((key, version))))
                     is not None
                 }
+                self.encoding_bytes[owner] = sum(
+                    item[0][0].nbytes for item in self.previous_encodings[owner].values()
+                )
                 self.profile.observe("cache.retained_same_version", len(retained))
                 self.profile.observe(
                     "cache.retained_encoded", len(self.previous_encodings[owner])
@@ -112,6 +116,7 @@ class Executor(Compute):
         self.contexts.pop(owner, None)
         self.previous_encodings.pop(owner, None)
         self.current_encodings.pop(owner, None)
+        self.encoding_bytes.pop(owner, None)
         self.prune_models()
 
     def publish(self, version):
@@ -132,6 +137,9 @@ class Executor(Compute):
         result = {
             **self.stats,
             "inference_queue_requests": self.queued_requests,
+            "peak_root_tables": self.peak_root_tables,
+            "encoding_cache_bytes": sum(self.encoding_bytes.values()),
+            "encoding_cache_skips": self.cache_skips,
             "cuda_peak_bytes": (
                 torch.cuda.max_memory_allocated() if self.device.type == "cuda" else 0
             ),

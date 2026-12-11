@@ -71,6 +71,27 @@ def compact_tables(entities, records, entity_lens, record_lens):
 
 
 class Inference:
+    # 活跃根的解码依赖由 contexts 单独持有。这里仅限制跨根缓存，旧表和新表共用一份预算。
+    encoding_limit = 64
+    peak_root_tables = 0
+
+    def bind_context(self, owner, context, version, entry):
+        active = self.contexts.setdefault(owner, {})
+        active[context, version] = entry
+        self.peak_root_tables = max(self.peak_root_tables, len(active))
+
+    def remember_encoding(self, owner, key, item):
+        current = self.current_encodings.setdefault(owner, {})
+        previous = self.previous_encodings.get(owner, {})
+        if key in current or key in previous:
+            return
+        size = self.encoding_bytes.get(owner, 0) + item[0][0].nbytes
+        if len(current) + len(previous) >= self.encoding_limit or size > self.encoding_byte_limit:
+            self.cache_skips += 1
+            return
+        current[key] = item
+        self.encoding_bytes[owner] = size
+
     def infer(self, jobs, *, slot=None, models=None):
         with self.profile.stage("inference.group"):
             output = [None] * len(jobs)
@@ -89,12 +110,7 @@ class Inference:
                     )
                     if item is not None:
                         context, output[i] = item
-                        self.contexts.setdefault(owner, {})[
-                            request.context, version
-                        ] = context
-                        self.current_encodings.setdefault(owner, {})[
-                            request.token, version
-                        ] = item
+                        self.bind_context(owner, request.context, version, context)
                         self.stats["inference_roots"] += 1
                         self.stats["reused_encodes"] = (
                             self.stats.get("reused_encodes", 0) + 1
@@ -222,9 +238,7 @@ class Inference:
                                     )
                                     for i, entry in zip(encoded, rows):
                                         _, request, owner = jobs[i]
-                                        self.contexts.setdefault(owner, {})[
-                                            request.context, version
-                                        ] = entry
+                                        self.bind_context(owner, request.context, version, entry)
                         finally:
                             if graphed is not None:
                                 graphs.mark_consumed()
@@ -327,9 +341,8 @@ class Inference:
                             and hasattr(self, "current_encodings")
                             and hasattr(req, "token")
                         ):
-                            self.current_encodings.setdefault(owner, {})[
-                                req.token, version
-                            ] = (self.contexts[owner][req.context, version], output[i])
+                            self.remember_encoding(owner, (req.token, version),
+                                                   (self.contexts[owner][req.context, version], output[i]))
                         offset += size
             self.stats["inference_seconds"] += time.perf_counter() - start
             return output
@@ -364,11 +377,10 @@ class Inference:
                             if has_cache:
                                 version, req, owner = jobs[i]
                                 if req.op == "encode" and hasattr(req, "token"):
-                                    self.current_encodings.setdefault(owner, {})[
-                                        req.token, version
-                                    ] = (
-                                        self.contexts[owner][req.context, version],
-                                        flat[offset : offset + stride].copy(),
+                                    self.remember_encoding(
+                                        owner, (req.token, version),
+                                        (self.contexts[owner][req.context, version],
+                                         flat[offset : offset + stride].copy()),
                                     )
                             offset += stride
             self.stats["inference_seconds"] += time.perf_counter() - start
@@ -385,6 +397,10 @@ class Compute(Inference):
 
     def initialize_network(self, device, weights=None):
         self.profile = Profile()
+        self.previous_encodings, self.encoding_bytes = {}, {}
+        self.cache_skips = 0
+        lanes = self.config.workers * self.config.games_per_worker
+        self.encoding_byte_limit = min(8 << 20, (384 << 20) // lanes)
         torch.set_num_threads(1)
         torch.manual_seed(self.config.seed)
         self.device = device_for_bf16(device)

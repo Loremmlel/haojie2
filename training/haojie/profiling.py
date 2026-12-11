@@ -15,12 +15,22 @@ class GraphStats:
 
     def __init__(self):
         self.seen = set()
+        self.warming = set()
         self.counts = dict(reuse=0, first=0, recapture=0, eviction=0)
         self.fallback = {}
         self.shape = {}
 
     def miss(self, reason):
         self.fallback[reason] = self.fallback.get(reason, 0) + 1
+
+    def warmed(self, key):
+        # 首见及淘汰后首次再见均走常规推理，下次才允许捕获。
+        if key in self.warming:
+            self.warming.remove(key)
+            return True
+        self.warming.add(key)
+        self.miss("cold")
+        return False
 
     def executed(self, key, reused):
         kind = "reuse" if reused else "recapture" if key in self.seen else "first"

@@ -334,7 +334,10 @@ mod tests {
             (_, skip_id, _),
         ] = [&begin, &end, &skip].map(|command| {
             let cmd = serde_json::to_string(command).unwrap();
-            let (child, origin) = lane.host.search_transition(parent, command, 91).unwrap();
+            let (child, origin) = lane
+                .host
+                .search_transition(parent, command, &cmd, 91)
+                .unwrap();
             assert_eq!(origin, TransitionOrigin::Deterministic);
             let next = format!("{:032x}", child.key.short);
             tree["nodes"][&key][&cmd] = json!({"visits": 3, "total": 1.5, "child": next});
@@ -361,7 +364,10 @@ mod tests {
             &next_encoding,
             &lane.host.encode_typed(0).unwrap().1
         ));
-        let (child, origin) = lane.host.search_transition(0, &skip, 27).unwrap();
+        let (child, origin) = lane
+            .host
+            .search_transition(0, &skip, &serde_json::to_string(&skip).unwrap(), 27)
+            .unwrap();
         assert_eq!((child.id, origin), (skip_id, TransitionOrigin::Retained));
         assert_eq!(lane.host.snapshot()["state"]["rng"], env["state"]["rng"]);
     }

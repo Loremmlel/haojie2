@@ -118,6 +118,7 @@ def starting_positions(saved, *, midgame=False):
                 *collate_states([item[2] for item in boundaries], config.device)
             )
             for (writer, info, _), wdl in zip(boundaries, logits.softmax(-1).tolist()):
+                writer.metadata["status"] = "truncated"
                 writer.metadata["soft_target"] = dict(
                     actor=info["actor"],
                     ply=info["ply"],
@@ -361,6 +362,9 @@ def execute(args):
                 trainer.pool.entries = [entry.copy()]
 
         class FixedReplay(Replay):
+            # 基准固定使用这批源位置，工作量可能超过训练回放的释放上限。
+            terminal_reuse = truncated_reuse = args.tasks * args.commands + 1
+
             def add(self, path):
                 pass
 

@@ -143,6 +143,8 @@ class StateGraphs:
         bucket = self.buckets.get(key)
         reused = bucket is not None
         if bucket is None:
+            if not self.stats.warmed(key):
+                return None
             bucket = self._capture(key)
             if bucket is None:
                 self.stats.miss("oom")
@@ -277,6 +279,8 @@ class DecodeGraphs:
         bucket = self.buckets.get(bt)
         reused = bucket is not None
         if bucket is None:
+            if not self.stats.warmed(bt):
+                return None
             bucket = self._capture(bt)
             if bucket is None:
                 self.stats.miss("oom")

@@ -72,9 +72,22 @@ fn scalar(row: &mut [f32; STATE_WIDTH], index: usize, value: Option<f64>) {
     }
 }
 
+pub(super) type KindIds = Arc<HashMap<String, i32>>;
+pub(super) fn kind_ids(catalog: &Catalog) -> KindIds {
+    Arc::new(
+        catalog
+            .keys()
+            .enumerate()
+            .map(|(i, k)| (k.clone(), (i + 1) as i32))
+            .collect(),
+    )
+}
+
 type Row = [f32; STATE_WIDTH];
 struct Encoder<'a> {
     catalog: &'a Catalog,
+    kinds: &'a KindIds,
+    queries: &'a mut crate::inspection::Queries,
     viewer: usize,
     rows: Vec<Row>,
     identities: HashMap<String, usize>,
@@ -103,10 +116,7 @@ impl Encoder<'_> {
         index as f32
     }
     fn kind(&self, key: &str) -> f32 {
-        self.catalog
-            .keys()
-            .position(|k| k == key)
-            .map_or(0., |i| (i + 1) as f32)
+        self.kinds.get(key).copied().unwrap_or(0) as f32
     }
     fn row(
         &mut self,
@@ -233,7 +243,7 @@ impl Encoder<'_> {
             scalar(&mut row, i, number(extra(k)));
         }
         if let Some(live) = state.unit(id) {
-            let stats = crate::stats::stats(state, live, self.catalog);
+            let stats = self.queries.attributes(state, live, self.catalog);
             for (i, n) in [
                 stats.attack,
                 stats.range,
@@ -296,11 +306,15 @@ impl Encoder<'_> {
 fn detailed(
     view: &crate::runtime::PublicPosition,
     catalog: &Catalog,
+    kinds: &KindIds,
+    queries: &mut crate::inspection::Queries,
 ) -> Result<(Vec<Row>, HashMap<String, usize>), String> {
     let s = view.position();
     let viewer = view.viewer;
     let mut e = Encoder {
         catalog,
+        kinds,
+        queries,
         viewer,
         rows: vec![[0.; STATE_WIDTH]],
         identities: HashMap::new(),
@@ -379,7 +393,7 @@ fn detailed(
     for (i, d) in s.deaths.iter().enumerate() {
         // 保留负索引查表。超过窗口或已经使用的记录不再汇入全局槽。
         let age = s.ply - d["ply"].as_f64().unwrap_or(f64::NEG_INFINITY);
-        let recent = (1.0..=4.0).contains(&age) && d["revived"] != true && d["kind"] != "grave";
+        let recent = super::parameters::revivable(s, d);
         let mut row = e.json_row(
             if recent { 4. } else { 15. },
             d,
@@ -514,6 +528,7 @@ pub struct Bundle {
 
 pub struct Compact {
     indices: HashMap<String, usize>,
+    kinds: KindIds,
     mapping: Vec<i32>,
     attacks: Vec<f64>,
 }
@@ -522,9 +537,17 @@ impl Compact {
         state: &crate::runtime::PublicPosition,
         catalog: &Catalog,
     ) -> Result<(Self, Bundle), String> {
+        Self::with_kinds(state, catalog, &kind_ids(catalog))
+    }
+    pub(super) fn with_kinds(
+        state: &crate::runtime::PublicPosition,
+        catalog: &Catalog,
+        kinds: &KindIds,
+    ) -> Result<(Self, Bundle), String> {
         let _scope = timing::scope(Phase::StateEncoding);
         let public = state.position();
-        let (raw, indices) = detailed(state, catalog)?;
+        let mut queries = crate::inspection::Queries::default();
+        let (raw, indices) = detailed(state, catalog, kinds, &mut queries)?;
         let entities: Vec<_> = raw
             .iter()
             .enumerate()
@@ -582,14 +605,14 @@ impl Compact {
                 }));
                 units.push(None);
             } else if row[0] == 2. {
-                let unit = public.units.get(unit_index).cloned().or_else(|| {
+                let unit = public.units.get(unit_index).or_else(|| {
                     public
                         .pending
                         .get(unit_index - public.units.len())
-                        .map(|r| r.source.clone())
+                        .map(|r| &r.source)
                 });
                 unit_index += 1;
-                targets.push(unit.as_ref().map(crate::geometry::Target::from));
+                targets.push(unit.map(crate::geometry::Target::from));
                 units.push(unit);
             } else {
                 targets.push(None);
@@ -599,7 +622,6 @@ impl Compact {
         let n = entities.len();
         let (columns, channels) = (n, RELATION_WIDTH);
         let mut relations = vec![0.; n * columns * channels];
-        let mut queries = crate::inspection::Queries::default();
         let mut known = std::collections::HashSet::new();
         let duplicate = public
             .units
@@ -622,20 +644,15 @@ impl Compact {
             .collect();
         let mut attacks = Vec::with_capacity(n);
         for i in 0..n {
-            let attributes = units[i]
-                .as_ref()
-                .map(|u| queries.attributes(public, u, catalog));
+            let attributes = units[i].map(|u| queries.attributes(public, u, catalog));
             attacks.push(attributes.as_ref().map_or(0., |a| a.attack));
             let ready = can_act
-                && units[i]
-                    .as_ref()
-                    .zip(attributes.as_ref())
-                    .is_some_and(|(u, stats)| {
-                        u.owner == state.viewer
-                            && u.side() == public.active
-                            && crate::combat::attacks_left(stats)
-                            && crate::combat::cannon_ready(u, catalog)
-                    });
+                && units[i].zip(attributes.as_ref()).is_some_and(|(u, stats)| {
+                    u.owner == state.viewer
+                        && u.side() == public.active
+                        && crate::combat::attacks_left(stats)
+                        && crate::combat::cannon_ready(u, catalog)
+                });
             let occupied = std::cell::OnceCell::new();
             let empty = std::cell::OnceCell::new();
             for j in 0..columns {
@@ -654,7 +671,7 @@ impl Compact {
                         })
                         .fold(f64::INFINITY, f64::min);
                     row[2] = (distance / 22.) as f32;
-                    if let (Some(unit), Some(stats)) = (&units[i], &attributes) {
+                    if let (Some(unit), Some(stats)) = (units[i], &attributes) {
                         let range = stats.range;
                         row[3] = (range / 100.) as f32;
                         if i != j && distance <= range {
@@ -761,6 +778,7 @@ impl Compact {
         Ok((
             Self {
                 indices,
+                kinds: Arc::clone(kinds),
                 mapping,
                 attacks,
             },
@@ -782,12 +800,8 @@ impl Compact {
             id.and_then(|s| self.indices.get(s))
                 .map_or(0, |&i| self.mapping[i])
         };
-        let kind = |k: &crate::model::Kind| {
-            catalog
-                .keys()
-                .position(|v| *v == k.key_ref())
-                .map_or(0, |i| i as i32 + 1)
-        };
+        let kind =
+            |k: &crate::model::Kind| self.kinds.get(k.key_ref().as_ref()).copied().unwrap_or(0);
         let mut features = Vec::with_capacity(commands.len() * ACTION_FEATURES);
         let mut ids = Vec::with_capacity(commands.len() * ACTION_IDS);
         let mut paths = vec![];

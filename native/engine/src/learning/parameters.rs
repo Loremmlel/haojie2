@@ -54,6 +54,11 @@ pub(super) fn attack_directions(
     (choices, equivalent)
 }
 
+pub(super) fn revivable(s: &State, record: &serde_json::Value) -> bool {
+    let ply = crate::model::number(&record["ply"]);
+    record["kind"] != "grave" && record["revived"] != true && ply < s.ply && ply >= s.ply - 4.
+}
+
 /// 枚举一个参数的规则域；最后参数执行完整预检，随机边界仍保留。
 pub(super) fn expand(
     s: &State,
@@ -165,7 +170,15 @@ pub(super) fn expand(
             }
         }
         "death" => {
+            let Some(unit) = c.unit_id.as_deref().and_then(|id| s.unit(id)) else {
+                return Ok(values);
+            };
             for record in s.deaths.iter() {
+                if !revivable(s, record)
+                    || crate::model::number(&record["owner"]) != unit.owner as f64
+                {
+                    continue;
+                }
                 let mut next = c.clone();
                 next.death_id = record["id"].as_str().map(str::to_owned);
                 values.push((next, false));

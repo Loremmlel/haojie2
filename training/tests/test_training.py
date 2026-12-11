@@ -247,15 +247,29 @@ class TrainingTests(unittest.TestCase):
             ex = Executor(tmp, config, initial)
             self.assertFalse(ex.weights.states)
             token = (13, 9)
-            item = (object(), object())
+            item = ((torch.zeros(4, 32, dtype=torch.bfloat16), 0), np.zeros(4, np.float32))
             ex.resolve(3, dict(root=(4, 0), model="current"))
-            ex.current_encodings[3] = {(token, 0): item}
+            ex.remember_encoding(3, (token, 0), item)
             for step in (1, 2):
                 ex.resolve(3, dict(root=(4, step), model="current", retained=[token]))
                 self.assertIs(ex.previous_encodings[3][token, 0], item)
+            ex.encoding_byte_limit = 256
+            entry = (torch.ones(4, 32, dtype=torch.bfloat16), 1)
+            ex.bind_context(3, 1, 0, entry)
+            ex.remember_encoding(3, ((14, 9), 0), (entry, item[1]))
+            self.assertEqual(ex.report()["encoding_cache_bytes"], 256)
+            self.assertEqual(ex.report()["encoding_cache_skips"], 1)
+            ex.encoding_byte_limit = 4096
+            ex.encoding_limit = 1
+            ex.bind_context(3, 2, 0, entry)
+            ex.remember_encoding(3, ((15, 9), 0), (entry, item[1]))
+            self.assertEqual(ex.report()["encoding_cache_skips"], 2)
+            self.assertEqual(ex.report()["peak_root_tables"], 2)
+            self.assertIs(ex.contexts[3][2, 0], entry)
             ex.resolve(3, dict(root=(4, 3), model="1", retained=[token]))
             self.assertFalse(ex.previous_encodings.get(3))
             ex.release(3)
+            self.assertEqual(ex.report()["encoding_cache_bytes"], 0)
             root = dict(root=(1, 0), model="current")
             self.assertEqual(ex.resolve(0, root), 0)
             ex.resolve(1, dict(root=(2, 0), model="0"))

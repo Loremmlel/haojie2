@@ -164,12 +164,13 @@ enum Take {
 
 const BATCH_WAIT: Duration = Duration::from_millis(2);
 const FAIR_WAIT: Duration = Duration::from_millis(200);
-/// 每波优先一个大组；长等待按饥饿档位优先，同档仍优先大组。显式排空包含所有组。
+/// 优先保证饥饿档位，同档优先异类成熟组，再按批量和等待时间排序。
 fn ready_groups(
     requests: impl Iterator<Item = (BatchKey, usize, Instant)>,
     batch: usize,
     now: Instant,
     flush: bool,
+    previous: Option<u32>,
 ) -> (indexmap::IndexMap<BatchKey, usize>, bool) {
     let mut groups = indexmap::IndexMap::new();
     for (key, size, at) in requests {
@@ -187,9 +188,14 @@ fn ready_groups(
     let selected = groups
         .into_iter()
         .filter(|(_, (n, at))| *n >= batch || now.duration_since(*at) >= BATCH_WAIT)
-        .max_by_key(|(_, (n, at))| {
+        .max_by_key(|(key, (n, at))| {
             let age = now.duration_since(*at);
-            (age.as_nanos() / FAIR_WAIT.as_nanos(), *n, age)
+            (
+                age.as_nanos() / FAIR_WAIT.as_nanos(),
+                Some(key.1) != previous,
+                *n,
+                age,
+            )
         });
     let full = selected.is_some_and(|(_, (n, _))| n >= batch);
     (
@@ -210,6 +216,7 @@ impl RequestEnvelope {
 #[derive(Default)]
 struct Queues {
     requests: indexmap::IndexMap<BatchKey, VecDeque<RequestEnvelope>>,
+    previous: Option<u32>,
     wake_requests: bool,
     batching: Batching,
 }
@@ -735,6 +742,7 @@ impl Pool {
                     maximum.min(cap.div_ceil(2)),
                     now,
                     flush,
+                    queues.previous,
                 )
             } else {
                 (indexmap::IndexMap::new(), available >= maximum)
@@ -747,6 +755,9 @@ impl Pool {
                         .values()
                         .any(|q| now.duration_since(q[0].at) >= age_limit));
             if flush || raw_ready || !quotas.is_empty() || queues.wake_requests || now >= deadline {
+                if !flush && let Some((&(_, kind), _)) = quotas.first() {
+                    queues.previous = Some(kind);
+                }
                 let split = !flush && quotas.values().any(|&count| count > maximum);
                 if split || (published.is_none() && (raw_ready || flush)) {
                     // 逐步调用按全队列年龄取，超大状态批按同组各子队首的年龄取。
@@ -1015,6 +1026,7 @@ mod wave_tests {
                 limit,
                 now,
                 flush,
+                None,
             )
             .0
         };
@@ -1034,16 +1046,30 @@ mod wave_tests {
             (encode, 1, now),
             (encode, 1, now),
         ];
-        let (plan, full) = ready_groups(rows.into_iter(), 3, now, false);
+        let both = [(encode, 32, now), (decode, 1, old)];
+        assert_eq!(
+            ready_groups(both.into_iter(), 3, now, false, Some(0)).0[&decode],
+            1
+        );
+        assert_eq!(
+            ready_groups(both.into_iter(), 3, now, false, Some(1)).0[&encode],
+            32
+        );
+        let overdue = [(encode, 1, now - FAIR_WAIT), (decode, 32, old)];
+        assert_eq!(
+            ready_groups(overdue.into_iter(), 3, now, false, Some(0)).0[&encode],
+            1
+        );
+        let (plan, full) = ready_groups(rows.into_iter(), 3, now, false, None);
         assert!(full);
         assert_eq!(plan.into_iter().collect::<Vec<_>>(), [(encode, 3)]);
         assert!(
-            ready_groups([(decode, 1, now)].into_iter(), 3, now, false)
+            ready_groups([(decode, 1, now)].into_iter(), 3, now, false, None)
                 .0
                 .is_empty()
         );
         assert_eq!(
-            ready_groups([(decode, 1, now)].into_iter(), 3, now, true).0[&decode],
+            ready_groups([(decode, 1, now)].into_iter(), 3, now, true, None).0[&decode],
             1
         );
         // 普通到龄组只挑最大的一组；长等待的冷门版本随后取得优先权。
@@ -1053,11 +1079,11 @@ mod wave_tests {
             (encode, 1, old),
             (encode, 1, old),
         ];
-        let (plan, _) = ready_groups(expired.into_iter(), 3, now, false);
+        let (plan, _) = ready_groups(expired.into_iter(), 3, now, false, None);
         assert_eq!(plan.into_iter().collect::<Vec<_>>(), [(encode, 2)]);
         let starved = [(history, 1, now - FAIR_WAIT), (encode, 32, now)];
         assert_eq!(
-            ready_groups(starved.into_iter(), 32, now, false).0[&history],
+            ready_groups(starved.into_iter(), 32, now, false, None).0[&history],
             1
         );
         // 共同超过一档等待（如学习暂停后）仍优先大组，只有领先整档的冷门组才插队。
@@ -1066,7 +1092,7 @@ mod wave_tests {
             (encode, 32, now - FAIR_WAIT - Duration::from_millis(10)),
         ];
         assert_eq!(
-            ready_groups(after_pause.into_iter(), 32, now, false)
+            ready_groups(after_pause.into_iter(), 32, now, false, None)
                 .0
                 .into_iter()
                 .collect::<Vec<_>>(),
@@ -1077,13 +1103,13 @@ mod wave_tests {
             (encode, 32, now - FAIR_WAIT - Duration::from_millis(10)),
         ];
         assert_eq!(
-            ready_groups(deeply_starved.into_iter(), 32, now, false)
+            ready_groups(deeply_starved.into_iter(), 32, now, false, None)
                 .0
                 .into_iter()
                 .collect::<Vec<_>>(),
             [(history, 1)]
         );
-        let (plan, _) = ready_groups(rows.into_iter(), 1, now, true);
+        let (plan, _) = ready_groups(rows.into_iter(), 1, now, true, None);
         assert_eq!(
             plan.into_iter().collect::<Vec<_>>(),
             [(history, 1), (encode, 3), (decode, 1)]

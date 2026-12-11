@@ -26,6 +26,7 @@ pub(crate) trait Environment {
         &mut self,
         id: u64,
         c: &Command,
+        key: &str,
         seed: u32,
     ) -> Result<(Info, TransitionOrigin), String>;
     fn retain_child(&mut self, parent: u64, command: &str, child: u64);
@@ -46,9 +47,10 @@ impl Environment for Host {
         &mut self,
         id: u64,
         c: &Command,
+        key: &str,
         seed: u32,
     ) -> Result<(Info, TransitionOrigin), String> {
-        self.search_transition(id, c, seed)
+        self.search_transition(id, c, key, seed)
     }
     fn retain_child(&mut self, parent: u64, command: &str, child: u64) {
         self.retain_child(parent, command, child);
@@ -695,7 +697,7 @@ impl Search {
                 } else {
                     seed
                 };
-                host.transition(id, &edge.command, seed)?
+                host.transition(id, &edge.command, &edge.key, seed)?
             }
         };
         if parent == 0 {

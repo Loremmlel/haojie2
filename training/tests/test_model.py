@@ -363,6 +363,8 @@ class ModelTests(unittest.TestCase):
             ):
                 tensors = make_inputs(b, n, m)
                 ref_ctx, ref_v, ref_aux = model.evaluate(*tensors)
+                if bucket_shape(b, n, m) not in graphs.buckets:
+                    self.assertIsNone(graphs.evaluate(tensors, roots))
                 got_ctx, got_v, got_aux = graphs.evaluate(tensors, roots)
                 torch.testing.assert_close(got_v, ref_v, atol=1e-2, rtol=1e-2)
                 torch.testing.assert_close(
@@ -375,8 +377,14 @@ class ModelTests(unittest.TestCase):
                     got_ctx[1], ref_ctx[1][:roots], atol=1e-2, rtol=1e-2
                 )
             self.assertEqual(len(graphs.buckets), 2)
+            evicted = make_inputs(16, 32, 32)
+            self.assertIsNone(graphs.evaluate(evicted, 2))
+            self.assertIsNotNone(graphs.evaluate(evicted, 2))
+            self.assertEqual(graphs.stats.counts["recapture"], 1)
+            self.assertEqual(graphs.stats.counts["eviction"], graphs.captures - 2)
             # 验证 compact_tables + decode_packed + DecodeGraphs 与 2D Eager 完全等价（含变长记录与零污染）。
             tensors = make_inputs(3, 16, 12)
+            self.assertIsNone(graphs.evaluate(tensors, 3))
             ctx, _, _ = graphs.evaluate(tensors, 3)
             ent_lens, rec_lens = [10, 14, 16], [0, 5, 12]
             entries = compact_tables(ctx[0], ctx[1], ent_lens, rec_lens)
@@ -420,6 +428,10 @@ class ModelTests(unittest.TestCase):
                     for base, k in zip(bases, opt_counts)
                 ]
             )
+            self.assertIsNone(decode_graphs.decode(
+                tables, total_rows, p_base, p_actions, p_ids, empty_paths
+            ))
+            self.assertEqual(decode_graphs.stats.fallback, {"cold": 1})
             got_dec = decode_graphs.decode(
                 tables, total_rows, p_base, p_actions, p_ids, empty_paths
             )
