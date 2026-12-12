@@ -43,33 +43,47 @@ class ProfilingTests(unittest.TestCase):
     def test_bench_feedback_with_and_without_slots(self):
         import numpy as np
         from training.tests.bench_pipeline import Feedback
-        values = np.arange(68,dtype=np.float32).reshape(1,-1)
+
+        values = np.arange(68, dtype=np.float32).reshape(1, -1)
+
         class Stub:
-            def infer(self,batch,*,asynchronous):
+            def infer(self, batch, *, asynchronous):
                 def finish():
-                    batch.reply(values.copy(),None)
+                    batch.reply(values.copy(), None)
+
                 if asynchronous:
                     return None, finish
                 finish()
+
         def make():
-            row=SimpleNamespace(index=0,game=3,step=1,context=1,entities=1,records=1)
-            return SimpleNamespace(rows=[row],desc=SimpleNamespace(n=1),count=1,reply=Mock())
-        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {
-            "HAOJIE_BENCH_FEEDBACK": str(Path(folder) / "f.pkl")
-        }):
-            record=Feedback(Stub, True)
-            _,finish=record.infer(Stub(),make(),asynchronous=True)
+            row = SimpleNamespace(
+                index=0, game=3, step=1, context=1, entities=1, records=1
+            )
+            return SimpleNamespace(
+                rows=[row], desc=SimpleNamespace(n=1), count=1, reply=Mock()
+            )
+
+        with (
+            tempfile.TemporaryDirectory() as folder,
+            patch.dict(
+                os.environ, {"HAOJIE_BENCH_FEEDBACK": str(Path(folder) / "f.pkl")}
+            ),
+        ):
+            record = Feedback(Stub, True)
+            _, finish = record.infer(Stub(), make(), asynchronous=True)
             finish()
             record.finish()
-            expected=values.copy()
-            values[:]=3
-            for asynchronous in (False,True):
-                batch=make()
-                send=batch.reply
-                result=Feedback(Stub,False).infer(Stub(),batch,asynchronous=asynchronous)
+            expected = values.copy()
+            values[:] = 3
+            for asynchronous in (False, True):
+                batch = make()
+                send = batch.reply
+                result = Feedback(Stub, False).infer(
+                    Stub(), batch, asynchronous=asynchronous
+                )
                 if asynchronous:
                     result[1]()
-                np.testing.assert_array_equal(send.call_args.args[0],expected)
+                np.testing.assert_array_equal(send.call_args.args[0], expected)
 
     def test_disabled_never_reads_clock_or_creates_cuda_event(self):
         with (

@@ -114,33 +114,46 @@ class Trainer:
 
     def cost_summary(self):
         # 每行来自已交付的正式根，含历史席。冷启动浅展不参与正式三档估算。
-        counts, costs = [0]*3, [0.]*3
+        counts, costs = [0] * 3, [0.0] * 3
         critical = 0
         for tier, cost, important in self.search_costs:
             counts[tier] += 1
             costs[tier] += cost
             critical += important
         total = sum(costs)
-        return dict(counts=counts, shares=[c/max(total,1) for c in costs],
-                    means=[c/max(n,1) for c,n in zip(costs,counts)],
-                    critical=critical/max(len(self.search_costs),1))
+        return dict(
+            counts=counts,
+            shares=[c / max(total, 1) for c in costs],
+            means=[c / max(n, 1) for c, n in zip(costs, counts)],
+            critical=critical / max(len(self.search_costs), 1),
+        )
 
     def schedule(self):
         cfg = self.config
         p = cfg.slow_search_fraction
-        d = cfg.deep_fraction + (cfg.deep_final_fraction-cfg.deep_fraction)*self.maturity
+        d = (
+            cfg.deep_fraction
+            + (cfg.deep_final_fraction - cfg.deep_fraction) * self.maturity
+        )
         limit = cfg.deep_cost_limit
         if limit < 1 and d and len(self.search_costs) >= 256:
             summary = self.cost_summary()
             fast, local, deep = summary["means"]
             if summary["counts"][2] >= 4 and local > 0 and deep > 0:
                 # 深搜挤占局部名额。解 qD / ((1-p)F+(p-q)L+qD) <= limit。
-                cap = limit*((1-p)*fast + p*local) / ((1-limit)*deep + limit*local)
+                cap = (
+                    limit
+                    * ((1 - p) * fast + p * local)
+                    / ((1 - limit) * deep + limit * local)
+                )
                 # 对关键根保留倍率，保底也受用户设定的阶段目标与总策略比例限制。
-                boost = 1 + summary["critical"]*(cfg.critical_multiplier-1)
-                d = min(d, max(cfg.deep_floor, cap/boost))
-        return dict(slow_search_fraction=p, deep_fraction=d,
-                    critical_multiplier=cfg.critical_multiplier)
+                boost = 1 + summary["critical"] * (cfg.critical_multiplier - 1)
+                d = min(d, max(cfg.deep_floor, cap / boost))
+        return dict(
+            slow_search_fraction=p,
+            deep_fraction=d,
+            critical_multiplier=cfg.critical_multiplier,
+        )
 
     @property
     def course_fraction(self):
@@ -354,16 +367,20 @@ class Trainer:
 
     def status(self, status, start, initial, **extra):
         elapsed = time.perf_counter() - start
+
         def delta(name):
-            return self.stats.get(name,0)-initial.get(name,0)
-        minutes = max(elapsed,0.001)/60
+            return self.stats.get(name, 0) - initial.get(name, 0)
+
+        minutes = max(elapsed, 0.001) / 60
         value = dict(
             self.stats,
-            compute=dict(**self.cost_summary(),
-                         encodes_per_command=delta("root_encodes")/max(1,delta("commands")),
-                         deep_per_minute=delta("complete_deep")/minutes,
-                         policy_per_minute=delta("policy_positions")/minutes,
-                         natural_per_hour=delta("completed")*60/minutes),
+            compute=dict(
+                **self.cost_summary(),
+                encodes_per_command=delta("root_encodes") / max(1, delta("commands")),
+                deep_per_minute=delta("complete_deep") / minutes,
+                policy_per_minute=delta("policy_positions") / minutes,
+                natural_per_hour=delta("completed") * 60 / minutes,
+            ),
             status=status,
             elapsed_seconds=elapsed,
             commands_per_second=(self.stats["commands"] - initial["commands"])
@@ -374,7 +391,7 @@ class Trainer:
             replay_limit_bytes=self.replay.max_bytes,
             config=asdict(self.config),
             curriculum=self.curriculum(),
-            **extra
+            **extra,
         )
         atomic_json(self.directory / "status.json", value)
         print(json.dumps(value), flush=True)

@@ -1,4 +1,4 @@
-"""单进程原生线程池桥；神经请求借用 Rust 连续数组，记录转为 Python 所有。"""
+"""单进程原生线程池桥；状态批通过锁页缓冲交付，记录转为 Python 所有。"""
 
 import ctypes as C
 from contextlib import nullcontext
@@ -30,7 +30,7 @@ class ArrayView(C.Structure):
         ("shape", C.c_size_t * 3),
     ]
 
-    def array(self, copy_array=False):
+    def array(self):
         shape = tuple(self.shape[: self.ndim])
         kind = C.c_int32 if self.integer else C.c_float
         value = (
@@ -38,24 +38,40 @@ class ArrayView(C.Structure):
             if self.length
             else np.empty(0, np.int32 if self.integer else np.float32)
         )
-        value = value.reshape(shape)
-        if copy_array:
-            return value.copy()
-        # 借用视图只读使用；PyTorch 的 from_numpy 不支持 NumPy 只读标记。
-        return value
+        return value.reshape(shape).copy()
 
 
 class BatchDescription(C.Structure):
-    _fields_ = [("version", C.c_int64)] + [(key, C.c_size_t) for key in (
-        "n", "m", "graph_b", "graph_n", "graph_m", "roots", "boundaries",
-        "entities", "records", "pairs",
-    )]
+    _fields_ = [("version", C.c_int64)] + [
+        (key, C.c_size_t)
+        for key in (
+            "n",
+            "m",
+            "graph_b",
+            "graph_n",
+            "graph_m",
+            "roots",
+            "boundaries",
+            "entities",
+            "records",
+            "pairs",
+        )
+    ]
 
 
 class BatchRow(C.Structure):
-    _fields_ = [(key, C.c_uint64) for key in (
-        "lane", "game", "step", "context", "entities", "records", "index",
-    )]
+    _fields_ = [
+        (key, C.c_uint64)
+        for key in (
+            "lane",
+            "game",
+            "step",
+            "context",
+            "entities",
+            "records",
+            "index",
+        )
+    ]
 
 
 class Buffer(C.Structure):
@@ -67,39 +83,59 @@ class PackedInputs:
 
     def __init__(self, device, capacity=64):
         import torch
+
         self.device = device
         self.pinned = device.type == "cuda"
-        self.host = [torch.empty(capacity * 65536, dtype=torch.uint8,
-                                 pin_memory=self.pinned) for _ in range(2)]
+        self.host = [
+            torch.zeros(capacity * 65536, dtype=torch.uint8, pin_memory=self.pinned)
+            for _ in range(2)
+        ]
         self.layout = {}
 
     def pack(self, batch):
         import torch
+
         b, d, slot = batch.count, batch.desc, batch.slot
         n, m = d.n, d.m
         key = b, n, m
         if key not in self.layout:
             bf, mask, ids = torch.bfloat16, torch.bool, torch.long
-            layout = ((bf, (b,n,128)), (mask,(b,n)), (bf,(b,m,128)), (mask,(b,m)),
-                      (ids,(b,m)), (ids,(b,n,3)), (ids,(b,m,3)), (bf,(b,n,n,8)))
+            layout = (
+                (bf, (b, n, 128)),
+                (mask, (b, n)),
+                (bf, (b, m, 128)),
+                (mask, (b, m)),
+                (ids, (b, m)),
+                (ids, (b, n, 3)),
+                (ids, (b, m, 3)),
+                (bf, (b, n, n, 8)),
+            )
             size, spans = 0, []
             for dtype, shape in layout:
                 count = math.prod(shape)
-                start = (size+7)//8*8
-                size = start + count*dtype.itemsize
-                spans.append((start,size,dtype,shape,count))
+                start = (size + 7) // 8 * 8
+                size = start + count * dtype.itemsize
+                spans.append((start, size, dtype, shape, count))
             self.layout[key] = size, spans
         size, spans = self.layout[key]
         if self.host[slot].numel() < size:
-            self.host[slot] = torch.empty(size, dtype=torch.uint8, pin_memory=self.pinned)
+            self.host[slot] = torch.zeros(
+                size, dtype=torch.uint8, pin_memory=self.pinned
+            )
         host = self.host[slot][:size]
         addr = host.data_ptr()
-        buffers = (Buffer * 8)(*(Buffer(addr+lo,count) for lo,_,_,_,count in spans))
+        buffers = (Buffer * 8)(
+            *(Buffer(addr + lo, count) for lo, _, _, _, count in spans)
+        )
         pool = batch.owner()
         pool.check(pool.lib.hc_pool_pack(pool.handle, slot, buffers, 8))
-        device = host.to(self.device, non_blocking=True) if self.pinned else host.clone()
-        return tuple(device[lo:hi].view(dtype).reshape(shape)
-                     for lo,hi,dtype,shape,_ in spans)
+        device = (
+            host.to(self.device, non_blocking=True) if self.pinned else host.clone()
+        )
+        return tuple(
+            device[lo:hi].view(dtype).reshape(shape)
+            for lo, hi, dtype, shape, _ in spans
+        )
 
 
 class StateBatch:
@@ -107,10 +143,14 @@ class StateBatch:
         self.pool, self.slot, self.count = pool, slot, count
         self.desc = BatchDescription()
         rows = pool._rows[slot]
-        if rows is None or len(rows)<count:
-            rows = pool._rows[slot] = (BatchRow * max(count,64))()
+        if rows is None or len(rows) < count:
+            rows = pool._rows[slot] = (BatchRow * max(count, 64))()
         self.rows = rows
-        pool.check(pool.lib.hc_pool_describe(pool.handle, slot, C.byref(self.desc), rows, count))
+        pool.check(
+            pool.lib.hc_pool_describe(
+                pool.handle, slot, C.byref(self.desc), rows, count
+            )
+        )
 
     def owner(self):
         if self.pool is None:
@@ -119,22 +159,34 @@ class StateBatch:
 
     @property
     def shape(self):
-        return self.count, 4+(self.desc.n+self.desc.m)*POLICY_WIDTH
+        return self.count, 4 + (self.desc.n + self.desc.m) * POLICY_WIDTH
 
     def reply(self, values, head, graphed=False):
         pool = self.owner()
         if head.version != self.desc.version:
             raise ValueError("策略版本与请求不符")
-        if values.dtype != np.float32 or not values.flags.c_contiguous or values.shape != self.shape:
+        if (
+            values.dtype != np.float32
+            or not values.flags.c_contiguous
+            or values.shape != self.shape
+        ):
             raise ValueError("推理回复须为连续 FP32 矩阵")
-        pool.check(pool.lib.hc_pool_reply_states(pool.handle, self.slot, head.handle,
-                                                 values.ctypes.data, values.size, graphed))
+        pool.check(
+            pool.lib.hc_pool_reply_states(
+                pool.handle,
+                self.slot,
+                head.handle,
+                values.ctypes.data,
+                values.size,
+                graphed,
+            )
+        )
 
     def __enter__(self):
         return self
 
     def __exit__(self, exc_type, exc, traceback):
-        pool,self.pool = self.owner(),None
+        pool, self.pool = self.owner(), None
         if exc is None:
             pool.check(pool.lib.hc_pool_release_requests(pool.handle, self.slot))
 
@@ -143,7 +195,7 @@ class NativePool:
     def __init__(self, config, audit=False, *, record_window=1):
         self.lib = library()
         self.lock = threading.Lock()
-        self._rows = [None,None]
+        self._rows = [None, None]
         signatures = {
             "new": ([C.c_char_p, C.c_size_t], C.c_void_p),
             "control": ([C.c_void_p, C.c_char_p, C.c_size_t], C.c_void_p),
@@ -152,10 +204,24 @@ class NativePool:
                 [C.c_void_p, C.c_size_t, C.c_size_t, C.c_uint64, C.c_int64, C.c_uint32],
                 C.c_size_t,
             ),
-            "describe": ([C.c_void_p,C.c_size_t,C.POINTER(BatchDescription),
-                          C.POINTER(BatchRow),C.c_size_t], C.c_int32),
-            "pack": ([C.c_void_p, C.c_size_t, C.POINTER(Buffer), C.c_size_t], C.c_int32),
-            "reply_states": ([C.c_void_p, C.c_size_t, C.c_void_p, C.c_void_p, C.c_size_t, C.c_bool], C.c_int32),
+            "describe": (
+                [
+                    C.c_void_p,
+                    C.c_size_t,
+                    C.POINTER(BatchDescription),
+                    C.POINTER(BatchRow),
+                    C.c_size_t,
+                ],
+                C.c_int32,
+            ),
+            "pack": (
+                [C.c_void_p, C.c_size_t, C.POINTER(Buffer), C.c_size_t],
+                C.c_int32,
+            ),
+            "reply_states": (
+                [C.c_void_p, C.c_size_t, C.c_void_p, C.c_void_p, C.c_size_t, C.c_bool],
+                C.c_int32,
+            ),
             "release_requests": ([C.c_void_p, C.c_size_t], C.c_int32),
             "take_records": ([C.c_void_p, C.c_size_t, C.c_uint64], C.c_size_t),
             "records_meta": ([C.c_void_p], C.c_void_p),
@@ -213,7 +279,9 @@ class NativePool:
         rng = rng_transport(rng, True)
         if previous is not None:
             previous["rng"] = rng
-        return self.control("assign", lane=lane, game=game, rng=rng, restored=previous, opening=opening)
+        return self.control(
+            "assign", lane=lane, game=game, rng=rng, restored=previous, opening=opening
+        )
 
     def take_requests(
         self,
@@ -261,7 +329,7 @@ class NativePool:
                 self.check(
                     self.lib.hc_pool_record_array(self.handle, index, C.byref(view))
                 )
-                return view.array(copy_array=True)
+                return view.array()
 
             for record in records:
                 for field in ("sample", "comparison"):

@@ -2,7 +2,7 @@
 
 import copy
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock
 
 import numpy as np
 import torch
@@ -24,7 +24,7 @@ from training.haojie.runtime.storage import GameBuffer, Replay, TrainingSample
 from training.tests.helpers import make_compute, tiny_config
 
 
-from training.haojie.native import FrozenHead, POLICY_WIDTH
+from training.haojie.native import FrozenHead
 
 
 class ModelTests(unittest.TestCase):
@@ -39,31 +39,44 @@ class ModelTests(unittest.TestCase):
             y = torch.randn((1, 5, 48), device=device, dtype=torch.bfloat16)
             context = net.policy_context((x, y))
             a = rng.normal(size=(65, ACTION_FEATURES)).astype(np.float32)
-            a[:,10] = 0
-            a[1,10], a[64,10] = 3/256, 1/256
-            ids = rng.integers(-5,14,(65,22),dtype=np.int32)
-            ids[:,:7] = rng.integers(0,128,(65,7))
-            ids[:,6] %= 3
-            ids[::2,9:] = 0
-            paths = np.array([[1,2,5,0],[1,2,6,1],[1,2,7,2],[64,9,13,0]],np.int32)
+            a[:, 10] = 0
+            a[1, 10], a[64, 10] = 3 / 256, 1 / 256
+            ids = rng.integers(-5, 14, (65, 22), dtype=np.int32)
+            ids[:, :7] = rng.integers(0, 128, (65, 7))
+            ids[:, 6] %= 3
+            ids[::2, 9:] = 0
+            paths = np.array(
+                [[1, 2, 5, 0], [1, 2, 6, 1], [1, 2, 7, 2], [64, 9, 13, 0]], np.int32
+            )
             opts = (a, ids, paths)
             inputs = [z[0].detach().float().cpu().numpy() for z in context]
             first = FrozenHead(7, net.policy_weights())
-            expected = net.decode(context, *collate_options([opts], device))[0,:65]
+            expected = net.decode(context, *collate_options([opts], device))[0, :65]
             ref = expected.detach().cpu().numpy()
-            np.testing.assert_allclose(first.score(*inputs, opts), ref, atol=3e-5, rtol=1e-5)
+            np.testing.assert_allclose(
+                first.score(*inputs, opts), ref, atol=3e-5, rtol=1e-5
+            )
             expected.sum().backward()
-            for p in (net.projection.weight, net.policy.weight, net.path.weight, net.gates):
+            for p in (
+                net.projection.weight,
+                net.policy.weight,
+                net.path.weight,
+                net.gates,
+            ):
                 self.assertGreater(p.grad.abs().sum().item(), 0)
             with torch.no_grad():
                 net.policy.weight.neg_()
             other = FrozenHead(8, net.policy_weights())
-            np.testing.assert_allclose(other.score(*inputs,opts), -ref, atol=3e-5, rtol=1e-5)
-            np.testing.assert_allclose(first.score(*inputs,opts), ref, atol=3e-5, rtol=1e-5)
-            for bad in (-6,14):
-                ids[0,7] = bad
-                with self.assertRaisesRegex(ValueError,"候选"):
-                    first.score(*inputs,opts)
+            np.testing.assert_allclose(
+                other.score(*inputs, opts), -ref, atol=3e-5, rtol=1e-5
+            )
+            np.testing.assert_allclose(
+                first.score(*inputs, opts), ref, atol=3e-5, rtol=1e-5
+            )
+            for bad in (-6, 14):
+                ids[0, 7] = bad
+                with self.assertRaisesRegex(ValueError, "候选"):
+                    first.score(*inputs, opts)
 
     def test_foreach_gradient_buffers_preserve_absent_adamw_steps(self):
         for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
@@ -305,31 +318,31 @@ class ModelTests(unittest.TestCase):
             ):
                 tensors = make_inputs(b, n, m)
                 ref_ctx, ref_v, ref_aux = model.evaluate(*tensors)
-                bucket = (16,32,32) if m in (24,32) else (8,16,0) if not m else (16,48,64)
+                bucket = (
+                    (16, 32, 32)
+                    if m in (24, 32)
+                    else (8, 16, 0)
+                    if not m
+                    else (16, 48, 64)
+                )
                 if bucket not in graphs.buckets:
                     self.assertIsNone(graphs.evaluate(tensors, bucket))
                 got_ctx, got_v, got_aux = graphs.evaluate(tensors, bucket)
                 torch.testing.assert_close(got_v, ref_v, atol=1e-2, rtol=1e-2)
-                torch.testing.assert_close(
-                    got_aux, ref_aux, atol=1e-2, rtol=1e-2
-                )
-                torch.testing.assert_close(
-                    got_ctx[0], ref_ctx[0], atol=1e-2, rtol=1e-2
-                )
-                torch.testing.assert_close(
-                    got_ctx[1], ref_ctx[1], atol=1e-2, rtol=1e-2
-                )
+                torch.testing.assert_close(got_aux, ref_aux, atol=1e-2, rtol=1e-2)
+                torch.testing.assert_close(got_ctx[0], ref_ctx[0], atol=1e-2, rtol=1e-2)
+                torch.testing.assert_close(got_ctx[1], ref_ctx[1], atol=1e-2, rtol=1e-2)
             self.assertEqual(len(graphs.buckets), 2)
             evicted = make_inputs(16, 32, 32)
-            self.assertIsNone(graphs.evaluate(evicted, (16,32,32)))
-            self.assertIsNotNone(graphs.evaluate(evicted, (16,32,32)))
+            self.assertIsNone(graphs.evaluate(evicted, (16, 32, 32)))
+            self.assertIsNotNone(graphs.evaluate(evicted, (16, 32, 32)))
             self.assertEqual(graphs.stats.counts["recapture"], 1)
             self.assertEqual(graphs.stats.counts["eviction"], graphs.captures - 2)
             before = graphs.captures
             with torch.no_grad():
                 model.projection.bias.add_(1)
             graphs.publish(model)
-            actual = graphs.evaluate(evicted, (16,32,32))
+            actual = graphs.evaluate(evicted, (16, 32, 32))
             expected = model.evaluate(*evicted)
             torch.testing.assert_close(actual, expected, atol=1e-2, rtol=1e-2)
             self.assertEqual(before, graphs.captures)
@@ -385,12 +398,24 @@ class ModelTests(unittest.TestCase):
             t3 = make_inputs(12, 64, 512)
             t4 = make_inputs(12, 80, 384)
             for tensors in (t1, t2, t3):
-                self.assertIsNone(graphs.evaluate(tensors, (len(tensors[0]), tensors[0].size(1), tensors[2].size(1))))
-                self.assertIsNotNone(graphs.evaluate(tensors, (len(tensors[0]), tensors[0].size(1), tensors[2].size(1))))
+                self.assertIsNone(
+                    graphs.evaluate(
+                        tensors,
+                        (len(tensors[0]), tensors[0].size(1), tensors[2].size(1)),
+                    )
+                )
+                self.assertIsNotNone(
+                    graphs.evaluate(
+                        tensors,
+                        (len(tensors[0]), tensors[0].size(1), tensors[2].size(1)),
+                    )
+                )
             torch.cuda.empty_cache()
             self.assertEqual(active_workspace_blocks(), initial_ws)
             ref_ctx, ref_v, ref_aux = model.evaluate(*t2)
-            got_ctx, got_v, got_aux = graphs.evaluate(t2, (len(t2[0]), t2[0].size(1), t2[2].size(1)))
+            got_ctx, got_v, got_aux = graphs.evaluate(
+                t2, (len(t2[0]), t2[0].size(1), t2[2].size(1))
+            )
             torch.cuda.synchronize()
             torch.testing.assert_close(got_v, ref_v, atol=1e-2, rtol=1e-2)
             torch.testing.assert_close(got_aux, ref_aux, atol=1e-2, rtol=1e-2)
@@ -398,12 +423,18 @@ class ModelTests(unittest.TestCase):
             torch.testing.assert_close(got_ctx[1], ref_ctx[1], atol=1e-2, rtol=1e-2)
             # 再淘汰一次（此时 LRU 顺序为 [t3, t2]，捕获 t4 会淘汰 t3）并继续回放最老存活桶 t2，
             # 确认连续两次淘汰后旧图仍共用原工作区地址。
-            self.assertIsNone(graphs.evaluate(t4, (len(t4[0]), t4[0].size(1), t4[2].size(1))))
-            self.assertIsNotNone(graphs.evaluate(t4, (len(t4[0]), t4[0].size(1), t4[2].size(1))))
+            self.assertIsNone(
+                graphs.evaluate(t4, (len(t4[0]), t4[0].size(1), t4[2].size(1)))
+            )
+            self.assertIsNotNone(
+                graphs.evaluate(t4, (len(t4[0]), t4[0].size(1), t4[2].size(1)))
+            )
             torch.cuda.empty_cache()
             self.assertEqual(graphs.stats.counts["eviction"], 2)
             self.assertEqual(active_workspace_blocks(), initial_ws)
-            got_ctx2, got_v2, got_aux2 = graphs.evaluate(t2, (len(t2[0]), t2[0].size(1), t2[2].size(1)))
+            got_ctx2, got_v2, got_aux2 = graphs.evaluate(
+                t2, (len(t2[0]), t2[0].size(1), t2[2].size(1))
+            )
             torch.cuda.synchronize()
             torch.testing.assert_close(got_v2, ref_v, atol=1e-2, rtol=1e-2)
             torch.testing.assert_close(got_aux2, ref_aux, atol=1e-2, rtol=1e-2)
@@ -515,25 +546,32 @@ class ModelTests(unittest.TestCase):
         cfg = Config(workers=1, games_per_worker=2)
         net = Network(tiny_config(32)).eval()
         packer = PackedInputs(torch.device("cpu"), 2)
-        head = FrozenHead(6,net.policy_weights())
+        head = FrozenHead(6, net.policy_weights())
         with NativePool(cfg) as pool:
             states = []
             for i in range(2):
-                with Environment(713+i) as env:
+                with Environment(713 + i) as env:
                     states.append(env.encode()[1])
-                pool.assign(i,dict(id=i,seed=713+i,opponent="self"))
+                pool.assign(i, dict(id=i, seed=713 + i, opponent="self"))
             seen = set()
-            while len(seen)<2:
+            while len(seen) < 2:
                 with pool.take_requests(2, wait_ms=1000, published=6) as batch:
                     lanes = [batch.rows[j].lane for j in range(batch.count)]
                     seen.update(lanes)
                     self.assertEqual(batch.desc.roots, batch.count)
-                    self.assertEqual(batch.desc.graph_b,4)
-                    for x,y in zip(packer.pack(batch),collate_states([states[i] for i in lanes],"cpu"), strict=True):
-                        torch.testing.assert_close(x,y,atol=0,rtol=0)
-                    with self.assertRaisesRegex(ValueError,"版本"):
-                        batch.reply(np.zeros(batch.shape,np.float32),FrozenHead(9,net.policy_weights()))
-                    batch.reply(np.zeros(batch.shape,np.float32),head)
+                    self.assertEqual(batch.desc.graph_b, 4)
+                    for x, y in zip(
+                        packer.pack(batch),
+                        collate_states([states[i] for i in lanes], "cpu"),
+                        strict=True,
+                    ):
+                        torch.testing.assert_close(x, y, atol=0, rtol=0)
+                    with self.assertRaisesRegex(ValueError, "版本"):
+                        batch.reply(
+                            np.zeros(batch.shape, np.float32),
+                            FrozenHead(9, net.policy_weights()),
+                        )
+                    batch.reply(np.zeros(batch.shape, np.float32), head)
 
     def test_host_rejects_cross_request_indices_before_device_upload(self):
         from training.haojie.native import check_state_indices
@@ -551,8 +589,9 @@ class ModelTests(unittest.TestCase):
             check_state_indices(owners, ids, records, [2, 4])
 
         from training.haojie.native import check_option_indices
-        fields = np.zeros((1,22), np.int32)
-        for ref in [2,-2]:
-            fields[0,7] = ref
+
+        fields = np.zeros((1, 22), np.int32)
+        for ref in [2, -2]:
+            fields[0, 7] = ref
             with self.assertRaisesRegex(ValueError, "候选引用"):
-                check_option_indices(fields,2,1)
+                check_option_indices(fields, 2, 1)

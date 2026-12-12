@@ -9,7 +9,7 @@ from torch import nn
 from torch.nn import functional as F
 
 from .native import (
-    STATE_WIDTH, ACTION_FEATURES, ACTION_IDS, RELATION_WIDTH, ROLE_COUNT, KIND_COUNT,
+    STATE_WIDTH, ACTION_FEATURES, ACTION_IDS, ROLE_COUNT, KIND_COUNT,
     check_state_indices, kind_attributes, POLICY_WIDTH,
 )
 
@@ -227,10 +227,11 @@ class EntityWDLNetwork(nn.Module):
     def evaluate(self, *inputs):
         context, logits, _ = self.encode(*inputs)
         probabilities = logits.float().softmax(-1)
-        return self.policy_context(context), probabilities[:, 0] - probabilities[:, 2], probabilities
-
-    def leaf_value(self, items, device, pinned=False):
-        return self.evaluate(*collate_states(items, device, pinned))[1]
+        return (
+            self.policy_context(context),
+            probabilities[:, 0] - probabilities[:, 2],
+            probabilities,
+        )
 
     def policy_context(self, context):
         return tuple(self.projection(x) for x in context)
@@ -238,11 +239,26 @@ class EntityWDLNetwork(nn.Module):
     @torch.no_grad()
     def policy_weights(self):
         # 与 Rust 的 Head 布局相同。按输入行连续排列，发布时仅拷贝一次。
-        return torch.cat([p.reshape(-1) for p in (
-            self.action.weight.T, self.action.bias, self.categories.weight,
-            self.slot_roles.weight, self.gates, self.path.weight.T,
-            self.path.bias, self.policy.weight,
-        )]).float().cpu().numpy()
+        return (
+            torch.cat(
+                [
+                    p.reshape(-1)
+                    for p in (
+                        self.action.weight.T,
+                        self.action.bias,
+                        self.categories.weight,
+                        self.slot_roles.weight,
+                        self.gates,
+                        self.path.weight.T,
+                        self.path.bias,
+                        self.policy.weight,
+                    )
+                ]
+            )
+            .float()
+            .cpu()
+            .numpy()
+        )
 
     def pool_slots(self, auxiliary, valid):
         weights = self.slot_roles(self.aux_roles).float()
@@ -256,18 +272,30 @@ class EntityWDLNetwork(nn.Module):
         refs = ids[..., 7:]
         table = torch.cat((records.flip(1), entities), 1)
         pos = refs + records.shape[1]
-        tokens = table.gather(
-            1, pos.flatten(1)[..., None].expand(-1, -1, POLICY_WIDTH)
-        ).reshape(b, k, -1, POLICY_WIDTH).float()
+        tokens = (
+            table.gather(1, pos.flatten(1)[..., None].expand(-1, -1, POLICY_WIDTH))
+            .reshape(b, k, -1, POLICY_WIDTH)
+            .float()
+        )
         source, target = tokens[:, :, 0], tokens[:, :, 1]
         u, v, g, pair = self.gates.float().unbind()
-        z = (self.action(actions) + self.categories(ids[..., :7] + self.category_offsets).float().sum(2)
-             + u * source + v * target + g * entities[:, :1].float() + pair * source * target
-             + self.pool_slots(tokens[:, :, 2:], refs[..., 2:] != 0))
+        z = (
+            self.action(actions)
+            + self.categories(ids[..., :7] + self.category_offsets).float().sum(2)
+            + u * source
+            + v * target
+            + g * entities[:, :1].float()
+            + pair * source * target
+            + self.pool_slots(tokens[:, :, 2:], refs[..., 2:] != 0)
+        )
         if paths.shape[0]:
             points = self.path(paths[:, 1:].float() / self.path_scale.float()).relu()
-            total = z.new_zeros((b * k, POLICY_WIDTH)).index_add_(0, paths[:, 0], points)
-            z = z + total.reshape_as(z) / (actions[..., 10:11].float() * 256).clamp_min(1)
+            total = z.new_zeros((b * k, POLICY_WIDTH)).index_add_(
+                0, paths[:, 0], points
+            )
+            z = z + total.reshape_as(z) / (actions[..., 10:11].float() * 256).clamp_min(
+                1
+            )
         return self.policy(z.relu()).squeeze(-1).masked_fill(~mask, -torch.inf)
 
     def description(self):

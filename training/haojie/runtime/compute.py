@@ -29,7 +29,9 @@ class Inference:
             model = self.inference_model(d.version)
             head = getattr(model, "_frozen_head", None)
             if head is None or head.version != d.version:
-                head = model._frozen_head = FrozenHead(d.version, model.policy_weights())
+                head = model._frozen_head = FrozenHead(
+                    d.version, model.policy_weights()
+                )
         if not hasattr(self, "packed_inputs"):
             self.packed_inputs = PackedInputs(self.device, self.config.inference_batch)
             self.outputs = [None, None]
@@ -42,42 +44,53 @@ class Inference:
         sampled = self.profile.select("state", 32, b)
         graphs = getattr(self, "state_graphs", None)
         result = None
-        with self.profile.stage("inference.state.network_submit", cuda=sampled and self.device.type=="cuda"):
+        with self.profile.stage(
+            "inference.state.network_submit",
+            cuda=sampled and self.device.type == "cuda",
+        ):
             if graphs is not None:
                 if d.version == self.published:
-                    key = (d.graph_b,d.graph_n,d.graph_m) if d.graph_b else None
+                    key = (d.graph_b, d.graph_n, d.graph_m) if d.graph_b else None
                     result = graphs.evaluate(tensors, key, clone_context=False)
                 else:
                     graphs.stats.miss("other_version")
             graphed = result is not None
             if graphed:
-                graphs.stats.add_shape(real_entities=d.entities, real_records=d.records, real_pairs=d.pairs)
+                graphs.stats.add_shape(
+                    real_entities=d.entities, real_records=d.records, real_pairs=d.pairs
+                )
             else:
                 result = model.evaluate(*tensors)
         (entities, records), values, wdl = result
         with self.profile.stage("inference.state.return"):
             # 一次连续 D2H。编码表由 Rust 按行裁掉填充，边界行不保留策略表示。
-            flat = torch.cat((values[:,None], wdl, entities.flatten(1), records.flatten(1)), dim=1)
+            flat = torch.cat(
+                (values[:, None], wdl, entities.flatten(1), records.flatten(1)), dim=1
+            )
             if graphed:
                 graphs.mark_consumed()
             ready = None
             if asynchronous and self.device.type == "cuda":
                 host = self.outputs[batch.slot]
                 if host is None or host.numel() < flat.numel():
-                    host = self.outputs[batch.slot] = torch.empty(flat.numel(),pin_memory=True)
-                view = host[:flat.numel()].view(flat.shape)
+                    host = self.outputs[batch.slot] = torch.empty(
+                        flat.numel(), pin_memory=True
+                    )
+                view = host[: flat.numel()].view(flat.shape)
                 view.copy_(flat, non_blocking=True)
                 ready = torch.cuda.current_stream(self.device).record_event()
                 array = view.numpy()
             else:
                 array = flat.cpu().numpy()
-        self.stats["inference_roots"] += b-d.boundaries
+        self.stats["inference_roots"] += b - d.boundaries
         self.stats["inference_values"] += d.boundaries
         self.stats["inference_batches"] += 1
-        self.stats["inference_seconds"] += time.perf_counter()-start
+        self.stats["inference_seconds"] += time.perf_counter() - start
         self.profile.collect()
+
         def finish():
             batch.reply(array, head, graphed)
+
         if asynchronous:
             return ready, finish
         finish()

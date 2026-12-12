@@ -146,8 +146,16 @@ class InferenceWaves:
         batches = [item[2] for item in self.pending.values()]
         if self.submitting is not None:
             batches.append(self.submitting)
-        return [dict(slot=b.slot, version=b.desc.version, count=b.count, n=b.desc.n, m=b.desc.m)
-                for b in batches]
+        return [
+            dict(
+                slot=b.slot,
+                version=b.desc.version,
+                count=b.count,
+                n=b.desc.n,
+                m=b.desc.m,
+            )
+            for b in batches
+        ]
 
     def finish(self, slot):
         event, complete, batch = self.pending[slot]
@@ -166,13 +174,18 @@ class InferenceWaves:
         for slot, (event, *_) in list(self.pending.items()):
             if event is None or event.query():
                 self.finish(slot)
-        if len(self.pending)==2:
+        if len(self.pending) == 2:
             self.finish(next(iter(self.pending)))
         slot = int(0 in self.pending)
         ex = self.executor
-        batch = self.pool.take_requests(ex.config.inference_batch, 0 if self.pending else wait_ms,
-                                       profile=ex.profile, published=ex.published, slot=slot,
-                                       prefetch=bool(self.pending))
+        batch = self.pool.take_requests(
+            ex.config.inference_batch,
+            0 if self.pending else wait_ms,
+            profile=ex.profile,
+            published=ex.published,
+            slot=slot,
+            prefetch=bool(self.pending),
+        )
         if batch is None:
             if self.pending:
                 self.finish(next(iter(self.pending)))

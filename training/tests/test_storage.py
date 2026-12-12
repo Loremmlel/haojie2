@@ -301,7 +301,7 @@ class StorageTests(unittest.TestCase):
 
     def test_v9_checkpoint_resume_restores_fp32_and_starts_with_empty_replay(self):
         record = GameBuffer(dict(id=7)).flush()
-        record["metadata"]["format"] = "entity-wdl-v7"
+        record["metadata"]["format"] = "entity-wdl-v8"
         with self.assertRaisesRegex(ValueError, "轨迹格式"):
             GameBuffer(dict(id=7), record)
         with self.assertRaisesRegex(ValueError, "回放格式"):
@@ -328,7 +328,7 @@ class StorageTests(unittest.TestCase):
             )
             self.assertEqual(b["config"]["learning_rate"], cfg.learning_rate)
             self.assertEqual(t.replay.contributions, b["stats"]["replay_sources"])
-            for old in ("haojie-classic-training-v4", "haojie-selfplay-training-v7"):
+            for old in ("haojie-classic-training-v4", "haojie-selfplay-training-v7", "haojie-selfplay-training-v8"):
                 with self.assertRaisesRegex(ValueError, "v9"):
                     Config.from_checkpoint({"format": old})
 

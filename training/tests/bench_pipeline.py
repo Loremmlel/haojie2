@@ -2,7 +2,6 @@
 
 import argparse
 import copy
-import ctypes
 from contextlib import ExitStack
 from dataclasses import asdict
 import json
@@ -171,28 +170,33 @@ class Feedback:
 
         def controlled(executor, batch, *, asynchronous=False):
             send = batch.reply
+
             def apply_feedback(outputs, head, graphed=False):
                 from training.haojie.native import POLICY_WIDTH
-                for row in batch.rows[:batch.count]:
+
+                for row in batch.rows[: batch.count]:
                     game, step = row.game, row.step
                     cursor = self.positions.get((game, step), 0)
-                    self.positions[game, step] = cursor+1
-                    key = game%16, step, cursor
+                    self.positions[game, step] = cursor + 1
+                    key = game % 16, step, cursor
                     desc = row.entities, row.records, row.context
                     out = outputs[row.index]
-                    ent = out[:4+row.entities*POLICY_WIDTH]
-                    offset = 4+batch.desc.n*POLICY_WIDTH
-                    rec = out[offset:offset+row.records*POLICY_WIDTH]
+                    ent = out[: 4 + row.entities * POLICY_WIDTH]
+                    offset = 4 + batch.desc.n * POLICY_WIDTH
+                    rec = out[offset : offset + row.records * POLICY_WIDTH]
                     if record and key not in self.values:
                         self.values[key] = (desc, ent.copy(), rec.copy())
                     else:
                         saved, a, b = self.values[key]
-                        if saved!=desc:
-                            raise AssertionError(f"冻结请求分岔 {key}: {saved} != {desc}")
-                        ent[:],rec[:] = a,b
-                send(outputs,head,graphed)
+                        if saved != desc:
+                            raise AssertionError(
+                                f"冻结请求分岔 {key}: {saved} != {desc}"
+                            )
+                        ent[:], rec[:] = a, b
+                send(outputs, head, graphed)
+
             batch.reply = apply_feedback
-            return original(executor,batch,asynchronous=asynchronous)
+            return original(executor, batch, asynchronous=asynchronous)
 
         self.infer = controlled
 

@@ -153,7 +153,18 @@ class FrozenHead:
         lib.hc_head_new.restype = ptr
         lib.hc_head_close.argtypes = [ptr]
         lib.hc_head_close.restype = None
-        lib.hc_head_score.argtypes = [ptr, ptr, size, size, ptr, ptr, size, ptr, size, ptr]
+        lib.hc_head_score.argtypes = [
+            ptr,
+            ptr,
+            size,
+            size,
+            ptr,
+            ptr,
+            size,
+            ptr,
+            size,
+            ptr,
+        ]
         raw = np.ascontiguousarray(weights, dtype=np.float32)
         self.handle = lib.hc_head_new(version, raw.ctypes.data, raw.size)
         if not self.handle:
@@ -166,15 +177,29 @@ class FrozenHead:
 
     def score(self, entities, records, options):
         table = np.ascontiguousarray(np.concatenate((entities, records)), np.float32)
-        a, ids, paths = (np.ascontiguousarray(x, dtype) for x, dtype in
-                         zip(options, (np.float32, np.int32, np.int32), strict=True))
-        if (table.shape != (len(entities)+len(records), POLICY_WIDTH)
-                or a.shape != (len(a), ACTION_FEATURES) or ids.shape != (len(a), ACTION_IDS)
-                or paths.shape != (len(paths), 4)):
+        a, ids, paths = (
+            np.ascontiguousarray(x, dtype)
+            for x, dtype in zip(options, (np.float32, np.int32, np.int32), strict=True)
+        )
+        if (
+            table.shape != (len(entities) + len(records), POLICY_WIDTH)
+            or a.shape != (len(a), ACTION_FEATURES)
+            or ids.shape != (len(a), ACTION_IDS)
+            or paths.shape != (len(paths), 4)
+        ):
             raise ValueError("策略张量形状无效")
         out = np.empty(len(a), np.float32)
-        if not self.lib.hc_head_score(self.handle, table.ctypes.data, len(entities), len(records),
-                                      a.ctypes.data, ids.ctypes.data, len(a), paths.ctypes.data,
-                                      paths.size, out.ctypes.data):
+        if not self.lib.hc_head_score(
+            self.handle,
+            table.ctypes.data,
+            len(entities),
+            len(records),
+            a.ctypes.data,
+            ids.ctypes.data,
+            len(a),
+            paths.ctypes.data,
+            paths.size,
+            out.ctypes.data,
+        ):
             raise ValueError("策略候选无效")
         return out

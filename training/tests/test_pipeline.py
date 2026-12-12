@@ -1,6 +1,7 @@
 """通过原生池的真实边界检验搜索的隔离、可复现性与恢复。"""
 
 import copy
+from functools import lru_cache
 import io
 import json
 import tempfile
@@ -22,30 +23,36 @@ from training.haojie.runtime.gpu import Local
 from training.tests.helpers import equal_tree, tiny_config, tiny_trainer_config
 
 
-def feedback(batch, *, attack=False):
+@lru_cache(maxsize=8)
+def frozen_head(version, bias):
     from training.haojie.native import FrozenHead
     from training.haojie.model import ModelConfig
-    net = Network(ModelConfig(16,1,2)).eval()
+
+    net = Network(ModelConfig(16, 1, 2)).eval()
     with torch.no_grad():
         for p in net.parameters():
             p.zero_()
-        if attack:
-            net.gates[0,0] = 1
-            net.action.weight[0,18] = 1
-            net.policy.weight[0,0] = 10
-    data = np.zeros(batch.shape,np.float32)
-    data[:,:4] = [.125,.5,.125,.375]
-    data[:,36::32] = 1
-    batch.reply(data,FrozenHead(batch.desc.version,net.policy_weights()))
+        if bias:
+            net.gates[0, 0] = 1
+            net.action.weight[0, 18] = 1
+            net.policy.weight[0, 0] = bias
+    return FrozenHead(version, net.policy_weights())
 
 
-def command(pool):
+def feedback(batch, *, bias=0):
+    data = np.zeros(batch.shape, np.float32)
+    data[:, :4] = [0.125, 0.5, 0.125, 0.375]
+    data[:, 36::32] = 1
+    batch.reply(data, frozen_head(batch.desc.version, bias))
+
+
+def command(pool, *, bias=0):
     deadline = time.monotonic() + 20
     while time.monotonic() < deadline:
-        batch = pool.take_requests(16, wait_ms=5,published=17)
+        batch = pool.take_requests(16, wait_ms=5, published=17)
         if batch:
             with batch:
-                feedback(batch)
+                feedback(batch, bias=bias)
         records = pool.take_records()
         if records:
             pool.ack_records([r["lane"] for r in records])
@@ -70,7 +77,7 @@ class PipelineTests(unittest.TestCase):
                 opening["bases"][str(3 - actor)] = hp
                 with NativePool(cfg, audit=True) as pool:
                     pool.assign(0, dict(self.game, endgame=True, warmup=hp == 20), opening=opening)
-                    row = command(pool)
+                    row = command(pool,bias=-40)
                 self.assertTrue(row["audit"]["proposed"])
                 self.assertEqual(row["audit"]["proven"], hp == 20)
                 edge = row["audit"]["edges"][0]
@@ -78,7 +85,7 @@ class PipelineTests(unittest.TestCase):
                 self.assertIn(edge["command"]["x"], (4, 5))
                 self.assertEqual(edge["command"]["y"], 12 if actor == 1 else 1)
                 # 取得候选名额后还保留完整的来源与 96 格联合先验。
-                self.assertTrue(0 < edge["prior"] < .01)
+                self.assertTrue(0 < edge["prior"] < 1e-16)
                 if hp == 20:
                     self.assertEqual(row["info"]["winner"], actor)
                     self.assertEqual(row["command"], edge["command"])
@@ -101,7 +108,7 @@ class PipelineTests(unittest.TestCase):
                 batch = pool.take_requests(1, wait_ms=2)
                 if batch:
                     with batch:
-                        feedback(batch,attack=True)
+                        feedback(batch,bias=10)
                 rows = pool.take_records()
                 if rows:
                     pool.ack_records([0])
@@ -152,32 +159,52 @@ class PipelineTests(unittest.TestCase):
             restored = Trainer(directory, cfg, resume=True)
             self.assertEqual(restored.course_opening(), trainer.course_opening())
             restored.stats["full_completed"] = 4
-            self.assertEqual(restored.course_fraction, 0.)
+            self.assertEqual(restored.course_fraction, 0.0)
 
     def test_cost_guard_preserves_critical_floor_recovers_and_resumes(self):
         with tempfile.TemporaryDirectory() as tmp:
-            t = Trainer(tmp,tiny_trainer_config(deep_fraction=.08,deep_final_fraction=.08, slow_search_fraction=.25, critical_multiplier=3))
-            self.assertEqual(t.schedule()["deep_fraction"], .08)
-            t.search_costs.extend([(0,4.,False)]*768 + [(1,40.,False)]*192 + [(2,1000.,True)]*64)
-            guarded=t.schedule()["deep_fraction"]
-            self.assertLess(guarded,.08)
-            self.assertGreater(guarded,t.config.deep_floor)
-            q = guarded*(1+2*64/1024)
-            self.assertAlmostEqual(q*1000/(.75*4+(.25-q)*40+q*1000),.55)
-            t.config.deep_cost_limit=.01
-            self.assertEqual(t.curriculum()["critical_deep_fraction"],3*t.config.deep_floor)
-            t.config.deep_cost_limit=1.
-            self.assertEqual(t.schedule()["deep_fraction"],.08)
-            t.config.deep_cost_limit=.55
-            frozen=dict(t.initial,model=Network(tiny_config()).state_dict())
-            t.write_checkpoint(t.checkpoint_snapshot({},frozen))
-            restored=Trainer(tmp,t.config,resume=True)
-            self.assertEqual(restored.cost_summary(),t.cost_summary())
-            self.assertEqual(restored.schedule(),t.schedule())
-            t.search_costs.extend([(0,4.,False)]*768 + [(1,40.,False)]*192 + [(2,48.,True)]*64)
-            self.assertEqual(t.schedule()["deep_fraction"], .08)
-            t.config.deep_fraction=t.config.deep_final_fraction=0.
-            self.assertEqual(t.schedule()["deep_fraction"],0.)
+            t = Trainer(
+                tmp,
+                tiny_trainer_config(
+                    deep_fraction=0.08,
+                    deep_final_fraction=0.08,
+                    slow_search_fraction=0.25,
+                    critical_multiplier=3,
+                ),
+            )
+            self.assertEqual(t.schedule()["deep_fraction"], 0.08)
+            t.search_costs.extend(
+                [(0, 4.0, False)] * 768
+                + [(1, 40.0, False)] * 192
+                + [(2, 1000.0, True)] * 64
+            )
+            guarded = t.schedule()["deep_fraction"]
+            self.assertLess(guarded, 0.08)
+            self.assertGreater(guarded, t.config.deep_floor)
+            q = guarded * (1 + 2 * 64 / 1024)
+            self.assertAlmostEqual(
+                q * 1000 / (0.75 * 4 + (0.25 - q) * 40 + q * 1000), 0.55
+            )
+            t.config.deep_cost_limit = 0.01
+            self.assertEqual(
+                t.curriculum()["critical_deep_fraction"], 3 * t.config.deep_floor
+            )
+            t.config.deep_cost_limit = 1.0
+            self.assertEqual(t.schedule()["deep_fraction"], 0.08)
+            t.config.deep_cost_limit = 0.55
+            frozen = dict(t.initial, model=Network(tiny_config()).state_dict())
+            t.write_checkpoint(t.checkpoint_snapshot({}, frozen))
+            restored = Trainer(tmp, t.config, resume=True)
+            self.assertEqual(restored.cost_summary(), t.cost_summary())
+            self.assertEqual(restored.schedule(), t.schedule())
+            t.search_costs.extend(
+                [(0, 4.0, False)] * 768
+                + [(1, 40.0, False)] * 192
+                + [(2, 48.0, True)] * 64
+            )
+            self.assertEqual(t.schedule()["deep_fraction"], 0.08)
+            t.config.deep_fraction = t.config.deep_final_fraction = 0.0
+            self.assertEqual(t.schedule()["deep_fraction"], 0.0)
 
     def test_elastic_budget_and_hot_schedule(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -515,24 +542,27 @@ class PipelineTests(unittest.TestCase):
 
     def test_version_switch_stays_bound_to_root(self):
         from training.haojie.evaluation import FrozenNetworks
-        cfg = Config(workers=1,games_per_worker=1,device="cpu",simulations=4)
+
+        cfg = Config(workers=1, games_per_worker=1, device="cpu", simulations=4)
         models = [Network(tiny_config()) for _ in range(2)]
         runner = FrozenNetworks(cfg, models)
         with NativePool(cfg) as pool:
             pool.assign(0, self.game)
             for step in range(5):
-                version = step%2
+                version = step % 2
                 while True:
-                    batch=pool.take_requests(1,wait_ms=10,published=version)
+                    batch = pool.take_requests(1, wait_ms=10, published=version)
                     if batch:
                         with batch:
-                            self.assertEqual(batch.desc.version,step%2)
+                            self.assertEqual(batch.desc.version, step % 2)
                             runner.infer(batch)
-                            self.assertEqual(models[step%2]._frozen_head.version,step%2)
-                            version=1-step%2
-                    rows=pool.take_records()
+                            self.assertEqual(
+                                models[step % 2]._frozen_head.version, step % 2
+                            )
+                            version = 1 - step % 2
+                    rows = pool.take_records()
                     if rows:
-                        self.assertEqual(rows[0]["sample"]["version"],step%2)
+                        self.assertEqual(rows[0]["sample"]["version"], step % 2)
                         pool.ack_records([0])
                         break
 

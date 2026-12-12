@@ -1,12 +1,12 @@
-"""活跃发布版本的状态评估与紧凑解码自动分桶 CUDA Graph；按 LRU 有界缓存并共享只读权重。"""
+"""活跃发布版的状态编码图按 Rust 批描述分桶，LRU 限制捕获数。"""
 
 from collections import OrderedDict
 import copy
 import os
 
 import torch
-from ..native import ACTION_FEATURES
 from ..profiling import GraphStats
+
 
 class _WorkspacePool:
     """为单条捕获流锁定独立 cuBLAS 工作区池，避免销毁单张图时释放同流存活图共用的工作区。"""
@@ -130,7 +130,7 @@ class StateGraphs:
     def evaluate(self, tensors, key, *, clone_context=True):
         b, n = tensors[0].shape[:2]
         m = tensors[2].shape[1]
-        if key is not None and any(x>y for x,y in zip((b,n,m),key,strict=True)):
+        if key is not None and any(x > y for x, y in zip((b, n, m), key, strict=True)):
             raise ValueError("状态图小于实际批次")
         if key is None or key in self.disabled:
             self.stats.miss("shape" if key is None else "disabled_oom")
@@ -179,9 +179,13 @@ class StateGraphs:
         if b < bb:
             inputs[1][b:, 0].fill_(True)
         graph.replay()
-        result = ((context[0][:b,:n], context[1][:b,:m]), values[:b], aux[:b])
+        result = ((context[0][:b, :n], context[1][:b, :m]), values[:b], aux[:b])
         if clone_context:
-            result = (tuple(v.clone() for v in result[0]), result[1].clone(), result[2].clone())
+            result = (
+                tuple(v.clone() for v in result[0]),
+                result[1].clone(),
+                result[2].clone(),
+            )
             self.mark_consumed()
         self.stats.executed(key, reused)
         return result
