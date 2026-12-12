@@ -275,12 +275,17 @@ class StorageTests(unittest.TestCase):
         course = sample(GameBuffer(dict(id=2, course=True, warmup=True)), 1, 1)
         replay = Replay(games=[ordinary,course])
         rows = replay.batch(32, np.random.default_rng(33), course_fraction=.25, balance=True)
-        self.assertEqual(sum(s.course for s in rows), 8)
+        count = sum(s.course for s in rows)
+        self.assertTrue(0 < count <= 8)
         self.assertTrue(all(s.value_weight == (.25 if s.course else 1.) for s in rows))
-        self.assertEqual(replay.contributions["terminal"]["draws"], 24)
+        self.assertEqual(replay.contributions["terminal"]["draws"], 32 - count)
         self.assertEqual(replay.contributions["terminal"]["positions"], 1)
-        self.assertEqual(replay.contributions["course"]["draws"], 8)
+        self.assertEqual(replay.contributions["course"]["draws"], count)
         self.assertFalse(any(r.course for r in replay.batch(16, np.random.default_rng(1))))
+        ordinary["metadata"]["terminal_draws"] = Replay.terminal_reuse - 1
+        short = replay.batch(32, np.random.default_rng(0), course_fraction=.25)
+        self.assertEqual(len(short), 1)
+        self.assertFalse(short[0].course)
 
     def test_unit_targets_follow_public_ids_across_turns(self):
         writer = GameBuffer(dict(id=3))

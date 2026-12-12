@@ -329,7 +329,7 @@ class Replay:
 
     def batch(self, size, rng, *, balance=False, course_fraction=0.):
         result = []
-        course_left = int(size * course_fraction)
+        course_draws = 0
         # 有库存时优先取最多两条真终局，另留四分之一批给不同的慢搜策略位置。
         policy = []
         counts = []
@@ -367,7 +367,9 @@ class Replay:
                         choice = next(j for j, item in enumerate(self.games) if item is g)
                         picked = (c, i)
                         break
-            if self.games[choice]["metadata"]["game"].get("course") and not course_left:
+            # 逐行约束份额。若真实回放在采样中途耗尽，返回的短批也不能全是人工局。
+            if (self.games[choice]["metadata"]["game"].get("course")
+                    and course_draws + 1 > (len(result) + 1) * course_fraction):
                 ordinary = [j for j,g in enumerate(self.games) if not g["metadata"]["game"].get("course")]
                 if not ordinary:
                     break
@@ -375,7 +377,7 @@ class Replay:
             game = self.games[choice]
             meta = game["metadata"]
             course = bool(meta["game"].get("course"))
-            course_left -= int(course)
+            course_draws += int(course)
             chunk, i = picked or self._position(game, rng)
 
             def segment(key, offsets, index=i):

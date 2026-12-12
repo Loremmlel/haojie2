@@ -178,7 +178,7 @@ class Coordinator:
             if sample:
                 if sample["proven"]:
                     trainer.stats["proven_wins"] += 1
-                if "comparison" in record:
+                if "comparison" in record and not writer.game.get("course"):
                     trainer.comparisons.append(record["comparison"])
                     trainer.stats["tactical_comparisons"] += 1
                 if sample["decisions"]:
