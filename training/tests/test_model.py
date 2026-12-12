@@ -477,6 +477,82 @@ class ModelTests(unittest.TestCase):
                 got_dec_after, ref_flat_after, atol=2e-2, rtol=2e-2
             )
 
+    def test_state_graphs_eviction_preserves_cublas_workspace(self):
+        if not torch.cuda.is_available():
+            self.skipTest("需要 CUDA 环境验证 CUDA Graph 淘汰后工作区保活")
+        from training.haojie.model import ModelConfig
+        from training.haojie.runtime.state_graph import StateGraphs
+
+        device = torch.device("cuda")
+        torch.manual_seed(123)
+        model = (
+            Network(ModelConfig())
+            .to(device=device, dtype=torch.bfloat16)
+            .eval()
+            .requires_grad_(False)
+        )
+        graphs = StateGraphs(model, max_graphs=2)
+        gen = torch.Generator(device=device).manual_seed(88)
+
+        def active_workspace_blocks():
+            return [
+                (block["address"], block["size"])
+                for seg in graphs._workspace.pool.snapshot(include_traces=False)
+                for block in seg["blocks"]
+                if block["state"] != "inactive"
+            ]
+
+        def make_inputs(b, n, m):
+            states = torch.randn(
+                b, n, 128, device=device, dtype=torch.bfloat16, generator=gen
+            )
+            mask = torch.ones(b, n, device=device, dtype=torch.bool)
+            records = torch.randn(
+                b, m, 128, device=device, dtype=torch.bfloat16, generator=gen
+            )
+            rmask = torch.ones(b, m, device=device, dtype=torch.bool)
+            owners = torch.zeros(b, m, device=device, dtype=torch.long)
+            sids = torch.zeros(b, n, 3, device=device, dtype=torch.long)
+            rids = torch.zeros(b, m, 3, device=device, dtype=torch.long)
+            rels = torch.randn(
+                b, n, n, 8, device=device, dtype=torch.bfloat16, generator=gen
+            )
+            return states, mask, records, rmask, owners, sids, rids, rels
+
+        initial_ws = active_workspace_blocks()
+        self.assertTrue(initial_ws)
+        with torch.inference_mode():
+            # 填满 2 个桶后再捕获新桶触发 LRU 淘汰与 empty_cache，验证存活旧图仍共用原工作区且回放正确。
+            t1 = make_inputs(12, 64, 384)
+            t2 = make_inputs(12, 96, 512)
+            t3 = make_inputs(12, 64, 512)
+            t4 = make_inputs(12, 80, 384)
+            for tensors in (t1, t2, t3):
+                self.assertIsNone(graphs.evaluate(tensors, 4))
+                self.assertIsNotNone(graphs.evaluate(tensors, 4))
+            torch.cuda.empty_cache()
+            self.assertEqual(active_workspace_blocks(), initial_ws)
+            ref_ctx, ref_v, ref_aux = model.evaluate(*t2)
+            got_ctx, got_v, got_aux = graphs.evaluate(t2, 4)
+            torch.cuda.synchronize()
+            torch.testing.assert_close(got_v, ref_v, atol=1e-2, rtol=1e-2)
+            torch.testing.assert_close(got_aux, ref_aux[:4], atol=1e-2, rtol=1e-2)
+            torch.testing.assert_close(got_ctx[0], ref_ctx[0][:4], atol=1e-2, rtol=1e-2)
+            torch.testing.assert_close(got_ctx[1], ref_ctx[1][:4], atol=1e-2, rtol=1e-2)
+            # 再淘汰一次（此时 LRU 顺序为 [t3, t2]，捕获 t4 会淘汰 t3）并继续回放最老存活桶 t2，
+            # 确认连续两次淘汰后旧图仍共用原工作区地址。
+            self.assertIsNone(graphs.evaluate(t4, 4))
+            self.assertIsNotNone(graphs.evaluate(t4, 4))
+            torch.cuda.empty_cache()
+            self.assertEqual(graphs.stats.counts["eviction"], 2)
+            self.assertEqual(active_workspace_blocks(), initial_ws)
+            got_ctx2, got_v2, got_aux2 = graphs.evaluate(t2, 4)
+            torch.cuda.synchronize()
+            torch.testing.assert_close(got_v2, ref_v, atol=1e-2, rtol=1e-2)
+            torch.testing.assert_close(got_aux2, ref_aux[:4], atol=1e-2, rtol=1e-2)
+            torch.testing.assert_close(got_ctx2[0], ref_ctx[0][:4], atol=1e-2, rtol=1e-2)
+            torch.testing.assert_close(got_ctx2[1], ref_ctx[1][:4], atol=1e-2, rtol=1e-2)
+
     def test_value_pools_only_live_units_and_hands(self):
         model = Network(tiny_config(32))
         with Environment(713) as env:

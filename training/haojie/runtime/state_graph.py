@@ -42,6 +42,31 @@ def decode_bucket_size(total_options):
     return _bucket_size(total_options, _DECODE_BUCKETS)
 
 
+class _WorkspacePool:
+    """为单条捕获流锁定独立 cuBLAS 工作区池，避免销毁单张图时释放同流存活图共用的工作区。"""
+
+    def __init__(self, device, stream):
+        self.device = device
+        self.stream = stream
+        with torch.cuda.device(device):
+            self.pool = torch.cuda.MemPool()
+        self._a = torch.zeros((16, 16), device=device, dtype=torch.bfloat16)
+        self._b = torch.zeros((16, 16), device=device, dtype=torch.bfloat16)
+        self._out = torch.zeros((16, 16), device=device, dtype=torch.bfloat16)
+        self.prime()
+
+    @torch.inference_mode()
+    def prime(self):
+        # PyTorch 销毁任一张 CUDA Graph 会清空其 capture_stream 的 cuBLAS 工作区；
+        # 放进独立 MemPool 并在删图后立即重新触发，保证同流所有图始终复用同一固定地址。
+        with (
+            torch.cuda.device(self.device),
+            torch.cuda.stream(self.stream),
+            torch.cuda.use_mem_pool(self.pool),
+        ):
+            torch.mm(self._a, self._b, out=self._out)
+
+
 class StateGraphs:
     """为当前活跃发布版本按 (B, N, M) 分桶懒捕获 CUDA Graph，消除 Python Eager 逐算子发射开销。"""
 
@@ -58,6 +83,7 @@ class StateGraphs:
         self.max_graphs = max(1, int(max_graphs))
         self.pool = torch.cuda.graph_pool_handle()
         self.capture_stream = torch.cuda.Stream(device=self.device)
+        self._workspace = _WorkspacePool(self.device, self.capture_stream)
         self.buckets = OrderedDict()
         self.disabled = set()
         self.stats = GraphStats()
@@ -92,7 +118,9 @@ class StateGraphs:
         self.capture_stream.wait_event(self.consumed)
         if len(self.buckets) >= self.max_graphs:
             self.capture_stream.synchronize()
-            self.buckets.popitem(last=False)
+            _, evicted = self.buckets.popitem(last=False)
+            del evicted
+            self._workspace.prime()
             self.stats.counts["eviction"] += 1
         bf, mask, ids = torch.bfloat16, torch.bool, torch.long
         layout = (
@@ -105,6 +133,7 @@ class StateGraphs:
             ((bb, bm, 3), ids),
             ((bb, bn, bn, 8), bf),
         )
+        inputs = graph = outputs = None
         try:
             with torch.cuda.stream(self.capture_stream):
                 inputs = tuple(
@@ -128,7 +157,12 @@ class StateGraphs:
             self.captures += 1
             return self.buckets[key]
         except torch.cuda.OutOfMemoryError:
+            if graph is not None:
+                graph.reset()
+                graph = None
+            inputs = outputs = None
             self.disabled.add(key)
+            self._workspace.prime()
             torch.cuda.empty_cache()
             return None
 
@@ -217,6 +251,7 @@ class DecodeGraphs:
         self.max_table_rows = int(max_table_rows)
         self.pool = torch.cuda.graph_pool_handle()
         self.capture_stream = torch.cuda.Stream(device=self.device)
+        self._workspace = _WorkspacePool(self.device, self.capture_stream)
         width = self.model.config.width
         self.flat_table = torch.zeros(
             (self.max_table_rows, width), device=self.device, dtype=torch.bfloat16
@@ -235,6 +270,7 @@ class DecodeGraphs:
     def _capture(self, bt):
         self.capture_stream.wait_event(self.weights_ready)
         self.capture_stream.wait_event(self.consumed)
+        opt_base = actions = ids = graph = logits = None
         try:
             with torch.cuda.stream(self.capture_stream):
                 opt_base = torch.zeros((bt,), device=self.device, dtype=torch.long)
@@ -262,7 +298,12 @@ class DecodeGraphs:
             self.captures += 1
             return self.buckets[bt]
         except torch.cuda.OutOfMemoryError:
+            if graph is not None:
+                graph.reset()
+                graph = None
+            opt_base = actions = ids = logits = None
             self.disabled.add(bt)
+            self._workspace.prime()
             torch.cuda.empty_cache()
             return None
 
