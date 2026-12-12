@@ -358,8 +358,8 @@ export default function App() {
             纯自对弈 · v8 ·{' '}
             {!creating && stat.parameters
               ? `${(stat.parameters / 1e6).toFixed(2)}M`
-              : `${draft.width}×${draft.layers}×${draft.heads}`} ·
-            BF16
+              : `${draft.width}×${draft.layers}×${draft.heads}`}{' '}
+            · BF16
           </span>
           <small>
             {state?.cpu_count || '—'} 核 / {state?.memory_gib || '—'} GiB
@@ -550,7 +550,10 @@ export default function App() {
             <section className="evaluation replay-card" aria-labelledby="replay-heading">
               <div className="evaluation-heading">
                 <h2 id="replay-heading">回放贡献</h2>
-                <span className="eval-meta">课程 {number(stat.course_active || 0, 0)} 局在途 · {number(stat.course_completed || 0, 0)} 局完成</span>
+                <span className="eval-meta">
+                  课程 {number(stat.course_active || 0, 0)} 局在途 ·{' '}
+                  {number(stat.course_completed || 0, 0)} 局完成
+                </span>
               </div>
               <div className="evaluation-table">
                 <table>

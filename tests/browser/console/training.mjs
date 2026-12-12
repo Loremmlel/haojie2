@@ -81,8 +81,12 @@ try {
   await page.getByRole('button', { name: '在线热应用' }).click();
   await wait(async () => {
     const s = await state();
-    return s.state === 'running' && s.config.deep_fraction === 0.03 &&
-      s.config.slow_search_fraction === 0.35 && s.run === before.run;
+    return (
+      s.state === 'running' &&
+      s.config.deep_fraction === 0.03 &&
+      s.config.slow_search_fraction === 0.35 &&
+      s.run === before.run
+    );
   }, '搜索比例在线生效');
   const toggle = page.getByRole('button', { name: /参数配置/ });
   if ((await toggle.getAttribute('aria-expanded')) === 'false') await toggle.click();
