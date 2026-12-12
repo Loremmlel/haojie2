@@ -105,7 +105,7 @@ def starting_positions(saved, *, midgame=False, commands=8, simulations=4):
                 a = r["sample"]
                 writer.sample(a["bundle"], a["decisions"], a["actor"], a["ply"],
                               version=a["version"], slow=a["slow"], decision=a["decision"], wdl=a["wdl"],
-                              unit_ids=a["unit_ids"])
+                              unit_ids=a["unit_ids"], proven=a["proven"])
                 writer.transition(r["info"])
                 if r["done"] and r["info"]["winner"] is None:
                     with Environment(writer.game["seed"]) as env:

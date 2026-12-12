@@ -548,8 +548,10 @@ class NativePool:
                 return view.array(copy_array=True)
 
             for record in records:
-                sample = record.get("sample")
-                if sample:
+                for field in ("sample", "comparison"):
+                    sample = record.get(field)
+                    if not sample:
+                        continue
                     sample["bundle"] = tuple(array(i) for i in sample["bundle"])
                     sample["decisions"] = [
                         (

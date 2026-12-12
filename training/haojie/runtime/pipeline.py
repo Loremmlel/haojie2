@@ -152,6 +152,11 @@ class Coordinator:
                 recent.append(dict(observation=record["opening"], metrics=record["info"]["metrics"]))
                 del recent[:-16]
             if sample:
+                if sample["proven"]:
+                    trainer.stats["proven_wins"] += 1
+                if "comparison" in record:
+                    trainer.comparisons.append(record["comparison"])
+                    trainer.stats["tactical_comparisons"] += 1
                 if sample["decisions"]:
                     trainer.stats["policy_positions"] += 1
                 writer.sample(
@@ -161,7 +166,7 @@ class Coordinator:
                     sample["ply"],
                     version=sample["version"], slow=sample["slow"],
                     decision=sample["decision"], wdl=sample["wdl"],
-                    unit_ids=sample["unit_ids"],
+                    unit_ids=sample["unit_ids"], proven=sample["proven"],
                 )
             info = record["info"]
             writer.transition(info)

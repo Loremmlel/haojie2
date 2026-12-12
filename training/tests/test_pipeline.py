@@ -52,6 +52,36 @@ class PipelineTests(unittest.TestCase):
     config = Config(workers=1, games_per_worker=1, simulations=4, depth=2, slow_search_fraction=1)
     game = dict(id=0, seed=713, learner=1, opponent="self", ply_limit=200)
 
+    def test_zero_temperature_bomb_win_and_original_prior(self):
+        with Environment(713) as env:
+            opening = env.call("observe")
+        opening.update(phase="play", summonSlots=0)
+        cfg = dict(vars(self.config), temperature=0, simulations=4, step_limit=1)
+        for actor in (1, 2):
+            opening.update(active=actor, hands={"1": [], "2": []})
+            opening["hands"][str(actor)] = [{"id": "bomb", "kind": 8}]
+            for hp in (20, 300):
+                opening["bases"] = {"1": 300, "2": 300}
+                opening["bases"][str(3 - actor)] = hp
+                with NativePool(cfg, audit=True) as pool:
+                    pool.assign(0, dict(self.game, endgame=True, warmup=hp == 20), opening=opening)
+                    row = command(pool)
+                self.assertTrue(row["audit"]["proposed"])
+                self.assertEqual(row["audit"]["proven"], hp == 20)
+                edge = row["audit"]["edges"][0]
+                self.assertEqual(edge["command"]["type"], "cast")
+                self.assertIn(edge["command"]["x"], (4, 5))
+                self.assertEqual(edge["command"]["y"], 12 if actor == 1 else 1)
+                # 取得候选名额后还保留完整的来源与 96 格联合先验。
+                self.assertTrue(0 < edge["prior"] < .01)
+                if hp == 20:
+                    self.assertEqual(row["info"]["winner"], actor)
+                    self.assertEqual(row["command"], edge["command"])
+                    self.assertEqual([len(t) for _, t, _ in row["sample"]["decisions"]], [2, 96])
+                else:
+                    self.assertIsNone(row["info"]["winner"])
+                    self.assertEqual(row["audit"]["visits"], 4)
+
     def test_read_controls_leave_waves_running_and_release_waits_for_callbacks(self):
         pool, ex, waves = Mock(), Mock(), Mock()
         local = Local(pool)

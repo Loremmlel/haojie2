@@ -207,7 +207,10 @@ impl Host {
     pub fn encode_typed(&mut self, id: u64) -> Result<(Info, Arc<Bundle>), String> {
         let _scope = timing::scope(Phase::HostEncode);
         let p = self.positions.get_mut(&id).ok_or("unknown position")?;
-        p.encoding(&self.catalog, &self.kinds)?;
+        if p.bundle.is_none() {
+            p.encoding = None;
+            p.encoding(&self.catalog, &self.kinds)?;
+        }
         let bundle = Arc::clone(p.bundle.as_ref().unwrap());
         Ok((self.info_typed(id)?, bundle))
     }
@@ -217,6 +220,29 @@ impl Host {
     }
     pub fn decode_search(&mut self, id: u64, prefix: usize) -> Result<Front, String> {
         self.decode_front(id, prefix, true)
+    }
+    pub(super) fn tactics(&mut self) -> Result<super::decoder::Tactics, String> {
+        let _scope = timing::scope(Phase::Decoder);
+        let p = self.positions.get_mut(&0).unwrap();
+        let s = p.public.position();
+        if p.decoder.is_none() {
+            p.decoder = Some(super::decoder::Decoder::new(s, &self.catalog)?);
+        }
+        p.decoder.as_mut().unwrap().tactics(s, &self.catalog)
+    }
+    pub(super) fn release_scratch(&mut self, id: u64, complete: bool) {
+        if id == 0 {
+            return;
+        }
+        let p = self.positions.get_mut(&id).unwrap();
+        // FFI 请求拥有独立 Arc。内节点仅保留后续前缀解码仍需的映射，换根时按需重建。
+        p.bundle = None;
+        if complete {
+            p.encoding = None;
+        }
+        if let Some(d) = &mut p.decoder {
+            d.release_queries();
+        }
     }
     fn decode_front(&mut self, id: u64, prefix: usize, search: bool) -> Result<Front, String> {
         let _scope = timing::scope(Phase::HostDecode);

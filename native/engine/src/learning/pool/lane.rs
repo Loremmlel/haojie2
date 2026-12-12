@@ -18,6 +18,20 @@ use std::sync::atomic::Ordering;
 
 type LearningSample = (Info, Arc<Bundle>, Vec<Supervision>, i64);
 
+fn policy_arrays(arrays: &mut Vec<Array>, bundle: &Bundle, labels: &[Supervision]) -> Value {
+    let start = arrays.len();
+    arrays.extend(Array::bundle(bundle));
+    let mut decisions = vec![];
+    for label in labels {
+        let i = arrays.len();
+        let count = label.target.len();
+        arrays.extend(Array::options(&label.options, count));
+        arrays.push(Array::floats(&label.target, vec![count]));
+        decisions.push(json!({"options":[i,i+1,i+2],"target":i+3,"weight":label.weight}));
+    }
+    json!({"bundle":(start..start+6).collect::<Vec<_>>(),"decisions":decisions})
+}
+
 pub enum Advanced {
     Request(Request),
     Record(Record),
@@ -256,22 +270,25 @@ impl Lane {
         self.done = info.winner.is_some() || truncation.is_some();
         let mut arrays = vec![];
         let sample = sample.map(|(root, bundle, decisions, version)| {
-            arrays.extend(Array::bundle(&bundle));
-            let mut metadata = vec![];
-            for decision in decisions {
-                let index = arrays.len();
-                let count = decision.target.len();
-                arrays.extend(Array::options(&decision.options,count));
-                arrays.push(Array::floats(&decision.target,vec![count]));
-                metadata.push(json!({"options":[index,index+1,index+2],"target":index+3,"weight":decision.weight}));
-            }
             let result = result.expect("学习行必有根搜索结果");
-            json!({"actor":root.actor,"ply":root.ply,"version":version,"bundle":[0,1,2,3,4,5],"decisions":metadata,
-                "decision":result.decision, "slow":self.root_slow,
-                "wdl":result.root_wdl, "unit_ids":unit_ids})
+            let mut row = policy_arrays(&mut arrays, &bundle, &decisions);
+            row["actor"] = json!(root.actor);
+            row["ply"] = json!(root.ply);
+            row["version"] = json!(version);
+            row["decision"] = json!(result.decision);
+            row["slow"] = json!(self.root_slow);
+            row["proven"] = json!(result.proven);
+            row["wdl"] = json!(result.root_wdl);
+            row["unit_ids"] = json!(unit_ids);
+            row
         });
         let mut metadata = json!({"game":self.game,"info":info.value(),"command":command,
             "steps":self.steps,"done":self.done,"truncation":truncation,"sample":sample});
+        if !metadata["sample"].is_null()
+            && let Some((bundle, labels)) = result.and_then(|r| r.comparison.as_ref())
+        {
+            metadata["comparison"] = policy_arrays(&mut arrays, bundle, labels);
+        }
         if truncation.is_some() {
             metadata["environment"] = self.host.snapshot();
         }

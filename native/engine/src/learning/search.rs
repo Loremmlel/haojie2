@@ -19,6 +19,10 @@ use tree::{Halving, Stats};
 const ROOT_Q_SCALE: f64 = 4.0;
 
 pub(crate) trait Environment {
+    fn tactics(&mut self) -> Result<super::decoder::Tactics, String> {
+        Ok(Default::default())
+    }
+    fn release_scratch(&mut self, _id: u64, _complete: bool) {}
     fn info(&self, id: u64) -> Result<Info, String>;
     fn encode(&mut self, id: u64) -> Result<Arc<Bundle>, String>;
     fn decode(&mut self, id: u64, p: usize) -> Result<Front, String>;
@@ -34,6 +38,12 @@ pub(crate) trait Environment {
     fn repetition(&self, id: u64) -> Result<u128, String>;
 }
 impl Environment for Host {
+    fn tactics(&mut self) -> Result<super::decoder::Tactics, String> {
+        self.tactics()
+    }
+    fn release_scratch(&mut self, id: u64, complete: bool) {
+        self.release_scratch(id, complete)
+    }
     fn info(&self, id: u64) -> Result<Info, String> {
         self.info_typed(id)
     }
@@ -92,6 +102,8 @@ pub struct SearchResult {
     pub bundle: Option<Arc<Bundle>>,
     pub command: Command,
     pub supervision: Vec<Supervision>,
+    pub proven: bool,
+    pub comparison: Option<(Arc<Bundle>, Vec<Supervision>)>,
     pub version: i64,
     pub tree: Tree,
     pub audit: serde_json::Value,
@@ -251,8 +263,10 @@ impl Node {
                 score,
             });
         }
-        self.prefixes
-            .insert(branch.prefix, Prefix { options, prior });
+        if self.info.id == 0 {
+            self.prefixes
+                .insert(branch.prefix, Prefix { options, prior });
+        }
         Ok(())
     }
     fn mixed_value(&self) -> f64 {
@@ -397,6 +411,8 @@ impl RootScenarios {
 }
 
 pub struct Search {
+    tactics: super::decoder::Tactics,
+    comparison: Option<(Arc<Bundle>, Vec<Supervision>)>,
     policy: bool,
     budget: usize,
     ply_depth: usize,
@@ -427,6 +443,8 @@ pub struct Search {
 impl Search {
     pub fn new(budget: usize, depth: usize, temperature: f64, audit: bool) -> Self {
         Self {
+            tactics: Default::default(),
+            comparison: None,
             budget: budget.max(1),
             policy: true,
             ply_depth: depth.max(2),
@@ -509,6 +527,7 @@ impl Search {
                 Pending::Encode(context) => {
                     if self.node == 0 {
                         self.root_wdl = answer.values.get(1..4).map(|v| v.try_into().unwrap());
+                        self.tactics = host.tactics()?;
                     }
                     node.context_ready = context;
                     let value = *answer.values.first().ok_or("缺少真实估值")? as f64;
@@ -568,6 +587,7 @@ impl Search {
             if boundary {
                 let actor = node.info.actor;
                 let value = node.value.unwrap();
+                host.release_scratch(id, node.agenda.is_empty());
                 if self.path.len() >= self.step_limit {
                     self.cutoffs += 1;
                 } else {
@@ -576,13 +596,25 @@ impl Search {
                 self.backup(actor, value);
                 continue;
             }
-            let width = if self.node == 0 {
+            let width = if self.node == 0 && self.tactics.win.is_some() {
+                1
+            } else if self.node == 0 {
                 Halving::candidates(self.budget)
             } else {
                 1 + (node.visits as f64).sqrt() as usize
             };
             if node.edges.len() < width && !node.agenda.is_empty() {
-                let index = best(node.agenda.len(), |i| node.agenda[i].score);
+                // 只保留一个战术准入名额。仍按原始神经分布计算整条路径的先验与竞赛分数。
+                let preferred = if self.node == 0 && node.edges.is_empty() {
+                    self.tactics
+                        .path
+                        .iter()
+                        .find_map(|p| node.agenda.iter().position(|b| b.prefix == *p))
+                } else {
+                    None
+                };
+                let index =
+                    preferred.unwrap_or_else(|| best(node.agenda.len(), |i| node.agenda[i].score));
                 let branch = node.agenda.swap_remove(index);
                 let front = match node.deferred.take() {
                     Some(front) => front,
@@ -644,6 +676,13 @@ impl Search {
                 return Err("非终局没有完整合法命令".into());
             }
             let choice = if self.node == 0 {
+                if let Some(win) = &self.tactics.win {
+                    if serde_json::to_string(win).map_err(|e| e.to_string())? != node.edges[0].key {
+                        return Err("战术证明与合法前缀不一致".into());
+                    }
+                    let labels = proof_labels(host, id, &node.edges[0].paths[0])?;
+                    return Ok(self.finish(0, labels, past, reuse));
+                }
                 if node.agenda.is_empty() && node.edges.len() == 1 {
                     return Ok(self.finish(0, vec![], past, reuse));
                 }
@@ -717,6 +756,17 @@ impl Search {
                 host.discard_sample(next.id);
             }
             if origin == TransitionOrigin::Deterministic {
+                if parent != 0
+                    && self.policy
+                    && self.comparison.is_none()
+                    && winner.as_u64() == Some(self.nodes[parent].info.actor as u64)
+                {
+                    let labels =
+                        proof_labels(host, id, &self.nodes[parent].edges[choice].paths[0])?;
+                    if !labels.is_empty() {
+                        self.comparison = Some((host.encode(id)?, labels));
+                    }
+                }
                 self.nodes[parent].edges[choice].cached = Some(Child::Terminal { actor, value });
             }
             self.backup(actor, value);
@@ -758,6 +808,7 @@ impl Search {
             edge.stats.child = Some(child_key);
             edge.cached = Some(Child::Node(child));
         }
+        host.release_scratch(id, self.nodes[parent].agenda.is_empty());
         self.node = child;
         Ok(())
     }
@@ -773,6 +824,7 @@ impl Search {
         let root = &self.nodes[0];
         let audit = if self.audit {
             serde_json::json!({
+                "proven": self.tactics.win.is_some(), "proposed": !self.tactics.path.is_empty(),
                 "visits": self.completed, "depth_sum": self.depth_sum, "max_depth": self.max_depth,
                 "root_value": root.value, "root_return_sum": self.root_return_sum,
                 "completed_value": root.mixed_value(),
@@ -788,7 +840,9 @@ impl Search {
         };
         Progress::Done(Box::new(SearchResult {
             root_wdl: self.root_wdl,
-            decision: self.completed > 0,
+            decision: self.completed > 0 || !supervision.is_empty(),
+            proven: self.tactics.win.is_some(),
+            comparison: self.comparison.take(),
             info: root.info.clone(),
             command: root.edges[choice].command.clone(),
             bundle: self.root_bundle.take(),
@@ -813,4 +867,26 @@ impl Search {
         }
         tree
     }
+}
+
+// 确定性取胜是独立的充分监督。没有选择的前缀不计入损失，不把证明写成访问率或 WDL。
+fn proof_labels(
+    host: &mut impl Environment,
+    id: u64,
+    path: &Branch,
+) -> Result<Vec<Supervision>, String> {
+    let mut rows = vec![];
+    for &(p, i) in &path.path {
+        let front = host.decode(id, p)?;
+        if front.next.len() > 1 {
+            let mut target = vec![0.; front.next.len()];
+            target[i] = 1.;
+            rows.push(Supervision {
+                options: front.options,
+                target: target.into(),
+                weight: 1.,
+            });
+        }
+    }
+    Ok(rows)
 }

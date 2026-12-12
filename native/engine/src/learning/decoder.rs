@@ -6,6 +6,8 @@ use crate::{
 };
 use serde_json::{Value, json};
 use std::rc::Rc;
+mod tactics;
+pub(super) use tactics::Tactics;
 
 #[derive(Clone, Copy)]
 struct Parameter {
@@ -178,6 +180,37 @@ impl Decoder {
         if p.depth > 256 {
             return Err("command parameter depth exceeds rule representation".into());
         }
+        // 只需存在性时先找便宜的合法见证。冲撞的随机落脚、直行和多参数仍走完整枚举。
+        if p.depth == 0
+            && self.steps[p.action].len() == 1
+            && self.steps[p.action][0].kind == "point"
+        {
+            let actor = crate::runtime::viewer(s);
+            let mut probe = c.clone();
+            let mut witness = |at: crate::model::Point| -> Result<bool, String> {
+                probe.x = Some(at.x);
+                probe.y = Some(at.y);
+                Ok(options::inspect(s, actor, &probe, catalog, &mut self.queries)? == "available")
+            };
+            if c.kind == "deploy" {
+                for at in crate::geometry::all_cells() {
+                    if witness(at)? {
+                        self.completions[p.memo].legal = Some(true);
+                        return Ok(true);
+                    }
+                }
+            } else if c.kind == "move"
+                && let Some(u) = c.unit_id.as_deref().and_then(|id| s.unit(id))
+                && !u.runner()
+            {
+                for at in crate::geometry::neighbors(u.at()) {
+                    if witness(at)? {
+                        self.completions[p.memo].legal = Some(true);
+                        return Ok(true);
+                    }
+                }
+            }
+        }
         let legal = if p.offset == self.steps[p.action].len() {
             let status =
                 options::inspect(s, crate::runtime::viewer(s), c, catalog, &mut self.queries)?;
@@ -261,9 +294,6 @@ impl Decoder {
                     let mut groups: Vec<(String, Command, Vec<usize>)> = vec![];
                     for a in 0..self.actions.len() {
                         let c = self.actions[a].command.clone();
-                        if !self.completable(s, catalog, Parameter::root(a), &c)? {
-                            continue;
-                        }
                         let key = if let Some(id) = c.unit_id.as_deref() {
                             format!("unit:{id}")
                         } else if let Some(id) = c.card_id.as_deref() {
@@ -273,7 +303,7 @@ impl Decoder {
                         };
                         if let Some(group) = groups.iter_mut().find(|g| g.0 == key) {
                             group.2.push(a);
-                        } else {
+                        } else if self.completable(s, catalog, Parameter::root(a), &c)? {
                             let mut source = Command::new("");
                             source.unit_id = c.unit_id.clone();
                             // 来源按单位归组时，不把某张手牌锁入整组的前缀。
@@ -289,12 +319,17 @@ impl Decoder {
                 }
                 Stage::Source(group) => {
                     for a in group {
+                        // 根上找到第一条合法动作就能确认来源，其他动作延迟到选择该来源时再验。
+                        let command = self.actions[a].command.clone();
+                        if !self.completable(s, catalog, Parameter::root(a), &command)? {
+                            continue;
+                        }
                         let stage = if self.steps[a].is_empty() {
                             Stage::Leaf
                         } else {
                             Stage::Parameters(Parameter::root(a))
                         };
-                        children.push(self.push(self.actions[a].command.clone(), stage));
+                        children.push(self.push(command, stage));
                     }
                 }
                 Stage::Parameters(p) => {
@@ -344,6 +379,9 @@ impl Decoder {
             json!({"leaf":false, "next":front.children, "stage":front.stage,
                    "focus":front.focus, "choices":front.commands})
         })
+    }
+    pub(super) fn release_queries(&mut self) {
+        self.queries = Queries::default();
     }
     #[cfg(test)]
     pub fn trace(

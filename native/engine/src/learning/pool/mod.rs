@@ -881,7 +881,10 @@ impl Pool {
         let mut metadata = vec![];
         for mut record in records {
             let offset = held.arrays.len();
-            if let Some(sample) = record.metadata.get_mut("sample").filter(|s| !s.is_null()) {
+            for field in ["sample", "comparison"] {
+                let Some(sample) = record.metadata.get_mut(field).filter(|s| !s.is_null()) else {
+                    continue;
+                };
                 for index in sample["bundle"].as_array_mut().unwrap() {
                     *index = json!(index.as_u64().unwrap() as usize + offset);
                 }

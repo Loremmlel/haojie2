@@ -133,12 +133,12 @@ class GameBuffer:
             raise ValueError("轨迹格式不兼容，请新建训练目录")
 
     def sample(self, bundle, decisions, actor, ply, *, version=0, slow=True, decision=None,
-               wdl=None, unit_ids=()):
+               wdl=None, unit_ids=(), proven=False):
         # 只取该回合首次公开学习根的冻结预测，不请求额外推理或读取对手私有状态。
         if wdl is not None:
             self.metadata["predictions"].setdefault(int(ply), (actor, wdl))
         if not slow:
-            if decisions:
+            if decisions and not proven:
                 raise ValueError("短展不允许写入策略标签")
             if not self.game.get("warmup"):
                 self.metadata["fast"] = self.metadata.get("fast", 0) + 1

@@ -3,7 +3,7 @@
 import copy
 import json
 import time
-from collections import defaultdict
+from collections import defaultdict, deque
 from dataclasses import asdict
 from pathlib import Path
 
@@ -14,7 +14,7 @@ from ..native import Environment
 from ..model import Network, ModelConfig
 from .opponents import Opponents
 from .config import CHECKPOINT_FORMAT, Config
-from .storage import CheckpointPickle, Replay, atomic_json, replace_saved_file
+from .storage import CheckpointPickle, Replay, TrainingSample, atomic_json, replace_saved_file
 
 WARMUP_SIMULATIONS = 4
 WARMUP_STEP_LIMIT = 1
@@ -37,6 +37,7 @@ class Trainer:
         self.stats = defaultdict(int, commands=0, updates=0, completed=0, truncated=0)
         self.pool = Opponents()
         self.endgames = []
+        self.comparisons = deque(maxlen=64)
         self.stats.update(full_completed=0, endgame_completed=0, full_truncated=0, endgame_truncated=0,
                           slow_commands=0, fast_commands=0, warmup_commands=0, policy_positions=0)
         self.next_game = self.published = 0
@@ -171,6 +172,13 @@ class Trainer:
         ):
             return []
         batch = self.replay.batch(self.config.batch, self.rng, balance=not self.warmup_active)
+        # 内部确定胜招只补入策略行，不替换已抽到的终局，不获取信用或毕业计数。
+        for _ in range(min(len(self.comparisons), len(batch) // 8)):
+            extra = self.comparisons.popleft()
+            batch.append(TrainingSample(
+                extra["bundle"], extra["decisions"], np.zeros(3, np.float32), 0.,
+                np.zeros(4, np.float32), False, False, False,
+            ))
         return batch if any(s.supervised() for s in batch) else []
 
     def event(self, event):
