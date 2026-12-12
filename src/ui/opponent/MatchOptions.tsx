@@ -48,7 +48,7 @@ export function MatchOptions({
               <option value="easy">简单 · 眼前收益</option>
               <option value="medium">中等 · 回合配合</option>
               <option value="hard">困难 · 考虑反击</option>
-              <option value="extreme">极难 · 每步最多 3 秒</option>
+              <option value="extreme">极难 · 每次行动最多 5 秒</option>
             </select>
           </label>
           <label>

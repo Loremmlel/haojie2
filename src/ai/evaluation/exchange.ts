@@ -4,7 +4,7 @@ import { allegiance, asTarget } from '../../engine/core/state';
 import { allPieces } from '../../engine/core/traits';
 import type { GameState, Player, Unit } from '../../engine/types';
 import { actionWindow, statsFor } from './spatial';
-import { attackPressure } from './threats';
+import { attackPressure, hitPackets } from './threats';
 
 /** 极难档更重视可以持续产生兵力、改判或滚动成长的随从，以及未消耗的保护。 */
 export function strategicPosition(s: GameState, u: Unit, asset: number): number {
@@ -115,19 +115,48 @@ export function offense(
     gain += loss(damage);
   }
   const hp = s.bases[enemy];
-  let burst = 0,
+  let fixed = 0,
     free = 0;
+  let spread: Map<number, number> | undefined;
   for (const [i, u] of attackers.entries()) {
     const amount = readiness[i] * attackPressure(view, u, base);
-    burst += amount;
+    if (amount <= 0) continue;
     if (!spent.has(i)) free += amount;
+    // 暴击的均伤达到基地余血不意味着必杀。只展开能由独立攻击完整描述的火力。
+    const packets = hitPackets(view, u, base);
+    const shots = statsFor(view, u).remaining;
+    const mean = packets.reduce((sum, p) => sum + p.damage * p.probability, 0);
+    if (
+      packets.length === 1 ||
+      readiness[i] < 1 ||
+      !Number.isInteger(shots) ||
+      Math.abs(mean * shots - amount) > 1e-8
+    ) {
+      fixed += amount;
+      continue;
+    }
+    spread ??= new Map([[0, 1]]);
+    for (let n = 0; n < shots; n++) {
+      const next = new Map<number, number>();
+      for (const [damage, weight] of spread)
+        for (const p of packets) {
+          const hit = Math.min(hp, damage + p.damage);
+          next.set(hit, (next.get(hit) ?? 0) + weight * p.probability);
+        }
+      spread = next;
+    }
   }
-  // 残血时加快抢血，预估能打穿基地仍与引擎已判定的胜负分开。
   const urgent = owner === first;
-  const threat = burst >= hp ? (urgent ? 2400 : 260) : burst > hp * 0.6 ? (urgent ? 130 : 50) : 0;
+  const pressure = (damage: number) =>
+    Math.min(damage, hp) * 0.35 +
+    (damage >= hp ? (urgent ? 2400 : 260) : damage > hp * 0.6 ? (urgent ? 130 : 50) : 0);
+  let threat = 0;
+  if (spread) {
+    for (const [damage, weight] of spread) threat += weight * pressure(fixed + damage);
+  } else threat = pressure(fixed);
   const race = hp * 0.95 + Math.min(hp, 130) * 0.95 + Math.min(hp, 55) * 1.5;
   return {
-    race: threat + Math.min(free, hp) * 0.65 + Math.min(burst, hp) * 0.35 - race,
+    race: threat + Math.min(free, hp) * 0.65 - race,
     exchange: gain * (urgent ? 0.67 : 0.36),
   };
 }

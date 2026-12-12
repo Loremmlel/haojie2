@@ -31,6 +31,7 @@ TS 外部快照与内部拥有型局面分开；工作分支按写入需要分�
 | 候选排序与分组             | `src/ai/planning/candidates.ts` 等           | `ai/candidates.rs`、`ranking.rs`、`settings.rs`               |
 | 候选展开、束搜索、回应筛选 | `src/ai/planning/search.ts`                  | `ai/search.rs`                                                |
 | 极难回合内期望极大极小树   | `src/ai/planning/turn-tree.ts`               | `ai/search/turn_tree.rs`                                      |
+| 极难跨回合策略与 UCT 选择  | `src/ai/planning/reply-tree.ts`              | `ai/search/reply_tree.rs`                                     |
 | 概率展开与采样             | `src/ai/simulation/simulate.ts`              | `ai/distribution.rs`、`core/chance.rs`                        |
 | 观察键与决策种子           | `src/ai/observation.ts`                      | `ai/keys.rs`                                                  |
 | 回合预算与计划缓存         | `src/ai/budget.ts`、`planning/plan-cache.ts` | `ai/search.rs` 的 `teacher_next`                              |
@@ -51,7 +52,7 @@ TS 的 `createStateKeys` 与 Rust 的 `SearchState` 都按只读搜索快照复�
 
 冲撞穿行时，手工 AI 和命令校验共用 TS `transitUnit` / Rust `movement::transit`，按公开的 `transitUnitId` 生成实际穿行者的续步，不受重叠棋子的排列影响；未决反应仍优先。
 
-极难在网页、CLI 和原生独立评测中按每步 3 秒限时，工作量上限 3600。双端差分统一显式用 `work` 关闭计时截断，比较候选、评价分项、最终命令、计划和统计。原生 `classic-decide` 指定模拟数时用固定工作量，`classic-teacher` 可显式传 `mode: "work"`。生产评测沿用限时。
+极难在网页、CLI 和原生独立评测中按每次行动 5 秒限时，目标工作量上限 6000。双端差分统一显式用 `work` 关闭计时截断，比较候选、评价分项、最终命令、计划和统计。原生 `classic-decide` 指定模拟数时用固定工作量，`classic-teacher` 可显式传 `mode: "work"`。生产评测沿用限时。
 
 训练运行不需要 TS/Node，TS 用于网页和双端开发验收。训练使用条件解码与渐进扩宽，参数前缀不计入游戏树深度。普通局夹具按层比较全部可达前缀的阶段、焦点、候选顺序和叶子命令，并逐元素精确比较 FP32 实体关系特征。
 

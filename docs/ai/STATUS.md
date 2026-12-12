@@ -1,12 +1,12 @@
 # AI 与训练状态
 
-更新于 2026-12-12。经典普通局使用 v9。手工 AI 仅参加独立评测。游戏规则、游戏存档和线上接口保持原样。
+更新于 2026-12-13。经典普通局使用 v9。手工 AI 仅参加独立评测。游戏规则、游戏存档和线上接口保持原样。
 
 - [安装、运行与恢复](../../training/README.md)
 - [模型、三档搜索、策略与课程](TRAINING.md)
 - [线程、数据所有权与恢复协议](TRAINING-RUNTIME.md)
 - [Web 控制与热调](TRAINING-WEB.md)
-- [四档手工 AI](AI.md)、[TS/Rust 对应](RUNTIME.md)。极难使用每步 3 秒预算，独立评测选择 `--opponent extreme`，定时轮次仍为原三档。
+- [四档手工 AI](AI.md)、[TS/Rust 对应](RUNTIME.md)。极难每次行动独立分配 5 秒预算，独立评测选择 `--opponent extreme`，定时轮次仍为原三档。
 
 ## 当前默认配置
 

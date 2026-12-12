@@ -81,7 +81,7 @@ summon [ultimate] | begin | deploy CARD X Y [charge] | move UNIT X Y | attack UN
 charge UNIT attack/move/skill | cast CARD TARGET | equip CARD TARGET | finish UNIT | react TARGET | end
 复杂技能直接输入JSON，例如 {"type":"skill","unitId":"u8","targetId":"u9","x":5,"y":6}
 --new --rules classic|shrine --seed N --human 1|2 --difficulty hard --save FILE；--command '指令' 可逐条无交互操作。
---mode work|timed；extreme 默认限时 3 秒，其他档默认固定工作量。--ms 启用 timed，可用 --mode work 覆盖。
+--mode work|timed；extreme 每次行动默认限时 5 秒，其他档默认固定工作量。--ms 启用 timed，可用 --mode work 覆盖。
 --replay FILE.jsonl 重放并逐步核对指纹。legal只是候选，不限制原始JSON的合法操作。`;
 function parse(line: string): Command {
   if (line.startsWith('{')) return JSON.parse(line);

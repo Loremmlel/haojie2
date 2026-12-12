@@ -2,7 +2,7 @@
 use super::{
     evaluation::material,
     spatial::{action_window, stats_for},
-    threats::pressure,
+    threats::{hit_packets, pressure},
 };
 use crate::{
     geometry::{self, Target},
@@ -152,27 +152,68 @@ pub fn offense(
         gain += loss(damage);
     }
     let hp = s.bases[3 - owner];
-    let mut burst = 0.;
+    let mut fixed = 0.;
     let mut free = 0.;
+    let mut spread = indexmap::IndexMap::<u64, f64>::new();
     for (i, u) in attackers.iter().enumerate() {
         let amount = readiness[i] * pressure(&view, u, &base, "", c);
-        burst += amount;
+        if amount <= 0. {
+            continue;
+        }
         if !spent[i] {
             free += amount;
         }
+        // 区分暴击均伤和击破基地的概率。复杂特效与预计被先手消灭的火力沿用折算值。
+        let packets = hit_packets(&view, u, &base, None, c);
+        let shots = stats_for(&view, u, c).remaining;
+        let mean = packets
+            .iter()
+            .map(|p| p.damage * p.probability)
+            .sum::<f64>();
+        if packets.len() == 1
+            || readiness[i] < 1.
+            || shots.fract() != 0.
+            || (mean * shots - amount).abs() > 1e-8
+        {
+            fixed += amount;
+            continue;
+        }
+        if spread.is_empty() {
+            spread.insert(0.0f64.to_bits(), 1.);
+        }
+        for _ in 0..shots as usize {
+            let mut next = indexmap::IndexMap::new();
+            for (damage, weight) in &spread {
+                for p in &packets {
+                    let hit = hp.min(f64::from_bits(*damage) + p.damage);
+                    *next.entry(hit.to_bits()).or_insert(0.) += weight * p.probability;
+                }
+            }
+            spread = next;
+        }
     }
-    // 基地血量低时优先竞速。预估能打穿基地仍与引擎已判定的胜负分开。
     let urgent = owner == first;
-    let threat = if burst >= hp {
-        if urgent { 2400. } else { 260. }
-    } else if burst > hp * 0.6 {
-        if urgent { 130. } else { 50. }
+    let value = |damage: f64| {
+        damage.min(hp) * 0.35
+            + if damage >= hp {
+                if urgent { 2400. } else { 260. }
+            } else if damage > hp * 0.6 {
+                if urgent { 130. } else { 50. }
+            } else {
+                0.
+            }
+    };
+    let threat = if spread.is_empty() {
+        value(fixed)
     } else {
-        0.
+        spread
+            .into_iter()
+            .map(|(damage, weight)| weight * value(fixed + f64::from_bits(damage)))
+            .sum()
     };
     let race = hp * 0.95 + hp.min(130.) * 0.95 + hp.min(55.) * 1.5;
     (
-        threat + free.min(hp) * 0.65 + burst.min(hp) * 0.35 - race,
+        threat + free.min(hp) * 0.65 - race,
         gain * if urgent { 0.67 } else { 0.36 },
     )
 }

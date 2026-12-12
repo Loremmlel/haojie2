@@ -72,7 +72,7 @@ impl Difficulty {
                 partial: 9,
                 samples: 8,
                 chance_limit: 32,
-                nodes: 3600,
+                nodes: 6000,
                 turn_nodes: 0,
                 reply_roots: 4,
                 noise: 0.,

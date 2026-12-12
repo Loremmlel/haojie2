@@ -44,7 +44,7 @@ training/.venv/Scripts/python.exe -B -m training.haojie web --port 8765
 
 `models/` 存放已归档权重。续训、`--init-weights`、独立评测和权重平均只接受 v9。独立对手可选 easy、medium、hard、extreme 或冻结权重。自动轮次默认沿用 16 模拟，独立 `evaluate` 默认 64 模拟，比较时应统一预算。限时与截断均保留未知。
 
-极难（`extreme`）只在独立评测按需启用，手工方每步 3 秒，`--simulations` 设置网络方的预算。沿用同种子换边和完整对计分。定时评测仍只含原三档，冷启动条件和训练对手池不变。使用含极难的原生库，运行中的训练可以继续用原库。另行构建时只在评测进程中用 `HAOJIE_ENGINE` 指向新库。
+极难（`extreme`）只在独立评测按需启用，手工方每次行动 5 秒，`--simulations` 设置网络方的预算。沿用同种子换边和完整对计分。定时评测仍只含原三档，冷启动条件和训练对手池不变。使用含极难的原生库，运行中的训练可以继续用原库。另行构建时只在评测进程中用 `HAOJIE_ENGINE` 指向新库。
 
 ```powershell
 training/.venv/Scripts/python.exe -B -m training.haojie evaluate --checkpoint artifacts/selfplay-v9/checkpoint.pt --opponent extreme --output artifacts/selfplay-v9/extreme.jsonl --games 4

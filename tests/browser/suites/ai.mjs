@@ -378,12 +378,9 @@ export async function run({
       );
     }
     const messages = await page.evaluate(() => window.workerMessages);
-    assert.ok(
-      messages.some(
-        (m) =>
-          m.difficulty === 'extreme' && m.limits.mode === 'timed' && m.limits.milliseconds === 3000,
-      ),
-    );
+    const extreme = messages.filter((m) => m.difficulty === 'extreme');
+    assert.ok(extreme.length >= 2);
+    assert.ok(extreme.every((m) => m.limits.mode === 'timed' && m.limits.milliseconds === 5000));
     assert.ok(
       messages.length > 0,
       'Production build must use its inline worker, not only fallback',

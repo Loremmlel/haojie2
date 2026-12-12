@@ -17,6 +17,7 @@ import { hitPackets, incoming } from '../../src/ai/evaluation/threats';
 import { explainEvaluation } from '../../src/ai/evaluation/evaluate';
 import { decisionOwner, imagined, observe, planKey, positionKey } from '../../src/ai/observation';
 import { decide } from '../../src/ai/planning/search';
+import { differentPlans, ReplyTree } from '../../src/ai/planning/reply-tree';
 import { distribution } from '../../src/ai/simulation/simulate';
 import { createStateKeys } from '../../src/ai/simulation/state-key';
 import { structuredKey, structuredSeed } from '../../src/ai/simulation/structured-key';
@@ -201,6 +202,55 @@ test('极难按先后手分配火力，一次攻击不重复计算两个击杀',
   assert.equal(explainEvaluation(s, 1, 1).formation, first);
 });
 
+test('极难按暴击概率估算基地集火，最低伤害足够时才按满额威胁评分', () => {
+  for (const count of [1, 2, 3]) {
+    const s = fixture();
+    s.bases[2] = 20 * count + 10;
+    const before = explainEvaluation(s, 1, 1).bases;
+    for (let i = 0; i < count; i++) add(s, 1, 1, 4 + i, 11);
+    const risky = explainEvaluation(s, 1, 1).bases - before;
+    // 一刀暴击就够，只有全部打出最低伤害才会失手。
+    const fail = Math.pow(2 / 3, count);
+    s.units[0].silenced = true;
+    s.units[0].attackBonus = 20;
+    const certain = explainEvaluation(s, 1, 1).bases - before;
+    for (const u of s.units) {
+      u.silenced = true;
+      u.attackBonus = 0;
+    }
+    const low = explainEvaluation(s, 1, 1).bases - before;
+    assert.ok(low < risky && risky < certain);
+    // 未用于吃子的火力另按均伤计价，10 点差距最多影响 10 分。
+    assert.ok(Math.abs(risky - (fail * low + (1 - fail) * certain)) < 10);
+  }
+});
+
+test('跨回合搜索优先比较不同目标，UCT 对手取低分、己方反击取高分', () => {
+  const line = (score: number, ...targets: string[]) => ({
+    score,
+    root: targets[0],
+    outcomes: [],
+    expandable: false,
+    path: targets.map((targetId) => ({
+      before: '',
+      command: { type: 'attack' as const, targetId },
+    })),
+  });
+  const a = line(200, 'a', 'b'),
+    b = line(199, 'b', 'a'),
+    c = line(180, 'base-2');
+  assert.deepEqual(differentPlans([a, b, c], 2), [a, c]);
+  assert.deepEqual(differentPlans([a, b], 2), [a, b]);
+  const tree = new ReplyTree();
+  assert.deepEqual(tree.select(), { reply: 0, counter: 0 });
+  tree.update(400);
+  assert.deepEqual(tree.select(), { reply: 1, counter: 0 });
+  tree.update(-400);
+  assert.deepEqual(tree.select(), { reply: 1, counter: 1 });
+  tree.update(-150);
+  assert.deepEqual(tree.select(), { reply: 1, counter: 1 });
+});
+
 test('极难逐步限时，固定工作量可对拍，超时仍返回合法一步', (t) => {
   const { s } = focusPosition();
   const budget = allocateBudget(s, 'extreme', {
@@ -210,7 +260,8 @@ test('极难逐步限时，固定工作量可对拍，超时仍返回合法一�
     ms: 50000,
   });
   assert.equal(budget.mode, 'timed');
-  assert.equal(budget.milliseconds, 3000);
+  assert.equal(budget.milliseconds, 5000);
+  assert.equal(budget.simulations, 6000);
   assert.deepEqual(budget, allocateBudget(s, 'extreme', emptyBudget()));
   const view = observe(s);
   const work = { mode: 'work', simulations: 900 } as const;
@@ -290,6 +341,24 @@ test('极难按反应归属搜索，对方奶妈死亡反击能拆基地时避�
   assert.ok(!result.plan.some((p) => p.command.targetId === nurse.id));
 });
 
+test('极难考虑对手能避开延迟法术，空场保留手牌，有明确目标时施放', () => {
+  for (const kind of [18, 22] as const) {
+    const s = fixture();
+    s.ply = 1;
+    s.turns = { 1: 1, 2: 0 };
+    s.heads = { 1: 0, 2: 0 };
+    const carrier = add(s, 14, 1, 5, 8);
+    carrier.deployedAt = carrier.born = 1;
+    const cardId = card(s, kind);
+    const work = { mode: 'work', simulations: 1600 } as const;
+    assert.equal(decide(observe(s), 1, 'extreme', work).command?.type, 'end');
+    const victim = add(s, 26, 2, 5, 10);
+    victim.effects.push({ type: 'freeze', owner: 1, from: 1, until: 4 });
+    const result = decide(observe(s), 1, 'extreme', work);
+    assert.deepEqual(result.command, { type: 'cast', cardId, targetId: carrier.id });
+  }
+});
+
 test('极难连续部署保留安全落点，回应先公平比较四条路线再决选', () => {
   let s = fixture();
   s.active = 2;
@@ -301,11 +370,17 @@ test('极难连续部署保留安全落点，回应先公平比较四条路线�
   add(s, 11, 1, 5, 7);
   card(s, 12);
   card(s, 20);
-  const result = decide(observe(s), 2, 'extreme', { mode: 'work', simulations: 900 });
+  const partial = decide(observe(s), 2, 'extreme', { mode: 'work', simulations: 450 });
+  assert.equal(partial.stats.replySamples, 2);
+  assert.equal(partial.stats.replyFinalists, 4);
+  assert.equal(partial.stats.counterSamples, 0);
+  assert.ok(partial.stats.replies > 8);
+  const result = decide(observe(s), 2, 'extreme', { mode: 'work', simulations: 1600 });
   assert.equal(result.stats.replyCandidates, 4);
   assert.equal(result.stats.replyFinalists, 2);
-  assert.equal(result.stats.replySamples, 6);
-  assert.equal(result.stats.replies, 4 * 2 + 2 * 4);
+  assert.equal(result.stats.replySamples, 10);
+  assert.equal(result.stats.counterSamples, 8);
+  assert.equal(result.stats.replies, 4 * 2 + 2 * 8);
   for (const step of result.plan) s = applyCommand(s, step.command);
   assert.equal(s.hands[2].length, 0);
   for (const u of s.units.filter((u) => u.owner === 2)) assert.equal(incoming(s, u), 0);

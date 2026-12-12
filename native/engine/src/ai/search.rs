@@ -1,3 +1,4 @@
+mod reply_tree;
 mod turn_tree;
 use super::{
     candidates,
@@ -12,6 +13,7 @@ use crate::{
     model::{Catalog, Command, State, Winner},
     runtime,
 };
+use reply_tree::{ReplyTree, rollout_value};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
@@ -155,7 +157,40 @@ fn cover_deployment(s: &State, commands: &mut [Command], catalog: &Catalog) {
         at(&commands[0]),
         catalog,
     );
-    if super::threats::incoming(s, &u, false, catalog) < u.hp {
+    // 对方看得到延迟法术，模拟部署也要避开下一回合能兑现的处决和策反。
+    let carriers: Vec<_> = s
+        .units
+        .iter()
+        .filter(|v| {
+            v.owner != s.active
+                && v.effects
+                    .iter()
+                    .any(|e| e.kind == "execute" || e.kind == "convert")
+        })
+        .collect();
+    let safe = |defender: &crate::model::Unit| {
+        if super::threats::incoming(s, defender, false, catalog) >= defender.hp {
+            return false;
+        }
+        if carriers.is_empty() {
+            return true;
+        }
+        let mut view = s.fork();
+        view.units.push(defender.fork());
+        !carriers.iter().any(|v| {
+            v.effects.iter().any(|e| {
+                (e.kind == "execute" || e.kind == "convert")
+                    && super::threats::payload(
+                        &view,
+                        v,
+                        &e.kind,
+                        &|target| if target.id == defender.id { 1. } else { 0. },
+                        catalog,
+                    ) > 0.
+            })
+        })
+    };
+    if safe(&u) {
         return;
     }
     let slot = usize::from(super::threats::base_threat(s, s.active, catalog) >= s.bases[s.active]);
@@ -163,7 +198,7 @@ fn cover_deployment(s: &State, commands: &mut [Command], catalog: &Catalog) {
         let p = at(&commands[i]);
         u.x = p.x;
         u.y = p.y;
-        if super::threats::incoming(s, &u, false, catalog) < u.hp {
+        if safe(&u) {
             if i > slot {
                 commands[slot..=i].rotate_right(1);
             }
@@ -176,19 +211,19 @@ fn expand(
     s: &SearchState,
     path: &[Step],
     level: Difficulty,
-    lean: bool,
-    salt: usize,
+    trial: Option<(usize, bool)>,
 ) -> Result<Vec<Node>, String> {
-    super::spatial::with_cache(s, || expand_inner(ctx, s, path, level, lean, salt))
+    super::spatial::with_cache(s, || expand_inner(ctx, s, path, level, trial))
 }
 fn expand_inner(
     ctx: &mut Context,
     s: &SearchState,
     path: &[Step],
     level: Difficulty,
-    lean: bool,
-    salt: usize,
+    trial: Option<(usize, bool)>,
 ) -> Result<Vec<Node>, String> {
+    let lean = trial.is_some();
+    let (salt, raid) = trial.unwrap_or_default();
     let settings = level.settings();
     let extreme = ctx.difficulty == Difficulty::Extreme;
     let mut result = Vec::new();
@@ -213,6 +248,26 @@ fn expand_inner(
             (g, 0usize, 0usize)
         })
         .collect();
+    // 根要保底合法命令，内部节点若在生成候选时到点，保留上一次完整估值。
+    if extreme && (lean || !path.is_empty()) && ctx.stopped() {
+        return Ok(result);
+    }
+    if raid && s.pending.is_empty() {
+        let base = format!("base-{}", 3 - s.active);
+        if let Some((i, index)) = work.iter().enumerate().find_map(|(i, (g, _, _))| {
+            if !g.family.ends_with(":attack") {
+                return None;
+            }
+            g.commands
+                .iter()
+                .position(|cmd| cmd.target_id.as_deref() == Some(base.as_str()))
+                .map(|j| (i, j))
+        }) {
+            work.swap(0, i);
+            work.truncate(1);
+            work[0].0.commands.swap(0, index);
+        }
+    }
     if lean {
         let mut priorities = Vec::new();
         for (g, _, _) in &mut work {
@@ -235,6 +290,7 @@ fn expand_inner(
         });
     }
     let local_start = ctx.count;
+    let forced = lean && work.len() == 1;
     let local_limit = if lean {
         usize::MAX
     } else if !path.is_empty() {
@@ -247,12 +303,18 @@ fn expand_inner(
         let pass_start = result.len();
         live = 0;
         for (g, index, accepted) in &mut work {
+            if *accepted >= g.keep {
+                continue;
+            }
             let length = g.commands(s, ctx.catalog).len();
             if extreme && *index == 0 {
                 cover_deployment(s, &mut g.commands, ctx.catalog);
             }
-            if *index >= length || *accepted >= g.keep {
+            if *index >= length {
                 continue;
+            }
+            if extreme && result.is_empty() && (lean || !path.is_empty()) && ctx.stopped() {
+                return Ok(result);
             }
             live += 1;
             if (ctx.stopped() || ctx.count - local_start >= local_limit)
@@ -307,12 +369,17 @@ fn expand_inner(
                             && v.phase == s.phase
                             && runtime::viewer(v) == runtime::viewer(s)
                     });
-                let score = ctx.expectation(&d.outcomes)
-                    - next_path
-                        .iter()
-                        .filter(|p| p.command.kind == "move")
-                        .count() as f64
-                        * 0.2;
+                // 推演中只有一个候选就直接执行，回合边界仍正常评分。
+                let score = if forced {
+                    0.
+                } else {
+                    ctx.expectation(&d.outcomes)
+                        - next_path
+                            .iter()
+                            .filter(|p| p.command.kind == "move")
+                            .count() as f64
+                            * 0.2
+                };
                 result.push(Node {
                     outcomes: d.outcomes,
                     sampled: d.sampled,
@@ -547,6 +614,7 @@ fn rollout(
     initial: &Rc<SearchState>,
     owner: usize,
     scenario: usize,
+    raid: bool,
 ) -> Result<Rc<SearchState>, String> {
     let mut state = Rc::clone(initial);
     for _ in 0..100 {
@@ -560,7 +628,7 @@ fn rollout(
         } else {
             Difficulty::Easy
         };
-        let mut nodes = expand(ctx, &state, &[], level, true, scenario)?;
+        let mut nodes = expand(ctx, &state, &[], level, Some((scenario, raid)))?;
         nodes.sort_by(|a, b| {
             if mover == ctx.side {
                 b.score.total_cmp(&a.score)
@@ -721,7 +789,7 @@ pub fn decide(
     let timed = extreme && budget.is_none();
     let start = Instant::now();
     // 一次引擎结算不可抢占，预留尾部时间给最后一批和返回值。
-    let deadline = timed.then(|| start + Duration::from_millis(2940));
+    let deadline = timed.then(|| start + Duration::from_millis(5000 - 200));
     let s = SearchState::new(crate::options::position(observation)?);
     if s.mode.is_some() {
         return Err("Rust AI supports classic only".into());
@@ -769,7 +837,7 @@ pub fn decide(
         ctx.deadline = deadline.map(|v| start + (v - start).mul_f64(fraction));
     }
     let synthesis = s.phase == "synthesis" && s.pending.is_empty();
-    let roots = expand(&mut ctx, &s, &[], difficulty, false, 0)?;
+    let roots = expand(&mut ctx, &s, &[], difficulty, None)?;
     ctx.stop_at = if replies {
         search_max.min(ctx.count.max((max as f64 * fraction).floor() as usize))
     } else {
@@ -807,8 +875,7 @@ pub fn decide(
                     &parent.outcomes[0].state,
                     &parent.path,
                     difficulty,
-                    false,
-                    0,
+                    None,
                 )?;
                 for node in &next {
                     if by_root
@@ -831,39 +898,45 @@ pub fn decide(
         choices
             .retain(|n| n.outcomes.len() != 1 || positions.insert(n.outcomes[0].state.position()));
     }
-    let end_can_win = choices
-        .iter()
-        .take(if replies {
+    let indices = if extreme {
+        reply_tree::different_plans(&choices, reply_roots)
+    } else {
+        let count = if replies {
             reply_roots
         } else if difficulty == Difficulty::Easy {
             3
         } else {
             1
-        })
-        .any(|n| n.path[0].command.kind == "end");
+        };
+        (0..count.min(choices.len())).collect()
+    };
+    let end_can_win = indices
+        .iter()
+        .any(|i| choices[*i].path[0].command.kind == "end");
     ctx.stop_at = if end_can_win { search_max } else { max };
     ctx.deadline = deadline;
     let mut reply_candidates = 0;
     let mut reply_samples = 0;
     if replies && !won && !synthesis && s.phase != "summon" && choices.len() > 1 && !ctx.stopped() {
-        let shortlist: Vec<_> = choices.iter().take(reply_roots).cloned().collect();
-        let mut active: Vec<_> = shortlist.iter().map(|n| (n, 0.)).collect();
-        let rounds = if extreme && active.len() == 4 {
-            6
-        } else {
-            reply_roots
-        };
+        let shortlist: Vec<_> = indices.iter().map(|i| choices[*i].clone()).collect();
+        let mut active: Vec<_> = shortlist
+            .iter()
+            .map(|n| (n, 0., ReplyTree::default()))
+            .collect();
+        let rounds = if extreme { 10 } else { reply_roots };
         let reacting = extreme && s.active != side;
         for sample in 0..rounds {
             if ctx.stopped() {
                 break;
             }
             let mut round = Vec::new();
-            for (node, _) in &active {
+            let deep = extreme && sample >= 2;
+            for (node, _, tree) in &active {
                 if ctx.stopped() {
                     break;
                 }
                 let pair = if extreme { sample / 2 } else { sample };
+                let (reply, counter) = if deep { tree.select() } else { (0, 0) };
                 let mut draw =
                     (f64::from(
                         crate::canonical::digest(&json!([s.fingerprint(), "reply", pair])) as u32,
@@ -884,10 +957,10 @@ pub fn decide(
                     ctx.sampled += 1;
                 }
                 if !reacting && !terminal(&state) && state.active == side {
-                    state = rollout(&mut ctx, &state, side, sample)?;
+                    state = rollout(&mut ctx, &state, side, sample, false)?;
                 }
                 if !terminal(&state) && state.active != side {
-                    state = rollout(&mut ctx, &state, state.active, sample)?;
+                    state = rollout(&mut ctx, &state, state.active, sample, reply == 1)?;
                 }
                 if extreme {
                     ctx.first = side;
@@ -898,7 +971,29 @@ pub fn decide(
                         && state.pending.is_empty())
                 {
                     ctx.replies += 1;
-                    round.push(ctx.value(&state));
+                    let mut score = ctx.value(&state);
+                    if extreme {
+                        score = rollout_value(score);
+                    }
+                    if deep && !terminal(&state) {
+                        let next_ply = state.ply + 1.;
+                        state = rollout(&mut ctx, &state, side, sample, counter == 1)?;
+                        if !terminal(&state)
+                            && (state.ply != next_ply
+                                || state.active == side
+                                || !state.pending.is_empty())
+                        {
+                            break;
+                        }
+                        ctx.first = 3 - side;
+                        let future = rollout_value(ctx.value(&state));
+                        score = if terminal(&state) {
+                            future
+                        } else {
+                            score * 0.4 + future * 0.6
+                        };
+                    }
+                    round.push(score);
                 } else {
                     break;
                 }
@@ -909,10 +1004,13 @@ pub fn decide(
             reply_samples += 1;
             for (i, score) in round.iter().enumerate() {
                 active[i].1 += score;
+                if deep {
+                    active[i].2.update(*score);
+                }
             }
-            let score_of = |(n, sum): &(&Node, f64)| {
+            let score_of = |(n, sum, _): &(&Node, f64, ReplyTree)| {
                 if extreme {
-                    n.score * 0.4 + sum / reply_samples as f64 * 0.6
+                    rollout_value(n.score) * 0.4 + sum / reply_samples as f64 * 0.6
                 } else {
                     sum / reply_samples as f64
                 }
@@ -927,7 +1025,7 @@ pub fn decide(
             choices.sort_by(|a, b| b.score.total_cmp(&a.score));
             reply_candidates = shortlist.len();
             // 首轮淘汰后若只完成一部分决赛，沿用上一次完整的比较。
-            if extreme && reply_samples == 2 && active.len() == 4 {
+            if extreme && reply_samples == 2 && active.len() > 2 {
                 active.sort_by(|a, b| score_of(b).total_cmp(&score_of(a)));
                 active.truncate(2);
             }
@@ -980,6 +1078,7 @@ pub fn decide(
             .append(json!(stats).as_object_mut().unwrap());
     }
     if extreme {
+        result["stats"]["counterSamples"] = json!((reply_samples as usize).saturating_sub(2));
         result["stats"]["replyFinalists"] = json!(if reply_candidates > 0 {
             choices.len()
         } else {

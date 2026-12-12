@@ -54,11 +54,11 @@ npm run play:cli -- --save artifacts/my-match.json --command 'go'
 
 ## 搜索与记录
 
-CLI 省去观战延时，计算预算与页面一致。简单、中等、困难默认按回合共享固定工作量。极难默认 `--mode timed`，每步独立预算 3 秒，可用 `--ms 1000` 缩短。限时模式的搜索进度受机器负载影响。要复现选招可用 `--mode work`，需要限定工作量时再加 `--nodes 700`。重新打开 CLI 会重建内存中的回合预算和计划缓存。
+CLI 省去观战延时，计算预算与页面一致。简单、中等、困难默认按回合共享固定工作量。极难默认 `--mode timed`，每次行动独立预算 5 秒，可用 `--ms 1000` 缩短。限时模式的搜索进度受机器负载影响。要复现选招可用 `--mode work`，需要限定工作量时再加 `--nodes 700`。重新打开 CLI 会重建内存中的回合预算和计划缓存。
 
-存档旁会写入 `.jsonl` 回放。记录包含初始 Session、每条实际命令、操作方、前后公开指纹、事件及可选评分 trace。初始 Session 的真实随机状态供回放使用，与送给 AI 的公开观察分开。trace 列出候选顺序、分值分项、概率分支、策反/处决承载者和可达目标。候选的 `stage=reply` 在困难档采用完整回应均分，极难档混合回合树评分（40%）和完整回应均分（60%）。`outcomes` 描述可执行计划末尾的概率分支。随机结果出现后以真实局面重算。
+存档旁会写入 `.jsonl` 回放。记录包含初始 Session、每条实际命令、操作方、前后公开指纹、事件及可选评分 trace。初始 Session 的真实随机状态供回放使用，与送给 AI 的公开观察分开。trace 列出候选顺序、分值分项、概率分支、策反/处决承载者和可达目标。候选的 `stage=reply` 在困难档采用完整回应均分，极难档混合压缩后的回合树评分（40%）和跨回合推演均分（60%）。`outcomes` 描述可执行计划末尾的概率分支。随机结果出现后以真实局面重算。
 
-`stats.replyCandidates` 和 `replySamples` 分别记录首轮采用的路线数和最终每条路线的完整回应轮数。`replies` 统计算完的轨迹，包含未被整轮采纳的轨迹。极难另有 `replyFinalists` 记录最后参与比较的路线数。行动阶段可用 `chanceExpansions` 和 `opposingExpansions` 查看随机结果和对方决策下的展开次数，`provenWin` 表示已在本回合搜索中验证所有概率分支都有胜招。
+`stats.replyCandidates` 和 `replySamples` 分别记录首轮采用的路线数和最终每条路线的完整回应轮数。`replies` 统计已完成的对方回应，包含未被整轮采纳的轨迹。极难用 `replyFinalists` 记录最后参与比较的路线数，用 `counterSamples` 记录每条入围路线完成的反击轮数（含提前终局）。行动阶段可用 `chanceExpansions` 和 `opposingExpansions` 查看随机结果和对方决策下的展开次数，`provenWin` 表示已在本回合搜索中验证所有概率分支都有胜招。
 
 ```bash
 npm run play:cli -- --replay artifacts/my-match.jsonl

@@ -202,7 +202,7 @@ impl Choice {
             child.visit(ctx, stats, target)?;
         } else {
             let state = &a.node.outcomes[index].state;
-            let children = expand(ctx, state, &a.node.path, Difficulty::Extreme, false, 0)?;
+            let children = expand(ctx, state, &a.node.path, Difficulty::Extreme, None)?;
             stats.tree_expansions += 1;
             if a.node.outcomes.len() > 1 {
                 stats.chance_expansions += 1;
