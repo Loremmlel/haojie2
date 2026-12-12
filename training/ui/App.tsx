@@ -100,7 +100,10 @@ export default function App() {
   const [smoothing, setSmoothing] = useState(60);
   const [raw, setRaw] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(true);
-  const [sharedCursor, setSharedCursor] = useState<{ chart: string; value: number } | null>(null);
+  const [sharedCursor, setSharedCursor] = useState<{
+    chart: string;
+    value: number;
+  } | null>(null);
   const latest = useRef<Snapshot | undefined>(undefined);
   const initialized = useRef(false);
   const drawerToggleRef = useRef<HTMLButtonElement>(null);
@@ -135,7 +138,7 @@ export default function App() {
         name?: string;
       } = {};
       try {
-        saved = JSON.parse(sessionStorage.getItem('haojie-training-v8-draft') || '{}');
+        saved = JSON.parse(sessionStorage.getItem('haojie-training-v9-draft') || '{}');
       } catch {
         /* 损坏草稿不影响服务端训练。 */
       }
@@ -180,7 +183,7 @@ export default function App() {
     if (initialized.current) {
       try {
         sessionStorage.setItem(
-          'haojie-training-v8-draft',
+          'haojie-training-v9-draft',
           JSON.stringify({ run: state?.run || '', draft, creating, name }),
         );
       } catch {
@@ -262,6 +265,9 @@ export default function App() {
   const activePoints = points.filter((p) => p.t >= (points.at(-1)?.t || Date.now() / 1000) - range);
   const recent = points.at(-1);
   const stat = state?.stats || {};
+  const compute = stat.compute;
+  const shares: number[] = compute?.shares ?? [];
+  const hasCosts = shares.some((f) => f > 0);
   const curriculum = !creating && stat.curriculum;
   const allGroups = [...new Set(schema?.fields.map((f) => f.group))];
   const cursorValue = sharedCursor?.value ?? null;
@@ -355,7 +361,7 @@ export default function App() {
         </div>
         <div className="stage-track" aria-label="训练方式">
           <span>
-            纯自对弈 · v8 ·{' '}
+            纯自对弈 · v9 ·{' '}
             {!creating && stat.parameters
               ? `${(stat.parameters / 1e6).toFixed(2)}M`
               : `${draft.width}×${draft.layers}×${draft.heads}`}{' '}
@@ -459,6 +465,33 @@ export default function App() {
           unit={recent?.vram != null ? `${number(recent.vram as number, 2)} GiB` : ''}
           hint={`CPU ${number(recent?.cpu as number, 0)}% · RAM ${number(recent?.ram as number, 2)} GiB`}
         />
+      </section>
+
+      <section className="search-costs" aria-label="搜索算力与产出">
+        <span>
+          编码 / 命令 <b>{number(compute?.encodes_per_command)}</b>
+        </span>
+        <span className="share" title="最近 1024 个正式根，按实际前向形状估算">
+          算力估算
+          {hasCosts ? (
+            (['快', '局部', '深'] as const).map((name, i) => (
+              <b key={name}>
+                {name} {number(100 * shares[i], 1)}%
+              </b>
+            ))
+          ) : (
+            <b>等待正式根</b>
+          )}
+        </span>
+        <span title="至少一次抵达完整视野的深搜根">
+          完整深搜 / 分 <b>{number(compute?.deep_per_minute, 1)}</b>
+        </span>
+        <span title="产生有效策略标签的正式位置">
+          策略位置 / 分 <b>{number(compute?.policy_per_minute, 1)}</b>
+        </span>
+        <span title="不含人工课程和截断">
+          自然终局 / 时 <b>{number(compute?.natural_per_hour, 1)}</b>
+        </span>
       </section>
 
       <div className="cockpit">

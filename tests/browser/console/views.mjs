@@ -52,6 +52,13 @@ let state = {
   config: schema.defaults,
   stats: {
     updates: 1840,
+    compute: {
+      encodes_per_command: 14.51,
+      shares: [0.12, 0.4, 0.48],
+      deep_per_minute: 58,
+      policy_per_minute: 1693,
+      natural_per_hour: 32.5,
+    },
     completed: 128,
     full_completed: 100,
     endgame_completed: 28,
@@ -105,7 +112,16 @@ let state = {
         },
       ]),
     ),
-    results: [{ difficulty: 'easy', pair: 0, seed: 12345, learner: 1, winner: 1, steps: 200 }],
+    results: [
+      {
+        difficulty: 'easy',
+        pair: 0,
+        seed: 12345,
+        learner: 1,
+        winner: 1,
+        steps: 200,
+      },
+    ],
   },
   history_evaluation: {
     state: 'running',
@@ -133,7 +149,16 @@ let state = {
         verdict: 'uncertain',
       },
     },
-    results: [{ difficulty: '512', pair: 0, seed: 71, learner: 1, winner: 1, steps: 1600 }],
+    results: [
+      {
+        difficulty: '512',
+        pair: 0,
+        seed: 71,
+        learner: 1,
+        winner: 1,
+        steps: 1600,
+      },
+    ],
   },
 };
 const browser = await launchBrowser();
@@ -228,8 +253,14 @@ try {
     );
   }
   await page.setViewportSize({ width: 1440, height: 1080 });
-  const manual = page.getByRole('region', { name: '手工 AI 对弈', exact: true });
-  const historical = page.getByRole('region', { name: '历史模型对弈', exact: true });
+  const manual = page.getByRole('region', {
+    name: '手工 AI 对弈',
+    exact: true,
+  });
+  const historical = page.getByRole('region', {
+    name: '历史模型对弈',
+    exact: true,
+  });
   assert.match(await historical.innerText(), /75.0% \/ 78.1%/);
   assert.match(await historical.innerText(), /差异未明/);
   assert.match(await historical.innerText(), /排队 1 轮/);
@@ -268,6 +299,8 @@ try {
   await page.locator('#deep_fraction').fill('0.03');
   await page.locator('#deep_final_fraction').fill('0.1');
   await page.locator('#critical_multiplier').fill('2');
+  assert.match(await page.getByLabel('搜索算力与产出').innerText(), /深 48%/);
+  await page.locator('#deep_cost_limit').fill('0.45');
   assert.equal(
     await page.getByRole('button', { name: '在线热应用', exact: true }).isEnabled(),
     true,
@@ -314,7 +347,11 @@ try {
   const mobileFlow = await page.evaluate(() => {
     const charts = document.querySelector('.charts-pane').getBoundingClientRect();
     const overview = document.querySelector('.overview-pane').getBoundingClientRect();
-    return { chartsBottom: charts.bottom, overviewTop: overview.top, chartsHeight: charts.height };
+    return {
+      chartsBottom: charts.bottom,
+      overviewTop: overview.top,
+      chartsHeight: charts.height,
+    };
   });
   assert.ok(
     mobileFlow.chartsHeight > 600 && mobileFlow.chartsBottom <= mobileFlow.overviewTop + 1,

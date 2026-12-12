@@ -154,6 +154,31 @@ class PipelineTests(unittest.TestCase):
             restored.stats["full_completed"] = 4
             self.assertEqual(restored.course_fraction, 0.)
 
+    def test_cost_guard_preserves_critical_floor_recovers_and_resumes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Trainer(tmp,tiny_trainer_config(deep_fraction=.08,deep_final_fraction=.08, slow_search_fraction=.25, critical_multiplier=3))
+            self.assertEqual(t.schedule()["deep_fraction"], .08)
+            t.search_costs.extend([(0,4.,False)]*768 + [(1,40.,False)]*192 + [(2,1000.,True)]*64)
+            guarded=t.schedule()["deep_fraction"]
+            self.assertLess(guarded,.08)
+            self.assertGreater(guarded,t.config.deep_floor)
+            q = guarded*(1+2*64/1024)
+            self.assertAlmostEqual(q*1000/(.75*4+(.25-q)*40+q*1000),.55)
+            t.config.deep_cost_limit=.01
+            self.assertEqual(t.curriculum()["critical_deep_fraction"],3*t.config.deep_floor)
+            t.config.deep_cost_limit=1.
+            self.assertEqual(t.schedule()["deep_fraction"],.08)
+            t.config.deep_cost_limit=.55
+            frozen=dict(t.initial,model=Network(tiny_config()).state_dict())
+            t.write_checkpoint(t.checkpoint_snapshot({},frozen))
+            restored=Trainer(tmp,t.config,resume=True)
+            self.assertEqual(restored.cost_summary(),t.cost_summary())
+            self.assertEqual(restored.schedule(),t.schedule())
+            t.search_costs.extend([(0,4.,False)]*768 + [(1,40.,False)]*192 + [(2,48.,True)]*64)
+            self.assertEqual(t.schedule()["deep_fraction"], .08)
+            t.config.deep_fraction=t.config.deep_final_fraction=0.
+            self.assertEqual(t.schedule()["deep_fraction"],0.)
+
     def test_elastic_budget_and_hot_schedule(self):
         with tempfile.TemporaryDirectory() as tmp:
             trainer = Trainer(tmp, Config(deep_fraction=.02, deep_final_fraction=.12, deep_ramp_games=100))

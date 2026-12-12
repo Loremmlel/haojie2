@@ -153,6 +153,7 @@ class Coordinator:
         # take_records 已复制所有数组，工作线程可以继续，终局 lane 仍由协调器负责再分配。
         self.pool.ack_records([r["lane"] for r in records])
         ended = []
+        refresh = False
         for record in records:
             lane = record["lane"]
             writer = self.writers[lane]
@@ -166,6 +167,14 @@ class Coordinator:
             trainer.stats[kind + "_commands"] += 1
             if kind == "slow":
                 trainer.stats["deep_commands" if record["deep"] else "local_commands"] += 1
+            trainer.stats["root_encodes"] += record["encodes"]
+            if kind != "warmup":
+                tier = 2 if record["deep"] else int(record["slow"])
+                trainer.search_costs.append((tier, record["cost"], record["critical"]))
+                if tier == 2 and record["boundaries"] > 0:
+                    trainer.stats["complete_deep"] += 1
+                if (trainer.stats["slow_commands"] + trainer.stats["fast_commands"]) % 128 == 0:
+                    refresh = True
             if "opening" in record:
                 entry = dict(observation=record["opening"], metrics=record["info"]["metrics"])
                 if writer.game.get("collect_endgame"):
@@ -217,8 +226,9 @@ class Coordinator:
                 del self.writers[lane]
             elif writer.metadata["steps"] % config.chunk_commands == 0:
                 trainer.event({"type": "data", "data": writer.flush()})
-        if ended:
+        if ended or refresh:
             self.pool.control("schedule", value=trainer.schedule())
+        if ended:
             with self.profile.stage("coordinator.gpu_control_wait"):
                 self.local.call("release", lanes=ended)
             self.advance_curriculum()

@@ -77,6 +77,8 @@ try {
   assert.equal((await state()).run, before.run);
   await page.getByRole('button', { name: /参数配置/ }).click();
   await page.locator('#deep_fraction').fill('0.03');
+  await page.locator('#deep_cost_limit').fill('0.48');
+  await page.locator('#deep_floor').fill('0.01');
   await page.locator('#slow_search_fraction').fill('0.35');
   await page.getByRole('button', { name: '在线热应用' }).click();
   await wait(async () => {
@@ -84,6 +86,8 @@ try {
     return (
       s.state === 'running' &&
       s.config.deep_fraction === 0.03 &&
+      s.config.deep_cost_limit === 0.48 &&
+      s.config.deep_floor === 0.01 &&
       s.config.slow_search_fraction === 0.35 &&
       s.run === before.run
     );
@@ -131,6 +135,10 @@ try {
   const final = await state();
   assert.ok(final.stats.updates > before.stats.updates);
   assert.equal(final.config.deep_fraction, 0.03);
+  assert.equal(final.config.deep_cost_limit, 0.48);
+  assert.equal(final.config.deep_floor, 0.01);
+  assert.ok(final.stats.compute.encodes_per_command >= 1);
+  assert.match(await page.getByLabel('搜索算力与产出').innerText(), /完整深搜/);
   assert.deepEqual(errors, []);
   assert.deepEqual(external, []);
   console.log(

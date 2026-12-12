@@ -335,6 +335,31 @@
   text-overflow: ellipsis;
 }
 
+.search-costs {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  margin: 0 4px 10px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+.search-costs b {
+  color: var(--ink);
+  margin-left: 4px;
+}
+.search-costs .share b:last-child {
+  color: var(--teal);
+}
+@media (max-width: 600px) {
+  .search-costs .share {
+    order: 1;
+    width: 100%;
+  }
+}
+
 /* 主驾驶舱：左侧 2×2 趋势图 + 右侧全局回放/评测/日志 + 可收起参数抽屉 */
 .cockpit {
   position: relative;

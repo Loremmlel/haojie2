@@ -44,6 +44,8 @@ class WebTests(unittest.TestCase):
             {"deep_fraction": 0.1, "deep_final_fraction": 0.05},
             {"deep_ramp_games": 0},
             {"critical_multiplier": 0.5},
+            {"deep_floor": 1.1},
+            {"deep_cost_limit": 0},
             {"fast_step_limit": 5, "local_step_limit": 4},
             {"fast_step_limit":97},
             {"fast_simulations":0},

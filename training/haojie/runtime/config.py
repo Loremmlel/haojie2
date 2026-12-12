@@ -26,7 +26,7 @@ def cpu_limit():
 CHECKPOINT_FORMAT = "haojie-selfplay-training-v9"
 SEARCH_FIELDS = frozenset({
     "slow_search_fraction", "deep_fraction", "deep_final_fraction",
-    "deep_ramp_games", "critical_multiplier",
+    "deep_ramp_games", "critical_multiplier", "deep_cost_limit", "deep_floor",
 })
 HOT_FIELDS = SEARCH_FIELDS | {"learning_rate", "temperature", "inference_model_limit"}
 
@@ -44,6 +44,8 @@ class Config:
     deep_final_fraction: float = 0.08
     deep_ramp_games: int = 512
     critical_multiplier: float = 3.0
+    deep_cost_limit: float = 0.55
+    deep_floor: float = 0.0078125
     local_step_limit: int = 4
     fast_simulations: int = 4
     fast_step_limit: int = 1
@@ -117,6 +119,8 @@ class Config:
             raise ValueError("人工课程占比须在 0 到 0.5 内")
         if not self.deep_fraction <= self.deep_final_fraction <= 1:
             raise ValueError("初始深搜比例不得高于成熟深搜比例，两者至多为 1")
+        if not 0 < self.deep_cost_limit <= 1 or self.deep_floor > 1:
+            raise ValueError("深搜算力目标须在 (0,1] 内，保底概率须在 [0,1] 内")
         if not 1 <= self.critical_multiplier <= 16:
             raise ValueError("关键局面深搜倍率须在 1 到 16 内")
         if not self.fast_step_limit <= self.local_step_limit < 96:
