@@ -298,6 +298,7 @@ impl Lane {
                 .map(|u| (u.side() != 0 && u.live()).then(|| u.id.to_string()))
                 .collect::<Vec<_>>()
         });
+        let key_decision = critical(self.host.public_state(), &self.host.catalog);
         self.repetitions.push(self.host.repetition_key(0)?);
         let info = self.host.apply(&command)?;
         let key = serde_json::to_string(&command).map_err(|e| e.to_string())?;
@@ -374,6 +375,7 @@ impl Lane {
             metadata["info"]["unit_hp"] = json!(hp);
         }
         if let Some(r) = result {
+            metadata["critical"] = json!(key_decision);
             metadata["encodes"] = json!(r.encodes);
             metadata["cost"] = json!(r.cost);
             metadata["boundaries"] = json!(r.boundaries);

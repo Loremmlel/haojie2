@@ -417,7 +417,7 @@ pub struct Search {
     step_limit: usize,
     temperature: f64,
     nodes: Vec<Node>,
-    graph: HashMap<Arc<StateKey>, usize>,
+    graph: HashMap<std::rc::Rc<StateKey>, usize>,
     node: usize,
     path: Vec<(usize, usize)>,
     seen: HashSet<u128>,

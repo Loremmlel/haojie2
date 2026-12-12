@@ -13,25 +13,58 @@ use std::{
     cell::OnceCell,
     collections::BTreeMap,
     panic::{AssertUnwindSafe, catch_unwind},
+    rc::Rc,
     sync::Arc,
 };
 
-/// 搜索按 128 位键查表，相同键再比较公开字节。
+/// 搜索键直接接收公开结构的规范字段流，只有摘要相同才展开完整字节比较。
+/// 公共视图由同一工作线程的 Position 共享，不保留权威局面或跨线程传递。
+#[derive(Default)]
+struct Digest {
+    fields: rustc_hash::FxHasher,
+    chain: u64,
+}
+impl crate::canonical::Sink for Digest {
+    fn put(&mut self, data: &[u8]) {
+        self.fields.write(data);
+        self.chain = (self.chain ^ self.fields.finish())
+            .rotate_left(23)
+            .wrapping_mul(0x9e3779b97f4a7c15)
+            .wrapping_add(data.len() as u64);
+    }
+}
+
 pub struct StateKey {
     pub(crate) short: u128,
-    bytes: Box<[u8]>,
+    view: Rc<runtime::PublicPosition>,
 }
 impl StateKey {
-    pub fn new(bytes: Vec<u8>) -> Arc<Self> {
-        let mut fast = rustc_hash::FxHasher::default();
-        let mut sip = DefaultHasher::new();
-        fast.write(&bytes);
-        sip.write(&bytes);
-        Arc::new(Self {
-            short: u128::from(fast.finish()) << 64 | u128::from(sip.finish()),
-            bytes: bytes.into(),
+    fn public(view: &Rc<runtime::PublicPosition>) -> Rc<Self> {
+        use crate::canonical::Canonical;
+        let mut digest = Digest::default();
+        view.position().write(&mut digest);
+        Rc::new(Self {
+            short: u128::from(digest.fields.finish()) << 64 | u128::from(digest.chain),
+            view: view.clone(),
         })
     }
+    #[cfg(test)]
+    pub fn synthetic(index: u64) -> Rc<Self> {
+        let (_, state) = runtime::play_state(17);
+        Rc::new(Self {
+            short: index.into(),
+            view: Rc::new(runtime::public_view(&state, 1).unwrap()),
+        })
+    }
+}
+
+/// 重复规则继续使用按回合归一的独立旧摘要，不受搜索键布局影响。
+pub(super) fn repetition_digest(bytes: &[u8]) -> u128 {
+    let mut fast = rustc_hash::FxHasher::default();
+    let mut sip = DefaultHasher::new();
+    fast.write(bytes);
+    sip.write(bytes);
+    u128::from(fast.finish()) << 64 | u128::from(sip.finish())
 }
 impl Hash for StateKey {
     fn hash<H: Hasher>(&self, state: &mut H) {
@@ -40,7 +73,11 @@ impl Hash for StateKey {
 }
 impl PartialEq for StateKey {
     fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other) || self.short == other.short && self.bytes == other.bytes
+        std::ptr::eq(self, other)
+            || self.short == other.short
+                && (Rc::ptr_eq(&self.view, &other.view)
+                    || crate::canonical::bytes(self.view.position())
+                        == crate::canonical::bytes(other.view.position()))
     }
 }
 impl Eq for StateKey {}
@@ -51,7 +88,7 @@ pub struct Info {
     pub actor: usize,
     pub ply: f64,
     pub winner: Option<Value>,
-    pub key: Arc<StateKey>,
+    pub key: Rc<StateKey>,
     pub metrics: [f64; 4],
 }
 
@@ -81,7 +118,7 @@ pub struct Front {
 
 struct Position {
     state: State,
-    public: runtime::PublicPosition,
+    public: Rc<runtime::PublicPosition>,
     info: OnceCell<Info>,
     repetition: OnceCell<u128>,
     encoding: Option<encoding::Compact>,
@@ -96,7 +133,7 @@ impl Position {
         })?;
         Ok(Self {
             state,
-            public,
+            public: Rc::new(public),
             info: OnceCell::new(),
             repetition: OnceCell::new(),
             encoding: None,
@@ -180,9 +217,7 @@ impl Host {
                     actor: runtime::viewer(s),
                     ply: s.ply,
                     winner,
-                    key: timing::measure(Phase::StateKey, || {
-                        StateKey::new(crate::canonical::bytes(s))
-                    }),
+                    key: timing::measure(Phase::StateKey, || StateKey::public(&position.public)),
                     metrics: [
                         (s.bases[1] - s.bases[2]) / 40.,
                         (count[0] - count[1]) / 4.,
@@ -813,6 +848,23 @@ mod tests {
     }
 
     #[test]
+    fn fast_key_requires_exact_public_equality_even_on_collision() {
+        let host = Host::new(1024).unwrap();
+        let a = host.info_typed(0).unwrap().key;
+        let mut s = host.positions[&0].state.fork();
+        s.rng = Some(713).into();
+        s.seed = Some(713).into();
+        let same = Rc::new(runtime::public_view(&s, runtime::viewer(&s)).unwrap());
+        assert!(a == StateKey::public(&same));
+        s.bases[1] -= 1.;
+        let changed = Rc::new(runtime::public_view(&s, runtime::viewer(&s)).unwrap());
+        let mut b = StateKey::public(&changed);
+        assert_ne!(a.short, b.short);
+        Rc::get_mut(&mut b).unwrap().short = a.short;
+        assert!(a != b);
+    }
+
+    #[test]
     fn repetition_key_normalizes_quiet_plies_and_refreshed_timers() {
         let mut host = Host::new(739).unwrap();
         let state = host.positions[&0].state.fork();
@@ -822,7 +874,7 @@ mod tests {
         wire["turns"] = json!({});
         assert_eq!(
             host.repetition_key(0).unwrap(),
-            StateKey::new(crate::canonical::bytes(&wire)).short
+            repetition_digest(&crate::canonical::bytes(&wire))
         );
         let mut later = state.fork();
         later.ply += 2.;

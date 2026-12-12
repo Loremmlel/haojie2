@@ -255,11 +255,7 @@ impl Decoder {
         catalog: &Catalog,
         prefix: usize,
     ) -> Result<Choices, String> {
-        let node = self
-            .nodes
-            .get(prefix)
-            .ok_or("unknown decoder prefix")?
-            .clone();
+        let node = self.nodes.get(prefix).ok_or("unknown decoder prefix")?;
         let stage = match &node.stage {
             Stage::Root => 0,
             Stage::Source(_) => 1,
@@ -279,7 +275,7 @@ impl Decoder {
         };
         if matches!(node.stage, Stage::Leaf) {
             return Ok(Choices {
-                command: Some(node.command),
+                command: Some(node.command.clone()),
                 children: vec![],
                 commands: vec![],
                 leaves: vec![],
@@ -289,31 +285,30 @@ impl Decoder {
         }
         if node.children.is_none() {
             let mut children = vec![];
-            match node.stage {
+            match node.stage.clone() {
                 Stage::Root => {
-                    let mut groups: Vec<(String, Command, Vec<usize>)> = vec![];
+                    let mut groups: Vec<(Command, Vec<usize>)> = vec![];
                     for a in 0..self.actions.len() {
-                        let c = self.actions[a].command.clone();
-                        let key = if let Some(id) = c.unit_id.as_deref() {
-                            format!("unit:{id}")
-                        } else if let Some(id) = c.card_id.as_deref() {
-                            format!("card:{id}")
-                        } else {
-                            "global".into()
-                        };
-                        if let Some(group) = groups.iter_mut().find(|g| g.0 == key) {
-                            group.2.push(a);
-                        } else if self.completable(s, catalog, Parameter::root(a), &c)? {
+                        let c = &self.actions[a].command;
+                        if let Some((_, indices)) = groups.iter_mut().find(|(src, _)| {
+                            src.unit_id == c.unit_id
+                                && (c.unit_id.is_some() || src.card_id == c.card_id)
+                        }) {
+                            indices.push(a);
+                            continue;
+                        }
+                        let c = c.clone();
+                        if self.completable(s, catalog, Parameter::root(a), &c)? {
                             let mut source = Command::new("");
                             source.unit_id = c.unit_id.clone();
                             // 来源按单位归组时，不把某张手牌锁入整组的前缀。
                             if source.unit_id.is_none() {
                                 source.card_id = c.card_id.clone();
                             }
-                            groups.push((key, source, vec![a]));
+                            groups.push((source, vec![a]));
                         }
                     }
-                    for (_, c, group) in groups {
+                    for (c, group) in groups {
                         children.push(self.push(c, Stage::Source(group)));
                     }
                 }
@@ -333,7 +328,8 @@ impl Decoder {
                     }
                 }
                 Stage::Parameters(p) => {
-                    let (first, choices) = self.branches(s, catalog, p, &node.command)?;
+                    let command = node.command.clone();
+                    let (first, choices) = self.branches(s, catalog, p, &command)?;
                     for (i, (next, repeat)) in choices.iter().enumerate() {
                         let child = self.child_parameter(s, p, first + i, *repeat, next);
                         if self.completable(s, catalog, child, next)? {

@@ -17,7 +17,7 @@ impl Environment for Line {
             actor: if ply % 2 == 1 { 1 } else { 2 },
             winner: None,
             metrics: [0.; 4],
-            key: StateKey::new(absolute.to_le_bytes().to_vec()),
+            key: StateKey::synthetic(absolute),
         })
     }
     fn encode(&mut self, _: u64) -> Result<Arc<Bundle>, String> {

@@ -1,5 +1,5 @@
 //! 保留最近正式落子的公开局面，跨单方回合识别无进展回环。
-use crate::learning::ffi::StateKey;
+use crate::learning::ffi::repetition_digest;
 use crate::model::{Effect, Unit};
 use crate::runtime::PublicPosition;
 use serde::{Deserialize, Serialize};
@@ -185,7 +185,7 @@ pub(crate) fn repetition_key(view: &PublicPosition) -> u128 {
     if !public.deaths.is_empty() {
         project_deaths(&mut bytes, ply);
     }
-    StateKey::new(bytes).short
+    repetition_digest(&bytes)
 }
 
 #[test]

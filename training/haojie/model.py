@@ -384,4 +384,3 @@ def collate_options(items, device, pinned=False):
         device,
         pinned,
     )
-

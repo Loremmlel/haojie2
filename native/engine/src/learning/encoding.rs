@@ -7,6 +7,50 @@ use crate::{
 use serde_json::Value;
 use std::{collections::HashMap, sync::Arc};
 
+// 棋盘锚点与 1×1、2×2 足迹共 234 类。只缓存静态距离，射线、遮挡、攻击合法性仍查当前状态。
+const CELLS: usize = 117;
+const SPANS: usize = 2 * CELLS;
+fn gap(a: usize, b: usize, sa: usize, sb: usize) -> usize {
+    a.saturating_sub(b + sb) + b.saturating_sub(a + sa)
+}
+static DISTANCE: std::sync::LazyLock<Vec<[u8; SPANS]>> = std::sync::LazyLock::new(|| {
+    (0..SPANS)
+        .map(|a| {
+            std::array::from_fn(|b| {
+                let (sa, sb) = (a / CELLS, b / CELLS);
+                let (i, j) = (a % CELLS, b % CELLS);
+                (gap(i % 9, j % 9, sa, sb) + gap(i / 9, j / 9, sa, sb)) as u8
+            })
+        })
+        .collect()
+});
+
+fn footprint(t: &crate::geometry::Target) -> Option<usize> {
+    let size = t.unit.as_ref().map_or(1., |u| u.size);
+    (crate::geometry::inside(t.at) && (size == 1. || size == 2.))
+        .then(|| (size as usize - 1) * CELLS + (t.at.y as usize - 1) * 9 + t.at.x as usize - 1)
+}
+
+#[test]
+fn distance_table_matches_all_anchors_and_footprints() {
+    for i in 0..SPANS {
+        for j in 0..SPANS {
+            let points = |a: usize| {
+                (0..=a / CELLS).flat_map(move |dy| {
+                    (0..=a / CELLS).map(move |dx| Point {
+                        x: (a % 9 + 1 + dx) as f64,
+                        y: (a % CELLS / 9 + 1 + dy) as f64,
+                    })
+                })
+            };
+            let expected = points(i)
+                .flat_map(|a| points(j).map(move |b| crate::geometry::distance(a, b)))
+                .fold(f64::INFINITY, f64::min);
+            assert_eq!(f64::from(DISTANCE[i][j]), expected);
+        }
+    }
+}
+
 pub const STATE_WIDTH: usize = 128;
 pub const ACTION_FEATURES: usize = 26;
 pub const ACTION_IDS: usize = 22;
@@ -839,6 +883,10 @@ impl Compact {
             && public.summon_slots != -1.0
             && public.summon_offer.is_none()
             && crate::movement::transit(public, catalog).is_none();
+        let spans: Vec<_> = targets
+            .iter()
+            .map(|target| target.as_ref().and_then(footprint))
+            .collect();
         let top: Vec<bool> = targets
             .iter()
             .map(|t| {
@@ -867,13 +915,16 @@ impl Compact {
                 if let (Some(from), Some(to)) = (&targets[i], &targets[j]) {
                     row[0] = ((to.at.x - from.at.x) / 9.) as f32;
                     row[1] = ((to.at.y - from.at.y) / 13.) as f32;
-                    let distance = from
-                        .footprint_iter()
-                        .flat_map(|a| {
-                            to.footprint_iter()
-                                .map(move |b| crate::geometry::distance(a, b))
-                        })
-                        .fold(f64::INFINITY, f64::min);
+                    let distance = if let (Some(a), Some(b)) = (spans[i], spans[j]) {
+                        f64::from(DISTANCE[a][b])
+                    } else {
+                        from.footprint_iter()
+                            .flat_map(|a| {
+                                to.footprint_iter()
+                                    .map(move |b| crate::geometry::distance(a, b))
+                            })
+                            .fold(f64::INFINITY, f64::min)
+                    };
                     row[2] = (distance / 22.) as f32;
                     if let (Some(unit), Some(stats)) = (units[i], &attributes) {
                         let range = stats.range;
