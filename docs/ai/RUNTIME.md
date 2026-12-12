@@ -31,7 +31,7 @@ TS 外部快照与内部拥有型局面分开；工作分支按写入需要分�
 | 候选排序与分组             | `src/ai/planning/candidates.ts` 等           | `ai/candidates.rs`、`ranking.rs`、`settings.rs`               |
 | 候选展开、束搜索、回应筛选 | `src/ai/planning/search.ts`                  | `ai/search.rs`                                                |
 | 极难回合内期望极大极小树   | `src/ai/planning/turn-tree.ts`               | `ai/search/turn_tree.rs`                                      |
-| 极难跨回合策略与 UCT 选择  | `src/ai/planning/reply-tree.ts`              | `ai/search/reply_tree.rs`                                     |
+| 极难跨回合推演与成对估值   | `src/ai/planning/reply-tree.ts`              | `ai/search/reply_tree.rs`                                     |
 | 概率展开与采样             | `src/ai/simulation/simulate.ts`              | `ai/distribution.rs`、`core/chance.rs`                        |
 | 观察键与决策种子           | `src/ai/observation.ts`                      | `ai/keys.rs`                                                  |
 | 回合预算与计划缓存         | `src/ai/budget.ts`、`planning/plan-cache.ts` | `ai/search.rs` 的 `teacher_next`                              |
@@ -52,7 +52,9 @@ TS 的 `createStateKeys` 与 Rust 的 `SearchState` 都按只读搜索快照复�
 
 冲撞穿行时，手工 AI 和命令校验共用 TS `transitUnit` / Rust `movement::transit`，按公开的 `transitUnitId` 生成实际穿行者的续步，不受重叠棋子的排列影响；未决反应仍优先。
 
-极难的 `exchange.ts` 和 `exchange.rs` 共用当前直攻、移动后射程、落点反击三项判断。两端都按棋盘顺序扫描可达格，同分时优先离目标基地较近的位置。部署搜索只调整合法候选的检查次序，实际行动照常由命令引擎结算。模拟直攻时两端先预检命令，避免射手重复攻击同一目标时丢失其余选择。
+极难的 `exchange.ts` 和 `exchange.rs` 共用当前直攻、移动后射程、落点反击三项判断。两端都按棋盘顺序扫描可达格，同分时优先离目标基地较近的位置。部署搜索只调整合法候选的检查次序，实际行动照常由命令引擎结算。
+
+跨回合窄搜索对双方都按 `commandPriority` / `command_priority` 选每组攻击的首个目标。命令非法时保留组内其他选择。两端按场景编号保存回合边界的只读状态、最近一次估值和累计分。延伸时复用这三个量，等所有候选都完成后再替换。场景按相同顺序计算成对差值和样本标准误，初选和决选分别固定参照路线。工作量不足时连同采纳的场景数一起保留上轮排名。
 
 极难在网页、CLI 和原生独立评测中按每次行动 5 秒限时，目标工作量上限 6000。双端差分统一显式用 `work` 关闭计时截断，比较候选、评价分项、最终命令、计划和统计。原生 `classic-decide` 指定模拟数时用固定工作量，`classic-teacher` 可显式传 `mode: "work"`。生产评测沿用限时。
 

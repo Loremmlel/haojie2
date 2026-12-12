@@ -1,38 +1,39 @@
-import type { Command } from '../../engine/types';
+import type { Command, GameState } from '../../engine/types';
 import type { Node } from './turn-tree';
 
-/** 开环蒙特卡洛树。边代表一回合的选招策略，实际命令仍根据该步公开局面产生。 */
-type Arm = { visits: number; sum: number };
-const arm = (): Arm => ({ visits: 0, sum: 0 });
-
-// 两种策略分别是常规交换和优先直攻。先各试一次，再按 UCT 把样本给更有威胁的路线。
-function select(arms: Arm[], sign: number): number {
-  if (!arms[0].visits) return 0;
-  if (!arms[1].visits) return 1;
-  const log = Math.log(arms[0].visits + arms[1].visits);
-  const ucb = (a: Arm) => sign * (a.sum / a.visits) + 180 * Math.sqrt(log / a.visits);
-  return ucb(arms[1]) > ucb(arms[0]) ? 1 : 0;
+/** 每层将每个已有场景推进一整轮，再引入一对新场景。 */
+export function* schedule(layers: number) {
+  for (let layer = 0; layer < layers; layer++)
+    for (let sample = 0; sample < 2 * (layer + 1); sample++)
+      yield { sample, depth: layer - Math.floor(sample / 2) };
 }
 
-export class ReplyTree {
-  private readonly replies = [arm(), arm()];
-  private readonly counters = [
-    [arm(), arm()],
-    [arm(), arm()],
-  ];
+export interface Trajectory {
+  state: GameState;
+  value: number;
+  score: number;
+}
 
-  select() {
-    const reply = select(this.replies, -1);
-    return { reply, counter: select(this.counters[reply], 1) };
-  }
+/** 从己方再次取得行动权的位置比较，只加入更远一轮的增量。终局直接取胜负。 */
+export function advance(
+  state: GameState,
+  value: number,
+  old: Trajectory | undefined,
+  depth: number,
+): Trajectory {
+  const score = old && !state.winner ? old.score + 0.65 ** depth * (value - old.value) : value;
+  return { state, value, score };
+}
 
-  update(score: number) {
-    const { reply, counter } = this.select();
-    for (const a of [this.replies[reply], this.counters[reply][counter]]) {
-      a.visits++;
-      a.sum += score;
-    }
-  }
+/** 同一场景下相减可抵消共同抽牌造成的波动。相对当前首选的收益扣除一个标准误。 */
+export function pairedValue(lines: Trajectory[], reference: Trajectory[]) {
+  const n = lines.length;
+  const mean = (xs: Trajectory[]) => xs.reduce((s, x) => s + x.score, 0) / n;
+  const value = mean(lines);
+  if (n === 1) return value;
+  const gain = value - mean(reference);
+  const sum = lines.reduce((s, line, i) => s + (line.score - reference[i].score - gain) ** 2, 0);
+  return value - Math.sqrt(sum / (n * (n - 1)));
 }
 
 /** 单个随机样本的胜负不能像已证实的必胜一样压倒其余全部场景。 */

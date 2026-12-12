@@ -1,8 +1,15 @@
 import { draftDecision } from './shrines';
 import { searchTurn, type Node } from './turn-tree';
-import { differentPlans, ReplyTree, rolloutValue } from './reply-tree';
+import {
+  advance,
+  differentPlans,
+  pairedValue,
+  rolloutValue,
+  schedule,
+  type Trajectory,
+} from './reply-tree';
 import { basePoint, deploymentRows, distance, other } from '../../engine/core/geometry';
-import { applyRuntimeCommand, inspectCommand } from '../../engine/commands/game';
+import { applyRuntimeCommand } from '../../engine/commands/game';
 import { importRuntimePosition } from '../../engine/runtime/position';
 import type { Command, GameState, Player, Point } from '../../engine/types';
 import {
@@ -148,30 +155,18 @@ function* expand(
   s: GameState,
   path: PlanStep[],
   level: Difficulty = ctx.difficulty,
-  trial?: { sample: number; raid: boolean },
+  trial?: number,
 ): Generator<void, Node[]> {
   const extreme = ctx.difficulty === 'extreme',
-    lean = !!trial,
-    salt = trial?.sample ?? 0,
+    lean = trial !== undefined,
+    salt = trial ?? 0,
     settings = DIFFICULTIES[level],
     result: Node[] = [],
     seen = new Set<string>();
   const work: (CandidateGroup & { index: number; accepted: number })[] = [];
-  const base = trial?.raid && !s.pending.length ? `base-${other(s.active)}` : null;
   for (const group of iterateCandidateGroups(s, level, lean)) {
     // 根需要保底合法命令，内部节点若在生成候选时到点，直接保留上一次完整估值。
     if (extreme && (lean || path.length) && stopped(ctx)) return [];
-    if (base && group.family.endsWith(':attack')) {
-      // 射手已打过基地时必须保留其他选择，不能因直攻候选非法而丢掉剩余推演。
-      const shot = group.commands.find(
-        (c) => c.targetId === base && inspectCommand(s, c).status !== 'invalid',
-      );
-      if (shot) {
-        work.length = 0;
-        work.push({ family: group.family, commands: [shot], keep: 1, index: 0, accepted: 0 });
-        break;
-      }
-    }
     let resolved: Command[] | undefined;
     work.push({
       family: group.family,
@@ -203,6 +198,22 @@ function* expand(
   }
   // 回合推演使用窄策略，不在每条原子命令上重复完整根搜索。
   if (lean) {
+    // 每组只取一招，目标与行动者用同一个即时收益排序。
+    for (const group of work) {
+      if (!extreme || !group.family.endsWith(':attack') || group.commands.length < 2) continue;
+      const commands = group.commands;
+      let best = 0,
+        priority = -Infinity;
+      for (const [i, command] of commands.entries()) {
+        const v = commandPriority(s, command);
+        if (v > priority) {
+          best = i;
+          priority = v;
+        }
+      }
+      [commands[0], commands[best]] = [commands[best], commands[0]];
+      group.priority = priority;
+    }
     work.sort(
       (a, b) =>
         (b.priority ?? commandPriority(s, b.commands[0])) -
@@ -422,13 +433,20 @@ function bestDiverse(ctx: Context, nodes: Node[], width: number, seen: Set<strin
 function selectForOwner(nodes: Node[], ctx: Context, owner: Player): Node | undefined {
   return nodes.sort((a, b) => (owner === ctx.side ? b.score - a.score : a.score - b.score))[0];
 }
+
+function drawOutcome(outcomes: Outcome[], draw: number) {
+  for (const out of outcomes) {
+    draw -= out.weight;
+    if (draw <= 0) return out.state;
+  }
+  return outcomes.at(-1)!.state;
+}
 /** 在预算内合法推演完整回合；对手反应按对抗处理，不能假定合作。概率节点只能在观察到该次样本结果后调整策略。 */
 function* rollout(
   ctx: Context,
   initial: GameState,
   owner: Player,
   scenario: number,
-  raid = false,
 ): Generator<void, GameState> {
   let state = initial;
   for (let i = 0; i < 100 && !state.winner; i++) {
@@ -437,25 +455,14 @@ function* rollout(
     const extreme = ctx.difficulty === 'extreme';
     if (extreme) ctx.first = other(owner);
     const mover = decisionOwner(state),
-      nodes = yield* expand(ctx, state, [], extreme ? 'extreme' : 'easy', {
-        sample: scenario,
-        raid,
-      });
+      nodes = yield* expand(ctx, state, [], extreme ? 'extreme' : 'easy', scenario);
     const choice = selectForOwner(nodes, ctx, mover);
     if (!choice) break;
     // 不按评分挑选推演样本，结果选择独立固定。
-    let draw =
+    const draw =
       (structuredSeed(scenarioKey(ctx, state, choice.path[0].command, scenario)) + 0.5) /
       4294967296;
-    let selected = choice.outcomes.at(-1)!;
-    for (const out of choice.outcomes) {
-      draw -= out.weight;
-      if (draw <= 0) {
-        selected = out;
-        break;
-      }
-    }
-    state = selected.state;
+    state = drawOutcome(choice.outcomes, draw);
   }
   return state;
 }
@@ -672,8 +679,8 @@ export function* search(
   const endCanWin = shortlist.some((n) => n.path[0].command.type === 'end');
   ctx.stopAt = endCanWin ? searchMax : max;
   ctx.deadline = fullDeadline;
-  let replyCandidates = 0,
-    replySamples = 0;
+  let replyCandidates = 0;
+  const samples = [0, 0, 0];
   if (
     replies &&
     !won &&
@@ -682,88 +689,70 @@ export function* search(
     choices.length > 1 &&
     !stopped(ctx)
   ) {
-    let active = shortlist.map((node) => ({ node, sum: 0, tree: new ReplyTree() }));
-    const rounds = extreme ? 10 : replyRoots;
+    let active = shortlist.map((node) => ({ node, lines: [] as Trajectory[] }));
     const reacting = extreme && s.active !== side;
     // 只采用完整成对场景；即使后续场景耗尽预算，
     // 已完成的首轮仍然有效，不能混入半回合评分或数量不等的样本。
-    for (let sample = 0; sample < rounds && !stopped(ctx); sample++) {
-      const roundScores: number[] = [];
+    for (const { sample, depth } of schedule(extreme ? 3 : 1)) {
+      if (stopped(ctx)) break;
+      const round: Trajectory[] = [];
       const roundDeadline = ctx.deadline;
+      const targetPly = s.ply + (reacting ? 1 : 2) + 2 * depth;
+      // 各路线使用同一分位点，每对新样本相隔半个单位区间。延伸已有场景时无需重抽。
+      const pair = extreme ? Math.floor(sample / 2) : sample;
+      let draw = depth
+        ? 0
+        : (structuredSeed([ctx.keys.fingerprint(s), 'reply', pair]) + 0.5) / 4294967296;
+      if (extreme && sample % 2 === 1) draw = (draw + 0.5) % 1;
       for (let index = 0; index < active.length; index++) {
         if (stopped(ctx)) break;
-        const { node, tree } = active[index];
-        const deep = extreme && sample >= 2;
-        const { reply, counter } = deep ? tree.select() : { reply: 0, counter: 0 };
-        // 配对的两个样本相隔半个单位区间，减少重复抽到同一战斗分支。
-        const pair = extreme ? Math.floor(sample / 2) : sample;
-        let draw = (structuredSeed([ctx.keys.fingerprint(s), 'reply', pair]) + 0.5) / 4294967296;
-        if (extreme && sample % 2 === 1) draw = (draw + 0.5) % 1;
-        let state = node.outcomes.at(-1)!.state;
-        for (const out of node.outcomes) {
-          draw -= out.weight;
-          if (draw <= 0) {
-            state = out.state;
-            break;
-          }
-        }
-        if (node.outcomes.length > 1) ctx.sampled++;
+        const { node, lines } = active[index];
+        const old = lines[sample];
+        let state = old?.state ?? drawOutcome(node.outcomes, draw);
+        if (!old && node.outcomes.length > 1) ctx.sampled++;
         // 困难档沿用均分时间片，极难在总截止前按整轮取舍。
         if (!extreme)
           ctx.deadline = Math.min(
             roundDeadline,
             time() + (roundDeadline - time()) / (shortlist.length - index),
           );
-        if (!reacting && !state.winner && state.active === side)
+        if ((old || !reacting) && !state.winner && state.active === side)
           state = yield* rollout(ctx, state, side, sample);
         if (!state.winner && state.active !== side)
-          state = yield* rollout(ctx, state, state.active, sample, reply === 1);
+          state = yield* rollout(ctx, state, state.active, sample);
         if (extreme) ctx.first = side;
         ctx.deadline = roundDeadline;
         if (
           state.winner ||
-          (state.active === side &&
-            state.ply >= s.ply + (reacting ? 1 : 2) &&
-            !state.pending.length)
+          (state.active === side && state.ply >= targetPly && !state.pending.length)
         ) {
-          ctx.replies++;
-          let score = value(ctx, state);
-          if (extreme) score = rolloutValue(score);
-          if (deep && !state.winner) {
-            const nextPly = state.ply + 1;
-            state = yield* rollout(ctx, state, side, sample, counter === 1);
-            if (
-              !state.winner &&
-              (state.ply !== nextPly || state.active === side || state.pending.length)
-            )
-              break;
-            ctx.first = other(side);
-            const future = rolloutValue(value(ctx, state));
-            score = state.winner ? future : score * 0.4 + future * 0.6;
-          }
-          roundScores.push(score);
+          if (!old) ctx.replies++;
+          const score = value(ctx, state);
+          round.push(advance(state, extreme ? rolloutValue(score) : score, old, depth));
         } else break;
       }
-      if (roundScores.length !== active.length) break;
-      replySamples++;
-      roundScores.forEach((score, index) => {
-        const row = active[index];
-        row.sum += score;
-        if (extreme && sample >= 2) row.tree.update(score);
+      if (round.length !== active.length) break;
+      samples[depth]++;
+      round.forEach((line, index) => {
+        active[index].lines[sample] = line;
       });
-      const scoreOf = ({ node, sum }: (typeof active)[number]) =>
-        extreme ? rolloutValue(node.score) * 0.4 + (sum / replySamples) * 0.6 : sum / replySamples;
-      choices = active
-        .map(({ node }, index) => ({
-          ...node,
-          score: scoreOf(active[index]),
-          replyTested: true,
+      const ranking = active
+        .map(({ node, lines }, index) => ({
+          index,
+          score: extreme
+            ? rolloutValue(node.score) * 0.4 + pairedValue(lines, active[0].lines) * 0.6
+            : lines.reduce((sum, line) => sum + line.score, 0) / lines.length,
         }))
         .sort((a, b) => b.score - a.score);
+      choices = ranking.map(({ index, score }) => ({
+        ...active[index].node,
+        score,
+        replyTested: true,
+      }));
       replyCandidates = shortlist.length;
       // 前两轮同场比较四条路线。只在下一整轮完成后才用决赛结果替换原表。
-      if (extreme && replySamples === 2 && active.length > 2)
-        active = [...active].sort((a, b) => scoreOf(b) - scoreOf(a)).slice(0, 2);
+      if (extreme && samples[0] === 2 && active.length > 2)
+        active = ranking.slice(0, 2).map(({ index }) => active[index]);
     }
   }
   if (extreme) ctx.first = other(s.active);
@@ -793,7 +782,8 @@ export function* search(
       selected = choices[0];
       endTurnImproved = true;
       // 已完成回应仍记入 replies，但它们没有用于选择这次替换结果。
-      replyCandidates = replySamples = 0;
+      replyCandidates = 0;
+      samples.fill(0);
     }
   }
   const plan = selected?.path ?? [];
@@ -836,7 +826,8 @@ export function* search(
       ...(extreme
         ? {
             replyFinalists: replyCandidates ? choices.length : 0,
-            counterSamples: Math.max(0, replySamples - 2),
+            counterSamples: samples[1],
+            deepSamples: samples[2],
           }
         : {}),
       simulations: ctx.count,
@@ -853,7 +844,7 @@ export function* search(
             ? 'time'
             : 'complete',
       replyCandidates,
-      replySamples,
+      replySamples: samples[0],
       selectedDepth: plan.length,
       endTurnChecks,
       endTurnImproved,

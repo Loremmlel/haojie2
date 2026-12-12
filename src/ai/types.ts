@@ -48,6 +48,7 @@ export interface Decision {
     replySamples?: number;
     replyFinalists?: number;
     counterSamples?: number;
+    deepSamples?: number;
     treeExpansions?: number;
     chanceExpansions?: number;
     opposingExpansions?: number;

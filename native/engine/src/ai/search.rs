@@ -13,7 +13,7 @@ use crate::{
     model::{Catalog, Command, State, Winner},
     runtime,
 };
-use reply_tree::{ReplyTree, rollout_value};
+use reply_tree::{Trajectory, rollout_value};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
@@ -263,7 +263,7 @@ fn expand(
     s: &SearchState,
     path: &[Step],
     level: Difficulty,
-    trial: Option<(usize, bool)>,
+    trial: Option<usize>,
 ) -> Result<Vec<Node>, String> {
     super::spatial::with_cache(s, || expand_inner(ctx, s, path, level, trial))
 }
@@ -272,10 +272,10 @@ fn expand_inner(
     s: &SearchState,
     path: &[Step],
     level: Difficulty,
-    trial: Option<(usize, bool)>,
+    trial: Option<usize>,
 ) -> Result<Vec<Node>, String> {
     let lean = trial.is_some();
-    let (salt, raid) = trial.unwrap_or_default();
+    let salt = trial.unwrap_or_default();
     let settings = level.settings();
     let extreme = ctx.difficulty == Difficulty::Extreme;
     let mut result = Vec::new();
@@ -304,35 +304,23 @@ fn expand_inner(
     if extreme && (lean || !path.is_empty()) && ctx.stopped() {
         return Ok(result);
     }
-    if raid && s.pending.is_empty() {
-        let base = format!("base-{}", 3 - s.active);
-        // 与 TS 一样先预检直攻，射手不能重复打基地时保留常规选择。
-        let mut shot = None;
-        'groups: for (i, (g, _, _)) in work.iter().enumerate() {
-            if !g.family.ends_with(":attack") {
-                continue;
-            }
-            for (j, cmd) in g.commands.iter().enumerate() {
-                if cmd.target_id.as_deref() == Some(base.as_str())
-                    && super::spatial::with_queries(s, |q| {
-                        crate::options::inspect(s, s.active, cmd, ctx.catalog, q)
-                    })? != "invalid"
-                {
-                    shot = Some((i, j));
-                    break 'groups;
-                }
-            }
-        }
-        if let Some((i, index)) = shot {
-            work.swap(0, i);
-            work.truncate(1);
-            work[0].0.commands.swap(0, index);
-            work[0].0.commands.truncate(1);
-        }
-    }
     if lean {
         let mut priorities = Vec::new();
         for (g, _, _) in &mut work {
+            // 窄推演每组只取一招，目标与行动者用同一个即时收益排序。
+            if extreme && g.family.ends_with(":attack") && g.commands.len() > 1 {
+                let mut best = 0;
+                let mut priority = f64::NEG_INFINITY;
+                for (i, cmd) in g.commands.iter().enumerate() {
+                    let value = command_priority(s, cmd, ctx.catalog);
+                    if value > priority {
+                        best = i;
+                        priority = value;
+                    }
+                }
+                g.commands.swap(0, best);
+                g.priority = Some(priority);
+            }
             priorities.push(g.priority.unwrap_or_else(|| {
                 command_priority(s, &g.commands(s, ctx.catalog)[0], ctx.catalog)
             }));
@@ -671,12 +659,21 @@ fn diverse(nodes: &[Node], width: usize, seen: &mut HashSet<Rc<str>>) -> Vec<Nod
     }
     chosen
 }
+fn draw_outcome(outcomes: &[Outcome], mut draw: f64) -> Rc<SearchState> {
+    let out = outcomes
+        .iter()
+        .find(|out| {
+            draw -= out.weight;
+            draw <= 0.
+        })
+        .unwrap_or_else(|| outcomes.last().unwrap());
+    Rc::clone(&out.state)
+}
 fn rollout(
     ctx: &mut Context,
     initial: &Rc<SearchState>,
     owner: usize,
     scenario: usize,
-    raid: bool,
 ) -> Result<Rc<SearchState>, String> {
     let mut state = Rc::clone(initial);
     for _ in 0..100 {
@@ -690,7 +687,7 @@ fn rollout(
         } else {
             Difficulty::Easy
         };
-        let mut nodes = expand(ctx, &state, &[], level, Some((scenario, raid)))?;
+        let mut nodes = expand(ctx, &state, &[], level, Some(scenario))?;
         nodes.sort_by(|a, b| {
             if mover == ctx.side {
                 b.score.total_cmp(&a.score)
@@ -701,22 +698,14 @@ fn rollout(
         let Some(choice) = nodes.first() else {
             break;
         };
-        let mut draw = (f64::from(crate::canonical::digest(&json!(ctx.scenario(
+        let draw = (f64::from(crate::canonical::digest(&json!(ctx.scenario(
             &state,
             &choice.path[0].command,
             scenario,
         ))) as u32)
             + 0.5)
             / 4294967296.;
-        let mut selected = choice.outcomes.last().unwrap();
-        for out in &choice.outcomes {
-            draw -= out.weight;
-            if draw <= 0. {
-                selected = out;
-                break;
-            }
-        }
-        state = Rc::clone(&selected.state);
+        state = draw_outcome(&choice.outcomes, draw);
     }
     Ok(state)
 }
@@ -978,84 +967,66 @@ pub fn decide(
     ctx.stop_at = if end_can_win { search_max } else { max };
     ctx.deadline = deadline;
     let mut reply_candidates = 0;
-    let mut reply_samples = 0;
+    let mut samples = [0; 3];
     if replies && !won && !synthesis && s.phase != "summon" && choices.len() > 1 && !ctx.stopped() {
         let shortlist: Vec<_> = indices.iter().map(|i| choices[*i].clone()).collect();
         let mut active: Vec<_> = shortlist
             .iter()
-            .map(|n| (n, 0., ReplyTree::default()))
+            .map(|n| (n, Vec::<Trajectory>::new()))
             .collect();
-        let rounds = if extreme { 10 } else { reply_roots };
         let reacting = extreme && s.active != side;
-        for sample in 0..rounds {
+        for (sample, depth) in reply_tree::schedule(if extreme { 3 } else { 1 }) {
             if ctx.stopped() {
                 break;
             }
             let mut round = Vec::new();
-            let deep = extreme && sample >= 2;
-            for (node, _, tree) in &active {
+            let target_ply = s.ply + if reacting { 1. } else { 2. } + 2. * depth as f64;
+            // 相同场景的各条路线共用一个分位点，延伸时直接使用上轮快照。
+            let pair = if extreme { sample / 2 } else { sample };
+            let mut draw = if depth == 0 {
+                (f64::from(
+                    crate::canonical::digest(&json!([s.fingerprint(), "reply", pair])) as u32,
+                ) + 0.5)
+                    / 4294967296.
+            } else {
+                0.
+            };
+            if extreme && sample % 2 == 1 {
+                draw = (draw + 0.5) % 1.;
+            }
+            for (node, lines) in &active {
                 if ctx.stopped() {
                     break;
                 }
-                let pair = if extreme { sample / 2 } else { sample };
-                let (reply, counter) = if deep { tree.select() } else { (0, 0) };
-                let mut draw =
-                    (f64::from(
-                        crate::canonical::digest(&json!([s.fingerprint(), "reply", pair])) as u32,
-                    ) + 0.5)
-                        / 4294967296.;
-                if extreme && sample % 2 == 1 {
-                    draw = (draw + 0.5) % 1.;
-                }
-                let mut state = Rc::clone(&node.outcomes.last().unwrap().state);
-                for out in &node.outcomes {
-                    draw -= out.weight;
-                    if draw <= 0. {
-                        state = Rc::clone(&out.state);
-                        break;
+                let old = lines.get(sample);
+                let mut state = if let Some(line) = old {
+                    Rc::clone(&line.state)
+                } else {
+                    if node.outcomes.len() > 1 {
+                        ctx.sampled += 1;
                     }
-                }
-                if node.outcomes.len() > 1 {
-                    ctx.sampled += 1;
-                }
-                if !reacting && !terminal(&state) && state.active == side {
-                    state = rollout(&mut ctx, &state, side, sample, false)?;
+                    draw_outcome(&node.outcomes, draw)
+                };
+                if (old.is_some() || !reacting) && !terminal(&state) && state.active == side {
+                    state = rollout(&mut ctx, &state, side, sample)?;
                 }
                 if !terminal(&state) && state.active != side {
-                    state = rollout(&mut ctx, &state, state.active, sample, reply == 1)?;
+                    state = rollout(&mut ctx, &state, state.active, sample)?;
                 }
                 if extreme {
                     ctx.first = side;
                 }
                 if terminal(&state)
-                    || (state.active == side
-                        && state.ply >= s.ply + if reacting { 1. } else { 2. }
-                        && state.pending.is_empty())
+                    || (state.active == side && state.ply >= target_ply && state.pending.is_empty())
                 {
-                    ctx.replies += 1;
+                    if old.is_none() {
+                        ctx.replies += 1;
+                    }
                     let mut score = ctx.value(&state);
                     if extreme {
                         score = rollout_value(score);
                     }
-                    if deep && !terminal(&state) {
-                        let next_ply = state.ply + 1.;
-                        state = rollout(&mut ctx, &state, side, sample, counter == 1)?;
-                        if !terminal(&state)
-                            && (state.ply != next_ply
-                                || state.active == side
-                                || !state.pending.is_empty())
-                        {
-                            break;
-                        }
-                        ctx.first = 3 - side;
-                        let future = rollout_value(ctx.value(&state));
-                        score = if terminal(&state) {
-                            future
-                        } else {
-                            score * 0.4 + future * 0.6
-                        };
-                    }
-                    round.push(score);
+                    round.push(Trajectory::advance(state, score, old, depth));
                 } else {
                     break;
                 }
@@ -1063,33 +1034,40 @@ pub fn decide(
             if round.len() != active.len() {
                 break;
             }
-            reply_samples += 1;
-            for (i, score) in round.iter().enumerate() {
-                active[i].1 += score;
-                if deep {
-                    active[i].2.update(*score);
+            samples[depth] += 1;
+            for ((_, lines), line) in active.iter_mut().zip(round) {
+                if depth == 0 {
+                    lines.push(line);
+                } else {
+                    lines[sample] = line;
                 }
             }
-            let score_of = |(n, sum, _): &(&Node, f64, ReplyTree)| {
+            let reference = &active[0].1;
+            let score_of = |(n, lines): &(&Node, Vec<Trajectory>)| {
                 if extreme {
-                    rollout_value(n.score) * 0.4 + sum / reply_samples as f64 * 0.6
+                    rollout_value(n.score) * 0.4 + reply_tree::paired_value(lines, reference) * 0.6
                 } else {
-                    sum / reply_samples as f64
+                    lines.iter().map(|line| line.score).sum::<f64>() / lines.len() as f64
                 }
             };
-            choices = active
+            let scores: Vec<_> = active.iter().map(score_of).collect();
+            let mut ranking: Vec<_> = (0..active.len()).collect();
+            ranking.sort_by(|a, b| scores[*b].total_cmp(&scores[*a]));
+            choices = ranking
                 .iter()
-                .map(|row| Node {
-                    score: score_of(row),
-                    ..row.0.clone()
+                .map(|&i| Node {
+                    score: scores[i],
+                    ..active[i].0.clone()
                 })
                 .collect();
-            choices.sort_by(|a, b| b.score.total_cmp(&a.score));
             reply_candidates = shortlist.len();
             // 首轮淘汰后若只完成一部分决赛，沿用上一次完整的比较。
-            if extreme && reply_samples == 2 && active.len() > 2 {
-                active.sort_by(|a, b| score_of(b).total_cmp(&score_of(a)));
-                active.truncate(2);
+            if extreme && samples[0] == 2 && active.len() > 2 {
+                active = ranking
+                    .iter()
+                    .take(2)
+                    .map(|&i| (active[i].0, std::mem::take(&mut active[i].1)))
+                    .collect();
             }
         }
     }
@@ -1127,10 +1105,11 @@ pub fn decide(
             selected = Some(audit[0].clone());
             improved = true;
             reply_candidates = 0;
-            reply_samples = 0;
+            samples = [0; 3];
         }
     }
     let plan = selected.map(|n| n.path).unwrap_or_default();
+    let reply_samples = samples[0];
     let mut result = json!({"command":plan.first().map(|p|&p.command),"plan":plan.iter().map(|p|json!({"before":p.before,"command":&p.command})).collect::<Vec<_>>(),
         "stats":{"simulations":ctx.count,"candidates":ctx.candidates,"depth":ctx.depth,"replies":ctx.replies,"sampled":ctx.sampled,"exhausted":exhausted||ctx.stopped(),"mode":if timed{"timed"}else{"work"},"stopReason":if node_limit||ctx.count>=max{"nodes"}else if ctx.stopped(){"time"}else{"complete"},"replyCandidates":reply_candidates,"replySamples":reply_samples,"selectedDepth":plan.len(),"endTurnChecks":checks,"endTurnImproved":improved}});
     if let Some(stats) = tree_stats {
@@ -1140,7 +1119,8 @@ pub fn decide(
             .append(json!(stats).as_object_mut().unwrap());
     }
     if extreme {
-        result["stats"]["counterSamples"] = json!((reply_samples as usize).saturating_sub(2));
+        result["stats"]["counterSamples"] = json!(samples[1]);
+        result["stats"]["deepSamples"] = json!(samples[2]);
         result["stats"]["replyFinalists"] = json!(if reply_candidates > 0 {
             choices.len()
         } else {

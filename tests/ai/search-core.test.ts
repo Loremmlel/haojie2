@@ -19,7 +19,7 @@ import { siege } from '../../src/ai/evaluation/exchange';
 import { explainEvaluation } from '../../src/ai/evaluation/evaluate';
 import { decisionOwner, imagined, observe, planKey, positionKey } from '../../src/ai/observation';
 import { decide } from '../../src/ai/planning/search';
-import { differentPlans, ReplyTree } from '../../src/ai/planning/reply-tree';
+import { advance, differentPlans, pairedValue, schedule } from '../../src/ai/planning/reply-tree';
 import { distribution } from '../../src/ai/simulation/simulate';
 import { createStateKeys } from '../../src/ai/simulation/state-key';
 import { structuredKey, structuredSeed } from '../../src/ai/simulation/structured-key';
@@ -229,19 +229,19 @@ test('极难预判直行侠下一次移动的射击位置，挡路和还击改�
   }
 });
 
-function homeDefense(enemy: Kind, y: number, fighter: Kind) {
+function homeDefense(enemy: Kind, y: number) {
   const s = fixture();
   s.active = 2;
   s.ply = 8;
   s.turns = { 1: 4, 2: 4 };
   s.heads = { 1: 0, 2: 0 };
   add(s, enemy, 1, 5, y);
-  card(s, fighter);
   return s;
 }
 
 test('极难后手在基地满血时也会挡住持续攻击，并留下还击机会', () => {
-  const s = homeDefense(26, 9, 5);
+  const s = homeDefense(26, 9);
+  card(s, 5);
   assert.equal(baseThreat(s, 2), 20);
   const d = decide(observe(s), 2, 'extreme', { mode: 'work', simulations: 700 });
   assert.equal(d.command?.type, 'deploy');
@@ -253,11 +253,13 @@ test('极难后手在基地满血时也会挡住持续攻击，并留下还击�
 });
 
 test('极难模拟射手直攻后会跳过同一目标，继续推演其余合法行动', () => {
-  const s = homeDefense(13, 7, 9);
+  const s = homeDefense(13, 7);
+  card(s, 9);
   const d = decide(observe(s), 2, 'extreme', { mode: 'work', simulations: 1600 });
-  assert.equal(d.stats.replySamples, 10);
-  assert.equal(d.stats.counterSamples, 8);
-  assert.equal(d.stats.replies, 24);
+  assert.equal(d.stats.replySamples, 6);
+  assert.equal(d.stats.counterSamples, 4);
+  assert.equal(d.stats.deepSamples, 2);
+  assert.equal(d.stats.replies, 16);
   assert.ok(d.command && isLegal(s, d.command));
 });
 
@@ -284,7 +286,7 @@ test('极难按暴击概率估算基地集火，最低伤害足够时才按满�
   }
 });
 
-test('跨回合搜索优先比较不同目标，UCT 对手取低分、己方反击取高分', () => {
+test('跨回合搜索优先比较不同目标，同一组集火只有顺序不同时也能补齐名额', () => {
   const line = (score: number, ...targets: string[]) => ({
     score,
     root: targets[0],
@@ -300,14 +302,44 @@ test('跨回合搜索优先比较不同目标，UCT 对手取低分、己方反�
     c = line(180, 'base-2');
   assert.deepEqual(differentPlans([a, b, c], 2), [a, c]);
   assert.deepEqual(differentPlans([a, b], 2), [a, b]);
-  const tree = new ReplyTree();
-  assert.deepEqual(tree.select(), { reply: 0, counter: 0 });
-  tree.update(400);
-  assert.deepEqual(tree.select(), { reply: 1, counter: 0 });
-  tree.update(-400);
-  assert.deepEqual(tree.select(), { reply: 1, counter: 1 });
-  tree.update(-150);
-  assert.deepEqual(tree.select(), { reply: 1, counter: 1 });
+});
+
+test('跨回合加深复用原场景，延伸只计增量，真实终局覆盖中间估值', () => {
+  const depths: number[][] = [];
+  for (const { sample, depth } of schedule(3)) (depths[sample] ??= []).push(depth);
+  assert.deepEqual(depths, [[0, 1, 2], [0, 1, 2], [0, 1], [0, 1], [0], [0]]);
+  const s = fixture();
+  const early = advance(s, 100, undefined, 0);
+  const middle = advance(s, -100, early, 1);
+  const late = advance(s, 100, middle, 2);
+  assert.equal(early.score, 100);
+  assert.equal(middle.score, -30);
+  assert.ok(Math.abs(late.score - 54.5) < 1e-9);
+  assert.equal(advance({ ...s, winner: 2 }, -3200, middle, 2).score, -3200);
+  assert.equal(advance({ ...s, winner: 'draw' }, 0, middle, 2).score, 0);
+});
+
+test('换招看同场收益的波动，共同的抽牌起伏不影响比较', () => {
+  const s = fixture();
+  const lines = (...scores: number[]) => scores.map((score) => advance(s, score, undefined, 0));
+  const reference = lines(-300, 300);
+  assert.equal(pairedValue(lines(10), lines(0)), 10);
+  assert.equal(pairedValue(lines(-290, 310), reference), 10);
+  assert.equal(pairedValue(lines(-310, 330), reference), -10);
+  assert.equal(pairedValue(lines(-10, 30), lines(0, 0)), -10);
+});
+
+test('极难后手挡住下一击的同时，能把破法者送到可还击基地的位置', () => {
+  let s = homeDefense(26, 9);
+  s.bases = { 1: 50, 2: 20 };
+  add(s, 'u4', 2, 5, 6);
+  card(s, 16);
+  assert.equal(baseThreat(s, 2), 20);
+  const d = decide(observe(s), 2, 'extreme', { mode: 'work', simulations: 1600 });
+  for (const step of d.plan) s = applyCommand(s, step.command);
+  if (s.active === 2) s = applyCommand(s, { type: 'end' });
+  assert.equal(baseThreat(s, 2), 0);
+  assert.equal(baseThreat(s, 1), 10);
 });
 
 test('极难逐步限时，固定工作量可对拍，超时仍返回合法一步', (t) => {
@@ -433,13 +465,15 @@ test('极难连续部署保留安全落点，回应先公平比较四条路线�
   assert.equal(partial.stats.replySamples, 2);
   assert.equal(partial.stats.replyFinalists, 4);
   assert.equal(partial.stats.counterSamples, 0);
-  assert.ok(partial.stats.replies > 8);
+  assert.equal(partial.stats.replies, 8);
+  assert.equal(partial.stats.deepSamples, 0);
   const result = decide(observe(s), 2, 'extreme', { mode: 'work', simulations: 1600 });
   assert.equal(result.stats.replyCandidates, 4);
   assert.equal(result.stats.replyFinalists, 2);
-  assert.equal(result.stats.replySamples, 10);
-  assert.equal(result.stats.counterSamples, 8);
-  assert.equal(result.stats.replies, 4 * 2 + 2 * 8);
+  assert.equal(result.stats.replySamples, 6);
+  assert.equal(result.stats.counterSamples, 4);
+  assert.equal(result.stats.deepSamples, 2);
+  assert.equal(result.stats.replies, 4 * 2 + 2 * 4);
   for (const step of result.plan) s = applyCommand(s, step.command);
   assert.equal(s.hands[2].length, 0);
   for (const u of s.units.filter((u) => u.owner === 2)) assert.equal(incoming(s, u), 0);

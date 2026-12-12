@@ -1,5 +1,5 @@
-//! 与 TS 的 reply-tree.ts 对应。按整回合策略展开对手回应、己方反击两层。
-use super::{Command, HashSet, Node};
+//! 与 TS 的 reply-tree.ts 对应。在共同的随机场景上交替增加样本和推演深度。
+use super::{Command, HashSet, Node, Rc, SearchState, terminal};
 
 fn goal(c: &Command) -> (&str, &str) {
     (
@@ -37,43 +37,49 @@ pub(super) fn different_plans(choices: &[Node], count: usize) -> Vec<usize> {
     indices
 }
 
-#[derive(Default, Clone, Copy)]
-struct Arm {
-    visits: usize,
-    sum: f64,
+// 每层将每个已有场景向前推进一整轮，再引入一对新场景。
+pub(super) fn schedule(layers: usize) -> impl Iterator<Item = (usize, usize)> {
+    (0..layers).flat_map(|layer| (0..2 * (layer + 1)).map(move |i| (i, layer - i / 2)))
 }
 
-fn select(arms: &[Arm; 2], sign: f64) -> usize {
-    if arms[0].visits == 0 {
-        return 0;
-    }
-    if arms[1].visits == 0 {
-        return 1;
-    }
-    let log = ((arms[0].visits + arms[1].visits) as f64).ln();
-    let ucb = |a: Arm| sign * (a.sum / a.visits as f64) + 180. * (log / a.visits as f64).sqrt();
-    usize::from(ucb(arms[1]) > ucb(arms[0]))
+pub(super) struct Trajectory {
+    pub state: Rc<SearchState>,
+    pub score: f64,
+    value: f64,
 }
 
-#[derive(Default)]
-pub(super) struct ReplyTree {
-    replies: [Arm; 2],
-    counters: [[Arm; 2]; 2],
-}
-
-impl ReplyTree {
-    pub fn select(&self) -> (usize, usize) {
-        let reply = select(&self.replies, -1.);
-        (reply, select(&self.counters[reply], 1.))
-    }
-
-    pub fn update(&mut self, score: f64) {
-        let (reply, counter) = self.select();
-        for a in [&mut self.replies[reply], &mut self.counters[reply][counter]] {
-            a.visits += 1;
-            a.sum += score;
+impl Trajectory {
+    pub fn advance(state: Rc<SearchState>, value: f64, old: Option<&Self>, depth: usize) -> Self {
+        // 从同一方再次取得行动权的位置比较。只加入更远一轮带来的增量，终局直接取胜负。
+        let score = match old {
+            Some(prev) if !terminal(&state) => {
+                prev.score + 0.65f64.powi(depth as i32) * (value - prev.value)
+            }
+            _ => value,
+        };
+        Self {
+            state,
+            score,
+            value,
         }
     }
+}
+
+// 同一场景下相减可抵消共同抽牌造成的波动。相对当前首选的收益扣除一个标准误。
+pub(super) fn paired_value(lines: &[Trajectory], reference: &[Trajectory]) -> f64 {
+    let n = lines.len() as f64;
+    let mean = |xs: &[Trajectory]| xs.iter().map(|x| x.score).sum::<f64>() / n;
+    let value = mean(lines);
+    if n == 1. {
+        return value;
+    }
+    let gain = value - mean(reference);
+    let sum = lines
+        .iter()
+        .zip(reference)
+        .map(|(a, b)| (a.score - b.score - gain).powi(2))
+        .sum::<f64>();
+    value - (sum / (n * (n - 1.))).sqrt()
 }
 
 // 单个随机样本的胜负和已验证的必胜分开处理。
