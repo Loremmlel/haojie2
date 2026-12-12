@@ -1,11 +1,13 @@
 """冻结权重、配对换边评测；超限与失败不计作平局。"""
 
+import gzip
 import json
 import math
 import os
 from pathlib import Path
 import time
 from collections import Counter, deque
+from functools import partial
 
 import numpy as np
 import psutil
@@ -16,7 +18,7 @@ from .native_pool import NativePool
 from .profiling import Profile
 from .runtime.compute import Inference
 from .runtime.config import CHECKPOINT_FORMAT, Config
-from .runtime.storage import atomic_json
+from .runtime.storage import atomic_json, replace_saved_file
 
 def checkpoint_weights(saved):
     fmt = saved.get("format")
@@ -193,6 +195,7 @@ def play_game(
     max_commands,
     progress=None,
     depth=2,
+    on_move=None,
 ):
     model.eval()
     if other is not None:
@@ -210,7 +213,7 @@ def play_game(
         evaluation_seconds=0,
     )
 
-    with NativePool(config) as pool:
+    with NativePool(config, audit=on_move is not None) as pool:
         pool.assign(
             0,
             game,
@@ -223,6 +226,9 @@ def play_game(
                 with batch:
                     runner.infer(batch)
             records = pool.take_records()
+            if on_move is not None:
+                for record in records:
+                    on_move(record)
             ended = next((r for r in records if r["done"]), None)
             pool.ack_records([r["lane"] for r in records])
             if ended is not None:
@@ -230,6 +236,7 @@ def play_game(
                     winner=ended["info"]["winner"],
                     steps=ended["steps"],
                     ply=ended["info"]["ply"],
+                    truncation=ended["truncation"],
                     seconds=time.perf_counter() - started,
                 )
             if progress and records and time.perf_counter() - last_progress >= 10:
@@ -262,6 +269,7 @@ def play_frozen_pairs(
     progress=None,
     parallel_games=16,
     shared=None,
+    on_move=None,
 ):
     """并行推进固定镜像局。同一公开局面的两边共用预算，截止时逐局保留棋谱与未知结果。"""
     if (
@@ -286,7 +294,7 @@ def play_frozen_pairs(
     active, done = {}, 0
     start = last_progress = time.monotonic()
     deadline = start + seconds
-    with NativePool(config) as pool:
+    with NativePool(config, audit=on_move is not None) as pool:
 
         def fill(lane):
             if not waiting:
@@ -324,6 +332,8 @@ def play_frozen_pairs(
             for record in records:
                 lane = record["lane"]
                 row, moves, _ = active[lane]
+                if on_move is not None:
+                    on_move(row, record)
                 moves.append(record["command"])
                 info = record["info"]
                 active[lane] = row, moves, info["ply"]
@@ -384,6 +394,38 @@ def play_frozen_pairs(
         )
 
 
+def _review_move(record):
+    """仅摘录正式命令、执行后的公开局势和模型根搜索，不转存环境或随机流。"""
+    info, audit = record["info"], record["audit"]
+    learner = record["game"]["learner"]
+    # 只有模型走子才有根估值。反应可能临时换边，不能按回合奇偶推断行动方。
+    model_move = "root_value" in audit
+    base, units, hp, heads = info["metrics"]
+    move = dict(
+        step=record["steps"],
+        actor=learner if model_move else 3 - learner,
+        command=record["command"],
+        after=dict(
+            ply=info["ply"],
+            actor=info["actor"],
+            winner=info["winner"],
+            base_hp_diff=base * 40,
+            unit_count_diff=units * 4,
+            unit_hp_diff=hp * 80,
+            heads_diff=heads * 4,
+        ),
+    )
+    if model_move:
+        move["search"] = {
+            key: audit[key]
+            for key in (
+                "root_value", "visits", "boundaries", "cutoffs", "cycles",
+                "inherited", "max_depth", "proven", "proposed", "edges",
+            )
+        }
+    return move
+
+
 def evaluate_round(directory, shared=None):
     from .runtime.evaluation import round_results
 
@@ -404,7 +446,24 @@ def evaluate_round(directory, shared=None):
     ledger = directory / "results.jsonl"
     status["results"] = round_results(directory)
     status["completed"] = len(status["results"])
-    finished = {(r["difficulty"], r["pair"], r["learner"]) for r in status["results"]}
+
+    def game_key(row):
+        return row["difficulty"], row["pair"], row["learner"]
+
+    finished = {game_key(r) for r in status["results"]}
+    logs = {}
+
+    def log_move(row, record):
+        key = game_key(row)
+        if key not in logs:
+            difficulty, pair, learner = key
+            path = directory / f"{difficulty}-pair{pair + 1}-p{learner}.jsonl.gz"
+            temp = path.with_suffix(".gz.tmp")
+            stream = gzip.open(temp, "wt", compresslevel=1, encoding="utf-8")
+            logs[key] = path, temp, stream
+        stream = logs[key][2]
+        line = json.dumps(_review_move(record), ensure_ascii=False, separators=(",", ":"))
+        stream.write(line + "\n")
 
     def report():
         status["summary"] = (
@@ -414,6 +473,25 @@ def evaluate_round(directory, shared=None):
         )
         atomic_json(directory / "status.json", status)
         atomic_json(directory.parent / "status.json", status)
+
+    def write_result(output, row, result):
+        record = {k: v for k, v in row.items() if k not in ("left", "right")}
+        record.update(
+            result, version=manifest["version"], simulations=manifest["simulations"]
+        )
+        record.pop("commands", None)
+        key = game_key(row)
+        if key in logs and not result.get("error"):
+            path, temp, stream = logs[key]
+            stream.close()
+            replace_saved_file(temp, path)
+            del logs[key]
+            record["replay"] = path.name
+        output.write(json.dumps(record) + "\n")
+        output.flush()
+        status["results"].append(record)
+        status["completed"] += 1
+        report()
 
     try:
         atomic_json(
@@ -434,7 +512,7 @@ def evaluate_round(directory, shared=None):
                 for r in paired_games(
                     manifest["seed"], manifest["games"], tuple(map(str, opponents))
                 )
-                if (r["difficulty"], r["pair"], r["learner"]) not in finished
+                if game_key(r) not in finished
             ]
             if rows and (shared is None or not shared.stopping.is_set()):
                 paths = [(manifest["version"], directory / "model.pt")]
@@ -473,17 +551,9 @@ def evaluate_round(directory, shared=None):
                         float("inf"),
                         progress=progress_batch,
                         shared=shared,
+                        on_move=None if history else log_move,
                     ):
-                        result.pop("commands", None)
-                        record = {
-                            k: v for k, v in row.items() if k not in ("left", "right")
-                        }
-                        record.update(result, version=manifest["version"], simulations=manifest["simulations"])
-                        output.write(json.dumps(record) + "\n")
-                        output.flush()
-                        status["results"].append(record)
-                        status["completed"] += 1
-                        report()
+                        write_result(output, row, result)
             complete = status["completed"] == status["total"]
             status.update(state="completed" if complete else "queued", current=None)
             if complete:
@@ -499,7 +569,7 @@ def evaluate_round(directory, shared=None):
                     manifest["seed"], manifest["games"], tuple(map(str, opponents))
                 )
             ):
-                if (row["difficulty"], row["pair"], row["learner"]) in finished:
+                if game_key(row) in finished:
                     continue
                 if history and previous_opponent != row["difficulty"]:
                     other = load(directory / f"opponent-{row['difficulty']}.pt", device)
@@ -521,15 +591,11 @@ def evaluate_round(directory, shared=None):
                         manifest["max_commands"],
                         progress,
                         depth=manifest.get("depth", 2),
+                        on_move=None if history else partial(log_move, row),
                     )
                 except Exception as error:
                     result = {"winner": None, "error": str(error)}
-                record = {**row, **result, "version": manifest["version"], "simulations": manifest["simulations"]}
-                output.write(json.dumps(record) + "\n")
-                output.flush()
-                status["results"].append(record)
-                status["completed"] += 1
-                report()
+                write_result(output, row, result)
         status.update(state="completed", current=None, finished_at=time.time())
         report()
         return True
@@ -537,6 +603,11 @@ def evaluate_round(directory, shared=None):
         status.update(state="failed", error=str(error), finished_at=time.time())
         report()
         raise
+    finally:
+        # 停训交接会从头重开未完成局，不能把两次执行拼成一份棋谱。
+        for _, temp, stream in logs.values():
+            stream.close()
+            temp.unlink(missing_ok=True)
 
 
 def evaluate(args):

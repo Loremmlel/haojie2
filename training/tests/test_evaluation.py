@@ -1,6 +1,8 @@
 """镜像统计、独立调度与真实原生评测边界。"""
 
 from concurrent.futures import Future
+import gzip
+import json
 import os
 from pathlib import Path
 import tempfile
@@ -35,6 +37,70 @@ from training.tests.helpers import tiny_config
 
 
 class EvaluationTests(unittest.TestCase):
+    def check_replays(self, job, results):
+        self.assertEqual(len({r["replay"] for r in results}), len(results))
+        self.assertFalse(list(job.glob("*.tmp")))
+        for result in results:
+            self.assertNotIn("commands", result)
+            self.assertEqual(result["truncation"], "command_limit")
+            with gzip.open(job / result["replay"], "rt", encoding="utf-8") as stream:
+                moves = [json.loads(line) for line in stream]
+            self.assertEqual(len(moves), result["steps"])
+            with Environment(result["seed"]) as env:
+                info = env.call("info")
+                for step, move in enumerate(moves, 1):
+                    self.assertEqual((move["step"], move["actor"]), (step, info["actor"]))
+                    self.assertEqual("search" in move, info["actor"] == result["learner"])
+                    if "search" in move:
+                        candidates = move["search"]["edges"]
+                        self.assertIn(move["command"], [e["command"] for e in candidates])
+                    self.assertNotRegex(json.dumps(move), '"(rng_after|seed|environment|snapshot)"')
+                    info = env.call("apply", command=move["command"])
+                    self.assertFalse(info.get("rejected"))
+                    after = move["after"]
+                    for key in ("ply", "actor", "winner"):
+                        self.assertEqual(after[key], info[key])
+                    fields = ("base_hp_diff", "unit_count_diff", "unit_hp_diff", "heads_diff")
+                    for k, scale, value in zip(fields, (40, 4, 80, 4), info["metrics"]):
+                        self.assertAlmostEqual(after[k], scale * value)
+                self.assertEqual((info["ply"], info["winner"]), (result["ply"], result["winner"]))
+
+    def test_shared_teacher_round_replays_survive_handoff(self):
+        torch.set_num_threads(1)
+        net = Network(tiny_config(16)).eval()
+        local = Mock()
+
+        def serve(op, **data):
+            if op == "round_models":
+                return [net]
+            return data["runner"].infer(data["batch"])
+
+        local.call.side_effect = serve
+        with tempfile.TemporaryDirectory() as directory:
+            job = Path(directory) / "evaluations" / "round-test"
+            job.mkdir(parents=True)
+            atomic_json(job / "round.json", dict(
+                version=17, started_at=time.time(), seed=71, games=2,
+                simulations=2, depth=2, max_commands=5, device="cpu",
+            ))
+            shared = SharedRounds(local)
+            try:
+                def interrupt(*args, **kwargs):
+                    yield next(play_frozen_pairs(*args, **kwargs))
+
+                with patch("training.haojie.evaluation.play_frozen_pairs", side_effect=interrupt):
+                    self.assertFalse(evaluate_round(job, shared))
+                first = read_evaluation(directory)["results"]
+                self.assertEqual(len(first), 1)
+                self.check_replays(job, first)
+                self.assertTrue(evaluate_round(job, shared))
+                results = read_evaluation(directory)["results"]
+                self.assertEqual(len(results), 6)
+                self.assertEqual(results[:1], first)
+                self.check_replays(job, results)
+            finally:
+                shared.close()
+
     def test_shared_round_hands_off_unfinished_pairs_and_resumes(self):
         torch.set_num_threads(1)
         net = Network(tiny_config(32)).eval()
@@ -90,6 +156,7 @@ class EvaluationTests(unittest.TestCase):
             status = read_evaluation(directory, "history-evaluations")
             self.assertEqual((status["state"], status["completed"]), ("completed", 2))
             self.assertEqual({r["learner"] for r in status["results"]}, {1, 2})
+            self.assertFalse(any("replay" in r for r in status["results"]))
             self.assertIn("round_infer", calls)
 
     def test_v9_average_counts_and_single_bf16_rounding(self):
@@ -394,6 +461,7 @@ class EvaluationTests(unittest.TestCase):
             self.assertEqual(status["state"], "completed")
             self.assertEqual(status["completed"], 12)
             self.assertEqual(len((job / "results.jsonl").read_text().splitlines()), 12)
+            self.check_replays(job, status["results"])
             self.assertTrue(
                 all(
                     r["winner"] is None and not r.get("error")
