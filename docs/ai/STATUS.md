@@ -6,7 +6,7 @@
 - [模型、三档搜索、策略与课程](TRAINING.md)
 - [线程、数据所有权与恢复协议](TRAINING-RUNTIME.md)
 - [Web 控制与热调](TRAINING-WEB.md)
-- [三档手工 AI](AI.md)、[TS/Rust 对应](RUNTIME.md)
+- [四档手工 AI](AI.md)、[TS/Rust 对应](RUNTIME.md)。极难使用每步 3 秒预算，独立评测选择 `--opponent extreme`，定时轮次仍为原三档。
 
 ## 当前默认配置
 

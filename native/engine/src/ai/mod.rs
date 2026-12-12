@@ -1,7 +1,8 @@
-//! 普通局三档手工策略的 Rust 移植；逐模块与 TS 固定工作量结果对照。
+//! 普通局手工策略的 Rust 移植；逐模块与 TS 固定工作量结果对照。
 pub mod candidates;
 pub mod distribution;
 pub mod evaluation;
+mod exchange;
 pub mod keys;
 pub mod ranking;
 pub mod search;

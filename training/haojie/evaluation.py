@@ -616,7 +616,7 @@ def evaluate(args):
     torch.set_num_threads(1)
     device = device_for_bf16(args.device)
     model = load(args.checkpoint, device)
-    scripted = args.opponent in ("easy", "medium", "hard")
+    scripted = args.opponent in ("easy", "medium", "hard", "extreme")
     other = None if scripted else load(args.opponent, device)
     path = Path(args.output)
     path.parent.mkdir(parents=True, exist_ok=True)

@@ -1,10 +1,11 @@
 import type { Player } from '../engine/types';
+import type { Difficulty } from '../ai/types';
 /** 对局元数据而非战斗状态；保存的模式不影响伤害或随机结果。 */
 export interface MatchSettings {
   mode: 'local' | 'ai';
   rules?: 'classic' | 'shrine';
   human: Player;
-  difficulty: 'easy' | 'medium' | 'hard';
+  difficulty: Difficulty;
 }
 export const LOCAL_MATCH: MatchSettings = { mode: 'local', human: 1, difficulty: 'medium' };
 export function validMatch(v: unknown): v is MatchSettings {
@@ -14,6 +15,6 @@ export function validMatch(v: unknown): v is MatchSettings {
     ['local', 'ai'].includes(m.mode) &&
     (m.rules === undefined || ['classic', 'shrine'].includes(m.rules)) &&
     [1, 2].includes(m.human) &&
-    ['easy', 'medium', 'hard'].includes(m.difficulty)
+    ['easy', 'medium', 'hard', 'extreme'].includes(m.difficulty)
   );
 }

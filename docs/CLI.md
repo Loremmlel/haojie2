@@ -8,10 +8,10 @@
 
 ```bash
 npm ci
-npm run play:cli -- --new --seed 20260907 --human 1 --difficulty hard --save artifacts/my-match.json
+node --import tsx scripts/ai/play.ts --new --seed 20260907 --human 1 --difficulty extreme --save artifacts/my-match.json
 ```
 
-可执先或后；难度为`easy`、`medium`、`hard`。`--new`明确创建新局并替换指定存档/回放；不带它会读取已有的`--save`。使用`--load`可载入网页导出的JSON。不要同时用浏览器或两个CLI进程改写同一存档。
+可执先或后，难度为 `easy`、`medium`、`hard`、`extreme`（极难）。`--new` 明确创建新局并替换指定存档/回放，不带它会读取已有的 `--save`。使用 `--load` 可载入网页导出的 JSON。不要同时用浏览器或两个 CLI 进程改写同一存档。
 
 ## 操作
 
@@ -54,9 +54,9 @@ npm run play:cli -- --save artifacts/my-match.json --command 'go'
 
 ## 搜索与记录
 
-CLI没有人为的观战延时，但AI仍使用与页面相同的回合共享计算预算。所有思考只读取公开Observation，不读真实PRNG。默认`--mode work`按固定工作量运行，网页同样采用此模式；`--nodes 700 --mode work`用于覆盖节点额度。相同公开局面、算法版本、难度与有效预算可跨负载复现选招；运行时长不保证相同。显式`--ms 1000`会选择timed模式，也可写`--mode timed --ms 1000`；限时模式不保证逐字相同。`--mode work`可覆盖`--ms`的默认模式选择。重新打开CLI会重建内存中的回合预算/计划缓存，因此逐步`--command`与一个持续交互进程不保证获得完全相同的有效预算。
+CLI 省去观战延时，计算预算与页面一致。简单、中等、困难默认按回合共享固定工作量。极难默认 `--mode timed`，每步独立预算 3 秒，可用 `--ms 1000` 缩短。限时模式的搜索进度受机器负载影响。要复现选招可用 `--mode work`，需要限定工作量时再加 `--nodes 700`。重新打开 CLI 会重建内存中的回合预算和计划缓存。
 
-存档旁会写入`.jsonl`回放。记录包含初始Session、每条实际命令、操作方、前后公开指纹、事件及可选评分trace；初始Session有真实随机状态是为了回放，与送给AI的Observation分开。trace列出候选顺序、分值分项、概率分支、策反/处决承载者和可达目标；候选的`score/stage=reply`是完整成对回应的均分，`outcomes`仍描述己方计划末尾的概率分支，不能把两者当作同一阶段。`stats.replyCandidates/replySamples`表示实际采用的回应；`replies`仅表示算完的轨迹。“静态期望”不是已经发生的伤害，“存活折扣”是启发式，不是测得概率。随机结果出现后仍以真实局面重算。
+存档旁会写入 `.jsonl` 回放。记录包含初始 Session、每条实际命令、操作方、前后公开指纹、事件及可选评分 trace。初始 Session 的真实随机状态供回放使用，与送给 AI 的公开观察分开。trace 列出候选顺序、分值分项、概率分支、策反/处决承载者和可达目标。候选的 `stage=reply` 在困难档采用完整回应均分，极难档混合己方计划评分（40%）和完整回应均分（60%）。`outcomes` 描述己方计划末尾的概率分支。`stats.replyCandidates/replySamples` 表示实际采用的回应，`replies` 统计算完的轨迹。随机结果出现后以真实局面重算。
 
 ```bash
 npm run play:cli -- --replay artifacts/my-match.jsonl

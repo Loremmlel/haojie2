@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
     rc::Rc,
+    time::{Duration, Instant},
 };
 
 #[derive(Clone)]
@@ -42,19 +43,27 @@ struct Context<'a> {
     stop_at: usize,
     side: usize,
     difficulty: Difficulty,
-    cache: HashMap<Rc<str>, f64>,
+    cache: HashMap<(Rc<str>, usize), f64>,
     scenario_seed: u32,
+    first: usize,
+    deadline: Option<Instant>,
 }
 impl Context<'_> {
     fn stopped(&self) -> bool {
-        self.count >= self.stop_at
+        self.count >= self.stop_at || self.deadline.is_some_and(|until| Instant::now() >= until)
     }
     fn value(&mut self, s: &SearchState) -> f64 {
-        let key = s.position();
+        let key = (s.position(), self.first);
         if let Some(v) = self.cache.get(&key) {
             return *v;
         }
-        let v = evaluation::evaluate(s, self.side, self.catalog);
+        let v = if self.difficulty == Difficulty::Extreme {
+            evaluation::extreme(s, self.side, self.first, self.catalog)["total"]
+                .as_f64()
+                .unwrap()
+        } else {
+            evaluation::evaluate(s, self.side, self.catalog)
+        };
         if self.cache.len() > 3000 {
             self.cache.clear();
         }
@@ -68,7 +77,7 @@ impl Context<'_> {
             .zip(&scores)
             .map(|(o, s)| o.weight * s)
             .sum::<f64>();
-        mean - if self.difficulty == Difficulty::Hard {
+        mean - if matches!(self.difficulty, Difficulty::Hard | Difficulty::Extreme) {
             0.06
         } else {
             0.
@@ -141,6 +150,7 @@ fn expand_inner(
     salt: usize,
 ) -> Result<Vec<Node>, String> {
     let settings = level.settings();
+    let extreme = ctx.difficulty == Difficulty::Extreme;
     let mut result = Vec::new();
     let mut seen = HashSet::new();
     let mut work: Vec<_> = candidates::groups(s, level, lean, ctx.catalog)?
@@ -148,6 +158,17 @@ fn expand_inner(
         .map(|mut g| {
             if lean || !path.is_empty() {
                 g.keep = 1;
+            }
+            if extreme {
+                if lean
+                    && matches!(g.family.as_str(), "summon" | "bonus-summon")
+                    && g.commands.iter().any(|cmd| cmd.ultimate == Some(true))
+                {
+                    g.commands.retain(|cmd| cmd.ultimate == Some(true));
+                }
+                if !path.is_empty() && !g.family.ends_with(":move") {
+                    g.keep = 2;
+                }
             }
             (g, 0usize, 0usize)
         })
@@ -161,13 +182,23 @@ fn expand_inner(
         }
         let mut order: Vec<_> = (0..work.len()).collect();
         order.sort_by(|a, b| priorities[*b].total_cmp(&priorities[*a]));
-        work = order.into_iter().take(3).map(|i| work[i].clone()).collect();
+        work = order
+            .into_iter()
+            .take(if extreme { 5 } else { 3 })
+            .map(|i| work[i].clone())
+            .collect();
+    } else if extreme {
+        work.sort_by(|a, b| {
+            b.0.priority
+                .unwrap_or(0.)
+                .total_cmp(&a.0.priority.unwrap_or(0.))
+        });
     }
     let local_start = ctx.count;
     let local_limit = if lean {
         usize::MAX
     } else if !path.is_empty() {
-        24
+        if extreme { 36 } else { 24 }
     } else {
         40.max((ctx.max as f64 * 0.16).floor() as usize)
     };
@@ -197,7 +228,9 @@ fn expand_inner(
             let d = ctx.simulate(
                 s,
                 &command,
-                if lean {
+                if lean && extreme {
+                    6
+                } else if lean {
                     2
                 } else if command.kind == "summon" {
                     64
@@ -224,12 +257,13 @@ fn expand_inner(
                 } else {
                     None
                 };
-                let expandable = only.is_some_and(|v| {
-                    !terminal(v)
-                        && v.active == s.active
-                        && v.phase == s.phase
-                        && runtime::viewer(v) == runtime::viewer(s)
-                });
+                let expandable = (!extreme || !d.sampled)
+                    && only.is_some_and(|v| {
+                        !terminal(v)
+                            && v.active == s.active
+                            && v.phase == s.phase
+                            && runtime::viewer(v) == runtime::viewer(s)
+                    });
                 let score = ctx.expectation(&d.outcomes)
                     - next_path
                         .iter()
@@ -248,9 +282,12 @@ fn expand_inner(
                     },
                     expandable,
                 });
+                if extreme && !lean && proven_win(result.last().unwrap(), ctx.side) {
+                    return Ok(result);
+                }
             }
         }
-        if !lean && path.is_empty() && !ctx.stopped() {
+        if !lean && path.is_empty() && !ctx.stopped() && (!extreme || pass_start == 0) {
             let new = result[pass_start..].to_vec();
             result.extend(attack_continuations(ctx, &new, level)?);
             let new = result[pass_start..].to_vec();
@@ -300,7 +337,8 @@ fn deployment_continuations(
                 continue;
             }
             ctx.candidates += 1;
-            let expandable = d.outcomes.len() == 1
+            let expandable = (ctx.difficulty != Difficulty::Extreme || !d.sampled)
+                && d.outcomes.len() == 1
                 && !terminal(&d.outcomes[0].state)
                 && d.outcomes[0].state.pending.is_empty()
                 && d.outcomes[0].state.active == state.active;
@@ -378,11 +416,11 @@ fn attack_continuations(
             ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
             let mut best: Option<Node> = None;
             let mut focused: Option<Node> = None;
-            for (command, _) in
-                ranked
-                    .into_iter()
-                    .take(if level == Difficulty::Hard { 6 } else { 3 })
-            {
+            for (command, _) in ranked.into_iter().take(match level {
+                Difficulty::Hard => 6,
+                Difficulty::Extreme => 2,
+                _ => 3,
+            }) {
                 if ctx.stopped() {
                     break;
                 }
@@ -398,7 +436,8 @@ fn attack_continuations(
                     continue;
                 }
                 ctx.candidates += 1;
-                let expandable = d.outcomes.len() == 1
+                let expandable = (level != Difficulty::Extreme || !d.sampled)
+                    && d.outcomes.len() == 1
                     && !terminal(&d.outcomes[0].state)
                     && d.outcomes[0].state.active == state.active
                     && runtime::viewer(&d.outcomes[0].state) == runtime::viewer(state);
@@ -472,7 +511,13 @@ fn rollout(
             break;
         }
         let mover = runtime::viewer(&state);
-        let mut nodes = expand(ctx, &state, &[], Difficulty::Easy, true, scenario)?;
+        let level = if ctx.difficulty == Difficulty::Extreme {
+            ctx.first = 3 - owner;
+            Difficulty::Extreme
+        } else {
+            Difficulty::Easy
+        };
+        let mut nodes = expand(ctx, &state, &[], level, true, scenario)?;
         nodes.sort_by(|a, b| {
             if mover == ctx.side {
                 b.score.total_cmp(&a.score)
@@ -501,6 +546,13 @@ fn rollout(
         state = Rc::clone(&selected.state);
     }
     Ok(state)
+}
+fn proven_win(node: &Node, side: usize) -> bool {
+    !node.sampled
+        && node
+            .outcomes
+            .iter()
+            .all(|o| o.state.winner == Some(Winner::Side(side)))
 }
 fn at_turn_end(ctx: &mut Context, s: &State, node: &Node) -> Result<Option<Node>, String> {
     if node.sampled {
@@ -622,6 +674,11 @@ pub fn decide(
     budget: Option<usize>,
     catalog: &Catalog,
 ) -> Result<Value, String> {
+    let extreme = difficulty == Difficulty::Extreme;
+    let timed = extreme && budget.is_none();
+    let start = Instant::now();
+    // 一次引擎结算不可抢占，预留尾部时间给最后一批和返回值。
+    let deadline = timed.then(|| start + Duration::from_millis(2940));
     let s = SearchState::new(crate::options::position(observation)?);
     if s.mode.is_some() {
         return Err("Rust AI supports classic only".into());
@@ -648,14 +705,25 @@ pub fn decide(
         difficulty,
         cache: HashMap::new(),
         scenario_seed,
+        first: 3 - s.active,
+        deadline,
     };
     if terminal(&s) || runtime::viewer(&s) != side {
         return Ok(
             json!({"command":null,"plan":[],"stats":{"simulations":0,"candidates":0,"depth":0,"replies":0,"sampled":0,"exhausted":false}}),
         );
     }
-    if difficulty == Difficulty::Hard {
-        ctx.stop_at = search_max.min(40.max((max as f64 * 0.4).floor() as usize));
+    // 大盘面先保证能完成可比较的整轮回应，再增加随机场景。
+    let reply_roots = if extreme && s.units.len() >= 18 {
+        2
+    } else {
+        cfg.reply_roots
+    };
+    let replies = reply_roots > 0;
+    let fraction = if extreme { 0.56 } else { 0.4 };
+    if replies {
+        ctx.stop_at = search_max.min(40.max((max as f64 * fraction).floor() as usize));
+        ctx.deadline = deadline.map(|v| start + (v - start).mul_f64(fraction));
     }
     let synthesis = s.phase == "synthesis" && s.pending.is_empty();
     let roots = expand(&mut ctx, &s, &[], difficulty, false, 0)?;
@@ -665,15 +733,16 @@ pub fn decide(
             by_root.insert(n.root.clone(), n.clone());
         }
     }
-    ctx.stop_at = if difficulty == Difficulty::Hard {
-        search_max.min(ctx.count.max((max as f64 * 0.4).floor() as usize))
+    ctx.stop_at = if replies {
+        search_max.min(ctx.count.max((max as f64 * fraction).floor() as usize))
     } else {
         search_max
     };
     let mut seen = HashSet::new();
     let mut beam = diverse(&roots, cfg.width, &mut seen);
-    for _ in 2..=cfg.depth {
-        if synthesis || beam.is_empty() || ctx.stopped() {
+    let mut won = extreme && roots.iter().any(|n| proven_win(n, side));
+    'beam: for _ in 2..=cfg.depth {
+        if synthesis || beam.is_empty() || ctx.stopped() || won {
             break;
         }
         let mut children = Vec::new();
@@ -690,6 +759,11 @@ pub fn decide(
                 0,
             )?;
             for node in &next {
+                if extreme && proven_win(node, side) {
+                    by_root.insert(node.root.clone(), node.clone());
+                    won = true;
+                    break 'beam;
+                }
                 if by_root
                     .get(&node.root)
                     .is_none_or(|old| node.score > old.score + 0.01)
@@ -703,10 +777,21 @@ pub fn decide(
     }
     let mut choices: Vec<_> = by_root.into_values().collect();
     choices.sort_by(|a, b| b.score.total_cmp(&a.score));
+    if extreme {
+        // 换序执行得到的同一盘面只回应一次；精确胜局优先于抽样胜局。
+        if won {
+            choices.sort_by_key(|n| (!proven_win(n, side), n.path.len()));
+        } else {
+            let mut positions = HashSet::new();
+            choices.retain(|n| {
+                n.outcomes.len() != 1 || positions.insert(n.outcomes[0].state.position())
+            });
+        }
+    }
     let end_can_win = choices
         .iter()
-        .take(if difficulty == Difficulty::Hard {
-            cfg.reply_roots
+        .take(if replies {
+            reply_roots
         } else if difficulty == Difficulty::Easy {
             3
         } else {
@@ -714,17 +799,14 @@ pub fn decide(
         })
         .any(|n| n.path[0].command.kind == "end");
     ctx.stop_at = if end_can_win { search_max } else { max };
+    ctx.deadline = deadline;
     let mut reply_candidates = 0;
     let mut reply_samples = 0;
-    if difficulty == Difficulty::Hard
-        && !synthesis
-        && s.phase != "summon"
-        && choices.len() > 1
-        && !ctx.stopped()
-    {
-        let shortlist: Vec<_> = choices.iter().take(cfg.reply_roots).cloned().collect();
+    if replies && !won && !synthesis && s.phase != "summon" && choices.len() > 1 && !ctx.stopped() {
+        let shortlist: Vec<_> = choices.iter().take(reply_roots).cloned().collect();
         let mut sums = vec![0.; shortlist.len()];
-        for sample in 0..2 {
+        let reacting = extreme && s.active != side;
+        for sample in 0..reply_roots {
             if ctx.stopped() {
                 break;
             }
@@ -749,14 +831,19 @@ pub fn decide(
                 if node.outcomes.len() > 1 {
                     ctx.sampled += 1;
                 }
-                if !terminal(&state) && state.active == side {
+                if !reacting && !terminal(&state) && state.active == side {
                     state = rollout(&mut ctx, &state, side, sample)?;
                 }
                 if !terminal(&state) && state.active != side {
                     state = rollout(&mut ctx, &state, state.active, sample)?;
                 }
+                if extreme {
+                    ctx.first = side;
+                }
                 if terminal(&state)
-                    || (state.active == side && state.ply >= s.ply + 2. && state.pending.is_empty())
+                    || (state.active == side
+                        && state.ply >= s.ply + if reacting { 1. } else { 2. }
+                        && state.pending.is_empty())
                 {
                     ctx.replies += 1;
                     round.push(ctx.value(&state));
@@ -775,7 +862,11 @@ pub fn decide(
                 .iter()
                 .enumerate()
                 .map(|(i, n)| Node {
-                    score: sums[i] / reply_samples as f64,
+                    score: if extreme {
+                        n.score * 0.4 + sums[i] / reply_samples as f64 * 0.6
+                    } else {
+                        sums[i] / reply_samples as f64
+                    },
                     ..n.clone()
                 })
                 .collect();
@@ -783,6 +874,7 @@ pub fn decide(
             reply_candidates = shortlist.len();
         }
     }
+    ctx.first = 3 - s.active;
     let mut selected = choices.first().cloned();
     if difficulty == Difficulty::Easy
         && !synthesis
@@ -822,7 +914,7 @@ pub fn decide(
     let plan = selected.map(|n| n.path).unwrap_or_default();
     Ok(
         json!({"command":plan.first().map(|p|&p.command),"plan":plan.iter().map(|p|json!({"before":p.before,"command":&p.command})).collect::<Vec<_>>(),
-        "stats":{"simulations":ctx.count,"candidates":ctx.candidates,"depth":ctx.depth,"replies":ctx.replies,"sampled":ctx.sampled,"exhausted":exhausted||ctx.stopped(),"mode":"work","stopReason":if node_limit||ctx.count>=max{"nodes"}else{"complete"},"replyCandidates":reply_candidates,"replySamples":reply_samples,"selectedDepth":plan.len(),"endTurnChecks":checks,"endTurnImproved":improved}}),
+        "stats":{"simulations":ctx.count,"candidates":ctx.candidates,"depth":ctx.depth,"replies":ctx.replies,"sampled":ctx.sampled,"exhausted":exhausted||ctx.stopped(),"mode":if timed{"timed"}else{"work"},"stopReason":if node_limit||ctx.count>=max{"nodes"}else if ctx.stopped(){"time"}else{"complete"},"replyCandidates":reply_candidates,"replySamples":reply_samples,"selectedDepth":plan.len(),"endTurnChecks":checks,"endTurnImproved":improved}}),
     )
 }
 /// 与 TS budget + plan-cache 对照；跨命令保留已用工作量和确定性计划。
@@ -831,6 +923,7 @@ pub fn teacher_next(
     difficulty: Difficulty,
     record: &mut Value,
     catalog: &Catalog,
+    fixed_work: bool,
 ) -> Result<Value, String> {
     let state = crate::options::position(observation)?;
     let side = runtime::viewer(&state);
@@ -850,6 +943,14 @@ pub fn teacher_next(
     });
     let decision = if let Some(next) = cached {
         json!({"command":next["command"],"plan":plan,"stats":{"simulations":0,"candidates":0,"depth":0,"replies":0,"sampled":0,"exhausted":false,"cached":true}})
+    } else if difficulty == Difficulty::Extreme {
+        decide(
+            observation,
+            side,
+            difficulty,
+            fixed_work.then(|| difficulty.settings().nodes),
+            catalog,
+        )?
     } else {
         let active = state
             .units
@@ -868,7 +969,7 @@ pub fn teacher_next(
         let remaining =
             settings.turn_nodes as f64 - record["budgets"][&key]["nodes"].as_f64().unwrap_or(0.);
         let minimum = match difficulty {
-            Difficulty::Hard => 240.,
+            Difficulty::Hard | Difficulty::Extreme => 240.,
             Difficulty::Medium => 120.,
             Difficulty::Easy => 60.,
         };

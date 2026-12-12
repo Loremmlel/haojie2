@@ -532,6 +532,8 @@ export function* iterateCandidateGroups(
 ): Generator<CandidateGroup> {
   if (s.winner) return;
   const settings = DIFFICULTIES[difficulty];
+  const enemy = s.active === 1 ? 2 : 1;
+  const prioritizeBase = difficulty === 'extreme' && s.bases[enemy] <= 80;
   const make = (a: ActionSpec): CandidateGroup | null => {
     const identity = a.id;
     a = { ...a, id: a.id.split(':')[0] };
@@ -540,6 +542,7 @@ export function* iterateCandidateGroups(
     // getter 只供搜索内部的不可变快照使用，不把近似估分用于组筛选。
     if (
       deferPointRanking &&
+      !(prioritizeBase && (a.id === 'blast' || a.id === 'cross')) &&
       a.steps.length === 1 &&
       a.steps[0].kind === 'point' &&
       ['deploy', 'skill', 'cast'].includes(a.command.type) &&
@@ -560,6 +563,22 @@ export function* iterateCandidateGroups(
       const pool = commandSummonPool(s, c);
       return pool ? summonChoices(s, c, pool === 'ultimate') : [c];
     });
+    // 战场拥挤时保留命中残血基地的机会，最终伤害和胜负仍由模拟确认。
+    if (prioritizeBase) {
+      const base = basePoint(enemy);
+      const hitsBase = (c: Command) =>
+        c.targetId === `base-${enemy}` ||
+        (a.id === 'blast' &&
+          c.x !== undefined &&
+          c.y !== undefined &&
+          c.x <= base.x &&
+          base.x <= c.x + 1 &&
+          c.y <= base.y &&
+          base.y <= c.y + 1) ||
+        (a.id === 'cross' && c.x === base.x && c.y === base.y) ||
+        (['storm-row', 'storm-col'].includes(a.id) && (c.row === base.y || c.column === base.x));
+      commands.sort((a, b) => Number(hitsBase(b)) - Number(hitsBase(a)));
+    }
     return commands.length
       ? {
           family: `${a.command.unitId ?? a.command.cardId ?? 'system'}:${identity}`,
@@ -714,7 +733,14 @@ export function* iterateCandidateGroups(
         .filter((u) => canRestoreClock(s, u))
         .map((u) => ({ type: 'clock', targetId: u.id })),
     };
-  for (const c of s.hands[s.active]) for (const a of cardActions(s, c)) yield* emit(a);
+  const clones = new Set<string>();
+  for (const c of s.hands[s.active]) {
+    if (difficulty === 'extreme' && c.kind === 'u25' && c.group !== undefined) {
+      if (clones.has(c.group)) continue;
+      clones.add(c.group);
+    }
+    for (const a of cardActions(s, c)) yield* emit(a);
+  }
   yield { family: 'end', commands: [{ type: 'end' }], keep: 1 };
 }
 export function candidateGroups(s: GameState, difficulty: Difficulty): CandidateGroup[] {

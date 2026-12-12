@@ -25,14 +25,16 @@ import { distribution } from '../../src/ai/simulation/simulate';
 import type { Difficulty } from '../../src/ai/types';
 import { add, card, fixture } from '../helpers';
 
-const levels: Difficulty[] = ['easy', 'medium', 'hard'];
+const levels: Difficulty[] = ['easy', 'medium', 'hard', 'extreme'];
 const options = (s: GameState, d: Difficulty) =>
   candidateGroups(imagined(observe(s)), d).flatMap((g) => g.commands);
 
 test('延迟落点评分与单目标续招等价于全量生成，零攻棋子仅在敌基地有己方标记时攻击基地', () => {
   const s = fixture();
+  s.bases[2] = 20;
   add(s, 9, 1, 3, 5);
   add(s, 24, 2, 5, 7);
+  add(s, 26, 2, 4, 7);
   add(s, 'u23', 1, 7, 4);
   for (const k of [1, 7, 'u25', 25, 8] as const) card(s, k);
   const before = structuredClone(s);
@@ -42,6 +44,21 @@ test('延迟落点评分与单目标续招等价于全量生成，零攻棋子�
     assert.deepEqual(lazy, eager);
   }
   assert.deepEqual(s, before);
+
+  const clones = fixture();
+  for (let i = 0; i < 8; i++) {
+    card(clones, 'u25');
+    clones.hands[1].at(-1)!.group = 'batch';
+  }
+  const deployIds = (state: GameState) =>
+    new Set(
+      options(state, 'extreme')
+        .filter((c) => c.type === 'deploy')
+        .map((c) => c.cardId),
+    );
+  assert.deepEqual([...deployIds(clones)], [clones.hands[1][0].id]);
+  const after = applyCommand(clones, { type: 'deploy', cardId: clones.hands[1][0].id, x: 5, y: 7 });
+  assert.deepEqual([...deployIds(after)], [clones.hands[1][1].id]);
 
   const f = fixture(),
     u = add(f, 'u20', 1, 4, 6);

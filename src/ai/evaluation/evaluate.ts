@@ -22,6 +22,7 @@ import {
 import { allegiance, asTarget, passive, template } from '../../engine/core/state';
 import type { Card, GameState, Player, Point, Unit } from '../../engine/types';
 import { actionWindow, hitDistance, occupantsAt, statsFor } from './spatial';
+import { offense, strategicPosition } from './exchange';
 import { baseThreat, incoming, markFollowUp, payloadOpportunity, readyAttack } from './threats';
 /** 可调的策略估值，不是规则属性或概率；必须留在 AI 层。 */
 const passives: Partial<Record<Unit['kind'], number>> = {
@@ -310,7 +311,7 @@ export interface EvaluationBreakdown {
   effects: number;
   total: number;
 }
-export function explainEvaluation(s: GameState, side: Player): EvaluationBreakdown {
+export function explainEvaluation(s: GameState, side: Player, first?: Player): EvaluationBreakdown {
   const result: EvaluationBreakdown = {
     bases: 0,
     resources: 0,
@@ -327,14 +328,21 @@ export function explainEvaluation(s: GameState, side: Player): EvaluationBreakdo
   }
   const dangers = { 1: 0, 2: 0 };
   for (const p of [1, 2] as Player[]) {
-    const sign = p === side ? 1 : -1,
-      hp = s.bases[p],
-      danger = (dangers[p] = baseThreat(s, p));
-    result.bases +=
-      sign *
-      (hp * 3.1 -
-        danger * 0.65 -
-        (danger >= hp ? 900 + (danger - hp) * 4 : danger > hp * 0.6 ? 120 : 0));
+    const sign = p === side ? 1 : -1;
+    if (first) {
+      const { race, exchange } = offense(s, p, first, materialValue);
+      result.bases += sign * race;
+      result.formation += sign * exchange;
+    } else {
+      const hp = s.bases[p],
+        danger = (dangers[p] = baseThreat(s, p));
+      result.bases +=
+        sign *
+        (hp * 3.1 -
+          danger * 0.65 -
+          (danger >= hp ? 900 + (danger - hp) * 4 : danger > hp * 0.6 ? 120 : 0));
+      result.formation += sign * formation(s, p);
+    }
     result.resources +=
       sign *
       (headValue(s.heads[p]) +
@@ -347,7 +355,6 @@ export function explainEvaluation(s: GameState, side: Player): EvaluationBreakdo
       sign *
       deploymentRows(s, p).filter((y) => (p === 1 ? y > 8 : y < 6)).length *
       (2 + reinforcements * 8);
-    result.formation += sign * formation(s, p);
     for (const e of s.baseEffects[p])
       if (e.type === 'mark')
         result.effects -=
@@ -382,7 +389,8 @@ export function explainEvaluation(s: GameState, side: Player): EvaluationBreakdo
     if (!allegiance(s, u)) continue;
     const sign = u.owner === side ? 1 : -1;
     result.force += sign * unitValue(s, u, valueOf);
-    result.position += sign * placementValue(s, u, u, true, valueOf);
+    result.position +=
+      sign * (first ? strategicPosition(s, u, valueOf(u)) : placementValue(s, u, u, true, valueOf));
     // 将明确的场面优势转化为对基地的接触压力，避免无休止地在附近换子。
     // 这是有界、对称的策略效用，并不保证每次推进都安全。
     const st = statsFor(s, u);
@@ -391,10 +399,12 @@ export function explainEvaluation(s: GameState, side: Player): EvaluationBreakdo
       (assets[u.owner] - assets[other(u.owner)]) /
         Math.max(100, assets[u.owner] + assets[other(u.owner)]),
     );
-    if (st.move > 0 && st.attack > 0 && !st.frozen && s.bases[u.owner] > dangers[u.owner])
-      result.position +=
-        (sign * advantage * 24) /
-        (1 + Math.max(0, distance(u, basePoint(other(u.owner))) - st.range) * 0.25);
+    if (st.move > 0 && st.attack > 0 && !st.frozen && s.bases[u.owner] > dangers[u.owner]) {
+      const gap = Math.max(0, distance(u, basePoint(other(u.owner))) - st.range);
+      result.position += first
+        ? sign * advantage * (10 * Math.max(0, 9 - gap))
+        : (sign * advantage * 24) / (1 + gap * 0.25);
+    }
     for (const h of s.hazards)
       if (cells(u).some((p) => (h.axis === 'row' ? p.y === h.line : p.x === h.line)))
         result.effects -= sign * Math.min(u.hp, 20) * 0.5;
@@ -423,6 +433,6 @@ export function explainEvaluation(s: GameState, side: Player): EvaluationBreakdo
     result.effects;
   return result;
 }
-export function evaluate(s: GameState, side: Player): number {
-  return explainEvaluation(s, side).total;
+export function evaluate(s: GameState, side: Player, first?: Player): number {
+  return explainEvaluation(s, side, first).total;
 }

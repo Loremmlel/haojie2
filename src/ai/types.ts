@@ -1,6 +1,6 @@
 import type { PayloadAnalysis } from './evaluation/threats';
 import type { Command, GameState, Player } from '../engine/types';
-export type Difficulty = 'easy' | 'medium' | 'hard';
+export type Difficulty = 'easy' | 'medium' | 'hard' | 'extreme';
 /** 规划边界不接收真实种子、PRNG 状态、历史事件或日志。 */
 export type Observation = Omit<GameState, 'seed' | 'rng' | 'events' | 'log'>;
 export interface SearchLimits {

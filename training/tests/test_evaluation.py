@@ -15,6 +15,7 @@ import torch
 
 from training.haojie.evaluation import (
     average_recent_weights,
+    evaluate,
     load,
     read_weights,
     evaluate_round,
@@ -37,6 +38,29 @@ from training.tests.helpers import tiny_config
 
 
 class EvaluationTests(unittest.TestCase):
+    def test_extreme_is_a_standalone_teacher_without_loading_opponent_weights(self):
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch("training.haojie.evaluation.load") as load_model,
+            patch("training.haojie.evaluation.device_for_bf16", return_value=torch.device("cpu")),
+            patch("training.haojie.evaluation.play_game", return_value={"winner": None}) as play,
+            patch("builtins.print"),
+        ):
+            load_model.return_value.state_dict.return_value = {}
+            args = Mock(
+                checkpoint="unused", opponent="extreme", games=2, seed=7,
+                device="cpu", seconds=0, simulations=64, depth=2, max_commands=100,
+                output=str(Path(directory) / "extreme.jsonl"),
+            )
+            evaluate(args)
+            load_model.assert_called_once_with(args.checkpoint, torch.device("cpu"))
+            games = [call.args[3] for call in play.call_args_list]
+            self.assertEqual([g["learner"] for g in games], [1, 2])
+            self.assertEqual(games[0]["seed"], games[1]["seed"])
+            for game in games:
+                self.assertEqual(game["opponent"], "teacher")
+                self.assertEqual(game["difficulty"], "extreme")
+
     def check_replays(self, job, results):
         self.assertEqual(len({r["replay"] for r in results}), len(results))
         self.assertFalse(list(job.glob("*.tmp")))

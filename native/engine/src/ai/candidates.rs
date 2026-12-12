@@ -615,7 +615,9 @@ fn make(
         a.id
     );
     let settings = d.settings();
+    let prioritize_base = d == Difficulty::Extreme && s.bases[3 - s.active] <= 80.;
     if defer
+        && !(prioritize_base && matches!(a.id.as_ref(), "blast" | "cross"))
         && a.steps.len() == 1
         && a.steps[0].kind == "point"
         && ["deploy", "skill", "cast"].contains(&a.command.kind.as_str())
@@ -632,7 +634,7 @@ fn make(
         g.deferred = Some((a, settings.partial));
         return Ok(Some(g));
     }
-    let commands: Vec<_> = expand(s, &a, settings.partial, None, None, c)
+    let mut commands: Vec<_> = expand(s, &a, settings.partial, None, None, c)
         .into_iter()
         .flat_map(|cmd| {
             if let Some(pool) = options::pool(s, &cmd, c) {
@@ -644,6 +646,24 @@ fn make(
         .collect();
     if commands.is_empty() {
         return Ok(None);
+    }
+    // 拥挤战场中，打中多枚随从的落点可能把唯一的基地斩杀挤出候选。
+    if prioritize_base {
+        let base = geometry::base_point(3 - s.active);
+        let target = format!("base-{}", 3 - s.active);
+        commands.sort_by_key(|cmd| {
+            let direct = cmd.target_id.as_deref() == Some(target.as_str());
+            let area = match a.id.as_ref() {
+                "blast" => {
+                    cmd.x.is_some_and(|x| (0.0..=1.).contains(&(base.x - x)))
+                        && cmd.y.is_some_and(|y| (0.0..=1.).contains(&(base.y - y)))
+                }
+                "cross" => cmd.x == Some(base.x) && cmd.y == Some(base.y),
+                "storm-row" | "storm-col" => cmd.row == Some(base.y) || cmd.column == Some(base.x),
+                _ => false,
+            };
+            !(direct || area)
+        });
     }
     let priority = ranking::command_priority(s, &commands[0], c);
     Ok(Some(group(
@@ -830,7 +850,15 @@ fn groups_inner(s: &State, d: Difficulty, defer: bool, c: &Catalog) -> Result<Ve
             result.push(g);
         }
     }
+    let mut clones = std::collections::HashSet::new();
     for card in crate::preparation::hand(s) {
+        if d == Difficulty::Extreme
+            && card.kind.is("u25")
+            && let Some(group) = card.group.as_deref()
+            && !clones.insert(group)
+        {
+            continue;
+        }
         for a in options::card_actions(s, card, c) {
             if let Some(g) = make(s, a, d, defer, c)? {
                 result.push(g);

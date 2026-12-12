@@ -1,0 +1,118 @@
+import { basePoint, distance, other, topTarget } from '../../engine/core/geometry';
+import { availableGuardians } from '../../engine/core/protection';
+import { allegiance, asTarget } from '../../engine/core/state';
+import { allPieces } from '../../engine/core/traits';
+import type { GameState, Player, Unit } from '../../engine/types';
+import { actionWindow, statsFor } from './spatial';
+import { attackPressure } from './threats';
+
+/** 极难档更重视可以持续产生兵力、改判或滚动成长的随从，以及未消耗的保护。 */
+export function strategicPosition(s: GameState, u: Unit, asset: number): number {
+  if (u.kind === 'wall') return -asset;
+  const st = statsFor(s, u);
+  const gap = Math.max(0, distance(u, basePoint(other(u.owner))) - st.range);
+  const advance =
+    st.attack > 0 || ['u12', 'u12p', 'u14'].includes(String(u.kind))
+      ? 36 / (1 + gap * 0.24) + Math.max(0, 9 - gap) * 1.5
+      : 0;
+  let value = advance - Math.abs(u.x - 5) * 1.4;
+  if (availableGuardians(s, u).length) value += 14 + Math.min(120, asset) * 0.12;
+  if (!u.silenced) {
+    switch (u.kind) {
+      case 11:
+        value += 36;
+        break;
+      case 23:
+        value += 13;
+        break;
+      case 26:
+      case 'u8':
+        value += 10 + Math.min(5, u.kills) * 5;
+        break;
+      case 'u1':
+      case 'u10':
+      case 'u18':
+        value += 24;
+        break;
+      case 'u12':
+      case 'u12p':
+        value += 24 + Math.min(1, u.charge) * 24;
+        break;
+      case 'u13':
+      case 'u19':
+      case 'u22':
+        value += 38;
+        break;
+      case 'u25':
+        value -= 14;
+        break;
+    }
+  }
+  return value;
+}
+
+/** 在下一次行动窗口内按单位火力收益分配集火；每名攻击者只用一次，避免同一份火力重复吃子。 */
+export function offense(
+  s: GameState,
+  owner: Player,
+  first: Player,
+  material: (s: GameState, u: Unit) => number,
+) {
+  const view = actionWindow(s, owner, owner !== first),
+    enemy = other(owner);
+  const attackers = allPieces(view).filter((u) => allegiance(view, u) === owner);
+  const base = { id: `base-${enemy}`, owner: enemy, ...basePoint(enemy) };
+  const fire = [];
+  for (const victim of allPieces(view)) {
+    if (allegiance(view, victim) !== enemy || victim.kind === 'wall') continue;
+    const target = asTarget(victim);
+    if (!topTarget(view, target)) continue;
+    const hits = attackers
+      .map((u, i) => ({ i, damage: attackPressure(view, u, target) }))
+      .filter((hit) => hit.damage > 0)
+      .sort((a, b) => b.damage - a.damage);
+    if (!hits.length) continue;
+    let damage = 0,
+      needed = 0;
+    for (const hit of hits) {
+      damage += hit.damage;
+      needed++;
+      if (damage >= victim.hp) break;
+    }
+    const asset = material(view, victim);
+    const kill = availableGuardians(view, victim).length ? 0.22 : 0.85;
+    const loss = (amount: number) =>
+      Math.min(1, amount / Math.max(1, victim.hp)) * (asset * 0.32 + victim.hp * 0.28) +
+      (amount >= victim.hp ? asset * kill : 0);
+    fire.push({ priority: loss(damage) / needed, hits, hp: victim.hp, loss });
+  }
+  fire.sort((a, b) => b.priority - a.priority);
+  const spent = new Set<number>();
+  let gain = 0;
+  for (const { hits, hp, loss } of fire) {
+    let damage = 0;
+    for (const hit of hits) {
+      if (spent.has(hit.i)) continue;
+      spent.add(hit.i);
+      damage += hit.damage;
+      if (damage >= hp) break;
+    }
+    gain += loss(damage);
+  }
+  const hp = s.bases[enemy];
+  let burst = 0,
+    free = 0;
+  for (const [i, u] of attackers.entries()) {
+    const amount = attackPressure(view, u, base);
+    burst += amount;
+    if (!spent.has(i)) free += amount;
+  }
+  // 残血时加快抢血，预估能打穿基地仍与引擎已判定的胜负分开。
+  const urgent = owner === first;
+  const threat = burst >= hp ? (urgent ? 2400 : 260) : burst > hp * 0.6 ? (urgent ? 130 : 50) : 0;
+  const race = hp * 0.95 + Math.min(hp, 130) * 0.95 + Math.min(hp, 55) * 1.5;
+  return {
+    race: threat + Math.min(free, hp) * 0.65 + Math.min(burst, hp) * 0.35 - race,
+    exchange: gain * (urgent ? 0.67 : 0.36),
+  };
+}

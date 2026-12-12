@@ -1,5 +1,5 @@
 import { draftDecision } from './shrines';
-import { deploymentRows } from '../../engine/core/geometry';
+import { deploymentRows, other } from '../../engine/core/geometry';
 import { applyRuntimeCommand } from '../../engine/commands/game';
 import { importRuntimePosition } from '../../engine/runtime/position';
 import type { Command, GameState, Player } from '../../engine/types';
@@ -43,6 +43,7 @@ interface Context {
   difficulty: Difficulty;
   cache: Map<string, number>;
   scenarioSeed: number;
+  first?: Player;
 }
 // 候选之间共用随机场景以降低抽样噪声，绝不使用正式 PRNG。
 function scenarioKey(
@@ -72,10 +73,11 @@ function stopped(ctx: Context): boolean {
   return ctx.count >= ctx.stopAt || time() >= ctx.deadline;
 }
 function value(ctx: Context, s: GameState): number {
-  const key = ctx.keys.positionKey(s);
+  const position = ctx.keys.positionKey(s);
+  const key = ctx.first ? ctx.first + position : position;
   let v = ctx.cache.get(key);
   if (v === undefined) {
-    v = evaluate(s, ctx.side);
+    v = evaluate(s, ctx.side, ctx.first);
     if (ctx.cache.size > 3000) ctx.cache.clear();
     ctx.cache.set(key, v);
   }
@@ -85,7 +87,7 @@ function expectation(ctx: Context, out: Outcome[]): number {
   const scores = out.map((o) => value(ctx, o.state));
   const mean = out.reduce((v, o, i) => v + o.weight * scores[i], 0);
   // 小幅惩罚下行风险，但不替代随机结果的期望值。
-  const risk = ctx.difficulty === 'hard' ? 0.06 : 0;
+  const risk = DIFFICULTIES[ctx.difficulty].replyRoots ? 0.06 : 0;
   return mean - risk * out.reduce((v, o, i) => v + o.weight * Math.max(0, mean - scores[i]), 0);
 }
 /** 每次 yield 都是取消与协作调度边界；Worker 和主线程回退运行相同代码。 */
@@ -97,7 +99,8 @@ function* expand(
   lean = false,
   salt = 0,
 ): Generator<void, Node[]> {
-  const settings = DIFFICULTIES[level],
+  const extreme = ctx.difficulty === 'extreme',
+    settings = DIFFICULTIES[level],
     result: Node[] = [],
     seen = new Set<string>();
   const work: (CandidateGroup & { index: number; accepted: number })[] = [];
@@ -106,9 +109,22 @@ function* expand(
       family: group.family,
       priority: group.priority,
       get commands() {
+        if (
+          extreme &&
+          lean &&
+          s.mode !== 'shrine' &&
+          (group.family === 'summon' || group.family === 'bonus-summon') &&
+          group.commands.some((c) => c.ultimate)
+        )
+          return group.commands.filter((c) => c.ultimate);
         return group.commands;
       },
-      keep: lean || path.length ? 1 : group.keep,
+      keep:
+        extreme && path.length && !group.family.endsWith(':move')
+          ? 2
+          : lean || path.length
+            ? 1
+            : group.keep,
       index: 0,
       accepted: 0,
     });
@@ -121,10 +137,16 @@ function* expand(
         (b.priority ?? commandPriority(s, b.commands[0])) -
         (a.priority ?? commandPriority(s, a.commands[0])),
     );
-    work.splice(3);
-  }
+    work.splice(extreme ? 5 : 3);
+  } else if (extreme) work.sort((a, b) => (b.priority ?? 0) - (a.priority ?? 0));
   const localStart = ctx.count;
-  const localLimit = lean ? Infinity : path.length ? 24 : Math.max(40, Math.floor(ctx.max * 0.16));
+  const localLimit = lean
+    ? Infinity
+    : path.length
+      ? extreme
+        ? 36
+        : 24
+      : Math.max(40, Math.floor(ctx.max * 0.16));
   let live = work.length;
   while (live > 0) {
     const passStart = result.length;
@@ -146,7 +168,7 @@ function* expand(
         ctx,
         s,
         command,
-        lean ? 2 : command.type === 'summon' ? 64 : settings.chanceLimit,
+        lean ? (extreme ? 6 : 2) : command.type === 'summon' ? 64 : settings.chanceLimit,
         lean ? 1 : settings.chanceSamples,
         salt,
         lean ? scenarioKey(ctx, s, command, salt) : undefined,
@@ -168,16 +190,18 @@ function* expand(
           path: nextPath,
           root: path.length ? structuredKey(path[0].command) : key,
           expandable:
+            (!extreme || !d.sampled) &&
             !!only &&
             !only.winner &&
             only.active === s.active &&
             only.phase === s.phase &&
             decisionOwner(only) === decisionOwner(s),
         });
+        if (extreme && !lean && provenWin(result.at(-1)!, ctx.side)) return result;
       }
       yield;
     }
-    if (!lean && !path.length && !stopped(ctx)) {
+    if (!lean && !path.length && !stopped(ctx) && (!extreme || passStart === 0)) {
       result.push(...(yield* attackContinuations(ctx, result.slice(passStart), level)));
       result.push(...(yield* deploymentContinuations(ctx, s, result.slice(passStart))));
     }
@@ -221,7 +245,11 @@ function* deploymentContinuations(
           root: root.root,
           path,
           expandable:
-            !!next && !next.winner && !next.pending.length && next.active === state.active,
+            (ctx.difficulty !== 'extreme' || !d.sampled) &&
+            !!next &&
+            !next.winner &&
+            !next.pending.length &&
+            next.active === state.active,
         });
         ctx.depth = Math.max(ctx.depth, path.length);
       }
@@ -255,7 +283,10 @@ function* attackContinuations(
             followups.push(...attackCandidates(state, ally.id, first.targetId));
       const priorities = new Map(followups.map((c) => [c, commandPriority(state, c)]));
       followups.sort((a, b) => priorities.get(b)! - priorities.get(a)!);
-      for (const command of followups.slice(0, level === 'hard' ? 6 : 3)) {
+      for (const command of followups.slice(
+        0,
+        level === 'hard' ? 6 : level === 'extreme' ? 2 : 3,
+      )) {
         if (stopped(ctx)) break;
         const d = distribution(
           ctx,
@@ -276,6 +307,7 @@ function* attackContinuations(
             root: root.root,
             path: [...current.path, { before: ctx.keys.fingerprint(state), command }],
             expandable:
+              (level !== 'extreme' || !d.sampled) &&
               !!single &&
               !single.winner &&
               single.active === state.active &&
@@ -327,8 +359,10 @@ function* rollout(
   for (let i = 0; i < steps && !state.winner; i++) {
     if (stopped(ctx)) break;
     if (state.active !== owner && !state.pending.length) break;
+    const extreme = ctx.difficulty === 'extreme';
+    if (extreme) ctx.first = other(owner);
     const mover = decisionOwner(state),
-      nodes = yield* expand(ctx, state, [], 'easy', true, scenario);
+      nodes = yield* expand(ctx, state, [], extreme ? 'extreme' : 'easy', true, scenario);
     const choice = selectForOwner(nodes, ctx, mover);
     if (!choice) break;
     // 不按评分挑选推演样本，结果选择独立固定。
@@ -346,6 +380,9 @@ function* rollout(
     state = selected.state;
   }
   return state;
+}
+function provenWin(node: Node, side: Player): boolean {
+  return !node.sampled && node.outcomes.every((o) => o.state.winner === side);
 }
 /** 只比较已结算的回合结束局面；未决反应、未部署召唤和某条幸运分支都不算完整备选结果。 */
 function* atTurnEnd(ctx: Context, s: GameState, node: Node): Generator<void, Node | null> {
@@ -431,9 +468,9 @@ function* reconsiderEnd(
   return { choices: best === baseline ? [] : [best, baseline], checks };
 }
 /**
- * 在公开观察和显式预算内做束搜索，困难档额外比较完整成对的对手回应。
+ * 在公开观察和显式预算内做束搜索，困难和极难比较成组的完整回应。
  * yield 让宿主及时取消或让出线程；返回计划只代表预测，执行前仍须校验指纹。
- * work 模式的选招由工作量决定；墙钟仅在显式 timed 模式中截断搜索。
+ * work 模式的选招由工作量决定，墙钟仅在 timed 模式中截断搜索。
  */
 export function* search(
   observation: Observation,
@@ -441,8 +478,14 @@ export function* search(
   difficulty: Difficulty,
   limits: Partial<SearchLimits> = {},
 ): Generator<void, Decision> {
-  const cfg = DIFFICULTIES[difficulty],
+  const start = time(),
+    extreme = difficulty === 'extreme',
+    cfg = DIFFICULTIES[difficulty],
+    mode = limits.mode ?? (extreme ? 'timed' : 'work'),
+    ms = Math.max(10, limits.milliseconds ?? cfg.decisionMs),
     s = importRuntimePosition(imagined(observation)),
+    replyRoots = extreme && s.units.length >= 18 ? 2 : cfg.replyRoots,
+    replies = replyRoots > 0,
     max = Math.max(40, limits.simulations ?? cfg.nodes);
   const reserve = s.phase === 'play' && !s.pending.length ? Math.min(160, Math.floor(max / 5)) : 0;
   const searchMax = max - reserve;
@@ -457,13 +500,16 @@ export function* search(
     max,
     stopAt: searchMax,
     deadline:
-      limits.mode === 'timed'
-        ? time() + Math.max(10, limits.milliseconds ?? cfg.decisionMs)
+      mode === 'timed'
+        ? extreme
+          ? start + Math.min(cfg.decisionMs, ms) * 0.98
+          : time() + ms
         : Infinity,
     side,
     difficulty,
     cache: new Map(),
     scenarioSeed: structuredSeed(keys.positionKey(s)),
+    first: extreme ? other(s.active) : undefined,
   };
   if (s.winner || decisionOwner(s) !== side)
     return {
@@ -473,10 +519,13 @@ export function* search(
     };
   if (s.phase === 'shrine-draft') return draftDecision(s, side);
   const fullDeadline = ctx.deadline;
-  if (difficulty === 'hard') {
+  const fraction = extreme ? 0.56 : 0.4;
+  if (replies) {
     if (Number.isFinite(fullDeadline))
-      ctx.deadline = time() + Math.max(10, (fullDeadline - time()) * 0.4);
-    ctx.stopAt = Math.min(searchMax, Math.max(40, Math.floor(max * 0.4)));
+      ctx.deadline = extreme
+        ? start + (fullDeadline - start) * fraction
+        : time() + Math.max(10, (fullDeadline - time()) * fraction);
+    ctx.stopAt = Math.min(searchMax, Math.max(40, Math.floor(max * fraction)));
   }
   const synthesisOnly = ['synthesis', 'shrine-setup'].includes(s.phase) && !s.pending.length;
   const roots = yield* expand(ctx, s, []);
@@ -485,15 +534,15 @@ export function* search(
     if (!bestByRoot.has(n.root) || n.score > bestByRoot.get(n.root)!.score)
       bestByRoot.set(n.root, n);
   // 为真实对手回应保留预算，不能全部花在己方动作上。
-  ctx.stopAt =
-    difficulty === 'hard'
-      ? Math.min(searchMax, Math.max(ctx.count, Math.floor(max * 0.4)))
-      : searchMax;
+  ctx.stopAt = replies
+    ? Math.min(searchMax, Math.max(ctx.count, Math.floor(max * fraction)))
+    : searchMax;
   const seen = new Set<string>();
   let beam = bestDiverse(ctx, roots, cfg.width, seen);
-  for (
+  let won = extreme && roots.some((n) => provenWin(n, side));
+  beamSearch: for (
     let depth = 2;
-    depth <= cfg.depth && !synthesisOnly && beam.length && !stopped(ctx);
+    depth <= cfg.depth && !won && !synthesisOnly && beam.length && !stopped(ctx);
     depth++
   ) {
     const children: Node[] = [];
@@ -501,6 +550,11 @@ export function* search(
       if (stopped(ctx)) break;
       const next = yield* expand(ctx, parent.outcomes[0].state, parent.path);
       for (const node of next) {
+        if (extreme && provenWin(node, side)) {
+          bestByRoot.set(node.root, node);
+          won = true;
+          break beamSearch;
+        }
         const old = bestByRoot.get(node.root);
         if (!old || node.score > old.score + 0.01) bestByRoot.set(node.root, node);
       }
@@ -510,26 +564,46 @@ export function* search(
     beam = bestDiverse(ctx, children, cfg.width, seen);
   }
   let choices = [...bestByRoot.values()].sort((a, b) => b.score - a.score);
+  if (extreme) {
+    if (won)
+      choices.sort(
+        (a, b) =>
+          Number(provenWin(b, side)) - Number(provenWin(a, side)) || a.path.length - b.path.length,
+      );
+    else {
+      // 不把换序执行后到达的同一盘面重复送入回应搜索。
+      const positions = new Set<string>();
+      choices = choices.filter((node) => {
+        if (node.outcomes.length !== 1) return true;
+        const key = keys.positionKey(node.outcomes[0].state);
+        if (positions.has(key)) return false;
+        positions.add(key);
+        return true;
+      });
+    }
+  }
   // 结束回合不能进入最终候选时，收回其安全预算。
   const endCanWin = choices
-    .slice(0, difficulty === 'hard' ? cfg.replyRoots : difficulty === 'easy' ? 3 : 1)
+    .slice(0, replies ? replyRoots : difficulty === 'easy' ? 3 : 1)
     .some((n) => n.path[0].command.type === 'end');
   ctx.stopAt = endCanWin ? searchMax : max;
   ctx.deadline = fullDeadline;
   let replyCandidates = 0,
     replySamples = 0;
   if (
-    difficulty === 'hard' &&
+    replies &&
+    !won &&
     !synthesisOnly &&
     s.phase !== 'summon' &&
     choices.length > 1 &&
     !stopped(ctx)
   ) {
-    const shortlist = choices.slice(0, cfg.replyRoots);
+    const shortlist = choices.slice(0, replyRoots);
     const sums = shortlist.map(() => 0);
+    const reacting = extreme && s.active !== side;
     // 只采用完整成对场景；即使后续场景耗尽预算，
     // 已完成的首轮仍然有效，不能混入半回合评分或数量不等的样本。
-    for (let sample = 0; sample < 2 && !stopped(ctx); sample++) {
+    for (let sample = 0; sample < replyRoots && !stopped(ctx); sample++) {
       const roundScores: number[] = [];
       const roundDeadline = ctx.deadline;
       for (let index = 0; index < shortlist.length; index++) {
@@ -545,19 +619,23 @@ export function* search(
           }
         }
         if (node.outcomes.length > 1) ctx.sampled++;
-        // 显式 timed 模式均分时间片；正常生产模式采用固定工作量预算。
-        ctx.deadline = Math.min(
-          roundDeadline,
-          time() + (roundDeadline - time()) / (shortlist.length - index),
-        );
-        if (!state.winner && state.active === side)
+        // 困难档沿用均分时间片，极难在总截止前按整轮取舍。
+        if (!extreme)
+          ctx.deadline = Math.min(
+            roundDeadline,
+            time() + (roundDeadline - time()) / (shortlist.length - index),
+          );
+        if (!reacting && !state.winner && state.active === side)
           state = yield* rollout(ctx, state, side, sample);
         if (!state.winner && state.active !== side)
           state = yield* rollout(ctx, state, state.active, sample);
+        if (extreme) ctx.first = side;
         ctx.deadline = roundDeadline;
         if (
           state.winner ||
-          (state.active === side && state.ply >= s.ply + 2 && !state.pending.length)
+          (state.active === side &&
+            state.ply >= s.ply + (reacting ? 1 : 2) &&
+            !state.pending.length)
         ) {
           ctx.replies++;
           roundScores.push(value(ctx, state));
@@ -567,11 +645,18 @@ export function* search(
       replySamples++;
       roundScores.forEach((score, index) => (sums[index] += score));
       choices = shortlist
-        .map((node, index) => ({ ...node, score: sums[index] / replySamples, replyTested: true }))
+        .map((node, index) => ({
+          ...node,
+          score: extreme
+            ? node.score * 0.4 + (sums[index] / replySamples) * 0.6
+            : sums[index] / replySamples,
+          replyTested: true,
+        }))
         .sort((a, b) => b.score - a.score);
       replyCandidates = shortlist.length;
     }
   }
+  if (extreme) ctx.first = other(s.active);
   let selected = choices[0];
   if (
     difficulty === 'easy' &&
@@ -608,7 +693,7 @@ export function* search(
     ...(limits.trace
       ? {
           trace: {
-            initial: { ...explainEvaluation(s, side) },
+            initial: { ...explainEvaluation(s, side, ctx.first) },
             chosen: plan[0]?.command ?? null,
             alternatives: choices.slice(0, 12).map((node) => ({
               command: node.path[0].command,
@@ -623,7 +708,7 @@ export function* search(
                 probability: out.weight,
                 score: value(ctx, out.state),
                 bases: out.state.bases,
-                terms: { ...explainEvaluation(out.state, side) },
+                terms: { ...explainEvaluation(out.state, side, ctx.first) },
                 payloads: out.state.units.flatMap((u) =>
                   (['execute', 'convert'] as const)
                     .filter((type) => u.effects.some((e) => e.type === type))
@@ -643,7 +728,7 @@ export function* search(
       replies: ctx.replies,
       sampled: ctx.sampled,
       exhausted: searchExhausted || stopped(ctx),
-      mode: limits.mode ?? 'work',
+      mode,
       stopReason:
         nodeLimitReached || ctx.count >= max
           ? 'nodes'

@@ -25,7 +25,9 @@ def main():
         )
     evaluate = commands.add_parser("evaluate")
     evaluate.add_argument("--checkpoint", required=True)
-    evaluate.add_argument("--opponent", default="easy")
+    evaluate.add_argument(
+        "--opponent", default="easy", help="easy、medium、hard、extreme 或冻结权重路径"
+    )
     evaluate.add_argument("--output", required=True)
     evaluate.add_argument("--games", type=int, default=20)
     evaluate.add_argument("--simulations", type=int, default=64)

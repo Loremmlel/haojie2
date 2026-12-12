@@ -46,7 +46,7 @@ test('3.0 hidden commitment and Jade parity do not alter opponent observation, f
     assert.equal('rng' in observations[0], false);
     assert.equal('log' in observations[0], false);
     assert.equal(observations[0].shrineDraft!.choices[side], undefined);
-    for (const difficulty of ['easy', 'medium', 'hard'] as const) {
+    for (const difficulty of ['easy', 'medium', 'hard', 'extreme'] as const) {
       const moves = observations.map(
         (o) => decide(o, ai, difficulty, { mode: 'work', simulations: 240 }).command,
       );
@@ -180,14 +180,14 @@ test('3.0 inherited fractional movement has a selectable charge, not an unpayabl
   assert.equal(chargeFor(unit(s, u.id), 3).charge, 0);
 });
 
-test('3.0 神龛三档固定预算冒烟对局使用真实 RNG 与公开观察顺利推进', () => {
+test('3.0 神龛四档固定预算冒烟对局使用真实 RNG 与公开观察顺利推进', () => {
   let seed = 1;
   while (
     !createGame(seed, 'shrine').shrineDraft!.offers[1].includes('s8') ||
     !createGame(seed, 'shrine').shrineDraft!.offers[2].includes('s13')
   )
     seed++;
-  for (const difficulty of ['easy', 'medium', 'hard'] as Difficulty[]) {
+  for (const difficulty of ['easy', 'medium', 'hard', 'extreme'] as Difficulty[]) {
     const arena = new Arena(createSession(createGame(seed, 'shrine')));
     let commands = 0;
     const act = (c: Parameters<Arena['play']>[0]) => {

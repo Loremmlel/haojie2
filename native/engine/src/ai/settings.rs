@@ -3,6 +3,7 @@ pub enum Difficulty {
     Easy,
     Medium,
     Hard,
+    Extreme,
 }
 pub struct Settings {
     pub width: usize,
@@ -22,6 +23,7 @@ impl Difficulty {
             "easy" => Ok(Self::Easy),
             "medium" => Ok(Self::Medium),
             "hard" => Ok(Self::Hard),
+            "extreme" => Ok(Self::Extreme),
             _ => Err("unknown AI difficulty".into()),
         }
     }
@@ -61,6 +63,18 @@ impl Difficulty {
                 nodes: 800,
                 turn_nodes: 8000,
                 reply_roots: 2,
+                noise: 0.,
+            },
+            Self::Extreme => Settings {
+                width: 6,
+                depth: 12,
+                per_action: 12,
+                partial: 9,
+                samples: 8,
+                chance_limit: 32,
+                nodes: 3600,
+                turn_nodes: 0,
+                reply_roots: 4,
                 noise: 0.,
             },
         }

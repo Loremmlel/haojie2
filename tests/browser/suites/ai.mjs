@@ -358,7 +358,7 @@ export async function run({
       };
     });
 
-    for (const difficulty of ['easy', 'medium', 'hard']) {
+    for (const difficulty of ['easy', 'medium', 'hard', 'extreme']) {
       await button('新对局').click();
       await page.getByRole('radio', { name: '人机对战', exact: true }).check();
       await page.getByLabel('AI难度').selectOption(difficulty);
@@ -379,6 +379,12 @@ export async function run({
     }
     const messages = await page.evaluate(() => window.workerMessages);
     assert.ok(
+      messages.some(
+        (m) =>
+          m.difficulty === 'extreme' && m.limits.mode === 'timed' && m.limits.milliseconds === 3000,
+      ),
+    );
+    assert.ok(
       messages.length > 0,
       'Production build must use its inline worker, not only fallback',
     );
@@ -392,7 +398,7 @@ export async function run({
       ),
     );
     record(
-      'all three modes finish AI opening through the inline offline Worker without receiving true RNG',
+      'all four modes finish AI opening through the inline offline Worker without receiving true RNG',
     );
 
     const verifyEndTurnValue = async (backend) => {

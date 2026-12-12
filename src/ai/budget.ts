@@ -16,6 +16,10 @@ export function allocateBudget(
   difficulty: Difficulty,
   spent: TurnBudget,
 ): SearchLimits {
+  if (difficulty === 'extreme') {
+    const cfg = DIFFICULTIES.extreme;
+    return { mode: 'timed', simulations: cfg.nodes, milliseconds: cfg.decisionMs };
+  }
   const cfg = DIFFICULTIES[difficulty],
     owner = decisionOwner(s);
   const used = spent.ply === s.ply ? spent : emptyBudget();

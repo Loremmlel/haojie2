@@ -66,6 +66,7 @@ const executable = resolve(
     `artifacts/native-target/release/haojie-engine${process.platform === 'win32' ? '.exe' : ''}`,
 );
 const canonical = <T>(value: T): T => JSON.parse(JSON.stringify(value));
+const difficulties = ['easy', 'medium', 'hard', 'extreme'] as const;
 
 const allFixtures =
   runRules || runClassic
@@ -256,7 +257,7 @@ try {
         const keys = await client.request({ op: 'classic-keys', observation });
         assert.equal(keys.position, positionKey(imagined(observation)), `${name}: position key`);
         assert.equal(keys.fingerprint, planKey(observation), `${name}: fingerprint`);
-        for (const difficulty of ['easy', 'medium', 'hard'] as const) {
+        for (const difficulty of difficulties) {
           const side = decisionOwner(observation),
             simulations = 40;
           const left = decide(observation, side, difficulty, { simulations, mode: 'work' });
@@ -277,16 +278,27 @@ try {
         }
       }
       if (checks.has('evaluation')) {
-        const left = explainEvaluation(imagined(observation), 1);
-        const right = await client.request({ op: 'classic-evaluate', observation, side: 1 });
-        for (const key of Object.keys(left) as (keyof typeof left)[])
-          assert.ok(
-            Math.abs(left[key] - right[key]) < 1e-7,
-            `${name} ${key}: TS=${left[key]}, Rust=${right[key]}`,
+        for (const difficulty of ['hard', 'extreme']) {
+          const left = explainEvaluation(
+            imagined(observation),
+            1,
+            difficulty === 'extreme' ? (observation.active === 1 ? 2 : 1) : undefined,
           );
+          const right = await client.request({
+            op: 'classic-evaluate',
+            observation,
+            side: 1,
+            difficulty,
+          });
+          for (const key of Object.keys(left) as (keyof typeof left)[])
+            assert.ok(
+              Math.abs(left[key] - right[key]) < 1e-7,
+              `${name} ${difficulty} ${key}: TS=${left[key]}, Rust=${right[key]}`,
+            );
+        }
       }
       if (checks.has('candidates')) {
-        for (const difficulty of ['easy', 'medium', 'hard'] as const) {
+        for (const difficulty of difficulties) {
           const left = [...iterateCandidateGroups(imagined(observation), difficulty)].map((g) => ({
             family: g.family,
             keep: g.keep,
@@ -316,7 +328,7 @@ try {
   if (runTeacher) {
     const steps = Number(values.steps ?? 64);
     let checked = 0;
-    for (const difficulty of ['easy', 'medium', 'hard'] as const) {
+    for (const difficulty of difficulties) {
       if (values.difficulty && values.difficulty !== difficulty) continue;
       for (const seed of [731, 719]) {
         if (values.seed && Number(values.seed) !== seed) continue;
@@ -333,11 +345,15 @@ try {
           }
           const left =
             cachedDecision(observation, plans[side]) ??
-            decide(observation, side, difficulty, allocateBudget(state, difficulty, budgets[side]));
+            decide(observation, side, difficulty, {
+              ...allocateBudget(state, difficulty, budgets[side]),
+              mode: 'work',
+            });
           const right = await client.request({
             op: 'classic-teacher',
             observation,
             difficulty,
+            mode: 'work',
             record,
           });
           assert.deepEqual(

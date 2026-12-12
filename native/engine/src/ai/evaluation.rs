@@ -363,9 +363,12 @@ fn formation(s: &State, side: usize, c: &Catalog) -> f64 {
     value + lanes.len().min(5) as f64 * 3.
 }
 pub fn breakdown(s: &State, side: usize, c: &Catalog) -> Value {
-    super::spatial::with_cache(s, || breakdown_inner(s, side, c))
+    super::spatial::with_cache(s, || breakdown_inner(s, side, None, c))
 }
-fn breakdown_inner(s: &State, side: usize, c: &Catalog) -> Value {
+pub fn extreme(s: &State, side: usize, first: usize, c: &Catalog) -> Value {
+    super::spatial::with_cache(s, || breakdown_inner(s, side, Some(first), c))
+}
+fn breakdown_inner(s: &State, side: usize, first: Option<usize>, c: &Catalog) -> Value {
     let mut bases = 0.;
     let mut resources = 0.;
     let mut force = 0.;
@@ -385,22 +388,29 @@ fn breakdown_inner(s: &State, side: usize, c: &Catalog) -> Value {
     let mut dangers = [0.; 3];
     for p in [1, 2] {
         let sign = if p == side { 1. } else { -1. };
-        let health = hp(s, p);
-        let danger = threats::base_threat(s, p, c);
-        dangers[p] = danger;
         if s.aura(p, "laoqian") {
             effects += sign * 155.;
         }
-        bases += sign
-            * (health * 3.1
-                - danger * 0.65
-                - if danger >= health {
-                    900. + (danger - health) * 4.
-                } else if danger > health * 0.6 {
-                    120.
-                } else {
-                    0.
-                });
+        if let Some(first) = first {
+            let (race, exchange) = super::exchange::offense(s, p, first, c);
+            bases += sign * race;
+            formation_value += sign * exchange;
+        } else {
+            let health = hp(s, p);
+            let danger = threats::base_threat(s, p, c);
+            dangers[p] = danger;
+            bases += sign
+                * (health * 3.1
+                    - danger * 0.65
+                    - if danger >= health {
+                        900. + (danger - health) * 4.
+                    } else if danger > health * 0.6 {
+                        120.
+                    } else {
+                        0.
+                    });
+            formation_value += sign * formation(s, p, c);
+        }
         let cards = &s.hands[p];
         resources += sign
             * (head_value(s.heads[p])
@@ -418,7 +428,6 @@ fn breakdown_inner(s: &State, side: usize, c: &Catalog) -> Value {
                 .filter(|y| if p == 1 { **y > 8 } else { **y < 6 })
                 .count() as f64
             * (2. + reinforcements as f64 * 8.);
-        formation_value += sign * formation(s, p, c);
         for e in &s.base_effects[p] {
             if e.kind == "mark" {
                 let t = geometry::find_target(s, &format!("base-{p}")).unwrap();
@@ -439,17 +448,24 @@ fn breakdown_inner(s: &State, side: usize, c: &Catalog) -> Value {
         }
         let sign = if u.owner == side { 1. } else { -1. };
         force += sign * unit(s, u, &value_of, c);
-        position += sign * placement(s, u, u.at(), true, Some(&value_of), c);
+        if first.is_some() {
+            position += sign * super::exchange::position(s, u, c);
+        } else {
+            position += sign * placement(s, u, u.at(), true, Some(&value_of), c);
+        }
         let st = stats_for(s, u, c);
         let advantage = ((assets[u.owner] - assets[3 - u.owner])
             / (assets[u.owner] + assets[3 - u.owner]).max(100.))
         .max(0.);
         if st.movement > 0. && st.attack > 0. && !st.frozen && hp(s, u.owner) > dangers[u.owner] {
-            position += sign * advantage * 24.
-                / (1.
-                    + (geometry::distance(u.at(), geometry::base_point(3 - u.owner)) - st.range)
-                        .max(0.)
-                        * 0.25);
+            let gap =
+                (geometry::distance(u.at(), geometry::base_point(3 - u.owner)) - st.range).max(0.);
+            // 兵力占优时让后排主动接近能攻击基地的位置，减少原地调动。
+            position += if first.is_some() {
+                sign * advantage * (10. * (9. - gap).max(0.))
+            } else {
+                sign * advantage * 24. / (1. + gap * 0.25)
+            };
         }
         for h in s.hazards.iter() {
             if geometry::cell_iter(u, u.at()).any(|p| {

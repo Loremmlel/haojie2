@@ -161,6 +161,7 @@ fn handle(
                 )?,
                 &mut record,
                 catalog,
+                request["mode"] == "work",
             )?;
             Ok(json!({"decision":decision,"record":record}))
         }
@@ -193,11 +194,12 @@ fn handle(
         "classic-evaluate" => {
             let catalog = catalog.as_ref().ok_or("initialize first")?;
             let state = crate::options::position(&request["observation"])?;
-            Ok(crate::ai::evaluation::breakdown(
-                &state,
-                request["side"].as_u64().unwrap_or(1) as usize,
-                catalog,
-            ))
+            let side = request["side"].as_u64().unwrap_or(1) as usize;
+            Ok(if request["difficulty"] == "extreme" {
+                crate::ai::evaluation::extreme(&state, side, 3 - state.active, catalog)
+            } else {
+                crate::ai::evaluation::breakdown(&state, side, catalog)
+            })
         }
         "classic-relations" => {
             use crate::learning::encoding::{Compact, STATE_WIDTH};

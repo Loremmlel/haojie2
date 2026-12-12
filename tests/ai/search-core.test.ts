@@ -14,6 +14,7 @@ import { asTarget } from '../../src/engine/core/state';
 import { importRuntimePosition } from '../../src/engine/runtime/position';
 import { allocateBudget, emptyBudget } from '../../src/ai/budget';
 import { hitPackets } from '../../src/ai/evaluation/threats';
+import { explainEvaluation } from '../../src/ai/evaluation/evaluate';
 import { decisionOwner, imagined, observe, planKey, positionKey } from '../../src/ai/observation';
 import { decide } from '../../src/ai/planning/search';
 import { distribution } from '../../src/ai/simulation/simulate';
@@ -188,8 +189,83 @@ test('工作量预算独立于墙钟、限时模式显式兜底、成对回应�
   assert.equal(next.stats.replyCandidates, 2);
 });
 
-test('核心搜索不变量：三档基地斩杀、延迟处决、困难真实展开对手回应、反应归属与冲撞逃脱', () => {
-  for (const d of ['easy', 'medium', 'hard'] as Difficulty[]) {
+test('极难按先后手分配火力，一次攻击不重复计算两个击杀', () => {
+  const s = fixture();
+  add(s, 26, 1, 4, 5);
+  add(s, 16, 2, 4, 8).hp = 20;
+  const first = explainEvaluation(s, 1, 1).formation;
+  const second = explainEvaluation(s, 1, 2).formation;
+  assert.ok(first > second);
+  // 两名伤害转化器均在杀手射程内，且都够不到杀手。
+  add(s, 16, 2, 5, 7).hp = 20;
+  assert.equal(explainEvaluation(s, 1, 1).formation, first);
+});
+
+test('极难逐步限时，固定工作量可对拍，超时仍返回合法一步', (t) => {
+  const { s } = focusPosition();
+  const budget = allocateBudget(s, 'extreme', {
+    ply: s.ply,
+    commands: 50,
+    nodes: 50000,
+    ms: 50000,
+  });
+  assert.equal(budget.mode, 'timed');
+  assert.equal(budget.milliseconds, 3000);
+  assert.deepEqual(budget, allocateBudget(s, 'extreme', emptyBudget()));
+  const view = observe(s);
+  const work = { mode: 'work', simulations: 900 } as const;
+  const result = decide(view, 1, 'extreme', work);
+  assert.ok((result.stats.replyCandidates ?? 0) > 2 && result.stats.replySamples);
+  let clock = 0;
+  t.mock.method(performance, 'now', () => (clock += 4000));
+  const timed = decide(view, 1, 'extreme');
+  assert.equal(timed.stats.stopReason, 'time');
+  assert.ok(timed.command && isLegal(s, timed.command));
+  assert.deepEqual(decide(observe({ ...s, rng: 12345, seed: 99 }), 1, 'extreme', work), result);
+  assert.deepEqual(view, observe(s));
+  let next = s;
+  for (const step of result.plan) next = applyCommand(next, step.command);
+  assert.equal(
+    next.units.some((u) => u.id === s.units[2].id),
+    false,
+  );
+});
+
+test('极难优先锁定必胜连招，拥挤战场仍保留基地爆弹和救命挡线', () => {
+  const work = { mode: 'work', simulations: 900 } as const;
+  const blast = fixture();
+  for (let y = 4; y <= 7; y++) for (let x = 3; x <= 7; x++) add(blast, 26, 2, x, y);
+  blast.bases[2] = 20;
+  card(blast, 8);
+  const win = decide(observe(blast), 1, 'extreme', work);
+  assert.equal(applyCommand(blast, win.command!).winner, 1);
+  assert.equal(win.stats.replies, 0);
+
+  let line = fixture();
+  add(line, 1, 1, 5, 10);
+  add(line, 26, 1, 4, 10);
+  add(line, 26, 1, 6, 10);
+  line.bases[2] = 60;
+  const combo = decide(observe(line), 1, 'extreme', work);
+  assert.equal(combo.stats.replies, 0);
+  for (const step of combo.plan) {
+    assert.equal(planKey(line), step.before);
+    line = applyCommand(line, step.command);
+  }
+  assert.equal(line.winner, 1);
+
+  const rescue = fixture();
+  add(rescue, 26, 1, 4, 6);
+  add(rescue, 26, 2, 5, 4);
+  rescue.bases[1] = 20;
+  card(rescue, 7);
+  const defense = decide(observe(rescue), 1, 'extreme', work);
+  const block = defense.plan.find((step) => step.command.type === 'deploy')?.command;
+  assert.ok(block && block.x === 5 && (block.y === 2 || block.y === 3));
+});
+
+test('核心搜索不变量：四档基地斩杀、延迟处决、困难真实展开对手回应、反应归属与冲撞逃脱', () => {
+  for (const d of ['easy', 'medium', 'hard', 'extreme'] as Difficulty[]) {
     const s = fixture();
     add(s, 9, 1, 5, 10);
     s.bases[2] = 10;

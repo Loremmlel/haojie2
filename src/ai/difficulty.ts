@@ -45,5 +45,18 @@ export const DIFFICULTIES = {
     replyRoots: 2,
     noise: 0,
   },
+  extreme: {
+    label: '极难',
+    width: 6,
+    depth: 12,
+    perAction: 12,
+    partial: 9,
+    chanceSamples: 8,
+    chanceLimit: 32,
+    nodes: 3600,
+    decisionMs: 3000,
+    replyRoots: 4,
+    noise: 0,
+  },
 } as const;
 export const difficultyLabel = (d: Difficulty) => DIFFICULTIES[d].label;

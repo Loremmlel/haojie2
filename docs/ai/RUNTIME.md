@@ -1,6 +1,6 @@
 # 运行内核与双端对应
 
-TS / Rust 游戏规则内核与三档手工 AI 保持对应。普通局训练采用单个训练进程、Rust 固定线程池与 PyTorch；方法见[普通局训练](TRAINING.md)，线程及恢复契约见[运行时架构](TRAINING-RUNTIME.md)。
+TS / Rust 游戏规则内核与四档手工 AI 保持对应。普通局训练采用单个训练进程、Rust 固定线程池与 PyTorch；方法见[普通局训练](TRAINING.md)，线程及恢复契约见[运行时架构](TRAINING-RUNTIME.md)。
 
 ## 规则内核
 
@@ -22,11 +22,12 @@ TS 外部快照与内部拥有型局面分开；工作分支按写入需要分�
 
 ## 验证
 
-三档手工 AI 与训练接口对应如下，Rust 路径以 `native/engine/src/` 为根：
+四档手工 AI 与训练接口对应如下，Rust 路径以 `native/engine/src/` 为根。
 
 | 责任                      | TypeScript                                   | Rust / Python                                                 |
 | ------------------------- | -------------------------------------------- | ------------------------------------------------------------- |
 | 局面评价、几何与威胁      | `src/ai/evaluation/`                         | `ai/evaluation.rs`、`spatial.rs`、`threats.rs`                |
+| 极难集火分配和基地压力    | `src/ai/evaluation/exchange.ts`              | `ai/exchange.rs`                                              |
 | 候选排序与分组            | `src/ai/planning/candidates.ts` 等           | `ai/candidates.rs`、`ranking.rs`、`settings.rs`               |
 | 束搜索、回应搜索          | `src/ai/planning/search.ts`                  | `ai/search.rs`                                                |
 | 概率展开与采样            | `src/ai/simulation.ts`                       | `ai/distribution.rs`、`core/chance.rs`                        |
@@ -49,7 +50,9 @@ TS 的 `createStateKeys` 与 Rust 的 `SearchState` 都按只读搜索快照复�
 
 冲撞穿行时，手工 AI 和命令校验共用 TS `transitUnit` / Rust `movement::transit`，按公开的 `transitUnitId` 生成实际穿行者的续步，不受重叠棋子的排列影响；未决反应仍优先。
 
-训练运行不需要 TS/Node；TS 用于网页和双端开发验收。神经网络搜索是两端手工 AI 之外的新算法，不替换网页三档行为。训练使用条件解码与渐进扩宽，参数前缀不计入游戏树深度。普通局夹具按层比较全部可达前缀的阶段、焦点、候选顺序和叶子命令，并逐元素精确比较 FP32 实体关系特征。
+极难在网页、CLI 和原生独立评测中按每步 3 秒限时，工作量上限 3600。双端差分统一显式用 `work` 关闭计时截断，比较候选、评价分项、最终命令、计划和统计。原生 `classic-decide` 指定模拟数时用固定工作量，`classic-teacher` 可显式传 `mode: "work"`。生产评测沿用限时。
+
+训练运行不需要 TS/Node，TS 用于网页和双端开发验收。训练使用条件解码与渐进扩宽，参数前缀不计入游戏树深度。普通局夹具按层比较全部可达前缀的阶段、焦点、候选顺序和叶子命令，并逐元素精确比较 FP32 实体关系特征。
 
 来源节点只保留分组键对应的单位或手牌 ID；同一 U13 改判多张手牌时，单位来源不绑定第一张牌，具体手牌在动作层选择。两端遵守同一前缀规则，默认训练种子的第六个示范局覆盖第二张牌的命令追踪回归。
 

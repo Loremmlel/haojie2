@@ -381,6 +381,7 @@ impl Host {
             difficulty,
             &mut self.teacher,
             &self.catalog,
+            false,
         )?;
         serde_json::from_value(result["command"].clone()).map_err(|e| e.to_string())
     }
@@ -695,6 +696,26 @@ pub unsafe extern "C" fn hc_close(host: *mut Host) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extreme_teacher_uses_public_view_and_real_commands() {
+        let mut host = Host::new(731).unwrap();
+        let mut twin = Host::new(719).unwrap();
+        let opening = host.public_opening().unwrap();
+        twin.start_from_public(&opening).unwrap();
+        let before = host.snapshot();
+        let command = host.teacher_next("extreme").unwrap();
+        assert_eq!(json!(command), json!(twin.teacher_next("extreme").unwrap()));
+        assert_eq!(before, host.snapshot());
+        host.apply(&command).unwrap();
+        for _ in 0..12 {
+            let command = host.teacher_next("extreme").unwrap();
+            if host.apply(&command).unwrap().ply > 1. {
+                return;
+            }
+        }
+        panic!("极难没有完成首回合");
+    }
 
     #[test]
     fn public_endgame_has_independent_referee_and_no_private_fields() {
