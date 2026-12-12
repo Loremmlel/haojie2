@@ -386,13 +386,15 @@ fn breakdown_inner(s: &State, side: usize, first: Option<usize>, c: &Catalog) ->
         return json!({"bases":bases,"resources":0.,"force":0.,"position":0.,"formation":0.,"effects":0.,"total":bases});
     }
     let mut dangers = [0.; 3];
-    for p in [1, 2] {
+    let mut exposed = HashSet::new();
+    let lead = first.unwrap_or(1);
+    for p in [lead, 3 - lead] {
         let sign = if p == side { 1. } else { -1. };
         if s.aura(p, "laoqian") {
             effects += sign * 155.;
         }
         if let Some(first) = first {
-            let (race, exchange) = super::exchange::offense(s, p, first, c);
+            let (race, exchange) = super::exchange::offense(s, p, first, c, &mut exposed);
             bases += sign * race;
             formation_value += sign * exchange;
         } else {

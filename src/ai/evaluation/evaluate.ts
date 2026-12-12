@@ -327,10 +327,11 @@ export function explainEvaluation(s: GameState, side: Player, first?: Player): E
     return result;
   }
   const dangers = { 1: 0, 2: 0 };
-  for (const p of [1, 2] as Player[]) {
+  const exposed = new Set<string>();
+  for (const p of (first === 2 ? [2, 1] : [1, 2]) as Player[]) {
     const sign = p === side ? 1 : -1;
     if (first) {
-      const { race, exchange } = offense(s, p, first, materialValue);
+      const { race, exchange } = offense(s, p, first, materialValue, exposed);
       result.bases += sign * race;
       result.formation += sign * exchange;
     } else {

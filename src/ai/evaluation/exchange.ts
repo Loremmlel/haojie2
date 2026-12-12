@@ -16,6 +16,16 @@ export function strategicPosition(s: GameState, u: Unit, asset: number): number 
       ? 36 / (1 + gap * 0.24) + Math.max(0, 9 - gap) * 1.5
       : 0;
   let value = advance - Math.abs(u.x - 5) * 1.4;
+  // 用友方射程近似能否互相掩护，远离队伍的孤子难以换回对方的进攻者。
+  let cover = 0;
+  for (const ally of s.units) {
+    if (ally.id === u.id || allegiance(s, ally) !== u.owner) continue;
+    const fire = statsFor(s, ally);
+    if (fire.attack > 0 && !fire.frozen && !fire.stunned && distance(u, ally) <= fire.range) {
+      if (++cover === 3) break;
+    }
+  }
+  value += cover * 4;
   if (availableGuardians(s, u).length) value += 14 + Math.min(120, asset) * 0.12;
   if (!u.silenced) {
     switch (u.kind) {
@@ -57,10 +67,13 @@ export function offense(
   owner: Player,
   first: Player,
   material: (s: GameState, u: Unit) => number,
+  exposed: Set<string>,
 ) {
   const view = actionWindow(s, owner, owner !== first),
     enemy = other(owner);
   const attackers = allPieces(view).filter((u) => allegiance(view, u) === owner);
+  // 先手预计能集火打掉的棋子，不能再按满额火力估算还击。留一部分给免伤、暴击落空等误差。
+  const readiness = attackers.map((u) => (exposed.has(u.id) ? 0.18 : 1));
   const base = { id: `base-${enemy}`, owner: enemy, ...basePoint(enemy) };
   const fire = [];
   for (const victim of allPieces(view)) {
@@ -68,7 +81,7 @@ export function offense(
     const target = asTarget(victim);
     if (!topTarget(view, target)) continue;
     const hits = attackers
-      .map((u, i) => ({ i, damage: attackPressure(view, u, target) }))
+      .map((u, i) => ({ i, damage: readiness[i] * attackPressure(view, u, target) }))
       .filter((hit) => hit.damage > 0)
       .sort((a, b) => b.damage - a.damage);
     if (!hits.length) continue;
@@ -80,30 +93,32 @@ export function offense(
       if (damage >= victim.hp) break;
     }
     const asset = material(view, victim);
-    const kill = availableGuardians(view, victim).length ? 0.22 : 0.85;
+    const guarded = availableGuardians(view, victim).length > 0;
+    const kill = guarded ? 0.22 : 0.85;
     const loss = (amount: number) =>
       Math.min(1, amount / Math.max(1, victim.hp)) * (asset * 0.32 + victim.hp * 0.28) +
       (amount >= victim.hp ? asset * kill : 0);
-    fire.push({ priority: loss(damage) / needed, hits, hp: victim.hp, loss });
+    fire.push({ priority: loss(damage) / needed, hits, victim, guarded, loss });
   }
   fire.sort((a, b) => b.priority - a.priority);
   const spent = new Set<number>();
   let gain = 0;
-  for (const { hits, hp, loss } of fire) {
+  for (const { hits, victim, guarded, loss } of fire) {
     let damage = 0;
     for (const hit of hits) {
       if (spent.has(hit.i)) continue;
       spent.add(hit.i);
       damage += hit.damage;
-      if (damage >= hp) break;
+      if (damage >= victim.hp) break;
     }
+    if (owner === first && !guarded && damage >= victim.hp) exposed.add(victim.id);
     gain += loss(damage);
   }
   const hp = s.bases[enemy];
   let burst = 0,
     free = 0;
   for (const [i, u] of attackers.entries()) {
-    const amount = attackPressure(view, u, base);
+    const amount = readiness[i] * attackPressure(view, u, base);
     burst += amount;
     if (!spent.has(i)) free += amount;
   }

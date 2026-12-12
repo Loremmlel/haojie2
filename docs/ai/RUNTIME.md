@@ -24,23 +24,24 @@ TS 外部快照与内部拥有型局面分开；工作分支按写入需要分�
 
 四档手工 AI 与训练接口对应如下，Rust 路径以 `native/engine/src/` 为根。
 
-| 责任                      | TypeScript                                   | Rust / Python                                                 |
-| ------------------------- | -------------------------------------------- | ------------------------------------------------------------- |
-| 局面评价、几何与威胁      | `src/ai/evaluation/`                         | `ai/evaluation.rs`、`spatial.rs`、`threats.rs`                |
-| 极难集火分配和基地压力    | `src/ai/evaluation/exchange.ts`              | `ai/exchange.rs`                                              |
-| 候选排序与分组            | `src/ai/planning/candidates.ts` 等           | `ai/candidates.rs`、`ranking.rs`、`settings.rs`               |
-| 束搜索、回应搜索          | `src/ai/planning/search.ts`                  | `ai/search.rs`                                                |
-| 概率展开与采样            | `src/ai/simulation.ts`                       | `ai/distribution.rs`、`core/chance.rs`                        |
-| 观察键与决策种子          | `src/ai/observation.ts`                      | `ai/keys.rs`                                                  |
-| 回合预算与计划缓存        | `src/ai/budget.ts`、`planning/plan-cache.ts` | `ai/search.rs` 的 `teacher_next`                              |
-| 无评分合法参数域          | `src/ai/classic/options.ts`                  | `commands/options.rs`                                         |
-| 合法参数展开              | `src/ai/classic/parameters.ts`               | `learning/parameters.rs`                                      |
-| 分层合法参数解码          | `src/ai/classic/decoder.ts`                  | `learning/decoder.rs`                                         |
-| 实体关系几何              | `src/ai/classic/relations.ts`                | `learning/encoding.rs`                                        |
-| 公开张量编码与进程内接口  | 新训练专用                                   | `learning/encoding.rs`、`ffi.rs`，`training/haojie/native.py` |
-| 神经网络 PUCT 与搜索 RNG  | 新训练专用                                   | `learning/search.rs`、`random.rs`                             |
-| 固定线程池与批量请求      | 新训练专用                                   | `learning/pool/`、`training/haojie/native_pool.py`            |
-| BF16 推理、学习与运行协调 | 新训练专用                                   | `training/haojie/model.py`、`runtime/`                        |
+| 责任                       | TypeScript                                   | Rust / Python                                                 |
+| -------------------------- | -------------------------------------------- | ------------------------------------------------------------- |
+| 局面评价、几何与威胁       | `src/ai/evaluation/`                         | `ai/evaluation.rs`、`spatial.rs`、`threats.rs`                |
+| 极难集火分配和基地压力     | `src/ai/evaluation/exchange.ts`              | `ai/exchange.rs`                                              |
+| 候选排序与分组             | `src/ai/planning/candidates.ts` 等           | `ai/candidates.rs`、`ranking.rs`、`settings.rs`               |
+| 候选展开、束搜索、回应筛选 | `src/ai/planning/search.ts`                  | `ai/search.rs`                                                |
+| 极难回合内期望极大极小树   | `src/ai/planning/turn-tree.ts`               | `ai/search/turn_tree.rs`                                      |
+| 概率展开与采样             | `src/ai/simulation/simulate.ts`              | `ai/distribution.rs`、`core/chance.rs`                        |
+| 观察键与决策种子           | `src/ai/observation.ts`                      | `ai/keys.rs`                                                  |
+| 回合预算与计划缓存         | `src/ai/budget.ts`、`planning/plan-cache.ts` | `ai/search.rs` 的 `teacher_next`                              |
+| 无评分合法参数域           | `src/ai/classic/options.ts`                  | `commands/options.rs`                                         |
+| 合法参数展开               | `src/ai/classic/parameters.ts`               | `learning/parameters.rs`                                      |
+| 分层合法参数解码           | `src/ai/classic/decoder.ts`                  | `learning/decoder.rs`                                         |
+| 实体关系几何               | `src/ai/classic/relations.ts`                | `learning/encoding.rs`                                        |
+| 公开张量编码与进程内接口   | 新训练专用                                   | `learning/encoding.rs`、`ffi.rs`，`training/haojie/native.py` |
+| 神经网络 PUCT 与搜索 RNG   | 新训练专用                                   | `learning/search.rs`、`random.rs`                             |
+| 固定线程池与批量请求       | 新训练专用                                   | `learning/pool/`、`training/haojie/native_pool.py`            |
+| BF16 推理、学习与运行协调  | 新训练专用                                   | `training/haojie/model.py`、`runtime/`                        |
 
 手工 AI 的 ak1 键在两端流式计算 FNV-1a 64。空值、布尔、数字、UTF-8 字符串、数组、对象分别带 0 至 5 的类型标签，长度为小端 u64，数字为小端 binary64，零统一为正零。对象键按 UTF-8 字节排序，数组保持顺序。局面去重时 serial 归零，计划匹配保留 serial。场景、命令和抽样使用同一协议，取低 32 位作模拟种子。Arena 与 CLI 录像继续使用原版公开指纹。只读几何缓存随局面作用域释放，预览对象不误用原实体缓存。普通局老千仍参与手工评价、召唤候选和训练编码。
 

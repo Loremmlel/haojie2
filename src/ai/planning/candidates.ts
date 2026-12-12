@@ -32,6 +32,8 @@ import {
   ALL_CELLS,
   basePoint,
   attackPath,
+  piercingTargets,
+  validAttackRoute,
   selectableAttackRoutes,
   canPlace,
   createPlacementQuery,
@@ -354,7 +356,7 @@ function choices(
   step: SelectionStep,
   filter?: FinalFilter,
 ): Command[] {
-  if (step.kind === 'path') return []; // AI 使用引擎生成的有界方向路径，不枚举任意手绘路径。
+  if (step.kind === 'path') return []; // 极难的穿透路线单独按整条路径生成。
   if (step.kind === 'target') {
     const u =
       allPieces(s).find((v) => v.id === c.unitId) ??
@@ -524,6 +526,62 @@ function expand(s: GameState, a: ActionSpec, partial: number, filter?: FinalFilt
     });
   return drafts;
 }
+/** 炎魔之心允许绕路。保留按不同次序命中多个目标的短路径，避免大量空格走法占满候选。 */
+function piercingLines(
+  s: GameState,
+  command: Command,
+  family: string,
+  keep: number,
+): CandidateGroup | null {
+  const u = allPieces(s).find((v) => v.id === command.unitId);
+  if (!u) return null;
+  const range = getStats(s, u).range,
+    base = basePoint(u.owner === 1 ? 2 : 1);
+  const queue = cells(u).map((p) => [p]);
+  const points = targets(s)
+    .filter((t) => (t.unit ? allegiance(s, t.unit) : t.owner) !== u.owner)
+    .flatMap((t) => (t.unit ? cells(t.unit) : [t]))
+    .filter((p) => queue.some(([q]) => distance(p, q) <= range));
+  if (points.length < 2) return null;
+  const seen = new Set<string>(),
+    lines: { command: Command; score: number }[] = [];
+  for (let i = 0; i < queue.length && i < 512; i++) {
+    const prefix = queue[i];
+    for (const p of neighbors(prefix.at(-1)!)) {
+      const path = [...prefix, p];
+      if (!validAttackRoute(s, u, path, range)) continue;
+      if (path.length <= range && !equal(p, base)) queue.push(path);
+      if (!points.some((q) => equal(p, q))) continue;
+      const hits = piercingTargets(s, u, path);
+      if (hits.length < 2 || hits.at(-1)!.path.length !== path.length) continue;
+      const key = JSON.stringify(
+        hits.map(({ target, path }) => {
+          const a = path.at(-2)!,
+            b = path.at(-1)!;
+          return target.unit?.kind === 24 || hasTrait(u, 'u20')
+            ? [target.id, b.x - a.x, b.y - a.y]
+            : target.id;
+        }),
+      );
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const score = hits.reduce(
+        (total, { target }) => total + commandPriority(s, { ...command, targetId: target.id }),
+        0,
+      );
+      lines.push({ command: { ...command, path }, score });
+    }
+  }
+  lines.sort((a, b) => b.score - a.score);
+  return lines.length
+    ? {
+        family,
+        commands: lines.slice(0, keep).map((l) => l.command),
+        priority: lines[0].score,
+        keep,
+      }
+    : null;
+}
 /** 所有难度共用的候选分组，每条最终命令仍由引擎验证。分组保留准备技能和多个行动者，不只按即时伤害裁剪。 */
 export function* iterateCandidateGroups(
   s: GameState,
@@ -538,6 +596,8 @@ export function* iterateCandidateGroups(
     const identity = a.id;
     a = { ...a, id: a.id.split(':')[0] };
     if (actionError(s, a)) return null;
+    if (difficulty === 'extreme' && a.id === 'attack-path')
+      return piercingLines(s, a.command, `${a.command.unitId}:${identity}`, settings.perAction);
     // 仅延迟优先级与落点无关的一步动作；先用原枚举确认非空，保留原组序、分数及所有备选。
     // getter 只供搜索内部的不可变快照使用，不把近似估分用于组筛选。
     if (

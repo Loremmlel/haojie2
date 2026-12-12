@@ -46,6 +46,11 @@ export interface Decision {
     stopReason?: 'nodes' | 'time' | 'complete';
     replyCandidates?: number;
     replySamples?: number;
+    replyFinalists?: number;
+    treeExpansions?: number;
+    chanceExpansions?: number;
+    opposingExpansions?: number;
+    provenWin?: boolean;
     selectedDepth?: number;
     cached?: boolean;
     endTurnChecks?: number;

@@ -13,7 +13,7 @@ import { attackProfile } from '../../src/engine/core/attack-profile';
 import { asTarget } from '../../src/engine/core/state';
 import { importRuntimePosition } from '../../src/engine/runtime/position';
 import { allocateBudget, emptyBudget } from '../../src/ai/budget';
-import { hitPackets } from '../../src/ai/evaluation/threats';
+import { hitPackets, incoming } from '../../src/ai/evaluation/threats';
 import { explainEvaluation } from '../../src/ai/evaluation/evaluate';
 import { decisionOwner, imagined, observe, planKey, positionKey } from '../../src/ai/observation';
 import { decide } from '../../src/ai/planning/search';
@@ -228,6 +228,105 @@ test('极难逐步限时，固定工作量可对拍，超时仍返回合法一�
   assert.equal(
     next.units.some((u) => u.id === s.units[2].id),
     false,
+  );
+});
+
+test('极难逐一验证随机攻击后的续招，计划不越过随机分叉', () => {
+  const s = fixture();
+  for (let i = 0; i < 3; i++) add(s, 1, 1, 4 + i, 11);
+  s.bases[2] = 60;
+  const solve = (state: typeof s, remaining: number) => {
+    if (state.winner) {
+      assert.equal(state.winner, 1);
+      return;
+    }
+    assert.ok(remaining > 0);
+    const decision = decide(observe(state), 1, 'extreme', { mode: 'work', simulations: 900 });
+    assert.equal(decision.stats.provenWin, true);
+    assert.equal(decision.stats.replySamples, 0);
+    assert.equal(decision.plan.length, 1);
+    const result = distribution(state, decision.command!);
+    assert.equal(result.sampled, false);
+    if (result.outcomes.some((o) => !o.state.winner)) assert.ok(decision.stats.chanceExpansions);
+    for (const out of result.outcomes) solve(out.state, remaining - 1);
+  };
+  solve(s, 3);
+  // 每次20伤害的分支仍可能出现，三刀最多只能保证60。
+  s.bases[2] = 61;
+  const gamble = decide(observe(s), 1, 'extreme', { mode: 'work', simulations: 900 });
+  assert.equal(gamble.stats.provenWin, false);
+  assert.ok(gamble.stats.chanceExpansions);
+});
+
+test('极难优先验证可拆基地的直攻路线，不被一击可杀的随从引走', () => {
+  const s = fixture();
+  s.bases = { 1: 20, 2: 100 };
+  s.heads = { 1: 0, 2: 0 };
+  for (const x of [5, 4, 6, 3, 7]) add(s, 1, 1, x, 11);
+  add(s, 2, 2, 5, 9).hp = 20;
+  add(s, 11, 2, 4, 9).hp = 20;
+  add(s, 26, 2, 6, 9).hp = 20;
+  add(s, 23, 2, 3, 9).hp = 20;
+  const result = decide(observe(s), 1, 'extreme', { mode: 'work', simulations: 900 });
+  assert.equal(result.command?.targetId, 'base-2');
+  assert.equal(result.stats.provenWin, true);
+  assert.equal(result.plan.length, 1);
+});
+
+test('极难按反应归属搜索，对方奶妈死亡反击能拆基地时避开击杀', () => {
+  const s = fixture();
+  add(s, 26, 1, 5, 10);
+  const nurse = add(s, 2, 2, 5, 11);
+  nurse.hp = 20;
+  add(s, 13, 1, 5, 9);
+  s.bases = { 1: 20, 2: 25 };
+  const counter = applyCommand(s, { type: 'attack', unitId: s.units[0].id, targetId: nurse.id });
+  assert.equal(decisionOwner(counter), 2);
+  assert.equal(applyCommand(counter, { type: 'react', targetId: 'base-1' }).winner, 2);
+  const result = decide(observe(s), 1, 'extreme', { mode: 'work', simulations: 900 });
+  assert.ok(result.stats.opposingExpansions);
+  assert.equal(result.stats.provenWin, false);
+  assert.ok(result.command && isLegal(s, result.command));
+  assert.ok(!result.plan.some((p) => p.command.targetId === nurse.id));
+});
+
+test('极难连续部署保留安全落点，回应先公平比较四条路线再决选', () => {
+  let s = fixture();
+  s.active = 2;
+  s.turns = { 1: 1, 2: 1 };
+  s.ply = 2;
+  s.heads = { 1: 0, 2: 0 };
+  const charger = add(s, 1, 1, 5, 9);
+  charger.hp = charger.maxHp = 40;
+  add(s, 11, 1, 5, 7);
+  card(s, 12);
+  card(s, 20);
+  const result = decide(observe(s), 2, 'extreme', { mode: 'work', simulations: 900 });
+  assert.equal(result.stats.replyCandidates, 4);
+  assert.equal(result.stats.replyFinalists, 2);
+  assert.equal(result.stats.replySamples, 6);
+  assert.equal(result.stats.replies, 4 * 2 + 2 * 4);
+  for (const step of result.plan) s = applyCommand(s, step.command);
+  assert.equal(s.hands[2].length, 0);
+  for (const u of s.units.filter((u) => u.owner === 2)) assert.equal(incoming(s, u), 0);
+});
+
+test('极难为炎魔之心搜索可转弯的四目标路径，终点方向候选只够命中三个', () => {
+  const s = fixture();
+  const attacker = add(s, 26, 1, 3, 5);
+  attacker.equipment.push('u28');
+  for (const [x, y] of [
+    [3, 6],
+    [4, 6],
+    [4, 7],
+    [4, 8],
+  ])
+    add(s, 26, 2, x, y).hp = 20;
+  const result = decide(observe(s), 1, 'extreme', { mode: 'work', simulations: 700 });
+  assert.equal(result.command?.path?.length, 5);
+  assert.deepEqual(
+    applyCommand(s, result.command!).units.map((u) => u.id),
+    [attacker.id],
   );
 });
 

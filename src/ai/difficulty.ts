@@ -47,8 +47,7 @@ export const DIFFICULTIES = {
   },
   extreme: {
     label: '极难',
-    width: 6,
-    depth: 12,
+    depth: 24,
     perAction: 12,
     partial: 9,
     chanceSamples: 8,

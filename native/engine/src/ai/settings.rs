@@ -66,8 +66,8 @@ impl Difficulty {
                 noise: 0.,
             },
             Self::Extreme => Settings {
-                width: 6,
-                depth: 12,
+                width: 0,
+                depth: 24,
                 per_action: 12,
                 partial: 9,
                 samples: 8,

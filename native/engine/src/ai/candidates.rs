@@ -593,6 +593,90 @@ pub fn expand(
     }
     drafts
 }
+/// 从随从占位逐格广搜，按命中次序和方向去重，最后仍交给完整命令结算。
+fn piercing_lines(
+    s: &State,
+    cmd: &Command,
+    family: String,
+    keep: usize,
+    c: &Catalog,
+) -> Option<Group> {
+    let u = actor(s, cmd)?;
+    let range = stats_for(s, u, c).range;
+    let base = geometry::base_point(3 - u.owner);
+    let mut queue: Vec<_> = geometry::cell_iter(u, u.at()).map(|p| vec![p]).collect();
+    let points: Vec<_> = geometry::targets(s)
+        .into_iter()
+        .filter(|t| t.unit.as_ref().map_or(t.owner, Unit::side) != u.owner)
+        .flat_map(|t| t.footprint_iter())
+        .filter(|p| queue.iter().any(|q| geometry::distance(*p, q[0]) <= range))
+        .collect();
+    if points.len() < 2 {
+        return None;
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut lines = vec![];
+    for i in 0..512 {
+        let Some(prefix) = queue.get(i) else {
+            break;
+        };
+        for point in geometry::neighbors(*prefix.last().unwrap()) {
+            let mut path = queue[i].clone();
+            path.push(point);
+            if !geometry::valid_attack_route(u, &path, range) {
+                continue;
+            }
+            if path.len() as f64 <= range && point != base {
+                queue.push(path.clone());
+            }
+            if !points.contains(&point) {
+                continue;
+            }
+            let hits = geometry::piercing_targets(s, u, &path, c);
+            if hits.len() < 2 || hits.last().unwrap().1.len() != path.len() {
+                continue;
+            }
+            let key: Vec<_> = hits
+                .iter()
+                .map(|(t, route)| {
+                    let a = route[route.len() - 2];
+                    let b = route[route.len() - 1];
+                    let direction = (t.unit.as_ref().is_some_and(|v| v.kind.is("24"))
+                        || u.has("u20"))
+                    .then_some(((b.x - a.x) as i8, (b.y - a.y) as i8));
+                    (t.id.clone(), direction)
+                })
+                .collect();
+            if !seen.insert(key) {
+                continue;
+            }
+            let score = hits
+                .iter()
+                .map(|(t, _)| {
+                    ranking::command_priority(
+                        s,
+                        &Command {
+                            target_id: Some(t.id.as_str().into()),
+                            ..cmd.clone()
+                        },
+                        c,
+                    )
+                })
+                .sum::<f64>();
+            let mut command = cmd.clone();
+            command.path = Some(path);
+            lines.push((score, command));
+        }
+    }
+    lines.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let priority = lines.first()?.0;
+    Some(group(
+        family,
+        lines.into_iter().take(keep).map(|(_, c)| c).collect(),
+        keep,
+        Some(priority),
+    ))
+}
 fn make(
     s: &State,
     mut a: Action,
@@ -615,6 +699,15 @@ fn make(
         a.id
     );
     let settings = d.settings();
+    if d == Difficulty::Extreme && a.id == "attack-path" {
+        return Ok(piercing_lines(
+            s,
+            &a.command,
+            family,
+            settings.per_action,
+            c,
+        ));
+    }
     let prioritize_base = d == Difficulty::Extreme && s.bases[3 - s.active] <= 80.;
     if defer
         && !(prioritize_base && matches!(a.id.as_ref(), "blast" | "cross"))

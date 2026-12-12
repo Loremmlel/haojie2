@@ -28,6 +28,23 @@ pub fn position(s: &State, u: &Unit, c: &Catalog) -> f64 {
         0.
     };
     let mut value = advance - (u.x - 5.).abs() * 1.4;
+    // 友方火力可覆盖的落点提供有限的掩护收益。
+    let cover = s
+        .units
+        .iter()
+        .filter(|ally| {
+            if ally.id == u.id || ally.side() != u.owner {
+                return false;
+            }
+            let fire = stats_for(s, ally, c);
+            fire.attack > 0.
+                && !fire.frozen
+                && !fire.stunned
+                && geometry::distance(u.at(), ally.at()) <= fire.range
+        })
+        .take(3)
+        .count();
+    value += cover as f64 * 4.;
     if guarded(s, u, c) {
         value += 14. + material(s, u, c).min(120.) * 0.12;
     }
@@ -49,9 +66,26 @@ pub fn position(s: &State, u: &Unit, c: &Catalog) -> f64 {
 
 /// 先找可以集火的目标，再按单位火力的交换收益分配攻击者。每名攻击者只用一次，
 /// 同一目标也只计一次损失。未轮到的一方按较低权重估算反击。
-pub fn offense(s: &State, owner: usize, first: usize, c: &Catalog) -> (f64, f64) {
+pub fn offense(
+    s: &State,
+    owner: usize,
+    first: usize,
+    c: &Catalog,
+    exposed: &mut std::collections::HashSet<String>,
+) -> (f64, f64) {
     let view = action_window(s, owner, owner != first);
     let attackers: Vec<_> = view.units.iter().filter(|u| u.side() == owner).collect();
+    // 先手预计能集火打掉的棋子只保留少量还击潜力。
+    let readiness: Vec<_> = attackers
+        .iter()
+        .map(|u| {
+            if exposed.contains(u.id.as_str()) {
+                0.18
+            } else {
+                1.
+            }
+        })
+        .collect();
     let base = geometry::find_target(&view, &format!("base-{}", 3 - owner)).unwrap();
     let mut fire = Vec::new();
     for victim in &view.units {
@@ -66,7 +100,7 @@ pub fn offense(s: &State, owner: usize, first: usize, c: &Catalog) -> (f64, f64)
             .iter()
             .enumerate()
             .filter_map(|(i, u)| {
-                let damage = pressure(&view, u, &target, "", c);
+                let damage = readiness[i] * pressure(&view, u, &target, "", c);
                 (damage > 0.).then_some((i, damage))
             })
             .collect();
@@ -84,11 +118,8 @@ pub fn offense(s: &State, owner: usize, first: usize, c: &Catalog) -> (f64, f64)
             }
         }
         let asset = material(&view, victim, c);
-        let kill = if guarded(&view, victim, c) {
-            0.22
-        } else {
-            0.85
-        };
+        let protected = guarded(&view, victim, c);
+        let kill = if protected { 0.22 } else { 0.85 };
         let loss = move |amount: f64| {
             let fraction = (amount / victim.hp.max(1.)).min(1.);
             fraction * (asset * 0.32 + victim.hp * 0.28)
@@ -98,12 +129,12 @@ pub fn offense(s: &State, owner: usize, first: usize, c: &Catalog) -> (f64, f64)
                     0.
                 }
         };
-        fire.push((loss(damage) / needed as f64, hits, victim.hp, loss));
+        fire.push((loss(damage) / needed as f64, hits, victim, protected, loss));
     }
     fire.sort_by(|a, b| b.0.total_cmp(&a.0));
     let mut spent = vec![false; attackers.len()];
     let mut gain = 0.;
-    for (_, hits, hp, loss) in fire {
+    for (_, hits, victim, protected, loss) in fire {
         let mut damage = 0.;
         for (i, hit) in hits {
             if spent[i] {
@@ -111,9 +142,12 @@ pub fn offense(s: &State, owner: usize, first: usize, c: &Catalog) -> (f64, f64)
             }
             spent[i] = true;
             damage += hit;
-            if damage >= hp {
+            if damage >= victim.hp {
                 break;
             }
+        }
+        if owner == first && !protected && damage >= victim.hp {
+            exposed.insert(victim.id.clone());
         }
         gain += loss(damage);
     }
@@ -121,7 +155,7 @@ pub fn offense(s: &State, owner: usize, first: usize, c: &Catalog) -> (f64, f64)
     let mut burst = 0.;
     let mut free = 0.;
     for (i, u) in attackers.iter().enumerate() {
-        let amount = pressure(&view, u, &base, "", c);
+        let amount = readiness[i] * pressure(&view, u, &base, "", c);
         burst += amount;
         if !spent[i] {
             free += amount;
