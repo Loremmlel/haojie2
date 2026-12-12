@@ -567,7 +567,10 @@ class Compute(Inference):
                 policy_weights > 0
             ).sum().clamp_min(1)
             # 三种来源共享交叉熵，但各自按有效行数归一，距离折扣只作用于分子。
-            ce = F.cross_entropy(values, returns, reduction="none") * value_weight
+            # 无监督头不进入反向图，保留 grad=None，避免 AdamW 空转或沿用旧动量。
+            has_value = bool((host_rows[:, 3] > 0).any())
+            ce = (F.cross_entropy(values, returns, reduction="none") * value_weight
+                  if has_value else torch.zeros_like(value_weight))
             def value_term(kind):
                 active = (labels[:, 9] == kind) & (value_weight > 0)
                 return (ce * active).sum() / active.sum().clamp_min(1)
@@ -576,8 +579,10 @@ class Compute(Inference):
             aux_loss = (
                 F.smooth_l1_loss(predicted_aux, auxiliary, reduction="none").mean(-1)
                 * aux_mask
-            ).sum() / aux_mask.sum().clamp_min(1).to(torch.float32)
+            ).sum() / aux_mask.sum().clamp_min(1).to(torch.float32) if host_rows[:, 8].any() else ce.new_zeros(())
             loss = policy_loss + value_loss + 0.2 * aux_loss
+        if not loss.requires_grad:
+            return
         self.profile.collect()
         with self.profile.stage("training.backward", cuda=cuda):
             loss.backward()

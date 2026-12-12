@@ -236,6 +236,11 @@ class StorageTests(unittest.TestCase):
             warmup.transition(dict(ply=ply, metrics=[0] * 4, winner=None))
         warmup_rows = Replay(games=[warmup.flush()]).batch(8, rng)
         self.assertFalse(any(r.consistency or r.value_weight > 0 for r in warmup_rows))
+        warmup.metadata.update(status="truncated", soft_target=dict(
+            actor=1, ply=4, wdl=[1,0,0], weight=0.25))
+        truncated = Replay(games=[warmup.data]).batch(8, rng)
+        self.assertTrue(truncated)
+        self.assertFalse(any(r.bootstrap or r.value_weight or r.terminal for r in truncated))
         writer.metadata["winner"] = 1
         rows = replay.batch(33, rng)
         self.assertEqual(len({r.version for r in rows}), 33)

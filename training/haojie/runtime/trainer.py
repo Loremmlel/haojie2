@@ -208,7 +208,8 @@ class Trainer:
                     else "command_truncated"
                 )
             ] += 1
-            if self.config.bootstrap_weight and data["chunks"]:
+            if (self.config.bootstrap_weight and not game.get("warmup")
+                    and any(c["slow"].any() for c in data["chunks"])):
                 with Environment(game["seed"]) as env:
                     env.call("restore", snapshot=event["environment"])
                     info, bundle = env.encode()

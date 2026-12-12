@@ -384,8 +384,8 @@ class Replay:
             )
             winner = meta["winner"]
             terminal = winner is not None
-            fast = not chunk["slow"][i] and not meta["game"].get("warmup")
-            soft = meta.get("soft_target") if not terminal and not fast else None
+            allow_soft = chunk["slow"][i] and not meta["game"].get("warmup")
+            soft = meta.get("soft_target") if not terminal and allow_soft else None
             target = np.array([0.0, 1.0, 0.0], np.float32)
             weight = 0.0
             consistency = False
@@ -407,8 +407,7 @@ class Replay:
                 if meta["truncated_draws"] >= self.truncated_reuse:
                     self._release(choice)
             elif (
-                not fast
-                and not meta["game"].get("warmup")
+                allow_soft
                 and self.consistency_weight
                 and (prediction := meta["predictions"].get(ply + 2))
             ):

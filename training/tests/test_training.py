@@ -125,7 +125,7 @@ class TrainingTests(unittest.TestCase):
         )
         self.assertAlmostEqual(baseline["policy"], scaled["policy"], places=5)
         self.assertAlmostEqual(baseline["value"], 0.25 * scaled["value"], places=5)
-        self.assertEqual(loss([masked])["value"], 0.0)
+        self.assertEqual(loss([replace(masked, aux_valid=True)])["value"], 0.0)
         for count in (1, 2):
             soft = replace(sample, decisions=[])
             sparse = loss([soft] * count + [masked] * 14)
@@ -136,6 +136,22 @@ class TrainingTests(unittest.TestCase):
             self.assertAlmostEqual(
                 sparse["gradient_norm"] * 4, unit["gradient_norm"], places=4
             )
+
+    def test_unsupervised_heads_do_not_advance_adam(self):
+        c = make_compute()
+        aux = TrainingSample(empty_bundle(), [], np.zeros(3), 0., np.ones(4), True, False, False)
+        value = replace(aux, value_weight=1., wdl=np.array([1.,0.,0.]), terminal=True, aux_valid=False)
+        c.update([aux])
+        for name in ("live_query.weight", "value.2.weight"):
+            self.assertNotIn(c.master[name], c.optimizer.state)
+        c.update([value])
+        before = c.master["value.2.weight"].detach().clone()
+        c.update([aux])
+        self.assertTrue(torch.equal(before, c.master["value.2.weight"]))
+        self.assertEqual(c.optimizer.state[c.master["value.2.weight"]]["step"], 1)
+        self.assertEqual(c.optimizer.state[c.master["auxiliary.2.weight"]]["step"], 2)
+        c.update([replace(aux, aux_valid=False)])
+        self.assertEqual(c.stats["updates"], 3)
 
     def test_independent_value_denominators_and_schedule(self):
         c = make_compute()
@@ -243,7 +259,7 @@ class TrainingTests(unittest.TestCase):
                 config.evaluation_seconds,
                 config.history_evaluation_games,
             ),
-            (32, 2, 128, 8192, 32, 14400, 0),
+            (32, 2, 128, 8192, 8, 14400, 0),
         )
         config.inference_model_limit = 2
         with tempfile.TemporaryDirectory() as tmp:
