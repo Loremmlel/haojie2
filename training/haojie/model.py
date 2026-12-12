@@ -10,7 +10,7 @@ from torch.nn import functional as F
 
 from .native import (
     STATE_WIDTH, ACTION_FEATURES, ACTION_IDS, RELATION_WIDTH, ROLE_COUNT, KIND_COUNT,
-    check_state_indices, check_option_indices, kind_attributes,
+    check_state_indices, kind_attributes, POLICY_WIDTH,
 )
 
 
@@ -79,8 +79,8 @@ def masked_mean(values, mask):
 
 
 class EntityWDLNetwork(nn.Module):
-    architecture_key = "architecture_v8"
-    format = "entity-wdl-v8"
+    architecture_key = "architecture_v9"
+    format = "entity-wdl-v9"
 
     def __init__(self, config=None, *, dtype=torch.bfloat16):
         super().__init__()
@@ -116,13 +116,15 @@ class EntityWDLNetwork(nn.Module):
         )
         self.auxiliary = nn.Sequential(nn.Linear(d, 64), nn.GELU(), ScalarLinear(64, 4))
         self.unit_future = ScalarLinear(d, 2)
-        self.action = nn.Linear(ACTION_FEATURES, d)
-        self.categories = nn.Embedding(7 * KIND_COUNT, d)
-        self.path = nn.Sequential(nn.Linear(3, 32), nn.GELU(), nn.Linear(32, d))
-        self.policy = nn.Sequential(
-            nn.Linear(d * 5, d), nn.GELU(), ScalarLinear(d, 1, bias=False)
-        )
-        self.slot_roles = nn.Embedding(7, d)
+        p = POLICY_WIDTH
+        self.projection = nn.Linear(d, p)
+        self.action = ScalarLinear(ACTION_FEATURES, p)
+        self.categories = nn.Embedding(7 * KIND_COUNT, p)
+        nn.init.normal_(self.categories.weight, std=0.18)
+        self.path = ScalarLinear(3, p)
+        self.policy = ScalarLinear(p, 1, bias=False)
+        self.gates = nn.Parameter(torch.tensor([1., -.6, .5, .25])[:, None].repeat(1, p))
+        self.slot_roles = nn.Embedding(7, p)
         nn.init.normal_(self.slot_roles.weight, mean=1.0, std=0.1)
         self._init_static_buffers(dtype=dtype)
         self.to(dtype=dtype)
@@ -225,81 +227,48 @@ class EntityWDLNetwork(nn.Module):
     def evaluate(self, *inputs):
         context, logits, _ = self.encode(*inputs)
         probabilities = logits.float().softmax(-1)
-        return context, probabilities[:, 0] - probabilities[:, 2], probabilities
+        return self.policy_context(context), probabilities[:, 0] - probabilities[:, 2], probabilities
 
     def leaf_value(self, items, device, pinned=False):
         return self.evaluate(*collate_states(items, device, pinned))[1]
 
+    def policy_context(self, context):
+        return tuple(self.projection(x) for x in context)
+
+    @torch.no_grad()
+    def policy_weights(self):
+        # 与 Rust 的 Head 布局相同。按输入行连续排列，发布时仅拷贝一次。
+        return torch.cat([p.reshape(-1) for p in (
+            self.action.weight.T, self.action.bias, self.categories.weight,
+            self.slot_roles.weight, self.gates, self.path.weight.T,
+            self.path.bias, self.policy.weight,
+        )]).float().cpu().numpy()
+
     def pool_slots(self, auxiliary, valid):
-        # 单槽分别学习各特征的权重，同一材料列表内保持排列不变；兼容 4D 批与 3D 紧凑批。
-        auxiliary.masked_fill_(~valid[..., None], 0)
-        auxiliary.mul_(self.slot_roles(self.aux_roles))
-        counts = valid.sum(-1, keepdim=True, dtype=auxiliary.dtype).clamp_min_(1)
-        return auxiliary.sum(-2) / counts
+        weights = self.slot_roles(self.aux_roles).float()
+        return (auxiliary.float() * valid[..., None] * weights).sum(-2) / (
+            valid.sum(-1, keepdim=True).clamp_min(1)
+        )
 
     def decode(self, context, actions, mask, ids, paths):
         entities, records = context
         b, k, _ = actions.shape
-        d = entities.shape[-1]
         refs = ids[..., 7:]
-        # 实体从零递增，局部记录从负一递减，拼成同一段连续下标。
-        if records.shape[1]:
-            table = torch.cat((records.flip(1), entities), 1)
-            positions = refs + records.shape[1]
-        else:
-            table, positions = entities, refs
+        table = torch.cat((records.flip(1), entities), 1)
+        pos = refs + records.shape[1]
         tokens = table.gather(
-            1, positions.flatten(1)[..., None].expand(-1, -1, d)
-        ).reshape(b, k, -1, d)
-        valid = refs[..., 2:] != 0
-        auxiliary = tokens[:, :, 2:]
-        selected = self.pool_slots(auxiliary, valid)
-        a = self.action(actions) + self.categories(
-            ids[..., :7] + self.category_offsets
-        ).sum(2)
+            1, pos.flatten(1)[..., None].expand(-1, -1, POLICY_WIDTH)
+        ).reshape(b, k, -1, POLICY_WIDTH).float()
+        source, target = tokens[:, :, 0], tokens[:, :, 1]
+        u, v, g, pair = self.gates.float().unbind()
+        z = (self.action(actions) + self.categories(ids[..., :7] + self.category_offsets).float().sum(2)
+             + u * source + v * target + g * entities[:, :1].float() + pair * source * target
+             + self.pool_slots(tokens[:, :, 2:], refs[..., 2:] != 0))
         if paths.shape[0]:
-            coords = paths[:, 1:].to(a.dtype) / self.path_scale
-            points = self.path(coords)
-            total = a.new_zeros((b * k, d)).index_add_(0, paths[:, 0], points)
-            a = a + total.reshape_as(a) / (actions[..., 10:11] * 256).clamp_min(1)
-        features = torch.cat(
-            (
-                a,
-                tokens[:, :, 0],
-                tokens[:, :, 1],
-                selected,
-                entities[:, :1].expand_as(a),
-            ),
-            -1,
-        )
-        return self.policy(features).squeeze(-1).masked_fill(~mask, -torch.inf)
-
-    def decode_packed(self, flat_table, opt_base, actions, ids, paths):
-        # 紧凑 1D 选项批：消除 (B, K) 矩形填充，直接按每条选项的基准偏移查各自上下文表。
-        refs = ids[:, 7:]
-        positions = refs + opt_base[:, None]
-        tokens = flat_table[positions]
-        valid = refs[:, 2:] != 0
-        selected = self.pool_slots(tokens[:, 2:], valid)
-        a = self.action(actions) + self.categories(
-            ids[:, :7] + self.category_offsets
-        ).sum(1)
-        if paths.shape[0]:
-            coords = paths[:, 1:].to(a.dtype) / self.path_scale
-            points = self.path(coords)
-            total = a.new_zeros(a.shape).index_add_(0, paths[:, 0], points)
-            a = a + total / (actions[:, 10:11] * 256).clamp_min(1)
-        features = torch.cat(
-            (
-                a,
-                tokens[:, 0],
-                tokens[:, 1],
-                selected,
-                flat_table[opt_base],
-            ),
-            -1,
-        )
-        return self.policy(features).squeeze(-1)
+            points = self.path(paths[:, 1:].float() / self.path_scale.float()).relu()
+            total = z.new_zeros((b * k, POLICY_WIDTH)).index_add_(0, paths[:, 0], points)
+            z = z + total.reshape_as(z) / (actions[..., 10:11].float() * 256).clamp_min(1)
+        return self.policy(z.relu()).squeeze(-1).masked_fill(~mask, -torch.inf)
 
     def description(self):
         return dict(
@@ -314,7 +283,7 @@ class EntityWDLNetwork(nn.Module):
     @classmethod
     def from_weights(cls, weights, device):
         if cls.architecture_key not in weights:
-            raise ValueError("仅支持 v8 权重")
+            raise ValueError("仅支持 v9 权重")
         target = torch.device(device)
         # 在 meta 设备建骨架再直接按目标设备分配，跳过无用 CPU 随机初始化且不消耗 RNG。
         with torch.device("meta"):
@@ -416,38 +385,3 @@ def collate_options(items, device, pinned=False):
         pinned,
     )
 
-
-def collate_options_packed(items, bases, device, pinned=False, *, bounds=None):
-    sizes = np.array([len(item[0]) for item in items], dtype=np.int64)
-    total = int(sizes.sum())
-    dtype = (
-        np.uint16 if any(item[0].dtype == np.uint16 for item in items) else np.float32
-    )
-    features = np.empty((total, ACTION_FEATURES), dtype)
-    ids = np.empty((total, ACTION_IDS), np.int32)
-    paths = np.empty((sum(len(item[2]) for item in items), 4), np.int64)
-    opt_offset = 0
-    path_offset = 0
-    for i, (f, index, points) in enumerate(items):
-        if bounds is not None:
-            check_option_indices(index, *bounds[i], points)
-        count = len(f)
-        features[opt_offset : opt_offset + count] = _feature_rows(f, dtype)
-        ids[opt_offset : opt_offset + count] = index
-        if len(points):
-            part = paths[path_offset : path_offset + len(points)]
-            part[:] = points
-            part[:, 0] += opt_offset
-            path_offset += len(points)
-        opt_offset += count
-    opt_base = np.repeat(np.asarray(bases, dtype=np.int64), sizes)
-    return _batch(
-        (
-            (features, torch.bfloat16),
-            (ids, torch.long),
-            (paths, torch.long),
-            (opt_base, torch.long),
-        ),
-        device,
-        pinned,
-    )

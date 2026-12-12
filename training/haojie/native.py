@@ -8,6 +8,7 @@ from pathlib import Path
 
 import numpy as np
 
+POLICY_WIDTH = 32
 STATE_WIDTH = 128
 ACTION_FEATURES = 26
 ACTION_IDS = 22
@@ -24,7 +25,7 @@ def kind_attributes():
     attrs = np.asarray(table["attributes"], np.float32)
     if (attrs.shape != (67, 16) or table["features"] != ACTION_FEATURES
             or "laoqian" not in table["kinds"] or not np.isfinite(attrs).all()):
-        raise RuntimeError("经典属性表与 v8 不匹配，请重建原生训练库")
+        raise RuntimeError("经典属性表与 v9 不匹配，请重建原生训练库")
     return np.pad(attrs, ((0, KIND_COUNT - len(attrs)), (0, 0)))
 
 
@@ -140,3 +141,40 @@ class Environment:
 
     def __exit__(self, *_):
         self.close()
+
+
+class FrozenHead:
+    """原生只读权重按版本持有。已交给线程池的上下文拥有独立 Arc。"""
+
+    def __init__(self, version, weights):
+        lib = self.lib = library()
+        ptr, size = ctypes.c_void_p, ctypes.c_size_t
+        lib.hc_head_new.argtypes = [ctypes.c_int64, ptr, size]
+        lib.hc_head_new.restype = ptr
+        lib.hc_head_close.argtypes = [ptr]
+        lib.hc_head_close.restype = None
+        lib.hc_head_score.argtypes = [ptr, ptr, size, size, ptr, ptr, size, ptr, size, ptr]
+        raw = np.ascontiguousarray(weights, dtype=np.float32)
+        self.handle = lib.hc_head_new(version, raw.ctypes.data, raw.size)
+        if not self.handle:
+            raise ValueError("v9 冻结策略头无效")
+        self.version = version
+
+    def __del__(self):
+        if getattr(self, "handle", None):
+            self.lib.hc_head_close(self.handle)
+
+    def score(self, entities, records, options):
+        table = np.ascontiguousarray(np.concatenate((entities, records)), np.float32)
+        a, ids, paths = (np.ascontiguousarray(x, dtype) for x, dtype in
+                         zip(options, (np.float32, np.int32, np.int32), strict=True))
+        if (table.shape != (len(entities)+len(records), POLICY_WIDTH)
+                or a.shape != (len(a), ACTION_FEATURES) or ids.shape != (len(a), ACTION_IDS)
+                or paths.shape != (len(paths), 4)):
+            raise ValueError("策略张量形状无效")
+        out = np.empty(len(a), np.float32)
+        if not self.lib.hc_head_score(self.handle, table.ctypes.data, len(entities), len(records),
+                                      a.ctypes.data, ids.ctypes.data, len(a), paths.ctypes.data,
+                                      paths.size, out.ctypes.data):
+            raise ValueError("策略候选无效")
+        return out

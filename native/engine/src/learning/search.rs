@@ -3,6 +3,7 @@ mod repetition;
 mod tree;
 use super::{
     ffi::{Bundle, Front, Host, Info, Options, StateKey, TransitionOrigin},
+    policy::Context,
     random::Random,
 };
 use crate::model::Command;
@@ -72,18 +73,15 @@ impl Environment for Host {
         self.repetition_key(id)
     }
 }
-#[derive(Clone)]
 pub struct Request {
-    pub option_count: usize,
-    pub kind: u32,
     pub context: u64,
-    pub key: Arc<StateKey>,
-    pub bundle: Option<Arc<Bundle>>,
-    pub options: Arc<Options>,
+    pub bundle: Arc<Bundle>,
+    pub boundary: bool,
 }
 pub struct Reply {
-    pub values: Vec<f32>,
-    pub version: i64,
+    pub values: [f32; 4],
+    pub context: Context,
+    pub cost: f64,
 }
 pub enum Progress {
     Request(Request),
@@ -107,6 +105,9 @@ pub struct SearchResult {
     pub version: i64,
     pub tree: Tree,
     pub audit: serde_json::Value,
+    pub encodes: usize,
+    pub cost: f64,
+    pub boundaries: usize,
 }
 
 #[derive(Clone)]
@@ -172,7 +173,7 @@ struct Node {
     info: Info,
     key: String,
     value: Option<f64>,
-    context_ready: bool,
+    context: Option<Context>,
     deferred: Option<Front>,
     agenda: Vec<Branch>,
     prefixes: IndexMap<usize, Prefix>,
@@ -192,7 +193,7 @@ impl Node {
             info,
             key,
             value: None,
-            context_ready: false,
+            context: None,
             deferred: None,
             agenda: vec![branch],
             prefixes: IndexMap::new(),
@@ -389,10 +390,6 @@ fn log_softmax(logits: &[f32]) -> Result<Vec<f64>, String> {
     }
     Ok(shifted)
 }
-enum Pending {
-    Encode(bool),
-    Decode(Branch, Vec<usize>, Arc<Options>),
-}
 
 pub const DEFAULT_STEP_LIMIT: usize = 96;
 
@@ -424,7 +421,9 @@ pub struct Search {
     node: usize,
     path: Vec<(usize, usize)>,
     seen: HashSet<u128>,
-    pending: Option<Pending>,
+    pending: Option<bool>,
+    encodes: usize,
+    cost: f64,
     plan: Option<Halving>,
     scenarios: RootScenarios,
     root_bundle: Option<Arc<Bundle>>,
@@ -458,6 +457,8 @@ impl Search {
             path: vec![],
             seen: HashSet::new(),
             pending: None,
+            encodes: 0,
+            cost: 0.,
             plan: None,
             scenarios: RootScenarios::default(),
             root_bundle: None,
@@ -529,39 +530,24 @@ impl Search {
         if let Some(pending) = self.pending.take() {
             let answer = reply.ok_or("缺少神经回应")?;
             let node = &mut self.nodes[self.node];
-            match pending {
-                Pending::Encode(context) => {
-                    if self.node == 0 {
-                        self.root_wdl = answer.values.get(1..4).map(|v| v.try_into().unwrap());
-                        self.tactics = host.tactics()?;
-                    }
-                    node.context_ready = context;
-                    let value = *answer.values.first().ok_or("缺少真实估值")? as f64;
-                    if !value.is_finite() {
-                        return Err("叶估值非有限".into());
-                    }
-                    node.value = Some(value);
-                    if self.version < 0 {
-                        self.version = answer.version;
-                    }
-                }
-                Pending::Decode(branch, next, options) => {
-                    if answer.values.len() != next.len() {
-                        return Err("策略长度与前缀不符".into());
-                    }
-                    node.branch(
-                        branch,
-                        next,
-                        options,
-                        log_softmax(&answer.values)?,
-                        noise,
-                        rng,
-                    )?;
-                }
+            let version = answer.context.head.version;
+            if self.version < 0 {
+                self.version = version;
             }
-            if answer.version != self.version {
+            if version != self.version {
                 return Err("搜索中途切换权重".into());
             }
+            if !answer.values.iter().all(|x| x.is_finite()) {
+                return Err("叶估值非有限".into());
+            }
+            self.encodes += 1;
+            self.cost += answer.cost;
+            if self.node == 0 {
+                self.root_wdl = Some(answer.values[1..4].try_into().unwrap());
+                self.tactics = host.tactics()?;
+            }
+            node.value = Some(answer.values[0] as f64);
+            node.context = pending.then_some(answer.context);
         }
         let reuse = past.version == self.version
             && past.root == self.nodes[0].key
@@ -574,20 +560,19 @@ impl Search {
                 || self.path.len() >= self.step_limit;
             // 内部先沿唯一前缀走到底。只有出现分支才需要上下文，视野边界始终读取真实估值。
             if (boundary && node.value.is_none())
-                || (!boundary && !node.context_ready && (self.node == 0 || node.deferred.is_some()))
+                || (!boundary
+                    && node.context.is_none()
+                    && (self.node == 0 || node.deferred.is_some()))
             {
                 let bundle = host.encode(id)?;
                 if self.node == 0 {
                     self.root_bundle = Some(bundle.clone());
                 }
-                self.pending = Some(Pending::Encode(!boundary));
+                self.pending = Some(!boundary);
                 return Ok(Progress::Request(Request {
-                    option_count: 0,
-                    kind: if boundary { 2 } else { 0 },
                     context: id,
-                    key: node.info.key.clone(),
-                    bundle: Some(bundle),
-                    options: Arc::default(),
+                    bundle,
+                    boundary,
                 }));
             }
             if boundary {
@@ -660,21 +645,25 @@ impl Search {
                     if front.next.is_empty() {
                         return Err("合法前缀没有后继".into());
                     }
-                    if !node.context_ready {
+                    if node.context.is_none() {
                         node.deferred = Some(front);
                         node.agenda.push(branch);
                         continue;
                     }
-                    let n = front.next.len();
-                    self.pending = Some(Pending::Decode(branch, front.next, front.options.clone()));
-                    return Ok(Progress::Request(Request {
-                        option_count: n,
-                        kind: 1,
-                        context: id,
-                        key: node.info.key.clone(),
-                        bundle: None,
-                        options: front.options,
-                    }));
+                    let ctx = node.context.as_ref().unwrap();
+                    let options = &front.options;
+                    let logits = ctx.score(&options.features, &options.ids, &options.paths)?;
+                    if logits.len() != front.next.len() {
+                        return Err("策略长度与前缀不符".into());
+                    }
+                    node.branch(
+                        branch,
+                        front.next,
+                        front.options,
+                        log_softmax(&logits)?,
+                        noise,
+                        rng,
+                    )?;
                 }
                 continue;
             }
@@ -856,6 +845,9 @@ impl Search {
         };
         Progress::Done(Box::new(SearchResult {
             root_wdl: self.root_wdl,
+            encodes: self.encodes,
+            cost: self.cost,
+            boundaries: self.boundaries,
             decision: self.completed > 0 || !supervision.is_empty(),
             proven: self.tactics.win.is_some(),
             comparison: self.comparison.take(),

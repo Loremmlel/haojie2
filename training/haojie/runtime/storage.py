@@ -104,7 +104,7 @@ class TrainingSample:
 
 
 class GameBuffer:
-    format = "entity-wdl-v8"
+    format = "entity-wdl-v9"
 
     def __init__(self, game, previous=None):
         self.game = game
@@ -262,7 +262,7 @@ class Replay:
 
     def add(self, game):
         if game["metadata"].get("format") != GameBuffer.format:
-            raise ValueError("回放格式不兼容，请使用 v8 轨迹")
+            raise ValueError("回放格式不兼容，请使用 v9 轨迹")
         if not game["chunks"]:
             return
         if any(_chunk_bytes(c) > self.max_bytes for c in game["chunks"]):

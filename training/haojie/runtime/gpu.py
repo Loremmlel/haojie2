@@ -9,7 +9,7 @@ from pathlib import Path
 import torch
 
 from .compute import Compute
-from .state_graph import DecodeGraphs, StateGraphs
+from .state_graph import StateGraphs
 from .storage import Weights
 
 GPU_KEYS = (
@@ -26,11 +26,8 @@ GPU_KEYS = (
     "effective_lr",
     "inference_roots",
     "inference_values",
-    "inference_decodes",
     "inference_batches",
-    "inference_waves",
     "overlapped_waves",
-    "reused_encodes",
     "inference_seconds",
     "learning_seconds",
     "loss",
@@ -49,8 +46,7 @@ class Executor(Compute):
         if self.device.type == "cuda" and initial["cuda_rng"] is not None:
             torch.cuda.set_rng_state_all(initial["cuda_rng"])
         self.stats = {k: initial["stats"].get(k, 0) for k in GPU_KEYS if k != "loss"}
-        self.contexts, self.inference_models, self.bindings = {}, {}, {}
-        self.current_encodings = {}
+        self.inference_models, self.bindings = {}, {}
         self.published = initial["published"]
         self.pending_versions = initial.get("pending_versions", {})
         self.weights = Weights(
@@ -60,64 +56,25 @@ class Executor(Compute):
             resident=self.inference_models,
         )
         self.state_graphs = None
-        self.decode_graphs = None
         if initial["optimizer"] is None:
             self.publish(self.published)
         self.state_graphs = StateGraphs.create(
             self.inference_model(self.published), self.device
         )
-        self.decode_graphs = DecodeGraphs.create(self.state_graphs)
         self.queued_requests = initial["stats"].get("inference_queue_requests", 0)
 
-    def resolve(self, owner, message):
-        previous = self.bindings.get(owner)
-        if message["model"] != "current":
-            version = int(message["model"])
-        elif previous is not None and previous[0] == message["root"]:
-            version = previous[1]
-        else:
-            version = self.published
-        if previous is not None and previous[0] != message["root"]:
-            self.contexts.pop(owner, None)
-            last = self.current_encodings.pop(owner, {})
-            older = self.previous_encodings.pop(owner, {})
-            self.encoding_bytes.pop(owner, None)
-            retained = message.get("retained", ())
-            if previous[0][0] == message["root"][0] and previous[1] == version:
-                self.previous_encodings[owner] = {
-                    (key, version): item
-                    for key in retained
-                    if (item := last.get((key, version), older.get((key, version))))
-                    is not None
-                }
-                self.encoding_bytes[owner] = sum(
-                    item[0][0].nbytes for item in self.previous_encodings[owner].values()
-                )
-                self.profile.observe("cache.retained_same_version", len(retained))
-                self.profile.observe(
-                    "cache.retained_encoded", len(self.previous_encodings[owner])
-                )
-            elif self.profile.enabled and previous[0][0] == message["root"][0]:
-                self.profile.observe("cache.retained_other_version", len(retained))
-                self.profile.observe(
-                    "cache.encoded_other_version",
-                    sum(
-                        (key, previous[1]) in last or (key, previous[1]) in older
-                        for key in retained
-                    ),
-                )
-        self.bindings[owner] = message["root"], version
-        self.pending_versions.pop(message["root"][0], None)
-        if previous != self.bindings[owner]:
+    def bind(self, batch):
+        # 首次请求已由原生取批锁定版本。内节点随根推进，不再为其构造 Python 对象。
+        if batch.desc.roots:
+            for i in range(batch.desc.roots):
+                row = batch.rows[i]
+                self.bindings[row.lane] = ((row.game, row.step), batch.desc.version)
+                self.pending_versions.pop(row.game, None)
             self.prune_models()
-        return version
+        self.queued_requests += batch.count
 
-    def release(self, owner):
-        self.bindings.pop(owner, None)
-        self.contexts.pop(owner, None)
-        self.previous_encodings.pop(owner, None)
-        self.current_encodings.pop(owner, None)
-        self.encoding_bytes.pop(owner, None)
+    def release(self, lane):
+        self.bindings.pop(lane, None)
         self.prune_models()
 
     def publish(self, version):
@@ -138,9 +95,6 @@ class Executor(Compute):
         result = {
             **self.stats,
             "inference_queue_requests": self.queued_requests,
-            "peak_root_tables": self.peak_root_tables,
-            "encoding_cache_bytes": sum(self.encoding_bytes.values()),
-            "encoding_cache_skips": self.cache_skips,
             "cuda_peak_bytes": (
                 torch.cuda.max_memory_allocated() if self.device.type == "cuda" else 0
             ),
@@ -153,7 +107,7 @@ class Executor(Compute):
             "live_temp_versions": len(self.live_versions() - self.weights.history),
         }
         if self.state_graphs is not None:
-            result["cuda_graphs"] = dict(state=self.state_graphs.stats.report(), decode=self.decode_graphs.stats.report())
+            result["cuda_graphs"] = dict(state=self.state_graphs.stats.report())
         if self.profile.enabled:
             result["profile_gpu"] = self.profile.report()
         return result
@@ -180,74 +134,29 @@ class Executor(Compute):
         }
 
 
-def resolve_batch(executor, batch):
-    with executor.profile.stage("inference.resolve"):
-        jobs, versions = [], []
-        for request in batch.requests:
-            owner = (0, request.lane)
-            version = executor.resolve(
-                owner,
-                {
-                    "root": (request.game_id, request.step),
-                    "retained": request.retained,
-                    "model": "current" if request.model == -1 else request.model,
-                },
-            )
-            jobs.append((version, request, owner))
-            versions.append(version)
-    return jobs, versions
-
-
-def infer_batch(executor, batch):
-    jobs, versions = resolve_batch(executor, batch)
-    outputs = executor.infer(jobs)
-    with executor.profile.stage("inference.reply"):
-        batch.reply(outputs, versions)
-    executor.queued_requests += len(jobs)
-
-
 class InferenceWaves:
-    """两个独立请求槽各占一个 CUDA 流，事件完成才归还该槽的数组和模型引用。"""
+    """两个借用槽共享同一推理流。D2H 完成后原槽才能复用。"""
 
     def __init__(self, executor, pool):
         self.executor, self.pool = executor, pool
-        self.streams = (
-            (
-                torch.cuda.current_stream(executor.device),
-                torch.cuda.Stream(device=executor.device),
-            )
-            if executor.device.type == "cuda"
-            else ()
-        )
         self.pending = {}
         self.submitting = None
 
     def diagnostic(self):
-        # 异步故障只能定位到候选批次。只读请求描述，不再查询已故障的设备或借用数组。
         batches = [item[2] for item in self.pending.values()]
         if self.submitting is not None:
             batches.append(self.submitting)
-        return [
-            dict(
-                slot=batch.slot,
-                requests=[
-                    dict(op=r.op, sizes=r.sizes, lane=r.lane, game=r.game_id,
-                         step=r.step, context=r.context, model=r.model)
-                    for r in batch.requests
-                ],
-            )
-            for batch in batches
-        ]
+        return [dict(slot=b.slot, version=b.desc.version, count=b.count, n=b.desc.n, m=b.desc.m)
+                for b in batches]
 
     def finish(self, slot):
-        event, complete, batch, versions, _models = self.pending[slot]
+        event, complete, batch = self.pending[slot]
         with batch:
             if event is not None and not event.query():
                 event.synchronize()
             with self.executor.profile.stage("inference.reply"):
-                complete(batch, versions)
+                complete()
         del self.pending[slot]
-        self.executor.queued_requests += len(versions)
 
     def drain(self):
         for slot in list(self.pending):
@@ -257,49 +166,24 @@ class InferenceWaves:
         for slot, (event, *_) in list(self.pending.items()):
             if event is None or event.query():
                 self.finish(slot)
-        if len(self.pending) == 2:
+        if len(self.pending)==2:
             self.finish(next(iter(self.pending)))
         slot = int(0 in self.pending)
         ex = self.executor
-        batch = self.pool.take_requests(
-            ex.config.inference_batch,
-            0 if self.pending else wait_ms,
-            profile=ex.profile,
-            published=ex.published,
-            slot=slot,
-            prefetch=bool(self.pending),
-        )
+        batch = self.pool.take_requests(ex.config.inference_batch, 0 if self.pending else wait_ms,
+                                       profile=ex.profile, published=ex.published, slot=slot,
+                                       prefetch=bool(self.pending))
         if batch is None:
             if self.pending:
                 self.finish(next(iter(self.pending)))
             return
         self.submitting = batch
         with ex.profile.stage("runtime.inference"):
-            if not self.streams:
-                with batch:
-                    infer_batch(ex, batch)
-                self.submitting = None
-                return
-            jobs, versions = resolve_batch(ex, batch)
-            # 权重在主流上加载和发布。两波可同时借用同一冻结版本。
-            models = {v: ex.inference_model(v) for v in dict.fromkeys(versions)}
-            # 借用槽按空闲次序轮换，图与静态缓冲始终在各自的流上使用。
-            decode = jobs[0][1].op == "decode"
-            stream = self.streams[int(decode)]
+            ex.bind(batch)
             if self.pending:
-                ex.stats["overlapped_waves"] = ex.stats.get("overlapped_waves", 0) + 1
-            for model in models.values():
-                if not hasattr(model, "_weights_ready"):
-                    model._weights_ready = self.streams[0].record_event()
-                ready = model._weights_ready
-                if ready is not None:
-                    if ready.query():
-                        model._weights_ready = None
-                    elif decode:
-                        stream.wait_event(ready)
-            with torch.cuda.stream(stream):
-                event, complete = ex.infer(jobs, slot=slot, models=models)
-            self.pending[slot] = (event, complete, batch, versions, models)
+                ex.stats["overlapped_waves"] += 1
+            event, complete = ex.infer(batch, asynchronous=True)
+            self.pending[slot] = event, complete, batch
             self.submitting = None
 
 
@@ -436,7 +320,7 @@ class Local:
                 result = None
             elif op == "release":
                 for lane in payload["lanes"]:
-                    executor.release((0, lane))
+                    executor.release(lane)
                 result = None
             elif op == "drain":
                 while (
@@ -449,7 +333,8 @@ class Local:
                     )
                 ) is not None:
                     with batch:
-                        infer_batch(executor, batch)
+                        executor.bind(batch)
+                        executor.infer(batch)
                 result = None
             elif op == "snapshot":
                 result = executor.snapshot()
@@ -479,9 +364,9 @@ class Local:
                     if self.eval_stream is None:
                         self.eval_stream = torch.cuda.Stream(device=executor.device)
                     with torch.cuda.stream(self.eval_stream):
-                        result = payload["runner"].infer(payload["jobs"])
+                        result = payload["runner"].infer(payload["batch"])
                 else:
-                    result = payload["runner"].infer(payload["jobs"])
+                    result = payload["runner"].infer(payload["batch"])
             elif op == "stats":
                 result = executor.report()
             else:

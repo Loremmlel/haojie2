@@ -1,8 +1,6 @@
-"""第七代数值边界与原生张量布局。"""
+"""第九代数值边界与原生张量布局。"""
 
 import copy
-from dataclasses import dataclass
-from functools import cached_property
 import unittest
 from unittest.mock import Mock, patch
 
@@ -19,95 +17,53 @@ from training.haojie.model import (
 )
 from training.haojie.native import Environment
 from training.haojie.native_pool import NativePool, PackedInputs
-from training.haojie.runtime.compute import Compute, compact_tables
+from training.haojie.runtime.compute import Compute
 from training.haojie.runtime.config import Config
 from training.haojie.runtime.gpu import Local
 from training.haojie.runtime.storage import GameBuffer, Replay, TrainingSample
 from training.tests.helpers import make_compute, tiny_config
 
 
-@dataclass
-class FakeRequest:
-    op: str
-    context: object
-    arrays: tuple
-
-    @cached_property
-    def sizes(self):
-        return tuple(len(a) for a in self.arrays[:3])
+from training.haojie.native import FrozenHead, POLICY_WIDTH
 
 
 class ModelTests(unittest.TestCase):
     def setUp(self):
         torch.set_num_threads(1)
 
-    def test_cached_contexts_own_exact_rows_and_flip_records(self):
+    def test_rust_policy_matches_differentiable_model_and_frozen_versions(self):
+        rng = np.random.default_rng(123)
         for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
-            entities = (
-                torch.arange(32, device=device).to(torch.bfloat16).reshape(2, 4, 4)
-            )
-            records = (
-                torch.arange(100, 124, device=device)
-                .to(torch.bfloat16)
-                .reshape(2, 3, 4)
-            )
-            e_src, r_src = entities.clone(), records.clone()
-            tables = compact_tables(e_src, r_src, [3, 2], [2, 0])
-            e_src.zero_()
-            r_src.zero_()
-            expected_0 = torch.cat((records[0, :2].flip(0), entities[0, :3]), 0)
-            torch.testing.assert_close(tables[0][0], expected_0, rtol=0, atol=0)
-            self.assertEqual(tables[0][1], 2)
-            torch.testing.assert_close(tables[1][0], entities[1, :2], rtol=0, atol=0)
-            self.assertEqual(tables[1][1], 0)
-
-    def test_mixed_state_batch_preserves_reply_order_lengths_and_encode_cache(self):
-        with Environment(713) as env:
-            _, a = env.encode()
-            env.call("apply", command={"type": "summon", "ultimate": False})
-            _, b = env.encode()
-        ex = make_compute(width=32)
-        ex.model.eval()
-        ex.profile.enabled = True
-        ex.published = 8
-        ex.contexts, ex.current_encodings = {}, {}
-        requests = [
-            FakeRequest("value", 1, a),
-            FakeRequest("encode", 2, b),
-            FakeRequest("value", 3, b),
-        ]
-        for i, req in enumerate(requests):
-            req.token = (i, 0)
-        with torch.inference_mode(), patch.object(
-            ex.model, "evaluate", wraps=ex.model.evaluate
-        ) as forward:
-            result = ex.infer(
-                [(7, r, i) for i, r in enumerate(requests)], models={7: ex.model}
-            )
-            self.assertEqual(forward.call_count, 1)
-            ctx, v, wdl = ex.model.evaluate(*collate_states([b, a, b], "cpu"))
-        for row, expected in zip(result, (v[1:2], torch.cat((v[:1], wdl[0])), v[2:3])):
-            np.testing.assert_array_equal(row, expected.numpy())
-        self.assertEqual(set(ex.contexts), {1})
-        self.assertEqual(set(ex.current_encodings), {1})
-        self.assertEqual(ex.profile.observations["state.encode_rows"]["sum"], 1)
-        self.assertEqual(ex.profile.observations["state.value_rows"]["sum"], 2)
-        table, rec_len = ex.contexts[1][2, 7]
-        n_ent, n_rec = requests[1].sizes[:2]
-        self.assertEqual(rec_len, n_rec)
-        if n_rec:
-            torch.testing.assert_close(
-                table[:n_rec], ctx[1][0, :n_rec].flip(0), rtol=0, atol=0
-            )
-        torch.testing.assert_close(table[n_rec:], ctx[0][0, :n_ent], rtol=0, atol=0)
-        self.assertEqual(
-            (
-                ex.stats["inference_roots"],
-                ex.stats["inference_values"],
-                ex.stats["inference_batches"],
-            ),
-            (1, 2, 1),
-        )
+            net = Network(tiny_config(48)).to(device).eval()
+            x = torch.randn((1, 14, 48), device=device, dtype=torch.bfloat16)
+            y = torch.randn((1, 5, 48), device=device, dtype=torch.bfloat16)
+            context = net.policy_context((x, y))
+            a = rng.normal(size=(65, ACTION_FEATURES)).astype(np.float32)
+            a[:,10] = 0
+            a[1,10], a[64,10] = 3/256, 1/256
+            ids = rng.integers(-5,14,(65,22),dtype=np.int32)
+            ids[:,:7] = rng.integers(0,128,(65,7))
+            ids[:,6] %= 3
+            ids[::2,9:] = 0
+            paths = np.array([[1,2,5,0],[1,2,6,1],[1,2,7,2],[64,9,13,0]],np.int32)
+            opts = (a, ids, paths)
+            inputs = [z[0].detach().float().cpu().numpy() for z in context]
+            first = FrozenHead(7, net.policy_weights())
+            expected = net.decode(context, *collate_options([opts], device))[0,:65]
+            ref = expected.detach().cpu().numpy()
+            np.testing.assert_allclose(first.score(*inputs, opts), ref, atol=3e-5, rtol=1e-5)
+            expected.sum().backward()
+            for p in (net.projection.weight, net.policy.weight, net.path.weight, net.gates):
+                self.assertGreater(p.grad.abs().sum().item(), 0)
+            with torch.no_grad():
+                net.policy.weight.neg_()
+            other = FrozenHead(8, net.policy_weights())
+            np.testing.assert_allclose(other.score(*inputs,opts), -ref, atol=3e-5, rtol=1e-5)
+            np.testing.assert_allclose(first.score(*inputs,opts), ref, atol=3e-5, rtol=1e-5)
+            for bad in (-6,14):
+                ids[0,7] = bad
+                with self.assertRaisesRegex(ValueError,"候选"):
+                    first.score(*inputs,opts)
 
     def test_foreach_gradient_buffers_preserve_absent_adamw_steps(self):
         for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
@@ -217,7 +173,7 @@ class ModelTests(unittest.TestCase):
 
     def test_slot_roles_mask_counts_dropout(self):
         net = EntityWDLNetwork(tiny_config(32)).eval()
-        self.assertEqual(net.description()["format"], "entity-wdl-v8")
+        self.assertEqual(net.description()["format"], "entity-wdl-v9")
         self.assertEqual(net.kind_table.shape, (128, 16))
         self.assertEqual(net.kind_table.dtype, torch.bfloat16)
         self.assertNotIn("kind_table", net.state_dict())
@@ -233,7 +189,7 @@ class ModelTests(unittest.TestCase):
         with torch.no_grad():
             for i, weight in enumerate(net.slot_roles.weight):
                 weight.fill_(i + 1)
-        old = {"architecture_v7": torch.tensor([32,1,4,2])}
+        old = {"architecture_v8": torch.tensor([32,1,4,2])}
         entities = torch.tensor([100, 2, 6], dtype=torch.bfloat16)[
             None, :, None
         ].expand(-1, -1, 32)
@@ -246,21 +202,9 @@ class ModelTests(unittest.TestCase):
         ids[0, 2, 13:15] = torch.tensor([1, -1])
         ids[0, 3, 13:15] = torch.tensor([-1, 1])
         ids[0, 4, 13] = -2
-        seen = []
-        hook = net.policy[0].register_forward_pre_hook(
-            lambda _, args: seen.append(args[0])
-        )
-        try:
-            net.decode(
-                (entities, records),
-                torch.zeros(1, 6, ACTION_FEATURES, dtype=torch.bfloat16),
-                torch.ones(1, 6, dtype=torch.bool),
-                ids,
-                torch.empty(0, 4, dtype=torch.long),
-            )
-        finally:
-            hook.remove()
-        selected = seen[0][0, :, 3 * 32 : 4 * 32]
+        table = torch.cat([records.flip(1),entities],dim=1)
+        refs = ids[0,:,9:]
+        selected = net.pool_slots(table[0][refs+2], refs!=0)
         self.assertEqual(selected[:, 0].tolist(), [7, 5, 15, 15, 40, 0])
         selected.sum().backward()
         self.assertTrue((net.slot_roles.weight.grad[[0, 1, 4]] != 0).all())
@@ -268,7 +212,7 @@ class ModelTests(unittest.TestCase):
 
         learner = Compute()
         learner.config = Config(device="cpu")
-        with self.assertRaisesRegex(ValueError, "v8"):
+        with self.assertRaisesRegex(ValueError, "v9"):
             learner.initialize_network("cpu", old)
         incomplete = dict(net.state_dict())
         del incomplete["slot_roles.weight"]
@@ -325,23 +269,10 @@ class ModelTests(unittest.TestCase):
     def test_state_graphs_match_eager_across_padded_buckets_and_publish(self):
         if not torch.cuda.is_available():
             return
-        from training.haojie.runtime.compute import compact_tables
-        from training.haojie.runtime.state_graph import (
-            DecodeGraphs,
-            StateGraphs,
-            bucket_shape,
-            decode_bucket_size,
-        )
-
-        self.assertEqual(bucket_shape(18, 40, 96), (20, 48, 128))
-        self.assertEqual(bucket_shape(5, 8, 0), (8, 16, 0))
-        self.assertIsNone(bucket_shape(65, 16, 0))
-        self.assertEqual(decode_bucket_size(130), 192)
-        self.assertIsNone(decode_bucket_size(1025))
+        from training.haojie.runtime.state_graph import StateGraphs
         device = torch.device("cuda")
         model = Network(tiny_config(32)).to(device).eval()
         graphs = StateGraphs(model, max_graphs=2)
-        decode_graphs = DecodeGraphs(graphs)
         gen = torch.Generator(device=device).manual_seed(77)
 
         def make_inputs(b, n, m):
@@ -374,111 +305,34 @@ class ModelTests(unittest.TestCase):
             ):
                 tensors = make_inputs(b, n, m)
                 ref_ctx, ref_v, ref_aux = model.evaluate(*tensors)
-                if bucket_shape(b, n, m) not in graphs.buckets:
-                    self.assertIsNone(graphs.evaluate(tensors, roots))
-                got_ctx, got_v, got_aux = graphs.evaluate(tensors, roots)
+                bucket = (16,32,32) if m in (24,32) else (8,16,0) if not m else (16,48,64)
+                if bucket not in graphs.buckets:
+                    self.assertIsNone(graphs.evaluate(tensors, bucket))
+                got_ctx, got_v, got_aux = graphs.evaluate(tensors, bucket)
                 torch.testing.assert_close(got_v, ref_v, atol=1e-2, rtol=1e-2)
                 torch.testing.assert_close(
-                    got_aux, ref_aux[:roots], atol=1e-2, rtol=1e-2
+                    got_aux, ref_aux, atol=1e-2, rtol=1e-2
                 )
                 torch.testing.assert_close(
-                    got_ctx[0], ref_ctx[0][:roots], atol=1e-2, rtol=1e-2
+                    got_ctx[0], ref_ctx[0], atol=1e-2, rtol=1e-2
                 )
                 torch.testing.assert_close(
-                    got_ctx[1], ref_ctx[1][:roots], atol=1e-2, rtol=1e-2
+                    got_ctx[1], ref_ctx[1], atol=1e-2, rtol=1e-2
                 )
             self.assertEqual(len(graphs.buckets), 2)
             evicted = make_inputs(16, 32, 32)
-            self.assertIsNone(graphs.evaluate(evicted, 2))
-            self.assertIsNotNone(graphs.evaluate(evicted, 2))
+            self.assertIsNone(graphs.evaluate(evicted, (16,32,32)))
+            self.assertIsNotNone(graphs.evaluate(evicted, (16,32,32)))
             self.assertEqual(graphs.stats.counts["recapture"], 1)
             self.assertEqual(graphs.stats.counts["eviction"], graphs.captures - 2)
-            # 验证 compact_tables + decode_packed + DecodeGraphs 与 2D Eager 完全等价（含变长记录与零污染）。
-            tensors = make_inputs(3, 16, 12)
-            self.assertIsNone(graphs.evaluate(tensors, 3))
-            ctx, _, _ = graphs.evaluate(tensors, 3)
-            ent_lens, rec_lens = [10, 14, 16], [0, 5, 12]
-            entries = compact_tables(ctx[0], ctx[1], ent_lens, rec_lens)
-            tables, bases, total_rows = [], [], 0
-            for tbl, rl in entries:
-                tables.append(tbl)
-                bases.append(total_rows + rl)
-                total_rows += tbl.shape[0]
-            opt_counts = [4, 18, 9]
-            max_k = max(opt_counts)
-            actions_2d = torch.zeros(3, max_k, ACTION_FEATURES, device=device, dtype=torch.bfloat16)
-            mask_2d = torch.zeros(3, max_k, device=device, dtype=torch.bool)
-            ids_2d = torch.zeros(3, max_k, 22, device=device, dtype=torch.long)
-            for i, (k, n_i, m_i) in enumerate(zip(opt_counts, ent_lens, rec_lens)):
-                actions_2d[i, :k] = torch.randn(
-                    k, ACTION_FEATURES, device=device, dtype=torch.bfloat16, generator=gen
-                )
-                mask_2d[i, :k] = True
-                ids_2d[i, :k, 7:9] = torch.randint(
-                    -m_i, n_i, (k, 2), device=device, generator=gen
-                )
-                ids_2d[i, :k, 9:] = torch.randint(
-                    -m_i, n_i, (k, 13), device=device, generator=gen
-                )
-            empty_paths = torch.empty((0, 4), device=device, dtype=torch.long)
-            padded_ent = torch.zeros(3, 16, 32, device=device, dtype=torch.bfloat16)
-            padded_rec = torch.zeros(3, 12, 32, device=device, dtype=torch.bfloat16)
-            for i, (n_i, m_i) in enumerate(zip(ent_lens, rec_lens)):
-                padded_ent[i, :n_i] = ctx[0][i, :n_i]
-                if m_i:
-                    padded_rec[i, :m_i] = ctx[1][i, :m_i]
-            ref_2d = model.decode(
-                (padded_ent, padded_rec), actions_2d, mask_2d, ids_2d, empty_paths
-            )
-            ref_flat = torch.cat([ref_2d[i, :k] for i, k in enumerate(opt_counts)])
-            p_actions = torch.cat([actions_2d[i, :k] for i, k in enumerate(opt_counts)])
-            p_ids = torch.cat([ids_2d[i, :k] for i, k in enumerate(opt_counts)])
-            p_base = torch.cat(
-                [
-                    torch.full((k,), base, device=device, dtype=torch.long)
-                    for base, k in zip(bases, opt_counts)
-                ]
-            )
-            self.assertIsNone(decode_graphs.decode(
-                tables, total_rows, p_base, p_actions, p_ids, empty_paths
-            ))
-            self.assertEqual(decode_graphs.stats.fallback, {"cold": 1})
-            got_dec = decode_graphs.decode(
-                tables, total_rows, p_base, p_actions, p_ids, empty_paths
-            )
-            torch.testing.assert_close(got_dec, ref_flat, atol=2e-2, rtol=2e-2)
-            # 先跑较满桶再跑更小批次，确认尾部索引清零不越界、无残留污染。
-            got_small = decode_graphs.decode(
-                tables[:1], tables[0].shape[0], p_base[:4], p_actions[:4], p_ids[:4], empty_paths
-            )
-            torch.testing.assert_close(got_small, ref_flat[:4], atol=2e-2, rtol=2e-2)
-            # 原地刷新发布权重，状态图与解码图同步生效，均无需重捕。
-            captures_before = (graphs.captures, decode_graphs.captures)
-            for p in model.parameters():
-                p.add_(0.05)
+            before = graphs.captures
+            with torch.no_grad():
+                model.projection.bias.add_(1)
             graphs.publish(model)
-            tensors = make_inputs(3, 16, 12)
-            ref_ctx, ref_v, ref_aux = model.evaluate(*tensors)
-            got_ctx, got_v, got_aux = graphs.evaluate(tensors, 3)
-            self.assertEqual(
-                (graphs.captures, decode_graphs.captures), captures_before
-            )
-            torch.testing.assert_close(got_v, ref_v, atol=1e-2, rtol=1e-2)
-            torch.testing.assert_close(
-                got_ctx[0], ref_ctx[0][:3], atol=1e-2, rtol=1e-2
-            )
-            ref_dec_after = model.decode(
-                (padded_ent, padded_rec), actions_2d, mask_2d, ids_2d, empty_paths
-            )
-            ref_flat_after = torch.cat(
-                [ref_dec_after[i, :k] for i, k in enumerate(opt_counts)]
-            )
-            got_dec_after = decode_graphs.decode(
-                tables, total_rows, p_base, p_actions, p_ids, empty_paths
-            )
-            torch.testing.assert_close(
-                got_dec_after, ref_flat_after, atol=2e-2, rtol=2e-2
-            )
+            actual = graphs.evaluate(evicted, (16,32,32))
+            expected = model.evaluate(*evicted)
+            torch.testing.assert_close(actual, expected, atol=1e-2, rtol=1e-2)
+            self.assertEqual(before, graphs.captures)
 
     def test_state_graphs_eviction_preserves_cublas_workspace(self):
         if not torch.cuda.is_available():
@@ -531,30 +385,30 @@ class ModelTests(unittest.TestCase):
             t3 = make_inputs(12, 64, 512)
             t4 = make_inputs(12, 80, 384)
             for tensors in (t1, t2, t3):
-                self.assertIsNone(graphs.evaluate(tensors, 4))
-                self.assertIsNotNone(graphs.evaluate(tensors, 4))
+                self.assertIsNone(graphs.evaluate(tensors, (len(tensors[0]), tensors[0].size(1), tensors[2].size(1))))
+                self.assertIsNotNone(graphs.evaluate(tensors, (len(tensors[0]), tensors[0].size(1), tensors[2].size(1))))
             torch.cuda.empty_cache()
             self.assertEqual(active_workspace_blocks(), initial_ws)
             ref_ctx, ref_v, ref_aux = model.evaluate(*t2)
-            got_ctx, got_v, got_aux = graphs.evaluate(t2, 4)
+            got_ctx, got_v, got_aux = graphs.evaluate(t2, (len(t2[0]), t2[0].size(1), t2[2].size(1)))
             torch.cuda.synchronize()
             torch.testing.assert_close(got_v, ref_v, atol=1e-2, rtol=1e-2)
-            torch.testing.assert_close(got_aux, ref_aux[:4], atol=1e-2, rtol=1e-2)
-            torch.testing.assert_close(got_ctx[0], ref_ctx[0][:4], atol=1e-2, rtol=1e-2)
-            torch.testing.assert_close(got_ctx[1], ref_ctx[1][:4], atol=1e-2, rtol=1e-2)
+            torch.testing.assert_close(got_aux, ref_aux, atol=1e-2, rtol=1e-2)
+            torch.testing.assert_close(got_ctx[0], ref_ctx[0], atol=1e-2, rtol=1e-2)
+            torch.testing.assert_close(got_ctx[1], ref_ctx[1], atol=1e-2, rtol=1e-2)
             # 再淘汰一次（此时 LRU 顺序为 [t3, t2]，捕获 t4 会淘汰 t3）并继续回放最老存活桶 t2，
             # 确认连续两次淘汰后旧图仍共用原工作区地址。
-            self.assertIsNone(graphs.evaluate(t4, 4))
-            self.assertIsNotNone(graphs.evaluate(t4, 4))
+            self.assertIsNone(graphs.evaluate(t4, (len(t4[0]), t4[0].size(1), t4[2].size(1))))
+            self.assertIsNotNone(graphs.evaluate(t4, (len(t4[0]), t4[0].size(1), t4[2].size(1))))
             torch.cuda.empty_cache()
             self.assertEqual(graphs.stats.counts["eviction"], 2)
             self.assertEqual(active_workspace_blocks(), initial_ws)
-            got_ctx2, got_v2, got_aux2 = graphs.evaluate(t2, 4)
+            got_ctx2, got_v2, got_aux2 = graphs.evaluate(t2, (len(t2[0]), t2[0].size(1), t2[2].size(1)))
             torch.cuda.synchronize()
             torch.testing.assert_close(got_v2, ref_v, atol=1e-2, rtol=1e-2)
-            torch.testing.assert_close(got_aux2, ref_aux[:4], atol=1e-2, rtol=1e-2)
-            torch.testing.assert_close(got_ctx2[0], ref_ctx[0][:4], atol=1e-2, rtol=1e-2)
-            torch.testing.assert_close(got_ctx2[1], ref_ctx[1][:4], atol=1e-2, rtol=1e-2)
+            torch.testing.assert_close(got_aux2, ref_aux, atol=1e-2, rtol=1e-2)
+            torch.testing.assert_close(got_ctx2[0], ref_ctx[0], atol=1e-2, rtol=1e-2)
+            torch.testing.assert_close(got_ctx2[1], ref_ctx[1], atol=1e-2, rtol=1e-2)
 
     def test_value_pools_only_live_units_and_hands(self):
         model = Network(tiny_config(32))
@@ -658,64 +512,30 @@ class ModelTests(unittest.TestCase):
         self.assertEqual(batch[3][:, 0].tolist(), [2, 2, 10, 10])
 
     def test_native_packing_equals_python(self):
-        from training.haojie.model import collate_options_packed
-
-        config = Config(
-            workers=1,
-            games_per_worker=1,
-            device="cpu",
-            simulations=2,
-        )
-        seen = set()
-        with NativePool(config) as pool:
-            pool.assign(0, dict(id=0, seed=713, learner=1, opponent="self"))
-            packer = PackedInputs(torch.device("cpu"))
-            for _ in range(1000):
-                batch = pool.take_requests(1, wait_ms=10)
-                if batch:
-                    with batch:
-                        req = batch.requests[0]
-                        self.assertIsNone(req._arrays)
-                        packed = packer.pack([req])
-                        self.assertIsNone(req._arrays)
-                        prepare = (
-                            collate_options if req.op == "decode" else collate_states
-                        )
-                        for a, b in zip(
-                            packed,
-                            prepare([req.arrays], "cpu"),
-                            strict=True,
-                        ):
-                            self.assertTrue(torch.equal(a, b))
-                        if req.op == "decode":
-                            with self.assertRaisesRegex(ValueError, "候选引用"):
-                                packer.pack_decode_packed([req], [0], bounds=[(0, 0)])
-                            for a, b in zip(
-                                packer.pack_decode_packed([req], [7]),
-                                collate_options_packed([req.arrays], [7], "cpu"),
-                                strict=True,
-                            ):
-                                self.assertTrue(torch.equal(a, b))
-                        seen.add(req.op)
-                        batch.reply(
-                            [
-                                np.zeros(
-                                    {"decode": req.sizes[0], "value": 1, "encode": 4}[
-                                        req.op
-                                    ],
-                                    np.float32,
-                                )
-                            ],
-                            [0],
-                        )
-                records = pool.take_records()
-                pool.ack_records([r["lane"] for r in records])
-                if seen == {"encode", "decode", "value"}:
-                    break
-        self.assertEqual(seen, {"encode", "decode", "value"})
+        cfg = Config(workers=1, games_per_worker=2)
+        net = Network(tiny_config(32)).eval()
+        packer = PackedInputs(torch.device("cpu"), 2)
+        head = FrozenHead(6,net.policy_weights())
+        with NativePool(cfg) as pool:
+            states = []
+            for i in range(2):
+                with Environment(713+i) as env:
+                    states.append(env.encode()[1])
+                pool.assign(i,dict(id=i,seed=713+i,opponent="self"))
+            seen = set()
+            while len(seen)<2:
+                with pool.take_requests(2, wait_ms=1000, published=6) as batch:
+                    lanes = [batch.rows[j].lane for j in range(batch.count)]
+                    seen.update(lanes)
+                    self.assertEqual(batch.desc.roots, batch.count)
+                    self.assertEqual(batch.desc.graph_b,4)
+                    for x,y in zip(packer.pack(batch),collate_states([states[i] for i in lanes],"cpu"), strict=True):
+                        torch.testing.assert_close(x,y,atol=0,rtol=0)
+                    with self.assertRaisesRegex(ValueError,"版本"):
+                        batch.reply(np.zeros(batch.shape,np.float32),FrozenHead(9,net.policy_weights()))
+                    batch.reply(np.zeros(batch.shape,np.float32),head)
 
     def test_host_rejects_cross_request_indices_before_device_upload(self):
-        from training.haojie.model import collate_options_packed
         from training.haojie.native import check_state_indices
 
         owners = np.array([[1], [3]], dtype=np.int64)
@@ -730,14 +550,9 @@ class ModelTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "角色或种类"):
             check_state_indices(owners, ids, records, [2, 4])
 
-        def option(ref):
-            fields = np.zeros((1, 22), np.int32)
-            fields[0, 7] = ref
-            return np.zeros((1, ACTION_FEATURES), np.float32), fields, np.empty((0, 4), np.int32)
-
-        sizes = [(2, 1), (3, 2)]
-        collate_options_packed([option(1), option(-2)], [1, 5], "cpu", bounds=sizes)
-        for refs in [(2, 0), (0, -3)]:
-            # 这两种偏移仍在拼接后的大表内，却已读到相邻请求。
+        from training.haojie.native import check_option_indices
+        fields = np.zeros((1,22), np.int32)
+        for ref in [2,-2]:
+            fields[0,7] = ref
             with self.assertRaisesRegex(ValueError, "候选引用"):
-                collate_options_packed([option(r) for r in refs], [1, 5], "cuda", bounds=sizes)
+                check_option_indices(fields,2,1)

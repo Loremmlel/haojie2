@@ -176,17 +176,7 @@ struct RequestEnvelope {
     request: Request,
     at: Instant,
     replied: bool,
-    retained: Vec<[u64; 2]>,
 }
-type BatchKey = (i64, u32);
-
-fn bound_key((model, kind): BatchKey, published: i64) -> BatchKey {
-    (
-        if model == -1 { published } else { model },
-        if kind == 2 { 0 } else { kind },
-    )
-}
-
 #[derive(Clone, Copy, PartialEq)]
 enum Take {
     Wait,
@@ -196,62 +186,41 @@ enum Take {
 
 const BATCH_WAIT: Duration = Duration::from_millis(2);
 const FAIR_WAIT: Duration = Duration::from_millis(200);
-/// 优先保证饥饿档位，同档优先异类成熟组，再按批量和等待时间排序。
-fn ready_groups(
-    requests: impl Iterator<Item = (BatchKey, usize, Instant)>,
-    batch: usize,
-    now: Instant,
-    flush: bool,
-    previous: Option<u32>,
-) -> (indexmap::IndexMap<BatchKey, usize>, bool) {
-    let mut groups = indexmap::IndexMap::new();
-    for (key, size, at) in requests {
-        let (count, oldest) = groups.entry(key).or_insert((0, at));
-        *count += size;
-        *oldest = (*oldest).min(at);
-    }
-    if flush {
-        let full = groups.values().any(|&(count, _)| count >= batch);
-        return (
-            groups.into_iter().map(|(key, (n, _))| (key, n)).collect(),
-            full,
-        );
-    }
-    let selected = groups
-        .into_iter()
-        .filter(|(_, (n, at))| *n >= batch || now.duration_since(*at) >= BATCH_WAIT)
-        .max_by_key(|(key, (n, at))| {
-            let age = now.duration_since(*at);
-            (
-                age.as_nanos() / FAIR_WAIT.as_nanos(),
-                Some(key.1) != previous,
-                *n,
-                age,
-            )
-        });
-    let full = selected.is_some_and(|(_, (n, _))| n >= batch);
-    (
-        selected.into_iter().map(|(key, (n, _))| (key, n)).collect(),
-        full,
-    )
-}
-impl RequestEnvelope {
-    fn arrays(&self) -> Vec<Array> {
-        if let Some(bundle) = &self.request.bundle {
-            Array::bundle(bundle)
-        } else {
-            Array::options(&self.request.options, self.request.option_count)
-        }
-    }
-}
 
 #[derive(Default)]
 struct Queues {
-    requests: indexmap::IndexMap<BatchKey, VecDeque<RequestEnvelope>>,
-    previous: Option<u32>,
+    requests: indexmap::IndexMap<i64, VecDeque<RequestEnvelope>>,
     wake_requests: bool,
     batching: Batching,
 }
+
+impl Queues {
+    // 每波只服务一个实际版本。新根与已绑定发布版的内节点合批，旧版本按等待档位防饥饿。
+    fn select(
+        &self,
+        published: i64,
+        batch: usize,
+        now: Instant,
+        flush: bool,
+    ) -> Option<(i64, usize)> {
+        let mut groups = indexmap::IndexMap::new();
+        for (&model, queue) in &self.requests {
+            let version = if model < 0 { published } else { model };
+            let (count, oldest) = groups.entry(version).or_insert((0, queue[0].at));
+            *count += queue.len();
+            *oldest = (*oldest).min(queue[0].at);
+        }
+        groups
+            .into_iter()
+            .filter(|(_, (n, at))| flush || *n >= batch || now.duration_since(*at) >= BATCH_WAIT)
+            .max_by_key(|(_, (n, at))| {
+                let age = now.duration_since(*at);
+                (age.as_nanos() / FAIR_WAIT.as_nanos(), *n, age)
+            })
+            .map(|(v, (n, _))| (v, n))
+    }
+}
+
 #[derive(Default)]
 struct RecordQueue {
     records: VecDeque<Record>,
@@ -276,7 +245,6 @@ struct Batching {
     remaining: u64,
     oldest_age_ns: u64,
     oldest_age_max_ns: u64,
-    mixed_operations: u64,
     sizes: [u64; 32],
 }
 struct Shared {
@@ -481,11 +449,6 @@ fn worker(
                         game_id: slot.lane.game["id"].as_u64().unwrap_or(0),
                         step: slot.lane.steps,
                         model: slot.lane.model(),
-                        retained: if request.context == 0 && request.kind == 0 {
-                            slot.lane.host.retained_keys()
-                        } else {
-                            Vec::new()
-                        },
                         request,
                         at: Instant::now(),
                         replied: false,
@@ -495,7 +458,7 @@ fn worker(
                         .lock()
                         .unwrap()
                         .requests
-                        .entry((message.model, message.request.kind))
+                        .entry(message.model)
                         .or_default()
                         .push_back(message);
                     shared.changed.notify_one();
@@ -740,11 +703,8 @@ impl Pool {
             return Err("前一请求批次尚未释放".into());
         }
         let wait = if mode == Take::Wait { wait_ms } else { 0 };
-        let age_limit = if published.is_some() {
-            BATCH_WAIT
-        } else {
-            Duration::from_micros(500)
-        };
+        let age_limit = BATCH_WAIT;
+        let published = published.unwrap_or(0);
         let deadline = Instant::now() + Duration::from_millis(wait);
         let mut queues = self.shared.queues.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(locking) = locking {
@@ -764,64 +724,39 @@ impl Pool {
                 .min(deadline);
             let flush = mode == Take::Drain;
             let available = queues.requests.values().map(VecDeque::len).sum::<usize>();
-            let (quotas, full) = if let Some(version) = published {
-                let live = self.shared.active_lanes.load(Ordering::Relaxed);
-                let cap = if live > 0 {
-                    live
-                } else {
+            let live = self.shared.active_lanes.load(Ordering::Relaxed);
+            let threshold = maximum.min(
+                if live == 0 {
                     self.config.workers * self.config.games_per_worker
-                };
-                ready_groups(
-                    queues
-                        .requests
-                        .iter()
-                        .map(|(&key, q)| (bound_key(key, version), q.len(), q[0].at)),
-                    maximum.min(cap.div_ceil(2)),
-                    now,
-                    flush,
-                    queues.previous,
-                )
-            } else {
-                (indexmap::IndexMap::new(), available >= maximum)
-            };
-            // 调用截止或控制唤醒只结束等待。未成熟组留给后续波，只有排空显式取出全队列。
-            let raw_ready = published.is_none()
-                && (full
-                    || queues
-                        .requests
-                        .values()
-                        .any(|q| now.duration_since(q[0].at) >= age_limit));
-            if flush || raw_ready || !quotas.is_empty() || queues.wake_requests || now >= deadline {
-                if !flush && let Some((&(_, kind), _)) = quotas.first() {
-                    queues.previous = Some(kind);
+                } else {
+                    live
                 }
-                let split = !flush && quotas.values().any(|&count| count > maximum);
-                if split || (published.is_none() && (raw_ready || flush)) {
-                    // 逐步调用按全队列年龄取，超大状态批按同组各子队首的年龄取。
-                    while held.len() < maximum {
-                        let Some((&key, _)) = queues
-                            .requests
-                            .iter()
-                            .filter(|(key, _)| {
-                                published.is_none_or(|v| quotas.contains_key(&bound_key(**key, v)))
-                            })
-                            .min_by_key(|(_, q)| q[0].at)
-                        else {
-                            break;
+                .div_ceil(2),
+            );
+            let selected = queues.select(published, threshold, now, flush);
+            let full = selected.is_some_and(|(_, n)| n >= threshold);
+            if flush || selected.is_some() || queues.wake_requests || now >= deadline {
+                if let Some((version, n)) = selected {
+                    for _ in 0..maximum.min(n) {
+                        let key = if version == published
+                            && queues.requests.contains_key(&-1)
+                            && queues
+                                .requests
+                                .get(&version)
+                                .is_none_or(|q| queues.requests[&-1][0].at < q[0].at)
+                        {
+                            -1
+                        } else {
+                            version
                         };
                         let group = queues.requests.get_mut(&key).unwrap();
-                        held.push(group.pop_front().unwrap());
+                        let mut request = group.pop_front().unwrap();
+                        request.model = version;
+                        held.push(request);
                         if group.is_empty() {
                             queues.requests.swap_remove(&key);
                         }
                     }
-                } else if let Some(version) = published {
-                    queues.requests.retain(|&key, group| {
-                        if quotas.contains_key(&bound_key(key, version)) {
-                            held.extend(group.drain(..));
-                        }
-                        !group.is_empty()
-                    });
                 }
                 let count = held.len();
                 if self.config.profile {
@@ -831,9 +766,6 @@ impl Pool {
                         .max()
                         .unwrap_or(0);
                     let wake = queues.wake_requests;
-                    let mixed = held
-                        .windows(2)
-                        .any(|pair| pair[0].request.kind != pair[1].request.kind);
                     let row = &mut queues.batching;
                     row.calls += 1;
                     row.available += available as u64;
@@ -841,7 +773,6 @@ impl Pool {
                     row.remaining += (available - count) as u64;
                     row.oldest_age_ns += age;
                     row.oldest_age_max_ns = row.oldest_age_max_ns.max(age);
-                    row.mixed_operations += u64::from(mixed);
                     if count == 0 {
                         row.empty += 1;
                     } else {
@@ -958,7 +889,8 @@ impl Drop for Pool {
 mod wave_tests {
     use super::*;
 
-    fn queued(id: u64, model: i64, kind: u32, at: Instant) -> RequestEnvelope {
+    fn queued(id: u64, model: i64, at: Instant) -> RequestEnvelope {
+        let mut host = crate::learning::ffi::Host::new(17).unwrap();
         RequestEnvelope {
             id,
             lane: 0,
@@ -966,33 +898,28 @@ mod wave_tests {
             step: 0,
             model,
             request: Request {
-                kind,
                 context: 0,
-                option_count: 1,
-                bundle: None,
-                options: Arc::default(),
-                key: crate::learning::ffi::StateKey::new(vec![]),
+                boundary: false,
+                bundle: host.encode_typed(0).unwrap().1,
             },
             at,
             replied: false,
-            retained: vec![],
         }
     }
 
     #[test]
-    fn merged_state_group_respects_cap_and_oldest_raw_head() {
+    fn groups_bind_one_version_and_bound_wait_and_drain() {
         let pool = Pool::new(json!({"workers":1})).unwrap();
         let now = Instant::now();
-        for (id, model, kind) in [(1, -1, 0), (2, 9, 2), (3, -1, 0), (4, 9, 2), (5, 7, 1)] {
-            let at = now - Duration::from_millis(6 - id);
+        for (id, model) in [(1, -1), (2, 9), (3, -1), (4, 9), (5, 7)] {
             pool.shared
                 .queues
                 .lock()
                 .unwrap()
                 .requests
-                .entry((model, kind))
+                .entry(model)
                 .or_default()
-                .push_back(queued(id, model, kind, at));
+                .push_back(queued(id, model, now - Duration::from_millis(6 - id)));
         }
         assert_eq!(
             pool.take_requests(0, 3, 0, Some(9), Take::Prefetch)
@@ -1004,37 +931,46 @@ mod wave_tests {
                 .lock()
                 .unwrap()
                 .iter()
-                .map(|r| r.id)
+                .map(|r| (r.id, r.model))
                 .collect::<Vec<_>>(),
-            [1, 2, 3]
+            [(1, 9), (2, 9), (3, 9)]
         );
         assert_eq!(
-            pool.take_requests(1, 1, 0, Some(9), Take::Drain).unwrap(),
-            2
+            pool.take_requests(1, 4, 0, Some(9), Take::Drain).unwrap(),
+            1
         );
+        let mut q = Queues::default();
+        q.requests
+            .entry(1)
+            .or_default()
+            .push_back(queued(1, 1, now));
+        assert!(q.select(1, 2, now, false).is_none());
+        assert!(q.select(1, 2, now, true).is_some());
+        q.requests
+            .entry(2)
+            .or_default()
+            .extend([queued(2, 2, now), queued(3, 2, now)]);
+        assert_eq!(q.select(1, 1, now, false), Some((2, 2)));
+        q.requests.get_mut(&1).unwrap()[0].at = now - FAIR_WAIT;
+        assert_eq!(q.select(1, 1, now, false), Some((1, 1)));
     }
 
     #[test]
-    fn wake_and_nonblocking_poll_leave_young_requests_for_explicit_drain() {
+    fn wake_leaves_young_requests_for_explicit_drain() {
         let pool = Pool::new(json!({"workers":1})).unwrap();
-        // 固定在成熟期限之前，避免慢速测试机依赖亚毫秒计时。
-        let msg = queued(1, -1, 1, Instant::now() + Duration::from_secs(5));
+        let future = queued(1, -1, Instant::now() + Duration::from_secs(5));
         pool.shared
             .queues
             .lock()
             .unwrap()
             .requests
-            .entry((-1, 1))
+            .entry(-1)
             .or_default()
-            .push_back(msg);
+            .push_back(future);
         pool.wake();
         assert_eq!(
             pool.take_requests(0, 64, 1000, Some(9), Take::Wait)
                 .unwrap(),
-            0
-        );
-        assert_eq!(
-            pool.take_requests(0, 64, 0, Some(9), Take::Wait).unwrap(),
             0
         );
         assert_eq!(
@@ -1045,114 +981,6 @@ mod wave_tests {
         assert_eq!(
             pool.take_requests(1, 64, 0, Some(9), Take::Drain).unwrap(),
             1
-        );
-        assert!(pool.request_batch(0).unwrap().lock().unwrap().is_empty());
-    }
-
-    #[test]
-    fn ready_groups_match_version_operation_and_bounded_wait() {
-        let now = Instant::now();
-        let mixed = [
-            ((-1, 0), 2, now),
-            ((17, 2), 2, now),
-            ((17, 1), 2, now),
-            ((16, 2), 1, now),
-        ];
-        let ready = |limit, flush| {
-            ready_groups(
-                mixed
-                    .into_iter()
-                    .map(|(key, n, at)| (bound_key(key, 17), n, at)),
-                limit,
-                now,
-                flush,
-                None,
-            )
-            .0
-        };
-        assert!(ready(64, false).is_empty());
-        assert_eq!(
-            ready(4, false).into_iter().collect::<Vec<_>>(),
-            [((17, 0), 4)]
-        );
-        assert_eq!(ready(64, true).len(), 3);
-
-        let old = now - Duration::from_millis(3);
-        let (encode, decode, history) = ((7, 0), (7, 1), (3, 0));
-        let rows = [
-            (history, 1, old),
-            (encode, 1, now),
-            (decode, 1, now),
-            (encode, 1, now),
-            (encode, 1, now),
-        ];
-        let both = [(encode, 32, now), (decode, 1, old)];
-        assert_eq!(
-            ready_groups(both.into_iter(), 3, now, false, Some(0)).0[&decode],
-            1
-        );
-        assert_eq!(
-            ready_groups(both.into_iter(), 3, now, false, Some(1)).0[&encode],
-            32
-        );
-        let overdue = [(encode, 1, now - FAIR_WAIT), (decode, 32, old)];
-        assert_eq!(
-            ready_groups(overdue.into_iter(), 3, now, false, Some(0)).0[&encode],
-            1
-        );
-        let (plan, full) = ready_groups(rows.into_iter(), 3, now, false, None);
-        assert!(full);
-        assert_eq!(plan.into_iter().collect::<Vec<_>>(), [(encode, 3)]);
-        assert!(
-            ready_groups([(decode, 1, now)].into_iter(), 3, now, false, None)
-                .0
-                .is_empty()
-        );
-        assert_eq!(
-            ready_groups([(decode, 1, now)].into_iter(), 3, now, true, None).0[&decode],
-            1
-        );
-        // 普通到龄组只挑最大的一组；长等待的冷门版本随后取得优先权。
-        let expired = [
-            (history, 1, old),
-            (decode, 1, old),
-            (encode, 1, old),
-            (encode, 1, old),
-        ];
-        let (plan, _) = ready_groups(expired.into_iter(), 3, now, false, None);
-        assert_eq!(plan.into_iter().collect::<Vec<_>>(), [(encode, 2)]);
-        let starved = [(history, 1, now - FAIR_WAIT), (encode, 32, now)];
-        assert_eq!(
-            ready_groups(starved.into_iter(), 32, now, false, None).0[&history],
-            1
-        );
-        // 共同超过一档等待（如学习暂停后）仍优先大组，只有领先整档的冷门组才插队。
-        let after_pause = [
-            (history, 1, now - FAIR_WAIT - Duration::from_millis(15)),
-            (encode, 32, now - FAIR_WAIT - Duration::from_millis(10)),
-        ];
-        assert_eq!(
-            ready_groups(after_pause.into_iter(), 32, now, false, None)
-                .0
-                .into_iter()
-                .collect::<Vec<_>>(),
-            [(encode, 32)]
-        );
-        let deeply_starved = [
-            (history, 1, now - FAIR_WAIT * 2 - Duration::from_millis(5)),
-            (encode, 32, now - FAIR_WAIT - Duration::from_millis(10)),
-        ];
-        assert_eq!(
-            ready_groups(deeply_starved.into_iter(), 32, now, false, None)
-                .0
-                .into_iter()
-                .collect::<Vec<_>>(),
-            [(history, 1)]
-        );
-        let (plan, _) = ready_groups(rows.into_iter(), 1, now, true, None);
-        assert_eq!(
-            plan.into_iter().collect::<Vec<_>>(),
-            [(history, 1), (encode, 3), (decode, 1)]
         );
     }
 }

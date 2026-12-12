@@ -17,7 +17,7 @@ from training.haojie.web.settings import defaults, schema, validate
 
 
 class WebTests(unittest.TestCase):
-    def test_v8_fields_and_invalid_controls(self):
+    def test_v9_fields_and_invalid_controls(self):
         self.assertEqual({f["key"] for f in schema() if f["hot"]}, HOT_FIELDS)
         self.assertEqual(
             {f["key"] for f in schema()} | {"device"}, set(asdict(Config()))

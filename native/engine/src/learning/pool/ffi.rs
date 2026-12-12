@@ -45,28 +45,9 @@ impl CArray {
     }
 }
 
-#[repr(C)]
-pub struct RequestView {
-    id: u64,
-    lane: u64,
-    game_id: u64,
-    step: u64,
-    context: u64,
-    model: i64,
-    kind: u32,
-    array_count: u32,
-    arrays: [CArray; 6],
-}
-
-#[repr(C)]
-pub struct ReplyView {
-    id: u64,
-    data: *const f32,
-    len: usize,
-    version: i64,
-}
-
 pub(super) use crate::learning::ffi::{input, span};
+use crate::learning::policy::{Context, Head, WIDTH};
+use std::sync::Arc;
 /// # Safety
 /// 非空输出区须已初始化，调用期间归调用方独占。
 pub(super) unsafe fn output<'a, T>(data: *mut T, len: usize) -> Result<&'a mut [T], String> {
@@ -175,110 +156,67 @@ pub unsafe extern "C" fn hc_pool_take_slot(
     })
 }
 
-fn request_view(item: &super::RequestEnvelope) -> RequestView {
-    let values = item.arrays();
-    let mut arrays = [CArray::default(); 6];
-    for (view, value) in arrays.iter_mut().zip(&values) {
-        *view = CArray::from_array(value);
-    }
-    RequestView {
-        id: item.id,
-        lane: item.lane as u64,
-        game_id: item.game_id,
-        step: item.step,
-        context: item.request.context,
-        model: item.model,
-        kind: item.request.kind,
-        array_count: values.len() as u32,
-        arrays,
-    }
-}
 /// # Safety
-/// out 必须容纳 count 个视图，批量读取省去逐条加锁、FFI 和诊断用 SHA。
-#[repr(C)]
-pub struct BatchView {
-    request: RequestView,
-    token: [u64; 2],
-    retained: *const [u64; 2],
-    retained_len: usize,
-}
-/// # Safety
-/// out 必须可写入 count 个 BatchView，借用数组的生命周期由当前批次控制。
+/// 输出矩阵按 [B, 4+(N+M)×32] 连续存放，head 为推理版本的存活只读句柄。
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn hc_pool_request_views(
+pub unsafe extern "C" fn hc_pool_reply_states(
     pool: *const Pool,
     slot: usize,
-    out: *mut BatchView,
-    count: usize,
+    head: *const Arc<Head>,
+    data: *const f32,
+    len: usize,
+    graphed: bool,
 ) -> i32 {
     checked(unsafe { pool_ref(pool) }, 0, |pool| {
-        let held = pool.request_batch(slot)?.lock().unwrap();
-        if held.len() != count {
-            return Err("请求批量长度不符".into());
-        }
-        span(out, count)?;
-        for (i, item) in held.iter().enumerate() {
-            let key = item.request.key.short;
-            let view = BatchView {
-                request: request_view(item),
-                token: [key as u64, (key >> 64) as u64],
-                retained: item.retained.as_ptr(),
-                retained_len: item.retained.len(),
-            };
-            unsafe { out.add(i).write(view) };
-        }
-        Ok(1)
-    })
-}
-/// # Safety
-/// 输入 FP32 数组在调用期间有效；每个 id 必须来自尚未回应的当前批次。
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn hc_pool_reply(
-    pool: *const Pool,
-    slot: usize,
-    data: *const ReplyView,
-    count: usize,
-) -> i32 {
-    checked(unsafe { pool_ref(pool) }, 0, |pool| {
-        let replies = unsafe { input(data, count)? };
+        let head = &unsafe { input(head, 1)? }[0];
         let mut held = pool.request_batch(slot)?.lock().unwrap();
-        let ordered = replies.len() == held.len()
-            && replies.iter().zip(held.iter()).all(|(r, h)| r.id == h.id);
-        let indices = (!ordered).then(|| {
-            held.iter()
-                .enumerate()
-                .map(|(i, h)| (h.id, i))
-                .collect::<std::collections::HashMap<_, _>>()
-        });
-        let mut seen = vec![false; held.len()];
+        let desc = super::packing::Batch::describe(&held)?;
+        let stride = 4 + (desc.n + desc.m) * WIDTH;
+        if desc.version != head.version
+            || len != stride * held.len()
+            || (graphed && desc.graph_b == 0)
+        {
+            return Err("冻结头版本或推理矩阵尺寸错误".into());
+        }
+        let data = unsafe { input(data, len)? };
         let mut work: Vec<Vec<(usize, u64, Reply)>> =
             (0..pool.senders.len()).map(|_| Vec::new()).collect();
-        for (i, response) in replies.iter().enumerate() {
-            let index = match &indices {
-                None => i,
-                Some(map) => *map.get(&response.id).ok_or("未知神经回应")?,
-            };
-            let item = &held[index];
-            if item.replied || std::mem::replace(&mut seen[index], true) {
+        // 以等效实体数记录实际执行形状；前馈与投影为主，另计二次注意力和局部记录 MLP。
+        let (b, n, m) = if graphed {
+            (desc.graph_b, desc.graph_n, desc.graph_m)
+        } else {
+            (held.len(), desc.n, desc.m)
+        };
+        let cost =
+            (n as f64 + (n * n) as f64 / 1536. + m as f64 / 24.) * b as f64 / held.len() as f64;
+        for (item, raw) in held.iter().zip(data.chunks_exact(stride)) {
+            if item.replied {
                 return Err("重复神经回应".into());
             }
-            let expected = match item.request.kind {
-                0 => 4,
-                1 => item.request.option_count,
-                2 => 1,
-                _ => return Err("未知神经操作".into()),
-            };
-            if response.len != expected {
-                return Err("神经输出长度不匹配".into());
+            let mut rows = vec![];
+            let entities = item.request.bundle.states.len() / 128;
+            if !item.request.boundary {
+                let m = item.request.bundle.owners.len();
+                let packed = raw[4..].as_chunks::<WIDTH>().0;
+                rows.reserve_exact(entities + m);
+                rows.extend_from_slice(&packed[..entities]);
+                rows.extend_from_slice(&packed[desc.n..desc.n + m]);
+                if rows.iter().flatten().any(|v| !v.is_finite()) {
+                    return Err("非有限策略表示".into());
+                }
             }
-            let values = unsafe { input(response.data, response.len)? }.to_vec();
             let (worker, local) = pool.destination(item.lane)?;
             work[worker].push((
                 local,
                 item.id,
                 Reply {
-                    values,
-                    version: response.version,
+                    values: raw[..4].try_into().unwrap(),
+                    cost,
+                    context: Context {
+                        head: head.clone(),
+                        entities,
+                        rows,
+                    },
                 },
             ));
         }
@@ -289,8 +227,8 @@ pub unsafe extern "C" fn hc_pool_reply(
                     .map_err(|_| "原生线程已经退出")?;
             }
         }
-        for (item, applied) in held.iter_mut().zip(seen) {
-            item.replied |= applied;
+        for item in &mut *held {
+            item.replied = true;
         }
         Ok(1)
     })
@@ -429,8 +367,6 @@ mod tests {
             assert!(hc_pool_records_meta(ptr::null()).is_null());
             hc_pool_close(ptr::null_mut());
             let pool = Pool::new(json!({"workers":1})).unwrap();
-            assert_eq!(hc_pool_request_views(&pool, 1, ptr::null_mut(), 0), 1);
-            assert_eq!(hc_pool_reply(&pool, 1, ptr::null(), 0), 1);
             assert_eq!(hc_pool_ack_records(&pool, ptr::null(), 0), 1);
             assert!(input::<u64>(ptr::null(), 1).is_err());
             assert!(output::<u64>(ptr::null_mut(), 1).is_err());
@@ -441,46 +377,16 @@ mod tests {
                     .unwrap()["error"]
                     .is_string()
             );
-            assert_eq!(hc_pool_request_views(&pool, 2, ptr::null_mut(), 0), 0);
+            assert_eq!(hc_pool_release_requests(&pool, 2), 0);
         }
     }
     fn respond(pool: &Pool, count: usize, version: i64) {
-        let mut views: Vec<_> = (0..count)
-            .map(|_| std::mem::MaybeUninit::<BatchView>::uninit())
-            .collect();
+        let desc =
+            super::super::packing::Batch::describe(&pool.requests[0].lock().unwrap()).unwrap();
+        let head = Head::new(version, &vec![0.; crate::learning::policy::WEIGHTS]).unwrap();
+        let data = vec![0.; count * (4 + (desc.n + desc.m) * WIDTH)];
         assert_eq!(
-            unsafe { hc_pool_request_views(pool, 0, views.as_mut_ptr().cast(), count) },
-            1
-        );
-        let views: Vec<RequestView> = views
-            .into_iter()
-            .map(|v| unsafe { v.assume_init() }.request)
-            .collect();
-        let outputs: Vec<Vec<f32>> = views
-            .iter()
-            .map(|v| {
-                vec![
-                    0.;
-                    match v.kind {
-                        0 => 4,
-                        2 => 1,
-                        _ => v.arrays[0].shape[0],
-                    }
-                ]
-            })
-            .collect();
-        let replies: Vec<_> = views
-            .iter()
-            .zip(&outputs)
-            .map(|(v, output)| ReplyView {
-                id: v.id,
-                data: output.as_ptr(),
-                len: output.len(),
-                version,
-            })
-            .collect();
-        assert_eq!(
-            unsafe { hc_pool_reply(pool, 0, replies.as_ptr(), replies.len()) },
+            unsafe { hc_pool_reply_states(pool, 0, &head, data.as_ptr(), data.len(), false) },
             1
         );
         assert_eq!(unsafe { hc_pool_release_requests(pool, 0) }, 1);
@@ -519,7 +425,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(10);
         let first_count = loop {
             assert!(Instant::now() < deadline, "正常初始局面未进入神经决策");
-            let requests = unsafe { hc_pool_take_slot(&pool, 0, 8, 2, -1, 0) };
+            let requests = unsafe { hc_pool_take_slot(&pool, 0, 8, 2, 7, 0) };
             assert_ne!(requests, usize::MAX);
             if requests > 0 {
                 break requests;
@@ -552,7 +458,7 @@ mod tests {
         pool.control(json!({"op":"resume"})).unwrap();
         loop {
             assert!(Instant::now() < deadline);
-            let requests = unsafe { hc_pool_take_slot(&pool, 0, 8, 2, -1, 0) };
+            let requests = unsafe { hc_pool_take_slot(&pool, 0, 8, 2, 7, 0) };
             assert_ne!(requests, usize::MAX);
             if requests > 0 {
                 respond(&pool, requests, 7);

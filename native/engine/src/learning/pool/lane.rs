@@ -168,7 +168,7 @@ impl Lane {
     }
 
     pub fn reply(&mut self, answer: Reply) {
-        self.root_version = Some(answer.version);
+        self.root_version = Some(answer.context.head.version);
         self.answer = Some(answer);
     }
 
@@ -372,6 +372,11 @@ impl Lane {
                 .map(|u| (u.id.as_str(), (u.hp / u.max_hp.max(1.)).clamp(0., 1.)))
                 .collect();
             metadata["info"]["unit_hp"] = json!(hp);
+        }
+        if let Some(r) = result {
+            metadata["encodes"] = json!(r.encodes);
+            metadata["cost"] = json!(r.cost);
+            metadata["boundaries"] = json!(r.boundaries);
         }
         metadata["slow"] = json!(self.root_slow);
         metadata["deep"] = json!(self.root_deep);

@@ -157,16 +157,6 @@ impl Host {
         })
     }
 
-    pub fn retained_keys(&self) -> Vec<[u64; 2]> {
-        self.positions
-            .values()
-            .filter_map(|p| {
-                let key = p.info.get()?.key.short;
-                Some([key as u64, (key >> 64) as u64])
-            })
-            .collect()
-    }
-
     pub fn info_typed(&self, id: u64) -> Result<Info, String> {
         let _scope = timing::scope(Phase::InfoMetrics);
         let position = self.positions.get(&id).ok_or("unknown position")?;
@@ -688,7 +678,7 @@ mod tests {
     }
 
     #[test]
-    fn v8_reaction_leaf_metrics_and_tactical_features() {
+    fn v9_reaction_leaf_metrics_and_tactical_features() {
         use crate::{
             model::Reaction,
             runtime::{place_unit, play_state},
@@ -726,7 +716,7 @@ mod tests {
     }
 
     #[test]
-    fn v8_linear_features_and_revival_window() {
+    fn v9_linear_features_and_revival_window() {
         use crate::runtime::{place_unit, play_state};
         let (catalog, mut s) = play_state(12);
         s.ply = 150.;

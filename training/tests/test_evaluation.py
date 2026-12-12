@@ -44,7 +44,7 @@ class EvaluationTests(unittest.TestCase):
             calls.append(op)
             if op == "round_models":
                 return [net for _ in data["paths"]]
-            return data["runner"].infer(data["jobs"])
+            return data["runner"].infer(data["batch"])
 
         local = Mock()
         local.call.side_effect = serve
@@ -92,15 +92,15 @@ class EvaluationTests(unittest.TestCase):
             self.assertEqual({r["learner"] for r in status["results"]}, {1, 2})
             self.assertIn("round_infer", calls)
 
-    def test_v8_average_counts_and_single_bf16_rounding(self):
+    def test_v9_average_counts_and_single_bf16_rounding(self):
         self.check_average()
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "old.pt"
             for old in ("haojie-selfplay-training-v6", "haojie-selfplay-training-v7"):
                 torch.save(dict(format=old, model={}), path)
-                with self.assertRaisesRegex(ValueError, "v8"):
+                with self.assertRaisesRegex(ValueError, "v9"):
                     load(path, "cpu")
-                with self.assertRaisesRegex(ValueError, "v8"):
+                with self.assertRaisesRegex(ValueError, "v9"):
                     read_weights(path)
 
     def check_average(self):
@@ -115,7 +115,7 @@ class EvaluationTests(unittest.TestCase):
                 torch.save(weights, root / "models" / f"model-{step:08}.pt")
             torch.save(
                 dict(
-                    format="haojie-selfplay-training-v8",
+                    format="haojie-selfplay-training-v9",
                     config={},
                     stats={"updates": 5},
                     model=weights,
@@ -248,7 +248,6 @@ class EvaluationTests(unittest.TestCase):
                 process.wait.assert_not_called()
 
     def test_history_native_round_uses_both_networks_same_mcts_and_depth(self):
-        from training.haojie.evaluation import infer
         from training.haojie.native_pool import NativePool
 
         with tempfile.TemporaryDirectory() as directory:
@@ -271,15 +270,10 @@ class EvaluationTests(unittest.TestCase):
             )
             networks = [Network(tiny_config(16)), Network(tiny_config(32))]
             with patch("training.haojie.evaluation.load", side_effect=networks), patch(
-                "training.haojie.evaluation.infer", wraps=infer
-            ) as inference, patch(
                 "training.haojie.evaluation.NativePool", wraps=NativePool
             ) as pools:
                 evaluate_round(job)
-            self.assertEqual(
-                {id(c.args[0]) for c in inference.call_args_list},
-                set(map(id, networks)),
-            )
+            self.assertEqual([net._frozen_head.version for net in networks], [0, 1])
             for call in pools.call_args_list:
                 config = call.args[0]
                 self.assertEqual(

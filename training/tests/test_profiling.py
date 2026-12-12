@@ -18,7 +18,7 @@ class ProfilingTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "midgame.pkl"
-            argv = ["bench_pipeline", "--checkpoint", "v8.pt", "--prepare-midgame", str(path),
+            argv = ["bench_pipeline", "--checkpoint", "v9.pt", "--prepare-midgame", str(path),
                     "--commands", "1", "--simulations", "2"]
             with (
                 patch("sys.argv", argv),
@@ -43,30 +43,33 @@ class ProfilingTests(unittest.TestCase):
     def test_bench_feedback_with_and_without_slots(self):
         import numpy as np
         from training.tests.bench_pipeline import Feedback
-        values = np.array([1., 2.], np.float32)
+        values = np.arange(68,dtype=np.float32).reshape(1,-1)
         class Stub:
-            bindings = {0: ((3, 1), 2)}
-            def infer(self, jobs, *, slot=None, models=None):
-                if slot is None:
-                    return [values]
-                return None, lambda batch, versions: batch.reply_flat(
-                    [values.ctypes.data], [len(values)], versions, [values])
-        jobs = [(2, SimpleNamespace(op="decode", context=1, arrays=(values,)), 0)]
+            def infer(self,batch,*,asynchronous):
+                def finish():
+                    batch.reply(values.copy(),None)
+                if asynchronous:
+                    return None, finish
+                finish()
+        def make():
+            row=SimpleNamespace(index=0,game=3,step=1,context=1,entities=1,records=1)
+            return SimpleNamespace(rows=[row],desc=SimpleNamespace(n=1),count=1,reply=Mock())
         with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {
             "HAOJIE_BENCH_FEEDBACK": str(Path(folder) / "f.pkl")
         }):
-            record = Feedback(Stub, True)
-            _, finish = record.infer(Stub(), jobs, slot=1)
-            batch = Mock()
-            finish(batch, [2])
-            np.testing.assert_array_equal(batch.reply.call_args.args[0][0], [1, 2])
+            record=Feedback(Stub, True)
+            _,finish=record.infer(Stub(),make(),asynchronous=True)
+            finish()
             record.finish()
-            values[:] = 3
-            replay = Feedback(Stub, False)
-            np.testing.assert_array_equal(replay.infer(Stub(), jobs)[0], [1, 2])
-            _, finish = Feedback(Stub, False).infer(Stub(), jobs, slot=0)
-            finish(batch, [2])
-            np.testing.assert_array_equal(batch.reply.call_args.args[0][0], [1, 2])
+            expected=values.copy()
+            values[:]=3
+            for asynchronous in (False,True):
+                batch=make()
+                send=batch.reply
+                result=Feedback(Stub,False).infer(Stub(),batch,asynchronous=asynchronous)
+                if asynchronous:
+                    result[1]()
+                np.testing.assert_array_equal(send.call_args.args[0],expected)
 
     def test_disabled_never_reads_clock_or_creates_cuda_event(self):
         with (

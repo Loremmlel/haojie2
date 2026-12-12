@@ -89,17 +89,11 @@ def starting_positions(saved, *, midgame=False, commands=8, simulations=4):
             games[i] = GameBuffer(game)
             pool.assign(i, game, {"environment": initial})
         done = 0
-        steps = {}
         while done < 16:
             batch = pool.take_requests(16, wait_ms=2)
             if batch:
                 with batch:
-                    for req in batch.requests:
-                        if steps.get(req.lane) != req.step:
-                            runner.contexts.pop(req.lane, None)
-                            steps[req.lane] = req.step
-                    jobs = [(0, r, r.lane) for r in batch.requests]
-                    batch.reply(runner.infer(jobs), [0] * len(jobs))
+                    runner.infer(batch)
             records = pool.take_records()
             for r in records:
                 writer = games[r["lane"]]
@@ -173,53 +167,32 @@ class Feedback:
         self.path = Path(os.environ["HAOJIE_BENCH_FEEDBACK"])
         self.values = {} if record else pickle.loads(self.path.read_bytes())
         self.positions = {}
-        self.contexts = {}
         original = executor_class.infer
 
-        def controlled(executor, jobs, *, slot=None, models=None):
-            def apply_feedback(outputs):
-                for i, (_, request, owner) in enumerate(jobs):
-                    game, step = executor.bindings[owner][0]
+        def controlled(executor, batch, *, asynchronous=False):
+            send = batch.reply
+            def apply_feedback(outputs, head, graphed=False):
+                from training.haojie.native import POLICY_WIDTH
+                for row in batch.rows[:batch.count]:
+                    game, step = row.game, row.step
                     cursor = self.positions.get((game, step), 0)
-                    self.positions[game, step] = cursor + 1
-                    key = game % 16, step, cursor
-                    contexts = self.contexts.setdefault((game, step), {})
-                    descriptor = (
-                        request.op,
-                        contexts.setdefault(request.context, len(contexts)),
-                        tuple(
-                            (
-                                v.shape[:1] if request.op == "decode" else v.shape,
-                                v.dtype.str,
-                            )
-                            for v in request.arrays
-                        ),
-                    )
+                    self.positions[game, step] = cursor+1
+                    key = game%16, step, cursor
+                    desc = row.entities, row.records, row.context
+                    out = outputs[row.index]
+                    ent = out[:4+row.entities*POLICY_WIDTH]
+                    offset = 4+batch.desc.n*POLICY_WIDTH
+                    rec = out[offset:offset+row.records*POLICY_WIDTH]
                     if record and key not in self.values:
-                        self.values[key] = (*descriptor, outputs[i].copy())
+                        self.values[key] = (desc, ent.copy(), rec.copy())
                     else:
-                        if descriptor != self.values[key][:3]:
-                            raise AssertionError(
-                                f"冻结请求分岔: {key}: {descriptor[:2]} != {self.values[key][:2]}"
-                            )
-                        outputs[i] = self.values[key][3]
-                return outputs
-
-            if slot is None:
-                return apply_feedback(original(executor, jobs))
-            ready, finish = original(executor, jobs, slot=slot, models=models)
-            def complete(batch, versions):
-                # 锁页回复仅在回调内借用，冻结记录在 apply_feedback 内复制。
-                class FeedbackBatch:
-                    def reply_flat(self, pointers, lengths, versions, keep_alive):
-                        outputs = [
-                            np.ctypeslib.as_array((ctypes.c_float * n).from_address(ptr))
-                            for ptr, n in zip(pointers, lengths, strict=True)
-                        ]
-                        batch.reply(apply_feedback(outputs), versions)
-                finish(FeedbackBatch(), versions)
-
-            return ready, complete
+                        saved, a, b = self.values[key]
+                        if saved!=desc:
+                            raise AssertionError(f"冻结请求分岔 {key}: {saved} != {desc}")
+                        ent[:],rec[:] = a,b
+                send(outputs,head,graphed)
+            batch.reply = apply_feedback
+            return original(executor,batch,asynchronous=asynchronous)
 
         self.infer = controlled
 
@@ -478,7 +451,7 @@ def execute(args):
                 for k in (
                     "commands",
                     "inference_roots",
-                    "inference_decodes",
+                    "inference_values",
                     "updates",
                     "trained_samples",
                     "value_samples",
@@ -530,15 +503,8 @@ def execute(args):
                 / capacity,
                 "commands_per_active_game_second": trainer.stats["commands"]
                 / sum(game_seconds),
-                "batch_mean": (
-                    trainer.stats["inference_queue_requests"]
-                    - trainer.stats.get("reused_encodes", 0)
-                )
+                "batch_mean": trainer.stats["inference_queue_requests"]
                 / max(1, trainer.stats["inference_batches"]),
-                "groups_per_wave": trainer.stats["inference_batches"]
-                / max(1, trainer.stats["inference_waves"]),
-                "reuse_fraction": trainer.stats.get("reused_encodes", 0)
-                / max(1, trainer.stats["inference_roots"]),
                 "source_steps": [s["source_step"] for s in starts],
                 "source_ply": [s["environment"]["state"]["ply"] for s in starts],
                 "new_positions_per_second": trainer.stats["samples"] / elapsed,

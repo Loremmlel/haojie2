@@ -1,4 +1,4 @@
-"""内存回放、历史权重和 v8 恢复点的完整生命周期验收。"""
+"""内存回放、历史权重和 v9 恢复点的完整生命周期验收。"""
 
 import gc
 import os
@@ -299,7 +299,7 @@ class StorageTests(unittest.TestCase):
         np.testing.assert_array_equal(got[[3,5]], [[1, .25], [0, 0]])
         self.assertTrue((got[[0,1,2,4,6,7]] == -1).all())
 
-    def test_v8_checkpoint_resume_restores_fp32_and_starts_with_empty_replay(self):
+    def test_v9_checkpoint_resume_restores_fp32_and_starts_with_empty_replay(self):
         record = GameBuffer(dict(id=7)).flush()
         record["metadata"]["format"] = "entity-wdl-v7"
         with self.assertRaisesRegex(ValueError, "轨迹格式"):
@@ -329,7 +329,7 @@ class StorageTests(unittest.TestCase):
             self.assertEqual(b["config"]["learning_rate"], cfg.learning_rate)
             self.assertEqual(t.replay.contributions, b["stats"]["replay_sources"])
             for old in ("haojie-classic-training-v4", "haojie-selfplay-training-v7"):
-                with self.assertRaisesRegex(ValueError, "v8"):
+                with self.assertRaisesRegex(ValueError, "v9"):
                     Config.from_checkpoint({"format": old})
 
             archive = Path(tmp) / "transfer.zip"

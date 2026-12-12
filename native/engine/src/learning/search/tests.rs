@@ -41,7 +41,11 @@ impl Environment for Line {
             } else {
                 vec![]
             },
-            options: Arc::default(),
+            options: Arc::new(Options {
+                features: vec![0.; self.width * 26].into(),
+                ids: vec![0; self.width * 22].into(),
+                paths: Arc::default(),
+            }),
             stage: 0,
             focus: "source",
         })
@@ -90,15 +94,16 @@ fn drive(
         {
             Progress::Done(r) => return (*r, encoded),
             Progress::Request(r) => {
-                let values = if r.kind != 1 {
-                    encoded.push(r.context);
-                    vec![0.75, 0., 0., 0., 0.]
-                } else {
-                    vec![0.; r.option_count]
-                };
+                encoded.push(r.context);
+                use crate::learning::policy::*;
                 reply = Some(Reply {
-                    values,
-                    version: 17,
+                    values: [0.75, 0., 0., 0.],
+                    cost: 1.,
+                    context: Context {
+                        head: Head::new(1, &vec![0.; WEIGHTS]).unwrap(),
+                        entities: 1,
+                        rows: vec![[0.; WIDTH]],
+                    },
                 });
             }
         }

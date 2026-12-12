@@ -11,7 +11,7 @@ import numpy as np
 import psutil
 import torch
 
-from .model import Network, collate_states, collate_options, device_for_bf16
+from .model import Network, device_for_bf16
 from .native_pool import NativePool
 from .profiling import Profile
 from .runtime.compute import Inference
@@ -21,7 +21,7 @@ from .runtime.storage import atomic_json
 def checkpoint_weights(saved):
     fmt = saved.get("format")
     if fmt != CHECKPOINT_FORMAT:
-        raise ValueError(f"仅支持 v8 评测检查点格式: {fmt}")
+        raise ValueError(f"仅支持 v9 评测检查点格式: {fmt}")
     weights = saved["model"]
     if Network.architecture_key not in weights:
         raise ValueError(f"检查点格式与权重架构不符 {fmt}")
@@ -32,7 +32,7 @@ def read_weights(path):
     saved = torch.load(path, map_location="cpu", weights_only=False)
     weights = checkpoint_weights(saved) if "format" in saved else saved
     if Network.architecture_key not in weights:
-        raise ValueError("仅支持 v8 权重")
+        raise ValueError("仅支持 v9 权重")
     return weights
 
 
@@ -94,23 +94,6 @@ def average_recent_weights(directory, output, count=4):
         output.unlink(missing_ok=True)
         raise
     return versions
-
-
-def infer(network, request, device, contexts):
-    with torch.inference_mode():
-        if request.op == "encode":
-            context, value, wdl = network.evaluate(
-                *collate_states([request.arrays], device)
-            )
-            contexts[request.context] = context
-            output = torch.cat((value[:, None], wdl), 1)[0]
-        elif request.op == "value":
-            output = network.leaf_value([request.arrays], device)
-        else:
-            output = network.decode(
-                contexts[request.context], *collate_options([request.arrays], device)
-            )[0, : len(request.arrays[0])]
-        return output.float().cpu().numpy()
 
 
 def paired_games(seed, games=4, difficulties=("easy", "medium", "hard")):
@@ -233,29 +216,12 @@ def play_game(
             game,
             rng=np.random.default_rng(game["seed"] ^ 0x98AA).bit_generator.state,
         )
-        contexts = {}
-        current_root = None
+        runner = FrozenNetworks(config, [model] if other is None else [model, other])
         while True:
             batch = pool.take_requests(1, wait_ms=10)
             if batch is not None:
                 with batch:
-                    outputs, versions = [], []
-                    for request in batch.requests:
-                        root = request.game_id, request.step
-                        if current_root != root:
-                            contexts.clear()
-                            current_root = root
-                        version = 1 if request.model == 1 else 0
-                        outputs.append(
-                            infer(
-                                other if version == 1 else model,
-                                request,
-                                device,
-                                contexts,
-                            )
-                        )
-                        versions.append(version)
-                    batch.reply(outputs, versions)
+                    runner.infer(batch)
             records = pool.take_records()
             ended = next((r for r in records if r["done"]), None)
             pool.ack_records([r["lane"] for r in records])
@@ -278,7 +244,7 @@ class FrozenNetworks(Inference):
             torch.device(config.device) if shared else device_for_bf16(config.device)
         )
         self.profile = Profile()
-        self.contexts, self.stats = {}, Counter()
+        self.stats = Counter()
         self.models = [model.eval() for model in models]
 
     def inference_model(self, version):
@@ -317,7 +283,7 @@ def play_frozen_pairs(
     )
 
     inference = FrozenNetworks(config, models, shared is not None)
-    active, steps, done = {}, {}, 0
+    active, done = {}, 0
     start = last_progress = time.monotonic()
     deadline = start + seconds
     with NativePool(config) as pool:
@@ -349,18 +315,10 @@ def play_frozen_pairs(
             )
             if batch is not None:
                 with batch:
-                    jobs = []
-                    for req in batch.requests:
-                        if steps.get(req.lane) != req.step:
-                            inference.contexts.pop(req.lane, None)
-                            steps[req.lane] = req.step
-                        jobs.append((req.model, req, req.lane))
-                    outputs = (
-                        shared.local.call("round_infer", runner=inference, jobs=jobs)
-                        if shared is not None
-                        else inference.infer(jobs)
-                    )
-                    batch.reply(outputs, [job[0] for job in jobs])
+                    if shared is not None:
+                        shared.local.call("round_infer", runner=inference, batch=batch)
+                    else:
+                        inference.infer(batch)
             records = pool.take_records()
             ended = []
             for record in records:
@@ -387,8 +345,6 @@ def play_frozen_pairs(
             pool.ack_records([r["lane"] for r in records])
             for lane, row, result in ended:
                 del active[lane]
-                inference.contexts.pop(lane, None)
-                steps.pop(lane, None)
                 done += 1
                 yield row, result
                 if time.monotonic() < deadline:

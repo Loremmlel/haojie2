@@ -36,11 +36,8 @@ class GraphStats:
         kind = "reuse" if reused else "recapture" if key in self.seen else "first"
         self.counts[kind] += 1
         self.seen.add(key)
-        if isinstance(key, tuple):
-            b, n, m = key
-            self.add_shape(bucket_entities=b*n, bucket_records=b*m, bucket_pairs=b*n*n)
-        else:
-            self.add_shape(bucket_options=key)
+        b, n, m = key
+        self.add_shape(bucket_entities=b*n, bucket_records=b*m, bucket_pairs=b*n*n)
 
     def add_shape(self, **sizes):
         for name, value in sizes.items():

@@ -18,13 +18,14 @@ pub enum Phase {
     InfoMetrics,
     StateKey,
     Decoder,
+    Policy,
     StateEncoding,
     Geometry,
     OptionEncoding,
     Teacher,
     CommitRecord,
 }
-const NAMES: [&str; 19] = [
+const NAMES: [&str; 20] = [
     "worker_active",
     "worker_control",
     "worker_wait",
@@ -39,6 +40,7 @@ const NAMES: [&str; 19] = [
     "info_metrics",
     "state_key",
     "decoder",
+    "policy",
     "state_encoding",
     "geometry",
     "option_encoding",

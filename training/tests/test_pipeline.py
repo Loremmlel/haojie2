@@ -22,25 +22,30 @@ from training.haojie.runtime.gpu import Local
 from training.tests.helpers import equal_tree, tiny_config, tiny_trainer_config
 
 
-def feedback(req):
-    if req.op == "decode":
-        return (np.arange(len(req.arrays[0]), dtype=np.float32) % 7 - 3) / 16
-    return (
-        np.array([0.125, 0.5, 0.125, 0.375], np.float32)
-        if req.op == "encode"
-        else np.array([0.375], np.float32)
-    )
+def feedback(batch, *, attack=False):
+    from training.haojie.native import FrozenHead
+    from training.haojie.model import ModelConfig
+    net = Network(ModelConfig(16,1,2)).eval()
+    with torch.no_grad():
+        for p in net.parameters():
+            p.zero_()
+        if attack:
+            net.gates[0,0] = 1
+            net.action.weight[0,18] = 1
+            net.policy.weight[0,0] = 10
+    data = np.zeros(batch.shape,np.float32)
+    data[:,:4] = [.125,.5,.125,.375]
+    data[:,36::32] = 1
+    batch.reply(data,FrozenHead(batch.desc.version,net.policy_weights()))
 
 
 def command(pool):
     deadline = time.monotonic() + 20
     while time.monotonic() < deadline:
-        batch = pool.take_requests(16, wait_ms=1)
+        batch = pool.take_requests(16, wait_ms=5,published=17)
         if batch:
             with batch:
-                batch.reply(
-                    [feedback(r) for r in batch.requests], [17] * len(batch.requests)
-                )
+                feedback(batch)
         records = pool.take_records()
         if records:
             pool.ack_records([r["lane"] for r in records])
@@ -96,12 +101,7 @@ class PipelineTests(unittest.TestCase):
                 batch = pool.take_requests(1, wait_ms=2)
                 if batch:
                     with batch:
-                        req, = batch.requests
-                        out = feedback(req)
-                        if req.op == "decode":
-                            features, ids, _ = req.arrays
-                            out = 10. * (features[:,18] + (ids[:,7] != 0))
-                        batch.reply([out], [17])
+                        feedback(batch,attack=True)
                 rows = pool.take_records()
                 if rows:
                     pool.ack_records([0])
@@ -185,7 +185,7 @@ class PipelineTests(unittest.TestCase):
         local = Local(pool)
         for op in ("stats", "evaluation", "archive", "publish", "round_infer"):
             payload = (
-                dict(runner=Mock(), jobs=[])
+                dict(runner=Mock(), batch=Mock())
                 if op == "round_infer"
                 else dict(version=4)
             )
@@ -199,7 +199,7 @@ class PipelineTests(unittest.TestCase):
         future = local.submit("release", lanes=[3])
         local.execute_one(ex, waves)
         future.result()
-        self.assertEqual(order, ["回调完成", (0, 3)])
+        self.assertEqual(order, ["回调完成", 3])
         self.assertEqual(pool.wake.call_count, 6)
         # 评测权重快照失败后，同一控制通道仍须继续响应后续统计请求。
         failing = Mock(published=7)
@@ -355,19 +355,19 @@ class PipelineTests(unittest.TestCase):
             self.assertEqual(first["sample"]["decisions"], [])
             for _ in range(2):
                 self.assertEqual(command(pool)["audit"]["visits"], 0)
-            with pool.take_requests(1, wait_ms=1000) as root:
-                self.assertEqual(root.requests[0].op, "encode")
-                root.reply([feedback(root.requests[0])], [17])
+            with pool.take_requests(1, wait_ms=1000,published=17) as root:
+                self.assertEqual(root.desc.roots, 1)
+                feedback(root)
             batch = pool.take_requests(1, wait_ms=1000)
             self.assertIsNotNone(batch)
-            self.assertEqual(batch.requests[0].op, "decode")
+            self.assertEqual(batch.desc.boundaries, 1)
             pool.control("simulations", value=7)
             pool.control("step_limit", value=96)
             pool.control("schedule", value=dict(slow_search_fraction=1, deep_fraction=1,
                                                critical_multiplier=1))
             pool.pause()
             with batch:
-                batch.reply([feedback(r) for r in batch.requests], [17])
+                feedback(batch)
             deadline = time.monotonic() + 5
             while not pool.barrier()["ready"] and time.monotonic() < deadline:
                 time.sleep(0.001)
@@ -458,12 +458,14 @@ class PipelineTests(unittest.TestCase):
                 pool.assign(lane, dict(self.game, id=lane))
             first = pool.take_requests(1, wait_ms=1000, slot=0)
             with first:
-                copied = first.requests[0].arrays[0].copy()
+                from training.haojie.native_pool import PackedInputs
+                packer = PackedInputs(torch.device("cpu"))
+                copied = packer.pack(first)[0]
                 second = pool.take_requests(1, wait_ms=1000, slot=1)
                 with second:
-                    second.reply([feedback(second.requests[0])], [17])
-                np.testing.assert_array_equal(first.requests[0].arrays[0], copied)
-                first.reply([feedback(first.requests[0])], [17])
+                    feedback(second)
+                torch.testing.assert_close(packer.pack(first)[0], copied)
+                feedback(first)
 
     def test_failed_wave_does_not_release_unanswered_native_requests(self):
         from training.haojie.runtime.gpu import InferenceWaves
@@ -476,41 +478,38 @@ class PipelineTests(unittest.TestCase):
             event.synchronize.side_effect = RuntimeError("CUDA error: illegal memory access")
             waves = InferenceWaves(Mock(device=torch.device("cpu")), pool)
             callback = Mock()
-            waves.pending[0] = event, callback, batch, [0], {}
+            waves.pending[0] = event, callback, batch
             with self.assertRaisesRegex(RuntimeError, "CUDA error") as caught:
                 waves.finish(0)
             callback.assert_not_called()
             self.assertFalse(getattr(caught.exception, "__notes__", ()))
             self.assertIsNone(pool.status().get("error"))
-            self.assertEqual(waves.diagnostic()[0]["requests"][0]["op"], "encode")
+            self.assertEqual(waves.diagnostic()[0]["count"], 1)
             with self.assertRaisesRegex(RuntimeError, "已释放"):
-                batch.requests[0].batch()
+                batch.owner()
 
-    def test_decode_waits_for_published_weights_even_in_slot_zero(self):
-        from contextlib import nullcontext
-        from training.haojie.profiling import Profile
-        from training.haojie.runtime.gpu import InferenceWaves
-
-        executor = Mock(device=torch.device("cpu"), profile=Profile(), stats={})
-        executor.resolve.return_value = 7
-        weights = executor.inference_model.return_value._weights_ready
-        weights.query.return_value = False
-        incomplete = Mock()
-        incomplete.query.return_value = False
-        executor.infer.return_value = (incomplete, Mock())
-        pool = Mock()
-        pool.take_requests.side_effect = [
-            Mock(requests=[Mock(op=op, lane=i)]) for i, op in enumerate(("decode", "encode"))
-        ]
-        waves = InferenceWaves(executor, pool)
-        state, decode = waves.streams = (Mock(), Mock())
-        with patch.object(torch.cuda, "stream", side_effect=lambda stream: nullcontext()) as select:
-            waves.step(0)
-            waves.step(0)
-        self.assertEqual([call.args[0] for call in select.call_args_list], [decode, state])
-        self.assertEqual([call.kwargs["slot"] for call in executor.infer.call_args_list], [0, 1])
-        decode.wait_event.assert_called_once_with(weights)
-        state.wait_event.assert_not_called()
+    def test_version_switch_stays_bound_to_root(self):
+        from training.haojie.evaluation import FrozenNetworks
+        cfg = Config(workers=1,games_per_worker=1,device="cpu",simulations=4)
+        models = [Network(tiny_config()) for _ in range(2)]
+        runner = FrozenNetworks(cfg, models)
+        with NativePool(cfg) as pool:
+            pool.assign(0, self.game)
+            for step in range(5):
+                version = step%2
+                while True:
+                    batch=pool.take_requests(1,wait_ms=10,published=version)
+                    if batch:
+                        with batch:
+                            self.assertEqual(batch.desc.version,step%2)
+                            runner.infer(batch)
+                            self.assertEqual(models[step%2]._frozen_head.version,step%2)
+                            version=1-step%2
+                    rows=pool.take_records()
+                    if rows:
+                        self.assertEqual(rows[0]["sample"]["version"],step%2)
+                        pool.ack_records([0])
+                        break
 
     def test_gpu_failure_records_original_error_without_checkpoint(self):
         from training.haojie.runtime.gpu import Executor
@@ -526,7 +525,7 @@ class PipelineTests(unittest.TestCase):
             report = json.loads((root / "failed-native.json").read_text(encoding="utf-8"))
             self.assertEqual(status["error"], detail)
             self.assertIn(detail, report["traceback"])
-            self.assertEqual(report["gpu"]["batches"][0]["requests"][0]["op"], "encode")
+            self.assertEqual(report["gpu"]["batches"][0]["count"], 1)
             self.assertFalse((root / "checkpoint.pt").exists())
 
     def test_collection_continues_during_checkpoint_write_and_stop_saves_latest(self):

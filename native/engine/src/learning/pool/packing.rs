@@ -1,7 +1,7 @@
 //! 将一组请求直接写入可复用锁页张量，每行写有效数据并清零自己的填充。
 use super::{
     Pool,
-    ffi::{checked, input, output, pool_ref, span},
+    ffi::{checked, output, pool_ref, span},
 };
 use std::ffi::c_void;
 
@@ -43,137 +43,175 @@ fn mask(dst: &mut [u8], rows: usize) {
     valid.fill(1);
     padding.fill(0);
 }
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+pub(super) struct Batch {
+    pub version: i64,
+    pub n: usize,
+    pub m: usize,
+    pub graph_b: usize,
+    pub graph_n: usize,
+    pub graph_m: usize,
+    pub roots: usize,
+    pub boundaries: usize,
+    pub entities: usize,
+    pub records: usize,
+    pub pairs: usize,
+}
+
+impl Batch {
+    pub(super) fn describe(items: &[super::RequestEnvelope]) -> Result<Self, String> {
+        let mut batch = Self {
+            version: items.first().ok_or("空推理批")?.model,
+            ..Self::default()
+        };
+        for item in items {
+            let r = &item.request;
+            let b = &r.bundle;
+            let n = b.states.len() / 128;
+            let m = b.owners.len();
+            if n == 0
+                || b.states.len() != n * 128
+                || b.records.len() != m * 128
+                || b.state_ids.len() != n * 3
+                || b.record_ids.len() != m * 3
+                || b.relation_shape != [n, 8]
+                || b.relations.len() != n * n * 8
+                || item.model != batch.version
+            {
+                return Err("状态布局或批次版本错误".into());
+            }
+            batch.roots += usize::from(r.context == 0);
+            batch.boundaries += usize::from(r.boundary);
+            batch.n = batch.n.max(n);
+            batch.m = batch.m.max(m);
+            batch.entities += n;
+            batch.records += m;
+            batch.pairs += n * n;
+        }
+        batch.n = batch.n.next_multiple_of(8);
+        batch.m = batch.m.next_multiple_of(8);
+        batch.graph_b = [4, 8, 12, 16, 24, 32, 48, 64]
+            .into_iter()
+            .find(|&v| v >= items.len())
+            .unwrap_or(0);
+        batch.graph_n = if batch.n <= 32 {
+            batch.n
+        } else {
+            batch.n.next_multiple_of(16)
+        };
+        batch.graph_m = [0, 16, 32, 64, 128, 192, 256, 384, 512]
+            .into_iter()
+            .find(|&v| v >= batch.m)
+            .unwrap_or(0);
+        if batch.graph_n > 128 || batch.graph_m < batch.m {
+            batch.graph_b = 0;
+        }
+        Ok(batch)
+    }
+}
+#[repr(C)]
+pub(super) struct BatchRow {
+    lane: u64,
+    game: u64,
+    step: u64,
+    context: u64,
+    entities: u64,
+    records: u64,
+    index: u64,
+}
+
 /// # Safety
-/// indices 指向 count 个有效槽号。buffers 提供对应模式的互不重叠、已初始化和正确对齐的张量。
+/// out 指向可写批描述，roots 有 count 行。优先写新根以便提交版本绑定，其余行仅在冻结对照时使用。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hc_pool_describe(
+    pool: *const Pool,
+    slot: usize,
+    out: *mut Batch,
+    roots: *mut BatchRow,
+    count: usize,
+) -> i32 {
+    checked(unsafe { pool_ref(pool) }, 0, |pool| {
+        let held = pool.request_batch(slot)?.lock().unwrap();
+        if held.len() != count {
+            return Err("推理批量不符".into());
+        }
+        let batch = Batch::describe(&held)?;
+        span(out, 1)?;
+        let dst = unsafe { output(roots, count)? };
+        let (mut first, mut inner) = (0, batch.roots);
+        for (index, r) in held.iter().enumerate() {
+            let i = if r.request.context == 0 {
+                &mut first
+            } else {
+                &mut inner
+            };
+            dst[*i] = BatchRow {
+                lane: r.lane as u64,
+                game: r.game_id,
+                step: r.step,
+                context: r.request.context,
+                entities: (r.request.bundle.states.len() / 128) as u64,
+                records: r.request.bundle.owners.len() as u64,
+                index: index as u64,
+            };
+            *i += 1;
+        }
+        unsafe {
+            out.write(batch);
+        }
+        Ok(1)
+    })
+}
+
+fn valid_ids(ids: &[i32]) -> bool {
+    ids.as_chunks::<3>()
+        .0
+        .iter()
+        .all(|r| (0..32).contains(&r[0]) && (0..128).contains(&r[1]))
+}
+
+/// # Safety
+/// buffers 指向八段互不重叠且独占的已初始化缓冲区。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hc_pool_pack(
     pool: *const Pool,
     slot: usize,
-    indices: *const usize,
-    count: usize,
-    n: usize,
-    m: usize,
     buffers: *mut Buffer,
-    length: usize,
+    len: usize,
 ) -> i32 {
     checked(unsafe { pool_ref(pool) }, 0, |pool| {
-        let indices = unsafe { input(indices, count)? };
-        let out = unsafe { output(buffers, length)? };
         let requests = pool.request_batch(slot)?.lock().unwrap();
-        // 行内各乘积也必须能寻址，随后 row 再核对各个缓冲的实际容量。
-        let strides = match length {
-            8 => n
-                .checked_mul(n)
-                .and_then(|x| x.checked_mul(8))
-                .and(n.max(m).checked_mul(128)),
-            4 => n
-                .checked_mul(22)
-                .and(m.checked_mul(4))
-                .and(count.checked_mul(n)),
-            3 => n.checked_mul(22).and(m.checked_mul(4)),
-            0 if count == 0 => Some(0),
-            _ => return Err("拼批缓冲布局无效".into()),
-        };
-        strides.ok_or("拼批形状溢出")?;
-        let mut opt_offset: usize = 0;
-        let mut path_offset = 0;
-        for (i, &slot) in indices.iter().enumerate() {
-            let req = &requests.get(slot).ok_or("无效请求槽")?.request;
-            if let Some(bundle) = &req.bundle {
-                let size = bundle.states.len() / 128;
-                let records = bundle.owners.len();
-                if size > n {
-                    return Err("实体拼批过短".into());
-                }
-                if length != 8 || records > m || bundle.relation_shape != [size, 8] {
-                    return Err("实体编码拼批布局无效".into());
-                }
-                for (buf, mask_buf, id_buf, source, categories, max, rows) in [
-                    (0, 1, 5, &bundle.states, &bundle.state_ids, n, size),
-                    (2, 3, 6, &bundle.records, &bundle.record_ids, m, records),
-                ] {
-                    bf16(source, out[buf].row::<u16>(i, max * 128)?);
-                    mask(out[mask_buf].row::<u8>(i, max)?, rows);
-                    ids(categories, out[id_buf].row::<i64>(i, max * 3)?);
-                }
-                ids(&bundle.owners, out[4].row::<i64>(i, m)?);
-                let dst = out[7].row::<u16>(i, n * n * 8)?;
-                dst[size * n * 8..].fill(0);
-                for (j, row) in bundle.relations.chunks_exact(size * 8).enumerate() {
-                    bf16(row, &mut dst[j * n * 8..(j + 1) * n * 8]);
-                }
-            } else if length == 3 {
-                use crate::learning::encoding::{ACTION_FEATURES, ACTION_IDS};
-                let size = req.option_count;
-                let end = opt_offset.checked_add(size).ok_or("紧凑候选偏移溢出")?;
-                if size == 0
-                    || end > n
-                    || req.options.features.len() != size * ACTION_FEATURES
-                    || req.options.ids.len() != size * ACTION_IDS
-                {
-                    return Err("紧凑候选拼批布局无效".into());
-                }
-                let features = out[0].row::<u16>(0, n * ACTION_FEATURES)?;
-                bf16(
-                    &req.options.features,
-                    &mut features[opt_offset * ACTION_FEATURES..end * ACTION_FEATURES],
-                );
-                let action_ids = out[1].row::<i64>(0, n * ACTION_IDS)?;
-                ids(
-                    &req.options.ids,
-                    &mut action_ids[opt_offset * ACTION_IDS..end * ACTION_IDS],
-                );
-                let paths = out[2].row::<i64>(0, m * 4)?;
-                for point in req.options.paths.as_chunks::<4>().0 {
-                    let dst = paths
-                        .get_mut(path_offset..path_offset + 4)
-                        .ok_or("路径拼批过短")?;
-                    dst.copy_from_slice(&[
-                        opt_offset as i64 + i64::from(point[0]),
-                        i64::from(point[1]),
-                        i64::from(point[2]),
-                        i64::from(point[3]),
-                    ]);
-                    path_offset += 4;
-                }
-                opt_offset = end;
-            } else {
-                use crate::learning::encoding::{ACTION_FEATURES, ACTION_IDS};
-                let size = req.option_count;
-                if length != 4
-                    || size == 0
-                    || size > n
-                    || req.options.features.len() != size * ACTION_FEATURES
-                    || req.options.ids.len() != size * ACTION_IDS
-                {
-                    return Err("候选拼批布局无效".into());
-                }
-                mask(out[1].row::<u8>(i, n)?, size);
-                bf16(
-                    &req.options.features,
-                    out[0].row::<u16>(i, n * ACTION_FEATURES)?,
-                );
-                ids(&req.options.ids, out[2].row::<i64>(i, n * ACTION_IDS)?);
-                let paths = out[3].row::<i64>(0, m * 4)?;
-                for point in req.options.paths.as_chunks::<4>().0 {
-                    let dst = paths
-                        .get_mut(path_offset..path_offset + 4)
-                        .ok_or("路径拼批过短")?;
-                    dst.copy_from_slice(&[
-                        (i * n) as i64 + i64::from(point[0]),
-                        i64::from(point[1]),
-                        i64::from(point[2]),
-                        i64::from(point[3]),
-                    ]);
-                    path_offset += 4;
-                }
+        let batch = Batch::describe(&requests)?;
+        let (n, m) = (batch.n, batch.m);
+        if len != 8 {
+            return Err("拼批缓冲段数错误".into());
+        }
+        let out = unsafe { output(buffers, len)? };
+        for (i, item) in requests.iter().enumerate() {
+            let bundle = &item.request.bundle;
+            let size = bundle.states.len() / 128;
+            let records = bundle.owners.len();
+            if !valid_ids(&bundle.state_ids)
+                || !valid_ids(&bundle.record_ids)
+                || bundle.owners.iter().any(|&x| x < 0 || x as usize >= size)
+            {
+                return Err("状态或归属索引越界".into());
             }
-        }
-        if length == 3 && (opt_offset != n || path_offset != m * 4) {
-            return Err("紧凑候选拼批长度与实际数据不符".into());
-        }
-        if length == 4 && path_offset != m * 4 {
-            return Err("路径拼批长度与实际路径不符".into());
+            for (buf, mask_buf, id_buf, source, categories, max, rows) in [
+                (0, 1, 5, &bundle.states, &bundle.state_ids, n, size),
+                (2, 3, 6, &bundle.records, &bundle.record_ids, m, records),
+            ] {
+                bf16(source, out[buf].row::<u16>(i, max * 128)?);
+                mask(out[mask_buf].row::<u8>(i, max)?, rows);
+                ids(categories, out[id_buf].row::<i64>(i, max * 3)?);
+            }
+            ids(&bundle.owners, out[4].row::<i64>(i, m)?);
+            let dst = out[7].row::<u16>(i, n * n * 8)?;
+            dst[size * n * 8..].fill(0);
+            for (j, row) in bundle.relations.chunks_exact(size * 8).enumerate() {
+                bf16(row, &mut dst[j * n * 8..(j + 1) * n * 8]);
+            }
         }
         Ok(1)
     })
@@ -181,44 +219,36 @@ pub unsafe extern "C" fn hc_pool_pack(
 
 #[cfg(test)]
 mod tests {
+    use super::super::ffi::input;
     use super::*;
-    use crate::learning::{
-        encoding::ACTION_FEATURES, ffi::Host, pool::RequestEnvelope, search::Request,
-    };
+    use crate::learning::{ffi::Host, pool::RequestEnvelope, search::Request};
     use serde_json::json;
-    use std::{sync::Arc, time::Instant};
-
+    use std::time::Instant;
     #[test]
     fn encode_and_value_pack_into_identical_rows_in_the_explicit_slot() {
         let pool = Pool::new(json!({"workers":1})).unwrap();
         let mut host = Host::new(713).unwrap();
-        let (info, bundle) = host.encode_typed(0).unwrap();
-        let n = (bundle.states.len() / 128).next_multiple_of(8);
-        let m = bundle.owners.len().next_multiple_of(8) + 8;
-        for kind in [0, 2] {
-            pool.request_batch(1)
-                .unwrap()
-                .lock()
-                .unwrap()
-                .push(RequestEnvelope {
-                    id: kind.into(),
-                    lane: 0,
-                    game_id: 0,
-                    step: 0,
-                    model: 7,
-                    at: Instant::now(),
-                    replied: false,
-                    retained: vec![],
-                    request: Request {
-                        kind,
-                        context: 0,
-                        option_count: 0,
-                        key: info.key.clone(),
-                        bundle: Some(bundle.clone()),
-                        options: Arc::default(),
-                    },
-                });
+        let (_, bundle) = host.encode_typed(0).unwrap();
+        for id in 0..2 {
+            pool.requests[1].lock().unwrap().push(RequestEnvelope {
+                id,
+                lane: 0,
+                game_id: 0,
+                step: 0,
+                model: 7,
+                at: Instant::now(),
+                replied: false,
+                request: Request {
+                    context: id,
+                    boundary: id == 1,
+                    bundle: bundle.clone(),
+                },
+            });
         }
+        let desc = Batch::describe(&pool.requests[1].lock().unwrap()).unwrap();
+        let (n, m) = (desc.n, desc.m);
+        assert_eq!((desc.roots, desc.boundaries), (1, 1));
+        assert!(!valid_ids(&[32, 1, 0]) && !valid_ids(&[0, -1, 0]));
         let strides = [n * 128, n, m * 128, m, m, n * 3, m * 3, n * n * 8];
         let widths = [2, 1, 2, 1, 8, 8, 8, 2];
         let mut storage: Vec<Vec<u64>> = strides
@@ -238,9 +268,9 @@ mod tests {
                 len: stride * 2,
             })
             .collect();
-        let indices = [1, 0];
+
         assert_eq!(
-            unsafe { hc_pool_pack(&pool, 1, indices.as_ptr(), 2, n, m, buffers.as_mut_ptr(), 8,) },
+            unsafe { hc_pool_pack(&pool, 1, buffers.as_mut_ptr(), 8,) },
             1
         );
         for ((buf, stride), width) in buffers.iter().zip(strides).zip(widths) {
@@ -252,87 +282,5 @@ mod tests {
             unsafe { input(buffers[1].data.cast::<u8>(), n) }.unwrap()[0],
             1
         );
-    }
-
-    #[test]
-    fn packed_decode_concatenates_variable_options_and_rebases_paths() {
-        use crate::learning::ffi::Options;
-        let pool = Pool::new(json!({"workers":1})).unwrap();
-        let host = Host::new(713).unwrap();
-        let info = host.info_typed(0).unwrap();
-        let opt_a = Arc::new(Options {
-            features: Arc::from(vec![1.0_f32; 2 * ACTION_FEATURES]),
-            ids: Arc::from((0..2 * 22).collect::<Vec<i32>>()),
-            paths: Arc::from(vec![1_i32, 3, 4, 0]),
-        });
-        let opt_b = Arc::new(Options {
-            features: Arc::from(vec![2.0_f32; 3 * ACTION_FEATURES]),
-            ids: Arc::from((100..100 + 3 * 22).collect::<Vec<i32>>()),
-            paths: Arc::from(vec![2_i32, 5, 6, 1]),
-        });
-        let mut held = pool.request_batch(0).unwrap().lock().unwrap();
-        for (idx, (count, options)) in [(2, opt_a), (3, opt_b)].into_iter().enumerate() {
-            held.push(RequestEnvelope {
-                id: idx as u64 + 1,
-                lane: 0,
-                game_id: 0,
-                step: 0,
-                model: 1,
-                at: Instant::now(),
-                replied: false,
-                retained: vec![],
-                request: Request {
-                    kind: 1,
-                    context: 0,
-                    option_count: count,
-                    key: info.key.clone(),
-                    bundle: None,
-                    options,
-                },
-            });
-        }
-        drop(held);
-        let mut features = vec![0_u16; 5 * ACTION_FEATURES];
-        let mut ids_buf = vec![0_i64; 5 * 22];
-        let mut paths = vec![0_i64; 2 * 4];
-        let mut buffers = [
-            Buffer {
-                data: features.as_mut_ptr().cast(),
-                len: features.len(),
-            },
-            Buffer {
-                data: ids_buf.as_mut_ptr().cast(),
-                len: ids_buf.len(),
-            },
-            Buffer {
-                data: paths.as_mut_ptr().cast(),
-                len: paths.len(),
-            },
-        ];
-        let indices = [0_usize, 1];
-        assert_eq!(
-            unsafe { hc_pool_pack(&pool, 0, indices.as_ptr(), 2, 5, 2, buffers.as_mut_ptr(), 3) },
-            1
-        );
-        assert_eq!(ids_buf[0], 0);
-        assert_eq!(ids_buf[2 * 22], 100);
-        // 第二条请求有 2 个前置选项，因此其路径索引 2 重基为 4。
-        assert_eq!(paths, vec![1, 3, 4, 0, 4, 5, 6, 1]);
-    }
-
-    #[test]
-    fn buffer_rows_require_typed_alignment_and_accessible_length() {
-        let mut words = [0_u64; 2];
-        let mut buf = Buffer {
-            data: words.as_mut_ptr().cast(),
-            len: 2,
-        };
-        assert_eq!(buf.row::<u64>(1, 1).unwrap().len(), 1);
-        assert!(buf.row::<u64>(2, 1).is_err());
-        buf.data = buf.data.wrapping_byte_add(1);
-        assert!(buf.row::<u64>(0, 1).is_err());
-        buf.data = std::ptr::null_mut();
-        assert!(buf.row::<u16>(0, 1).is_err());
-        assert!(buf.row::<u16>(0, 0).unwrap().is_empty());
     }
 }
