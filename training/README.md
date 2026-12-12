@@ -1,6 +1,6 @@
 # 普通局纯自对弈训练
 
-v8 从随机权重开始，由 Rust 推进普通局与公开信息搜索。默认网络宽 256、6 层、8 个注意力头。新建可用 `--width 384 --layers 6 --heads 8` 切换架构，续训须与保存配置相符。训练、评测和权重平均只接受 v8。
+v9 从随机权重开始，由 Rust 推进普通局与公开信息搜索。默认网络宽 256、6 层、8 个注意力头，共 5,137,433 个参数。GPU 每次状态推理输出 WDL 和 32 维实体与记录投影，Rust 使用同版本冻结策略头展开完整命令。新建可用 `--width 384 --layers 6 --heads 8` 切换架构，续训须与保存配置相符。训练、评测和权重平均只接受 v9。
 
 ## 安装
 
@@ -25,27 +25,27 @@ Linux 对应使用 `training/.venv/bin/python`。规则库默认为 `artifacts/n
 在仓库根目录运行。新建时选择空目录，续训时使用同一目录。首次升级须先按上文重建原生库，旧版训练目录、模型和回放不能混用。
 
 ```powershell
-training/.venv/Scripts/python.exe -B -m training.haojie run --directory artifacts/selfplay-v8
-training/.venv/Scripts/python.exe -B -m training.haojie run --directory artifacts/selfplay-v8 --resume
+training/.venv/Scripts/python.exe -B -m training.haojie run --directory artifacts/selfplay-v9
+training/.venv/Scripts/python.exe -B -m training.haojie run --directory artifacts/selfplay-v9 --resume
 training/.venv/Scripts/python.exe -B -m training.haojie web --port 8765
 ```
 
-控制台监听本机 8765 端口。学习率、温度、冻结推理模型上限、策略搜索总比例、初始及成熟深搜比例、成熟局数和关键局面倍率均可在线应用。新训练的上限默认 16，显存紧张时可用 `--inference-model-limit 6` 调低，已有检查点沿用保存的设置。线程数、批量、搜索预算等变更会保存并重启，在途棋局继续，内存回放重新采集。Ctrl+C 或运行目录中的 `STOP` 会请求正常保存。命令行续训前移除本次创建的 `STOP`。
+控制台监听本机 8765 端口。学习率、温度、冻结推理模型上限、策略搜索总比例、初始及成熟深搜比例、成熟局数、关键局面倍率、深搜算力目标和保底概率均可在线应用。新训练的上限默认 16，显存紧张时可用 `--inference-model-limit 6` 调低，已有检查点沿用保存的设置。线程数、批量、搜索预算等变更会保存并重启，在途棋局继续，内存回放重新采集。Ctrl+C 或运行目录中的 `STOP` 会请求正常保存。命令行续训前移除本次创建的 `STOP`。
 
-默认使用 8 线程 × 8 局，推理上限 64，学习批量 32，每局每 8 条命令交付样本，样本复用 2，每 128 次更新尝试发布。正式阶段默认 75% 快搜（4 模拟、1 步），其余 25% 分为局部搜索（16 模拟、4 步）和深搜（16 模拟、2 ply、96 步熔断）。深搜基础概率从 1/64 随完整开局自然终局数增加，512 局达到 8%，关键局面乘 3，最高不超过策略搜索总比例。只在正式阶段全深搜可设 `--slow-search-fraction 1 --deep-fraction 1 --deep-final-fraction 1`。标准开局在历史池可用时按 20% 比例尝试历史对战，默认关闭后台自动历史评测。普通局默认上限 200 ply、20,000 条命令，截断结果保留未知。
+默认使用 8 线程 × 8 局，推理上限 64，学习批量 32，每局每 8 条命令交付样本，样本复用 2，每 128 次更新尝试发布。正式阶段默认 75% 快搜（4 模拟、1 步），其余 25% 分为局部搜索（16 模拟、4 步）和深搜（16 模拟、2 ply、96 步熔断）。深搜基础概率从 1/64 随完整开局自然终局数增加，512 局目标为 8%，关键局面乘 3，最高不超过策略搜索总比例。默认按最近 1024 个正式根的实际推理形状估算深搜工作量，目标份额 55%（`--deep-cost-limit 0.55`），普通根保底 1/128（`--deep-floor 0.0078125`）。算力紧张时将一部分未来的深搜名额交给局部搜索。只在正式阶段全深搜可设 `--slow-search-fraction 1 --deep-fraction 1 --deep-final-fraction 1 --deep-cost-limit 1`。标准开局在历史池可用时按 20% 比例尝试历史对战，默认关闭后台自动历史评测。普通局默认上限 200 ply、20,000 条命令，截断结果保留未知。
 
 随机权重启动使用至多 24 局、4 模拟、单步浅展。默认最多 25% 并行槽位预留给人工低血量课程，等首批自产中盘后补入。`--course-fraction 0` 关闭。课程与截断均不计毕业。默认要求 `--warmup-games 32` 盘自然终局且学习过 `--warmup-positions 512` 个不同真值位置。毕业时清零积压信用、发布归档，原浅展局继续至结束。`--warmup 0` 关闭冷启动。毕业后从自然终局前 2–16 ply 的公开状态独立分叉，默认 `--endgame-fraction 0.2`，设为 0 关闭。
 
-学习率默认按 0、10 万、30 万更新分段为 3e-4、1e-4、3e-5。热更新改基础值，`--lr-decay 0` 使用常量。`--consistency-weight 0.05` 控制在途两 ply 一致性，0 关闭。监控 `curriculum`、`fast_commands`、`local_commands`、`deep_commands`、`proven_wins`、`tactical_comparisons`、`course_completed`、`full_completed`、`endgame_completed`、`truncated`、`policy_positions`、`loss`、`effective_lr`、`cuda_graphs` 与 `cuda_peak_reserved_bytes`。短跑数据见[本机验收](../docs/ai/STATUS.md)。
+学习率默认按 0、10 万、30 万更新分段为 3e-4、1e-4、3e-5。热更新改基础值，`--lr-decay 0` 使用常量。`--consistency-weight 0.05` 控制在途两 ply 一致性，0 关闭。监控 `curriculum`、`fast_commands`、`local_commands`、`deep_commands`、`proven_wins`、`tactical_comparisons`、`course_completed`、`full_completed`、`endgame_completed`、`truncated`、`policy_positions`、`loss`、`effective_lr`、`compute`、`cuda_graphs.state` 与 `cuda_peak_reserved_bytes`。短跑数据见[本机验收](../docs/ai/STATUS.md)。
 
 ## 保存与评测
 
-`checkpoint.pt` 使用 `haojie-selfplay-training-v8`，保存 BF16 网络、FP32 主权重、AdamW 动量、随机状态、公开残局池、人工课程池、三档预算签、在途棋局及可继承子树。回放留在内存并按步无损压缩，容量默认 256 局和 2048 MiB。状态文件 `status.json` 的 `replay_sources` 分别记录真终局、截断局、在途局与人工课程贡献的棋局数、不同位置数、抽样次数与累计价值权重。`--seconds`、`--updates`、`--games` 可限制本次运行。
+`checkpoint.pt` 使用 `haojie-selfplay-training-v9`，保存 BF16 网络、FP32 主权重、AdamW 动量、随机状态、公开残局池、人工课程池、三档预算签、算力窗口、在途棋局及可继承子树。回放留在内存并按步无损压缩，容量默认 256 局和 2048 MiB。状态文件 `status.json` 的 `replay_sources` 分别记录真终局、截断局、在途局与人工课程贡献的棋局数、不同位置数、抽样次数与累计价值权重。`--seconds`、`--updates`、`--games` 可限制本次运行。
 
-`models/` 存放已归档权重。续训、`--init-weights`、独立评测和权重平均只接受 v8。对手可选 easy、medium、hard 或冻结权重。自动轮次默认沿用 16 模拟，独立 `evaluate` 默认 64 模拟，比较时应统一预算。限时与截断均保留未知。
+`models/` 存放已归档权重。续训、`--init-weights`、独立评测和权重平均只接受 v9。对手可选 easy、medium、hard 或冻结权重。自动轮次默认沿用 16 模拟，独立 `evaluate` 默认 64 模拟，比较时应统一预算。限时与截断均保留未知。
 
 ```powershell
-training/.venv/Scripts/python.exe -B -m training.haojie evaluate --checkpoint artifacts/selfplay-v8/checkpoint.pt --opponent easy --output artifacts/selfplay-v8/easy.jsonl --games 4
+training/.venv/Scripts/python.exe -B -m training.haojie evaluate --checkpoint artifacts/selfplay-v9/checkpoint.pt --opponent easy --output artifacts/selfplay-v9/easy.jsonl --games 4
 ```
 
 ## 验证与基准
@@ -56,7 +56,7 @@ npx tsx scripts/native/validate.ts --classic
 npm run training:web:build
 npm run test:training-ui
 training/.venv/Scripts/python.exe -B -m unittest discover -s training/tests -v
-training/.venv/Scripts/python.exe -B -m training.tests.bench_pipeline --checkpoint artifacts/selfplay-v8/checkpoint.pt --output artifacts/selfplay-v8-benchmark --tasks 128 --commands 8 --trials 1
+training/.venv/Scripts/python.exe -B -m training.tests.bench_pipeline --checkpoint artifacts/selfplay-v9/checkpoint.pt --output artifacts/selfplay-v9-benchmark --tasks 128 --commands 8 --trials 1
 ```
 
 基准冻结反馈可供同一代网络、相同起点和预算重复比较。算法、存储与指标分别见[训练设计](../docs/ai/TRAINING.md)、[运行时](../docs/ai/TRAINING-RUNTIME.md)和[控制台](../docs/ai/TRAINING-WEB.md)。
@@ -65,7 +65,7 @@ training/.venv/Scripts/python.exe -B -m training.tests.bench_pipeline --checkpoi
 
 ```powershell
 $py = 'training/.venv/Scripts/python.exe'
-$pt = 'artifacts/selfplay-v8/checkpoint.pt'
+$pt = 'artifacts/selfplay-v9/checkpoint.pt'
 $dir = New-Item -ItemType Directory -Path (Join-Path ([IO.Path]::GetTempPath()) ('haojie-bench-' + [guid]::NewGuid()))
 $fixture = Join-Path $dir 'midgame.pkl'
 & $py -B -m training.tests.bench_pipeline --checkpoint $pt --prepare-midgame $fixture
