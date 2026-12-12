@@ -92,15 +92,15 @@ class EvaluationTests(unittest.TestCase):
             self.assertEqual({r["learner"] for r in status["results"]}, {1, 2})
             self.assertIn("round_infer", calls)
 
-    def test_v7_average_counts_and_single_bf16_rounding(self):
+    def test_v8_average_counts_and_single_bf16_rounding(self):
         self.check_average()
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "old.pt"
-            for old in ("haojie-selfplay-training-v5", "haojie-selfplay-training-v6"):
+            for old in ("haojie-selfplay-training-v6", "haojie-selfplay-training-v7"):
                 torch.save(dict(format=old, model={}), path)
-                with self.assertRaisesRegex(ValueError, "v7"):
+                with self.assertRaisesRegex(ValueError, "v8"):
                     load(path, "cpu")
-                with self.assertRaisesRegex(ValueError, "v7"):
+                with self.assertRaisesRegex(ValueError, "v8"):
                     read_weights(path)
 
     def check_average(self):
@@ -115,7 +115,7 @@ class EvaluationTests(unittest.TestCase):
                 torch.save(weights, root / "models" / f"model-{step:08}.pt")
             torch.save(
                 dict(
-                    format="haojie-selfplay-training-v7",
+                    format="haojie-selfplay-training-v8",
                     config={},
                     stats={"updates": 5},
                     model=weights,

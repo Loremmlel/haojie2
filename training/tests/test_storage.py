@@ -1,4 +1,4 @@
-"""内存回放、历史权重和 v7 恢复点的完整生命周期验收。"""
+"""内存回放、历史权重和 v8 恢复点的完整生命周期验收。"""
 
 import gc
 import os
@@ -14,6 +14,7 @@ import torch
 
 from training.haojie.runtime.config import Config
 from training.haojie.model import Network
+from training.haojie.native import ACTION_FEATURES
 from training.haojie.transfer import export_run
 from training.haojie.runtime.storage import GameBuffer, Replay, Weights, atomic_json
 from training.haojie.runtime.trainer import Trainer
@@ -22,7 +23,7 @@ from training.tests.helpers import empty_bundle, tiny_config, tiny_trainer_confi
 
 def sample(writer, step=1, winner=None):
     options = (
-        np.zeros((2, 18), np.float32),
+        np.zeros((2, ACTION_FEATURES), np.float32),
         np.zeros((2, 22), np.int32),
         np.zeros((0, 4), np.int32),
     )
@@ -269,9 +270,21 @@ class StorageTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "短展"):
             running.sample(empty_bundle(), batch[0].decisions, 1, 1, slow=False)
 
-    def test_v7_checkpoint_resume_restores_fp32_and_starts_with_empty_replay(self):
+    def test_unit_targets_follow_public_ids_across_turns(self):
+        writer = GameBuffer(dict(id=3))
+        writer.sample(empty_bundle(8), [], 2, 10, unit_ids=["a", None, "b"])
+        writer.transition(dict(ply=11, metrics=[0]*4, winner=None, unit_hp={"b": .9}))
+        replay = Replay(games=[writer.flush()])
+        rng = np.random.default_rng(4)
+        self.assertIsNone(replay.batch(1, rng)[0].unit_targets)
+        writer.transition(dict(ply=12, metrics=[0]*4, winner=None, unit_hp={"a": .25, "new": 1}))
+        got = replay.batch(1, rng)[0].unit_targets
+        np.testing.assert_array_equal(got[[3,5]], [[1, .25], [0, 0]])
+        self.assertTrue((got[[0,1,2,4,6,7]] == -1).all())
+
+    def test_v8_checkpoint_resume_restores_fp32_and_starts_with_empty_replay(self):
         record = GameBuffer(dict(id=7)).flush()
-        record["metadata"]["format"] = "entity-wdl-v5"
+        record["metadata"]["format"] = "entity-wdl-v7"
         with self.assertRaisesRegex(ValueError, "轨迹格式"):
             GameBuffer(dict(id=7), record)
         with self.assertRaisesRegex(ValueError, "回放格式"):
@@ -298,8 +311,8 @@ class StorageTests(unittest.TestCase):
             )
             self.assertEqual(b["config"]["learning_rate"], cfg.learning_rate)
             self.assertEqual(t.replay.contributions, b["stats"]["replay_sources"])
-            for old in ("haojie-classic-training-v4", "haojie-selfplay-training-v5"):
-                with self.assertRaisesRegex(ValueError, "v7"):
+            for old in ("haojie-classic-training-v4", "haojie-selfplay-training-v7"):
+                with self.assertRaisesRegex(ValueError, "v8"):
                     Config.from_checkpoint({"format": old})
 
             archive = Path(tmp) / "transfer.zip"

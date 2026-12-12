@@ -8,7 +8,7 @@ use serde_json::Value;
 use std::{collections::HashMap, sync::Arc};
 
 pub const STATE_WIDTH: usize = 128;
-pub const ACTION_FEATURES: usize = 18;
+pub const ACTION_FEATURES: usize = 26;
 pub const ACTION_IDS: usize = 22;
 const UNIT_EXTRA: &[(usize, &str)] = &[
     (25, "rerollUsedPly"),
@@ -53,6 +53,7 @@ const COMMANDS: &[&str] = &[
     "skip-synthesis",
     "react",
     "finish-mode",
+    "activate-aura",
 ];
 fn category(value: &str, values: &[&str]) -> f32 {
     values
@@ -76,11 +77,43 @@ pub(super) type KindIds = Arc<HashMap<String, i32>>;
 pub(super) fn kind_ids(catalog: &Catalog) -> KindIds {
     Arc::new(
         catalog
-            .keys()
+            .iter()
+            // 老千属于神龛层级，但经典合成也可取得。编号只分配给经典可达种类。
+            .filter(|(key, d)| {
+                d.tier != "shrine" || catalog.recipes.iter().any(|r| r["result"] == **key)
+            })
             .enumerate()
-            .map(|(i, k)| (k.clone(), (i + 1) as i32))
+            .map(|(i, (k, _))| (k.clone(), (i + 1) as i32))
             .collect(),
     )
+}
+
+/// 与实体、装备及死亡记录共用编号。只查结构化定义与运行时特性，不解析图鉴文案。
+pub(super) fn attributes(s: &State, catalog: &Catalog, kinds: &KindIds) -> Vec<[f32; 16]> {
+    let mut rows = vec![[0.; 16]; kinds.len() + 1];
+    for (key, &id) in kinds.iter() {
+        let d = &catalog[key];
+        let u = crate::resolution::template(s, key, 1, Point { x: 1., y: 1. }, "preview", catalog);
+        rows[id as usize] = [
+            d.attack as f32 / 100.,
+            d.health as f32 / 128.,
+            d.range as f32 / 10.,
+            d.actions as f32 / 6.,
+            d.movement as f32 / 5.,
+            (u.size - 1.) as f32,
+            f32::from(d.mage),
+            f32::from(d.skill.is_some()),
+            f32::from(d.aura),
+            f32::from(d.spell.is_some()),
+            f32::from(d.weapon.is_some()),
+            d.spell.or(d.weapon).unwrap_or(0.) as f32 / 100.,
+            f32::from(u.charged_on_deploy),
+            f32::from(u.piercing()),
+            f32::from(crate::combat::healing_attack(&u, catalog)),
+            f32::from(catalog.traits.hook_immune(&u)),
+        ];
+    }
+    rows
 }
 
 type Row = [f32; STATE_WIDTH];
@@ -390,17 +423,21 @@ fn detailed(
             e.push(row, &card.id);
         }
     }
-    for (i, d) in s.deaths.iter().enumerate() {
-        // 保留负索引查表。超过窗口或已经使用的记录不再汇入全局槽。
+    // 仅压缩网络输入，裁判的完整历史不变。与复活参数共用窗口并重新建立负索引。
+    for (i, d) in s
+        .deaths
+        .iter()
+        .filter(|d| super::parameters::revivable(s, d))
+        .enumerate()
+    {
         let age = s.ply - d["ply"].as_f64().unwrap_or(f64::NEG_INFINITY);
-        let recent = super::parameters::revivable(s, d);
         let mut row = e.json_row(
-            if recent { 4. } else { 15. },
+            4.,
             d,
             "",
             i,
             &["ply", "revived"],
-            None,
+            d["owner"].as_u64().map(|side| side as usize),
         );
         row[116] = (age.clamp(0., 5.) / 5.) as f32;
         e.push(row, text(&d["id"]));
@@ -461,6 +498,51 @@ pub const RELATION_WIDTH: usize = 8;
 mod tests {
     use super::*;
     use crate::model::{Point, Reaction};
+
+    #[test]
+    fn classic_attributes_and_exact_area_footprint() {
+        let (catalog, mut s) = crate::runtime::play_state(87);
+        let ids = kind_ids(&catalog);
+        assert_eq!(ids.len(), 66);
+        assert!(!ids.contains_key("s1"));
+        let attrs = attributes(&s, &catalog, &ids);
+        assert_eq!(attrs[ids["laoqian"] as usize][8], 1.);
+        assert_eq!(attrs[ids["5"] as usize][5], 1.);
+        assert_eq!(attrs[ids["u21"] as usize][14], 1.);
+        s.hands[1].push(serde_json::from_value(serde_json::json!({"kind":8,"id":"bomb"})).unwrap());
+        let mut cast = crate::model::Command::new("cast");
+        cast.card_id = Some("bomb".into());
+        cast.x = Some(4.);
+        cast.y = Some(12.);
+        let mut f = [0.; ACTION_FEATURES];
+        spatial_features(&s, 1, &cast, &catalog, &mut f);
+        assert_eq!((f[18], f[20]), (1., 0.25));
+        cast.y = Some(5.);
+        let u = crate::runtime::place_unit(&mut s, "5", 2, 4., 5., "big", &catalog);
+        u.hp = 75.;
+        f.fill(0.);
+        spatial_features(&s, 1, &cast, &catalog, &mut f);
+        assert_eq!(
+            (f[14], f[18], f[19], f[20], f[21]),
+            (0.5, 0., 0.25, 75. / 80., 0.25)
+        );
+    }
+
+    #[test]
+    fn movement_can_open_a_real_deployment_row() {
+        let (catalog, mut s) = crate::runtime::play_state(22);
+        crate::runtime::place_unit(&mut s, "9", 1, 5., 8., "mover", &catalog);
+        crate::runtime::place_unit(&mut s, "2", 1, 4., 9., "ally", &catalog);
+        s.hands[1].push(serde_json::from_value(serde_json::json!({"kind":9,"id":"card"})).unwrap());
+        let mut c = crate::model::Command::new("move");
+        c.unit_id = Some("mover".into());
+        c.x = Some(5.);
+        c.y = Some(9.);
+        let mut f = [0.; ACTION_FEATURES];
+        spatial_features(&s, 1, &c, &catalog, &mut f);
+        assert_eq!(&f[22..25], &[1., 0., 1.]);
+        assert!(!crate::geometry::deployment_rows(&s, 1).contains(&9));
+    }
 
     #[test]
     fn affiliation_columns_and_relations_keep_neutral_origins() {
@@ -531,6 +613,128 @@ pub struct Compact {
     kinds: KindIds,
     mapping: Vec<i32>,
     attacks: Vec<f64>,
+}
+
+// 普通移动只投影占格，不虚构随机冲撞的结果。行权限和大体型合法落点沿用裁判查询。
+fn row_change(s: &State, c: &crate::model::Command, at: Point, catalog: &Catalog, f: &mut [f32]) {
+    let Some(u) = c.unit_id.as_deref().and_then(|id| s.unit(id)) else {
+        return;
+    };
+    if u.runner()
+        || u.y == at.y
+        || (u.owner == 1 && u.y.max(at.y) + u.size - 1. <= 8.)
+        || (u.owner == 2 && u.y.min(at.y) >= 6.)
+    {
+        return;
+    }
+    let mut moved = s.fork();
+    let v = moved.unit_mut(&u.id).unwrap();
+    v.x = at.x;
+    v.y = at.y;
+    let before = crate::geometry::deployment_rows(s, u.owner);
+    let after = crate::geometry::deployment_rows(&moved, u.owner);
+    let gained = after
+        .iter()
+        .filter(|y| !before.contains(y))
+        .copied()
+        .collect::<Vec<_>>();
+    f[22] = gained.len() as f32;
+    f[23] = before.iter().filter(|y| !after.contains(y)).count() as f32;
+    if !gained.is_empty() {
+        f[24] = f32::from(s.hands[u.owner].iter().any(|card| {
+            let d = catalog.by_kind(&card.kind);
+            if d.spell.is_some() || d.weapon.is_some() || d.aura {
+                return false;
+            }
+            let ghost = crate::resolution::template(
+                s,
+                &card.kind.key_ref(),
+                u.owner,
+                at,
+                "preview",
+                catalog,
+            );
+            crate::geometry::all_cells().any(|p| {
+                crate::geometry::cell_iter(&ghost, p).any(|q| gained.contains(&(q.y as usize)))
+                    && crate::geometry::can_deploy(&moved, &ghost, p, catalog)
+            })
+        }));
+    }
+}
+
+/// 只计算公开面板和足迹，实际反制、免疫与逐包伤害留给模拟裁判。
+fn spatial_features(
+    s: &State,
+    viewer: usize,
+    c: &crate::model::Command,
+    catalog: &Catalog,
+    f: &mut [f32],
+) {
+    let card = (c.kind == "cast")
+        .then(|| crate::preparation::card(s, c))
+        .flatten();
+    let blast = card.as_ref().is_some_and(|v| v.kind.is("8"));
+    let storm = card.is_some_and(|v| v.kind.is("u9"));
+    let span = if blast { 2. } else { 1. };
+    let covers = |p: Point| {
+        c.row == Some(p.y)
+            || c.column == Some(p.x)
+            || c.x.zip(c.y).is_some_and(|(x, y)| {
+                (0.0..span).contains(&(p.x - x)) && (0.0..span).contains(&(p.y - y))
+            })
+    };
+    if (blast || storm) && covers(crate::geometry::base_point(3 - viewer)) {
+        f[18] = 1.;
+        f[20] = s.bases[3 - viewer].min(20.) as f32 / 80.;
+    }
+    for u in &s.units {
+        if u.side() == 0 {
+            continue;
+        }
+        let n = crate::geometry::cell_iter(u, u.at())
+            .filter(|&p| covers(p))
+            .count();
+        if n == 0 {
+            continue;
+        }
+        let friend = u.side() == viewer;
+        f[14 + usize::from(friend)] += n as f32 / 8.;
+        if !friend {
+            f[19] += 0.25;
+            if blast || storm {
+                let amount = n as f64 * 20.;
+                f[20] += amount.min(u.hp) as f32 / 80.;
+                f[21] += f32::from(amount >= u.hp) / 4.;
+            }
+        }
+    }
+    if let Some((x, y)) = c.x.zip(c.y) {
+        let at = Point { x, y };
+        if c.kind == "move" {
+            row_change(s, c, at, catalog, f);
+        }
+        if c.kind == "move" || c.kind == "deploy" {
+            let size = c
+                .unit_id
+                .as_deref()
+                .and_then(|id| s.unit(id))
+                .map(|u| u.size)
+                .or_else(|| {
+                    crate::preparation::card(s, c).and_then(|card| catalog.by_kind(&card.kind).size)
+                })
+                .unwrap_or(1.);
+            f[25] = f32::from(
+                s.hazards.iter().any(|h| {
+                    h.owner != viewer
+                        && (0.0..size).contains(&(h.line - if h.axis == "row" { y } else { x }))
+                }) || s.ice_marks.iter().any(|m| {
+                    m.owner != viewer
+                        && (0.0..size).contains(&(m.x - x))
+                        && (0.0..size).contains(&(m.y - y))
+                }),
+            );
+        }
+    }
 }
 impl Compact {
     pub fn new(
@@ -840,26 +1044,8 @@ impl Compact {
                         / 22.) as f32;
                 }
             }
-            // 爆弹按实际覆盖格计数，风暴按行列，其他选点只看该格。
             if c.x.is_some() || c.row.is_some() || c.column.is_some() {
-                let blast = c.kind == "cast"
-                    && crate::preparation::card(s, c).is_some_and(|v| v.kind.is("8"));
-                let span = if blast { 2. } else { 1. };
-                for u in &s.units {
-                    if u.side() == 0 {
-                        continue;
-                    }
-                    for p in crate::geometry::cell_iter(u, u.at()) {
-                        if c.row == Some(p.y)
-                            || c.column == Some(p.x)
-                            || c.x.zip(c.y).is_some_and(|(x, y)| {
-                                (0.0..span).contains(&(p.x - x)) && (0.0..span).contains(&(p.y - y))
-                            })
-                        {
-                            f[14 + usize::from(u.side() == view.viewer)] += 0.125;
-                        }
-                    }
-                }
+                spatial_features(s, view.viewer, c, catalog, &mut f);
             }
             if c.kind == "attack"
                 && let Some(t) = &target
@@ -874,6 +1060,7 @@ impl Compact {
                 let margin = attack - hp;
                 f[16] = (margin.clamp(-128., 128.) / 128.) as f32;
                 f[17] = f32::from(margin >= 0.);
+                f[18] = f32::from(t.unit.is_none() && t.owner != view.viewer);
             }
             features.extend(f);
             let selected = match focus {

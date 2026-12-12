@@ -52,7 +52,8 @@ class TrainingTests(unittest.TestCase):
             env.call("restore", snapshot=snapshot)
             _, compact = env.encode()
             self.assertEqual(len(compact[0]), 4)
-            self.assertEqual(len(compact[1]), 50)
+            self.assertEqual(len(compact[1]), 0)
+            self.assertEqual(len(env.call("observe")["deaths"]), 50)
 
     def test_old_models_remain_reachable(self):
         pool = Opponents()
@@ -152,6 +153,11 @@ class TrainingTests(unittest.TestCase):
         self.assertEqual(c.optimizer.state[c.master["auxiliary.2.weight"]]["step"], 2)
         c.update([replace(aux, aux_valid=False)])
         self.assertEqual(c.stats["updates"], 3)
+        unit_targets = np.full((4, 2), -1., np.float32)
+        unit_targets[3] = (1., .25)
+        c.update([replace(aux, state=empty_bundle(4), unit_targets=unit_targets)])
+        self.assertGreater(c.stats["loss"]["units"], 0.)
+        self.assertEqual(c.optimizer.state[c.master["unit_future.weight"]]["step"], 1)
 
     def test_independent_value_denominators_and_schedule(self):
         c = make_compute()
@@ -200,7 +206,7 @@ class TrainingTests(unittest.TestCase):
             compute = make_compute()
             compute.config = cfg
             compute.initialize_network("cpu")
-            self.assertEqual(compute.model.architecture_v7.tolist(), [48, 2, 3, 4])
+            self.assertEqual(compute.model.architecture_v8.tolist(), [48, 2, 3, 4])
             self.assertEqual(Config().width, 256)
         with tempfile.TemporaryDirectory() as directory:
             for cfg, expected in (

@@ -268,6 +268,10 @@ impl Host {
         runtime::observe(root.position(), root.viewer)
     }
 
+    pub(super) fn public_state(&self) -> &State {
+        self.positions[&0].public.position()
+    }
+
     pub fn start_from_public(&mut self, observation: &Value) -> Result<(), String> {
         let mut state = crate::options::position(observation)?;
         if state.mode.is_some()
@@ -474,6 +478,11 @@ impl Host {
     fn handle(&mut self, request: Value) -> Result<Value, String> {
         let id = request["id"].as_u64().unwrap_or(0);
         match request["op"].as_str().unwrap_or("") {
+            "kind-table" => Ok(json!({
+                "features": encoding::ACTION_FEATURES,
+                "kinds": &*self.kinds,
+                "attributes": encoding::attributes(self.positions[&0].public.position(), &self.catalog, &self.kinds)
+            })),
             "encode" => {
                 let (info, bundle) = self.encode_typed(id)?;
                 self.tensor.clear();
@@ -653,7 +662,7 @@ mod tests {
     }
 
     #[test]
-    fn v7_reaction_leaf_metrics_and_tactical_features() {
+    fn v8_reaction_leaf_metrics_and_tactical_features() {
         use crate::{
             model::Reaction,
             runtime::{place_unit, play_state},
@@ -691,7 +700,7 @@ mod tests {
     }
 
     #[test]
-    fn v7_linear_features_and_revival_window() {
+    fn v8_linear_features_and_revival_window() {
         use crate::runtime::{place_unit, play_state};
         let (catalog, mut s) = play_state(12);
         s.ply = 150.;
@@ -721,7 +730,7 @@ mod tests {
                 .iter()
                 .map(|r| r[0])
                 .collect::<Vec<_>>(),
-            [4, 15, 15, 15]
+            [4]
         );
     }
 

@@ -225,6 +225,15 @@ impl Lane {
         result: Option<&SearchResult>,
     ) -> Result<Record, String> {
         let _scope = timing::scope(Phase::CommitRecord);
+        // 三个固定实体之后依次是在场单位。反应快照与手牌没有跨时刻存活标签。
+        let unit_ids = sample.as_ref().map(|_| {
+            self.host
+                .public_state()
+                .units
+                .iter()
+                .map(|u| (u.side() != 0 && u.live()).then(|| u.id.to_string()))
+                .collect::<Vec<_>>()
+        });
         self.repetitions.push(self.host.repetition_key(0)?);
         let info = self.host.apply(&command)?;
         let key = serde_json::to_string(&command).map_err(|e| e.to_string())?;
@@ -259,7 +268,7 @@ impl Lane {
             let result = result.expect("学习行必有根搜索结果");
             json!({"actor":root.actor,"ply":root.ply,"version":version,"bundle":[0,1,2,3,4,5],"decisions":metadata,
                 "decision":result.decision, "slow":self.root_slow,
-                "wdl":result.root_wdl})
+                "wdl":result.root_wdl, "unit_ids":unit_ids})
         });
         let mut metadata = json!({"game":self.game,"info":info.value(),"command":command,
             "steps":self.steps,"done":self.done,"truncation":truncation,"sample":sample});
@@ -268,6 +277,17 @@ impl Lane {
         }
         if self.game["collect_endgame"] == true && !self.done && info.ply != self.info.ply {
             metadata["opening"] = self.host.public_opening()?;
+        }
+        if info.ply != self.info.ply && self.game["evaluation"] != true {
+            let hp: std::collections::BTreeMap<_, _> = self
+                .host
+                .public_state()
+                .units
+                .iter()
+                .filter(|u| u.side() != 0 && u.live())
+                .map(|u| (u.id.as_str(), (u.hp / u.max_hp.max(1.)).clamp(0., 1.)))
+                .collect();
+            metadata["info"]["unit_hp"] = json!(hp);
         }
         metadata["slow"] = json!(self.root_slow);
         if self.config.audit {

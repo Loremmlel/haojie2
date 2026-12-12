@@ -18,7 +18,7 @@ class ProfilingTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "midgame.pkl"
-            argv = ["bench_pipeline", "--checkpoint", "v7.pt", "--prepare-midgame", str(path),
+            argv = ["bench_pipeline", "--checkpoint", "v8.pt", "--prepare-midgame", str(path),
                     "--commands", "1", "--simulations", "2"]
             with (
                 patch("sys.argv", argv),

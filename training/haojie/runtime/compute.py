@@ -511,6 +511,14 @@ class Compute(Inference):
                 host_rows[i, 8] = sample.aux_valid
                 host_rows[i, 9] = 2 if sample.consistency else 1 if sample.bootstrap else 0
             labels = host.to(self.device, non_blocking=pinned)
+            unit_labels = None
+            if any(s.unit_targets is not None for s in batch):
+                unit_host = torch.full((*tensors[0].shape[:2], 2), -1., pin_memory=pinned)
+                rows = unit_host.numpy()
+                for i, sample in enumerate(batch):
+                    if sample.unit_targets is not None:
+                        rows[i, :len(sample.unit_targets)] = sample.unit_targets
+                unit_labels = unit_host.to(self.device, non_blocking=pinned)
             returns, value_weight, auxiliary, aux_mask = (
                 labels[:, :3],
                 labels[:, 3],
@@ -580,7 +588,17 @@ class Compute(Inference):
                 F.smooth_l1_loss(predicted_aux, auxiliary, reduction="none").mean(-1)
                 * aux_mask
             ).sum() / aux_mask.sum().clamp_min(1).to(torch.float32) if host_rows[:, 8].any() else ce.new_zeros(())
-            loss = policy_loss + value_loss + 0.2 * aux_loss
+            unit_loss = ce.new_zeros(())
+            if unit_labels is not None:
+                valid = unit_labels[..., 0] >= 0
+                pred = self.model.unit_future(context[0])
+                survival = F.binary_cross_entropy_with_logits(
+                    pred[..., 0], unit_labels[..., 0].clamp_min(0), reduction="none")
+                hp = F.smooth_l1_loss(pred[..., 1].sigmoid(), unit_labels[..., 1], reduction="none")
+                # 先在局面内归一，克隆军团等高密度局面不额外放大整批梯度。
+                per_row = ((survival + hp) * valid).sum(-1) / valid.sum(-1).clamp_min(1)
+                unit_loss = per_row.sum() / valid.any(-1).sum().clamp_min(1)
+            loss = policy_loss + value_loss + 0.2 * aux_loss + 0.1 * unit_loss
         if not loss.requires_grad:
             return
         self.profile.collect()
@@ -601,6 +619,7 @@ class Compute(Inference):
                 true_loss.detach(),
                 soft_loss.detach(),
                 consistency_loss.detach(),
+                unit_loss.detach(),
             )
         )
         if self.device.type == "cuda":
@@ -609,7 +628,7 @@ class Compute(Inference):
             yield torch.cuda.current_stream(self.device).record_event()
         else:
             host = scalars
-        total, gradient, policy_value, value_value, aux_value, true, soft, consistency = host.tolist()
+        total, gradient, policy_value, value_value, aux_value, true, soft, consistency, units = host.tolist()
         if not math.isfinite(total) or not math.isfinite(gradient):
             raise FloatingPointError("非有限损失或梯度")
         with self.profile.stage("training.optimizer", cuda=cuda):
@@ -639,6 +658,7 @@ class Compute(Inference):
                 "bootstrap": soft,
                 "consistency": consistency,
                 "auxiliary": aux_value,
+                "units": units,
                 "gradient_norm": gradient,
             }
         self.profile.collect()

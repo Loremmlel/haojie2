@@ -91,6 +91,7 @@ class TrainingSample:
     version: int = 0
     slow: bool = True
     decision: bool = False
+    unit_targets: np.ndarray | None = None
 
     def supervised(self):
         return (
@@ -101,7 +102,7 @@ class TrainingSample:
 
 
 class GameBuffer:
-    format = "entity-wdl-v7"
+    format = "entity-wdl-v8"
 
     def __init__(self, game, previous=None):
         self.game = game
@@ -119,6 +120,8 @@ class GameBuffer:
                     "samples": 0,
                     "timeline": [],
                     "predictions": {},
+                    "unit_keys": {},
+                    "unit_hp": {},
                     "winner": None,
                     "steps": 0,
                     "status": "running",
@@ -129,7 +132,8 @@ class GameBuffer:
         if self.metadata.get("format") != self.format:
             raise ValueError("轨迹格式不兼容，请新建训练目录")
 
-    def sample(self, bundle, decisions, actor, ply, *, version=0, slow=True, decision=None, wdl=None):
+    def sample(self, bundle, decisions, actor, ply, *, version=0, slow=True, decision=None,
+               wdl=None, unit_ids=()):
         # 只取该回合首次公开学习根的冻结预测，不请求额外推理或读取对手私有状态。
         if wdl is not None:
             self.metadata["predictions"].setdefault(int(ply), (actor, wdl))
@@ -138,10 +142,22 @@ class GameBuffer:
                 raise ValueError("短展不允许写入策略标签")
             if not self.game.get("warmup"):
                 self.metadata["fast"] = self.metadata.get("fast", 0) + 1
+        # 整局共用稳定编号，死亡后同类新单位或复活新身份都不会继承旧标签。
+        keys = self.metadata["unit_keys"]
+        units = np.zeros(len(bundle[0]), np.int32)
+        for row, uid in enumerate(unit_ids, 3):
+            if uid is not None:
+                units[row] = keys.setdefault(uid, len(keys) + 1)
         self.samples.append((bundle, decisions, actor, ply, self.metadata["steps"],
-                             version, slow, bool(decisions) if decision is None else decision))
+                             version, slow, bool(decisions) if decision is None else decision, units))
 
     def transition(self, info):
+        if "unit_hp" in info:
+            keys = self.metadata["unit_keys"]
+            # 对方历史席也记录公开换回合边界，不能退到下一条学习命令。
+            self.metadata["unit_hp"][int(info["ply"])] = {
+                keys[uid]: hp for uid, hp in info["unit_hp"].items() if uid in keys
+            }
         self.metadata["steps"] += 1
         self.metadata["timeline"].append([info["ply"], *info["metrics"]])
         self.metadata["winner"] = info["winner"]
@@ -151,7 +167,7 @@ class GameBuffer:
 
     def flush(self):
         if self.samples:
-            bundles, decisions, actors, plies, steps, versions, slow, choices = zip(*self.samples)
+            bundles, decisions, actors, plies, steps, versions, slow, choices, units = zip(*self.samples)
             states, records, owners, relations, entity_ids, record_ids = zip(*bundles)
 
             def offsets(arrays):
@@ -175,6 +191,7 @@ class GameBuffer:
                 relations=packed_relations,
                 relation_blob_offsets=relation_blob_offsets,
                 state_ids=np.concatenate(entity_ids),
+                units=np.concatenate(units),
                 record_ids=np.concatenate(record_ids),
                 state_offsets=offsets(states),
                 record_offsets=offsets(records),
@@ -241,7 +258,7 @@ class Replay:
 
     def add(self, game):
         if game["metadata"].get("format") != GameBuffer.format:
-            raise ValueError("回放格式不兼容，请使用 v7 轨迹")
+            raise ValueError("回放格式不兼容，请使用 v8 轨迹")
         if not game["chunks"]:
             return
         if any(_chunk_bytes(c) > self.max_bytes for c in game["chunks"]):
@@ -422,6 +439,15 @@ class Replay:
             if future:
                 current = timeline[step - 1][1:] if step else meta.get("initial_metrics", [0.0] * 4)
                 aux[:] = (np.asarray(future[1:]) - current) * (1 if actor == 1 else -1)
+            unit_targets = None
+            if (hp := meta["unit_hp"].get(ply + 2)) is not None:
+                units = segment("units", "state_offsets")
+                rows = np.flatnonzero(units)
+                if len(rows):
+                    unit_targets = np.full((n, 2), -1., np.float32)
+                    for j in rows:
+                        key = int(units[j])
+                        unit_targets[j] = (key in hp, hp.get(key, 0.))
             sample = TrainingSample(
                 state,
                 decisions,
@@ -435,6 +461,7 @@ class Replay:
                 int(chunk["versions"][i]),
                 bool(chunk["slow"][i]),
                 bool(chunk["choices"][i]),
+                unit_targets,
             )
             if sample.supervised():
                 source = (

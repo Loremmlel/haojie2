@@ -161,6 +161,7 @@ class Coordinator:
                     sample["ply"],
                     version=sample["version"], slow=sample["slow"],
                     decision=sample["decision"], wdl=sample["wdl"],
+                    unit_ids=sample["unit_ids"],
                 )
             info = record["info"]
             writer.transition(info)

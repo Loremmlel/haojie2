@@ -71,7 +71,7 @@ class Trainer:
         if resume or initial_weights is not None:
             weights = self.initial["model"]
             if not isinstance(weights, dict) or Network.architecture_key not in weights:
-                raise ValueError("训练初始化需要 v7 权重")
+                raise ValueError("训练初始化需要 v8 权重")
             arch = ModelConfig(*weights[Network.architecture_key].tolist())
             if resume and (config.width, config.layers, config.heads) != (arch.width, arch.layers, arch.heads):
                 raise ValueError("检查点权重与配置架构不一致")

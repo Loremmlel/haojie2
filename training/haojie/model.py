@@ -10,7 +10,7 @@ from torch.nn import functional as F
 
 from .native import (
     STATE_WIDTH, ACTION_FEATURES, ACTION_IDS, RELATION_WIDTH, ROLE_COUNT, KIND_COUNT,
-    check_state_indices, check_option_indices,
+    check_state_indices, check_option_indices, kind_attributes,
 )
 
 
@@ -79,8 +79,8 @@ def masked_mean(values, mask):
 
 
 class EntityWDLNetwork(nn.Module):
-    architecture_key = "architecture_v7"
-    format = "entity-wdl-v7"
+    architecture_key = "architecture_v8"
+    format = "entity-wdl-v8"
 
     def __init__(self, config=None, *, dtype=torch.bfloat16):
         super().__init__()
@@ -92,6 +92,7 @@ class EntityWDLNetwork(nn.Module):
         self.state = nn.Linear(STATE_WIDTH - 2, d)
         self.roles = nn.Embedding(ROLE_COUNT, d)
         self.kinds = nn.Embedding(KIND_COUNT, d)
+        self.attributes = nn.Linear(16, d, bias=False)
         self.records = nn.Sequential(nn.Linear(d, d), nn.GELU(), nn.Linear(d, d))
         self.relations = nn.Sequential(
             nn.Linear(8, 32),
@@ -114,6 +115,7 @@ class EntityWDLNetwork(nn.Module):
             )
         )
         self.auxiliary = nn.Sequential(nn.Linear(d, 64), nn.GELU(), ScalarLinear(64, 4))
+        self.unit_future = ScalarLinear(d, 2)
         self.action = nn.Linear(ACTION_FEATURES, d)
         self.categories = nn.Embedding(7 * KIND_COUNT, d)
         self.path = nn.Sequential(nn.Linear(3, 32), nn.GELU(), nn.Linear(32, d))
@@ -126,6 +128,8 @@ class EntityWDLNetwork(nn.Module):
         self.to(dtype=dtype)
 
     def _init_static_buffers(self, *, device=None, dtype=torch.bfloat16):
+        self.register_buffer("kind_table", torch.tensor(kind_attributes(), device=device, dtype=dtype),
+                             persistent=False)
         self.register_buffer(
             "category_offsets",
             torch.arange(7, device=device) * KIND_COUNT,
@@ -142,11 +146,11 @@ class EntityWDLNetwork(nn.Module):
             persistent=False,
         )
 
-    def embed(self, features, ids):
+    def embed(self, features, ids, kinds):
         return (
             self.state(features[..., 2:])
             + self.roles(ids[..., 0])
-            + self.kinds(ids[..., 1])
+            + F.embedding(ids[..., 1], kinds)
         )
 
     def encode(
@@ -160,9 +164,10 @@ class EntityWDLNetwork(nn.Module):
         record_ids,
         relations,
     ):
-        x = self.embed(states, state_ids)
+        kinds = self.kinds.weight + self.attributes(self.kind_table)
+        x = self.embed(states, state_ids, kinds)
         if records.shape[1] or torch.is_grad_enabled():
-            local = self.records(self.embed(records, record_ids))
+            local = self.records(self.embed(records, record_ids, kinds))
         else:
             # 无记录推理保留空局部表。反向路径仍能区分零梯度与未参与参数。
             local = x[:, :0]
@@ -185,7 +190,6 @@ class EntityWDLNetwork(nn.Module):
         if record_mask.device.type == "cpu" and not record_mask.any():
             return x + local[:, :0].sum() if torch.is_grad_enabled() else x
         grave = record_ids[..., 0] == 4
-        record_mask = record_mask & (record_ids[..., 0] != 15)
         n = x.shape[1]
         # 用稠密归约矩阵走单次 TensorCore bmm 替代 scatter_add_：
         # 既消除大量墓地集中归约到全局槽 0 的原子锁拥堵，又保持确定性与精确计数。
@@ -310,7 +314,7 @@ class EntityWDLNetwork(nn.Module):
     @classmethod
     def from_weights(cls, weights, device):
         if cls.architecture_key not in weights:
-            raise ValueError("仅支持 v7 权重")
+            raise ValueError("仅支持 v8 权重")
         target = torch.device(device)
         # 在 meta 设备建骨架再直接按目标设备分配，跳过无用 CPU 随机初始化且不消耗 RNG。
         with torch.device("meta"):

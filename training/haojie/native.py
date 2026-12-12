@@ -1,6 +1,7 @@
 """Rust 规则库的进程内桥；热路径张量通过连续内存传输。"""
 
 import ctypes
+from functools import cache
 import json
 import os
 from pathlib import Path
@@ -8,12 +9,23 @@ from pathlib import Path
 import numpy as np
 
 STATE_WIDTH = 128
-ACTION_FEATURES = 18
+ACTION_FEATURES = 26
 ACTION_IDS = 22
 RELATION_WIDTH = 8
 ROLE_COUNT = 32
 KIND_COUNT = 128
 _library = None
+
+
+@cache
+def kind_attributes():
+    with Environment(1) as env:
+        table = env.call("kind-table")
+    attrs = np.asarray(table["attributes"], np.float32)
+    if (attrs.shape != (67, 16) or table["features"] != ACTION_FEATURES
+            or "laoqian" not in table["kinds"] or not np.isfinite(attrs).all()):
+        raise RuntimeError("经典属性表与 v8 不匹配，请重建原生训练库")
+    return np.pad(attrs, ((0, KIND_COUNT - len(attrs)), (0, 0)))
 
 
 def check_state_indices(owners, entity_ids, record_ids, lengths):

@@ -23,7 +23,7 @@ def cpu_limit():
     return affinity
 
 
-CHECKPOINT_FORMAT = "haojie-selfplay-training-v7"
+CHECKPOINT_FORMAT = "haojie-selfplay-training-v8"
 HOT_FIELDS = frozenset({"learning_rate", "temperature", "inference_model_limit"})
 
 
@@ -78,7 +78,7 @@ class Config:
     @classmethod
     def from_checkpoint(cls, saved):
         if saved.get("format") != CHECKPOINT_FORMAT:
-            raise ValueError("仅支持 v7 检查点")
+            raise ValueError("仅支持 v8 检查点")
         return cls(**saved["config"])
 
     def validate(self):

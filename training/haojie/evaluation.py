@@ -21,7 +21,7 @@ from .runtime.storage import atomic_json
 def checkpoint_weights(saved):
     fmt = saved.get("format")
     if fmt != CHECKPOINT_FORMAT:
-        raise ValueError(f"仅支持 v7 评测检查点格式: {fmt}")
+        raise ValueError(f"仅支持 v8 评测检查点格式: {fmt}")
     weights = saved["model"]
     if Network.architecture_key not in weights:
         raise ValueError(f"检查点格式与权重架构不符 {fmt}")
@@ -32,7 +32,7 @@ def read_weights(path):
     saved = torch.load(path, map_location="cpu", weights_only=False)
     weights = checkpoint_weights(saved) if "format" in saved else saved
     if Network.architecture_key not in weights:
-        raise ValueError("仅支持 v7 权重")
+        raise ValueError("仅支持 v8 权重")
     return weights
 
 

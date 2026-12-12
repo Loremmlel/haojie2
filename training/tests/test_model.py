@@ -217,7 +217,10 @@ class ModelTests(unittest.TestCase):
 
     def test_slot_roles_mask_counts_dropout(self):
         net = EntityWDLNetwork(tiny_config(32)).eval()
-        self.assertEqual(net.description()["format"], "entity-wdl-v7")
+        self.assertEqual(net.description()["format"], "entity-wdl-v8")
+        self.assertEqual(net.kind_table.shape, (128, 16))
+        self.assertEqual(net.kind_table.dtype, torch.bfloat16)
+        self.assertNotIn("kind_table", net.state_dict())
         self.assertNotIn("path_scale", net.state_dict())
         self.assertEqual(net.path_scale.dtype, net.action.weight.dtype)
         frozen = Network.from_weights(net.state_dict(), "cpu")
@@ -230,7 +233,7 @@ class ModelTests(unittest.TestCase):
         with torch.no_grad():
             for i, weight in enumerate(net.slot_roles.weight):
                 weight.fill_(i + 1)
-        old = {"architecture_v6": torch.tensor([32,1,4,2])}
+        old = {"architecture_v7": torch.tensor([32,1,4,2])}
         entities = torch.tensor([100, 2, 6], dtype=torch.bfloat16)[
             None, :, None
         ].expand(-1, -1, 32)
@@ -265,7 +268,7 @@ class ModelTests(unittest.TestCase):
 
         learner = Compute()
         learner.config = Config(device="cpu")
-        with self.assertRaisesRegex(ValueError, "v7"):
+        with self.assertRaisesRegex(ValueError, "v8"):
             learner.initialize_network("cpu", old)
         incomplete = dict(net.state_dict())
         del incomplete["slot_roles.weight"]
@@ -584,7 +587,7 @@ class ModelTests(unittest.TestCase):
             pooled[0], torch.cat((x[:, 0], x[:, 2], x[:, 5], x[:, 2]), -1)
         )
 
-    def test_neutral_and_expired_records_do_not_change_pools(self):
+    def test_neutral_and_masked_records_do_not_change_pools(self):
         net = Network(tiny_config(32))
         x = torch.ones(1, 2, 32, dtype=torch.bfloat16)
         states = torch.zeros(1, 2, 128)
@@ -595,7 +598,8 @@ class ModelTests(unittest.TestCase):
         features = net.value_features(x, states, mask, ids)
         self.assertTrue(torch.isfinite(features).all())
         self.assertEqual(features[:, 32:].count_nonzero().item(), 0)
-        ids[0, :, 0] = torch.tensor([4, 15])
+        ids[0, :, 0] = torch.tensor([4, 7])
+        mask[0, 1] = False
         pooled = net.pool_records(x, x.clone(), mask, torch.zeros(1, 2, dtype=torch.long), ids)
         self.assertEqual(pooled[0, 0, 0].item(), 2)
         frozen = Network.from_weights(net.state_dict(), "cpu")
