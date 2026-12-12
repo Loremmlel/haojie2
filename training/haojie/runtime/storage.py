@@ -92,6 +92,7 @@ class TrainingSample:
     slow: bool = True
     decision: bool = False
     unit_targets: np.ndarray | None = None
+    policy_weight: float = 1.
 
     def supervised(self):
         return (
@@ -133,7 +134,7 @@ class GameBuffer:
             raise ValueError("轨迹格式不兼容，请新建训练目录")
 
     def sample(self, bundle, decisions, actor, ply, *, version=0, slow=True, decision=None,
-               wdl=None, unit_ids=(), proven=False):
+               wdl=None, unit_ids=(), proven=False, policy_weight=1.):
         # 只取该回合首次公开学习根的冻结预测，不请求额外推理或读取对手私有状态。
         if wdl is not None:
             self.metadata["predictions"].setdefault(int(ply), (actor, wdl))
@@ -149,7 +150,8 @@ class GameBuffer:
             if uid is not None:
                 units[row] = keys.setdefault(uid, len(keys) + 1)
         self.samples.append((bundle, decisions, actor, ply, self.metadata["steps"],
-                             version, slow, bool(decisions) if decision is None else decision, units))
+                             version, slow, bool(decisions) if decision is None else decision,
+                             units, policy_weight))
 
     def transition(self, info):
         if "unit_hp" in info:
@@ -167,7 +169,7 @@ class GameBuffer:
 
     def flush(self):
         if self.samples:
-            bundles, decisions, actors, plies, steps, versions, slow, choices, units = zip(*self.samples)
+            bundles, decisions, actors, plies, steps, versions, slow, choices, units, policy_weights = zip(*self.samples)
             states, records, owners, relations, entity_ids, record_ids = zip(*bundles)
 
             def offsets(arrays):
@@ -192,6 +194,7 @@ class GameBuffer:
                 relation_blob_offsets=relation_blob_offsets,
                 state_ids=np.concatenate(entity_ids),
                 units=np.concatenate(units),
+                policy_weights=np.asarray(policy_weights, np.float32),
                 record_ids=np.concatenate(record_ids),
                 state_offsets=offsets(states),
                 record_offsets=offsets(records),
@@ -462,6 +465,7 @@ class Replay:
                 bool(chunk["slow"][i]),
                 bool(chunk["choices"][i]),
                 unit_targets,
+                float(chunk["policy_weights"][i]),
             )
             if sample.supervised():
                 source = (

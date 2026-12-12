@@ -39,7 +39,8 @@ class Trainer:
         self.endgames = []
         self.comparisons = deque(maxlen=64)
         self.stats.update(full_completed=0, endgame_completed=0, full_truncated=0, endgame_truncated=0,
-                          slow_commands=0, fast_commands=0, warmup_commands=0, policy_positions=0)
+                          slow_commands=0, deep_commands=0, local_commands=0, fast_commands=0,
+                          warmup_commands=0, policy_positions=0)
         self.next_game = self.published = 0
         self.credit = 0.0
         self.stop_requested = False
@@ -103,7 +104,21 @@ class Trainer:
         capacity = self.config.workers * self.config.games_per_worker
         return min(capacity, WARMUP_CONCURRENCY) if self.warmup_active else capacity
 
+    @property
+    def maturity(self):
+        return min(1., self.stats["full_completed"] / self.config.deep_ramp_games)
+
+    def schedule(self):
+        cfg = self.config
+        return dict(slow_search_fraction=cfg.slow_search_fraction,
+                    deep_fraction=cfg.deep_fraction +
+                    (cfg.deep_final_fraction - cfg.deep_fraction) * self.maturity,
+                    critical_multiplier=cfg.critical_multiplier)
+
     def curriculum(self):
+        schedule = self.schedule()
+        base = schedule["deep_fraction"]
+        policy = schedule["slow_search_fraction"]
         return dict(
             phase="warmup" if self.warmup_active else "standard",
             simulations=self.simulations,
@@ -114,6 +129,9 @@ class Trainer:
             target_games=self.config.warmup_games,
             value_samples=self.stats.get("learned_terminal_positions", 0),
             target_value_samples=self.config.warmup_positions,
+            maturity=self.maturity,
+            deep_fraction=min(policy, base),
+            critical_deep_fraction=min(policy, base * schedule["critical_multiplier"]),
         )
 
     def game(self):

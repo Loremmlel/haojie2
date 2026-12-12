@@ -411,6 +411,7 @@ impl RootScenarios {
 }
 
 pub struct Search {
+    warmup: bool,
     tactics: super::decoder::Tactics,
     comparison: Option<(Arc<Bundle>, Vec<Supervision>)>,
     policy: bool,
@@ -443,6 +444,7 @@ pub struct Search {
 impl Search {
     pub fn new(budget: usize, depth: usize, temperature: f64, audit: bool) -> Self {
         Self {
+            warmup: false,
             tactics: Default::default(),
             comparison: None,
             budget: budget.max(1),
@@ -475,6 +477,10 @@ impl Search {
     }
     pub fn with_step_limit(mut self, limit: usize) -> Self {
         self.step_limit = limit.max(1);
+        self
+    }
+    pub fn with_warmup(mut self, warmup: bool) -> Self {
+        self.warmup = warmup;
         self
     }
     pub fn with_policy(mut self, policy: bool) -> Self {
@@ -695,7 +701,12 @@ impl Search {
                 match plan.next(|i| node.root_rank(i, completion, self.temperature, winning)) {
                     Some(i) => i,
                     None => {
-                        let i = plan.winner();
+                        // 只在浅展冷启动鼓励探索确定的基地扣血，提供收官机会，不修改价值目标。
+                        let i = if self.warmup && self.tactics.damage > 0. && rng.random() < 0.5 {
+                            0
+                        } else {
+                            plan.winner()
+                        };
                         let supervision = if self.policy {
                             node.targets(completion)
                         } else {

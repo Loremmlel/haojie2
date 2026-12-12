@@ -192,11 +192,15 @@ try {
     ...state.stats.curriculum,
     phase: 'standard',
     simulations: 16,
+    deep_fraction: 0.02,
+    critical_deep_fraction: 0.06,
     max_ply: 200,
   };
+  state.stats.deep_commands = 5;
+  state.stats.local_commands = 20;
   await page
     .getByLabel('训练阶段')
-    .filter({ hasText: /正式 · 16 模拟 · 慢 25 \/ 快 75/ })
+    .filter({ hasText: /正式 · 16 模拟 · 深 5 \/ 局部 20 \/ 快 75 · 深搜/ })
     .waitFor();
   assert.match(await page.getByRole('row', { name: /截断局/ }).innerText(), /13\.25/);
   assert.match(
@@ -260,6 +264,9 @@ try {
   await toggle.click();
   assert.equal(await toggle.getAttribute('aria-expanded'), 'true');
   await page.locator('#learning_rate').fill('0.0005');
+  await page.locator('#deep_fraction').fill('0.03');
+  await page.locator('#deep_final_fraction').fill('0.1');
+  await page.locator('#critical_multiplier').fill('2');
   assert.equal(
     await page.getByRole('button', { name: '在线热应用', exact: true }).isEnabled(),
     true,

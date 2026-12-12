@@ -502,7 +502,7 @@ class Compute(Inference):
             )
             pinned = self.device.type == "cuda"
             # WDL、价值权重、辅助目标与有效位一次上传，CPU 路径复用同一布局。
-            host = torch.empty((len(batch), 10), dtype=torch.float32, pin_memory=pinned)
+            host = torch.empty((len(batch), 11), dtype=torch.float32, pin_memory=pinned)
             host_rows = host.numpy()
             for i, sample in enumerate(batch):
                 host_rows[i, :3] = sample.wdl
@@ -510,6 +510,7 @@ class Compute(Inference):
                 host_rows[i, 4:8] = sample.auxiliary
                 host_rows[i, 8] = sample.aux_valid
                 host_rows[i, 9] = 2 if sample.consistency else 1 if sample.bootstrap else 0
+                host_rows[i, 10] = sample.policy_weight
             labels = host.to(self.device, non_blocking=pinned)
             unit_labels = None
             if any(s.unit_targets is not None for s in batch):
@@ -571,7 +572,8 @@ class Compute(Inference):
                     0, indices, -selected_logp * weight
                 )
                 policy_weights.index_add_(0, indices, weight)
-            policy_loss = (policy_losses / policy_weights.clamp_min(1e-12)).sum() / (
+            # 档位权重必须乘在步内前缀归一之后，否则会被同一分母抵消。
+            policy_loss = (labels[:, 10] * policy_losses / policy_weights.clamp_min(1e-12)).sum() / (
                 policy_weights > 0
             ).sum().clamp_min(1)
             # 三种来源共享交叉熵，但各自按有效行数归一，距离折扣只作用于分子。

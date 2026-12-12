@@ -13,6 +13,7 @@ type Field = {
   help: string;
   integer: boolean;
   initial: boolean;
+  hot: boolean;
 };
 type Schema = { defaults: Config; fields: Field[] };
 type Snapshot = {
@@ -34,9 +35,6 @@ type Snapshot = {
   evaluation?: EvaluationStatus | null;
   history_evaluation?: EvaluationStatus | null;
 };
-
-/** 与 training/haojie/runtime/config.py 的 HOT_FIELDS 保持一致。 */
-const HOT_KEYS = new Set(['learning_rate', 'temperature', 'inference_model_limit']);
 
 const names: Record<string, string> = {
   idle: '待开始',
@@ -137,7 +135,7 @@ export default function App() {
         name?: string;
       } = {};
       try {
-        saved = JSON.parse(sessionStorage.getItem('haojie-training-v7-draft') || '{}');
+        saved = JSON.parse(sessionStorage.getItem('haojie-training-v8-draft') || '{}');
       } catch {
         /* 损坏草稿不影响服务端训练。 */
       }
@@ -182,7 +180,7 @@ export default function App() {
     if (initialized.current) {
       try {
         sessionStorage.setItem(
-          'haojie-training-v7-draft',
+          'haojie-training-v8-draft',
           JSON.stringify({ run: state?.run || '', draft, creating, name }),
         );
       } catch {
@@ -208,7 +206,8 @@ export default function App() {
   const baseline = creating ? schema?.defaults : state?.config;
   const changedKeys = baseline ? Object.keys(draft).filter((k) => draft[k] !== baseline[k]) : [];
   const changed = changedKeys.length > 0;
-  const onlyHotChanged = changed && changedKeys.every((k) => HOT_KEYS.has(k));
+  const hotFields = schema?.fields.filter((f) => f.hot) || [];
+  const onlyHotChanged = changed && changedKeys.every((k) => hotFields.some((f) => f.key === k));
 
   const act = async (action: string, selected?: string) => {
     setError('');
@@ -265,7 +264,6 @@ export default function App() {
   const stat = state?.stats || {};
   const curriculum = !creating && stat.curriculum;
   const allGroups = [...new Set(schema?.fields.map((f) => f.group))];
-  const hotFields = schema?.fields.filter((f) => HOT_KEYS.has(f.key)) || [];
   const cursorValue = sharedCursor?.value ?? null;
   const bindCursor = (chartId: string) => ({
     cursor: cursorValue,
@@ -278,7 +276,7 @@ export default function App() {
     <label className="field" key={f.key} htmlFor={f.key}>
       <span className="field-label">
         {f.label}
-        {HOT_KEYS.has(f.key) && <em className="hot-tag">热调</em>}
+        {f.hot && <em className="hot-tag">热调</em>}
       </span>
       {f.key === 'warmup' ? (
         <select
@@ -357,7 +355,7 @@ export default function App() {
         </div>
         <div className="stage-track" aria-label="训练方式">
           <span>
-            纯自对弈 · v7 ·{' '}
+            纯自对弈 · v8 ·{' '}
             {!creating && stat.parameters
               ? `${(stat.parameters / 1e6).toFixed(2)}M`
               : `${draft.width}×${draft.layers}×${draft.heads}`} ·
@@ -421,7 +419,7 @@ export default function App() {
           <span className="curriculum-note" aria-label="训练阶段">
             {curriculum.phase === 'warmup'
               ? `冷启动 · ${curriculum.simulations} 模拟${curriculum.step_limit && curriculum.step_limit < 96 ? ` / ${curriculum.step_limit} 步` : ''} · ${curriculum.finished_games}/${curriculum.target_games} 终局 · ${curriculum.value_samples}/${curriculum.target_value_samples} 真值位置`
-              : `正式 · ${curriculum.simulations} 模拟 · 慢 ${number(stat.slow_commands, 0)} / 快 ${number(stat.fast_commands, 0)}`}
+              : `正式 · ${curriculum.simulations} 模拟 · 深 ${number(stat.deep_commands, 0)} / 局部 ${number(stat.local_commands, 0)} / 快 ${number(stat.fast_commands, 0)} · 深搜 ${number(100 * curriculum.deep_fraction, 2)}%–${number(100 * curriculum.critical_deep_fraction, 2)}%`}
           </span>
         )}
         <span className="lifecycle-note">
@@ -678,7 +676,7 @@ export default function App() {
             )}
             {allGroups.map((group, index) => {
               const items = (schema?.fields || []).filter(
-                (f) => f.group === group && (!state?.running || !HOT_KEYS.has(f.key)),
+                (f) => f.group === group && (!state?.running || !f.hot),
               );
               if (!items.length) return null;
               return (

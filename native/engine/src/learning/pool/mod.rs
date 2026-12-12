@@ -77,6 +77,32 @@ impl Temperature {
         f64::from_bits(self.0.load(Ordering::Relaxed))
     }
 }
+#[derive(Clone, Copy)]
+struct Schedule {
+    policy: f64,
+    deep: f64,
+    critical: f64,
+}
+
+impl Schedule {
+    fn read(v: &Value) -> Result<Self, String> {
+        let ratio = |key: &str| {
+            v[key]
+                .as_f64()
+                .filter(|r| (0.0..=1.).contains(r))
+                .ok_or_else(|| format!("搜索比例无效 {key}"))
+        };
+        Ok(Self {
+            policy: ratio("slow_search_fraction")?,
+            deep: ratio("deep_fraction")?,
+            critical: v["critical_multiplier"]
+                .as_f64()
+                .filter(|r| (1.0..=16.).contains(r))
+                .ok_or("关键局面深搜倍率无效")?,
+        })
+    }
+}
+
 struct Config {
     record_window: usize,
     workers: usize,
@@ -84,7 +110,8 @@ struct Config {
     simulations: AtomicUsize,
     depth: usize,
     step_limit: AtomicUsize,
-    slow_search_fraction: f64,
+    schedule: Mutex<Schedule>,
+    local_step_limit: usize,
     fast_simulations: usize,
     fast_step_limit: usize,
     temperature: Temperature,
@@ -100,9 +127,14 @@ impl Config {
             games_per_worker: v["games_per_worker"].as_u64().unwrap_or(16) as usize,
             simulations: AtomicUsize::new(v["simulations"].as_u64().unwrap_or(64) as usize),
             depth: v["depth"].as_u64().unwrap_or(2) as usize,
-            slow_search_fraction: v["slow_search_fraction"].as_f64().unwrap_or(1.),
+            schedule: Mutex::new(Schedule::read(&json!({
+                "slow_search_fraction": v.get("slow_search_fraction").unwrap_or(&json!(0.25)),
+                "deep_fraction": v.get("deep_fraction").unwrap_or(&json!(0.015625)),
+                "critical_multiplier": v.get("critical_multiplier").unwrap_or(&json!(3.)),
+            }))?),
+            local_step_limit: v["local_step_limit"].as_u64().unwrap_or(4) as usize,
             fast_simulations: v["fast_simulations"].as_u64().unwrap_or(4) as usize,
-            fast_step_limit: v["fast_step_limit"].as_u64().unwrap_or(4) as usize,
+            fast_step_limit: v["fast_step_limit"].as_u64().unwrap_or(1) as usize,
             step_limit: AtomicUsize::new(
                 v["step_limit"]
                     .as_u64()
@@ -118,9 +150,9 @@ impl Config {
         if result.workers == 0
             || result.games_per_worker == 0
             || result.depth == 0
-            || !(0.0..=1.0).contains(&result.slow_search_fraction)
+            || !(1..DEFAULT_STEP_LIMIT).contains(&result.local_step_limit)
             || result.fast_simulations == 0
-            || !(1..=DEFAULT_STEP_LIMIT).contains(&result.fast_step_limit)
+            || !(1..=result.local_step_limit).contains(&result.fast_step_limit)
             || result.step_limit.load(Ordering::Relaxed) == 0
             || result.max_commands == 0
             || result.temperature.load() < 0.
@@ -609,6 +641,11 @@ impl Pool {
                 Ok(
                     json!({"lanes":groups.into_iter().flat_map(|v| v.as_array().unwrap().clone()).collect::<Vec<_>>()}),
                 )
+            }
+            "schedule" => {
+                let schedule = Schedule::read(&value["value"])?;
+                *self.config.schedule.lock().unwrap() = schedule;
+                Ok(json!(true))
             }
             "temperature" => {
                 let v = value["value"]

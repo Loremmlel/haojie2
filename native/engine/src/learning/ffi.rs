@@ -121,7 +121,7 @@ impl Position {
 }
 
 pub struct Host {
-    catalog: Catalog,
+    pub(super) catalog: Catalog,
     kinds: encoding::KindIds,
     positions: BTreeMap<u64, Position>,
     next: u64,

@@ -24,7 +24,11 @@ def cpu_limit():
 
 
 CHECKPOINT_FORMAT = "haojie-selfplay-training-v8"
-HOT_FIELDS = frozenset({"learning_rate", "temperature", "inference_model_limit"})
+SEARCH_FIELDS = frozenset({
+    "slow_search_fraction", "deep_fraction", "deep_final_fraction",
+    "deep_ramp_games", "critical_multiplier",
+})
+HOT_FIELDS = SEARCH_FIELDS | {"learning_rate", "temperature", "inference_model_limit"}
 
 
 @dataclass
@@ -36,8 +40,13 @@ class Config:
     games_per_worker: int = 8
     simulations: int = 16
     slow_search_fraction: float = 0.25
+    deep_fraction: float = 0.015625
+    deep_final_fraction: float = 0.08
+    deep_ramp_games: int = 512
+    critical_multiplier: float = 3.0
+    local_step_limit: int = 4
     fast_simulations: int = 4
-    fast_step_limit: int = 4
+    fast_step_limit: int = 1
     endgame_fraction: float = 0.2
     depth: int = 2
     batch: int = 32
@@ -101,8 +110,14 @@ class Config:
             raise ValueError("warmup 和 lr_decay 使用 1 开启或 0 关闭")
         if self.consistency_weight > 0.2:
             raise ValueError("一致性系数须在 0 到 0.2 内")
-        if max(self.slow_search_fraction, self.endgame_fraction) > 1 or self.fast_step_limit > 96:
-            raise ValueError("快慢搜与残局比例须在 0 到 1 内，快搜步数至多 96")
+        if max(self.slow_search_fraction, self.endgame_fraction) > 1:
+            raise ValueError("策略搜索和残局比例须在 0 到 1 内")
+        if not self.deep_fraction <= self.deep_final_fraction <= 1:
+            raise ValueError("初始深搜比例不得高于成熟深搜比例，两者至多为 1")
+        if not 1 <= self.critical_multiplier <= 16:
+            raise ValueError("关键局面深搜倍率须在 1 到 16 内")
+        if not self.fast_step_limit <= self.local_step_limit < 96:
+            raise ValueError("快搜上限不得超过局部搜索上限，局部搜索步数须小于 96")
         for k in (
             "workers",
             "warmup_games",
@@ -111,6 +126,8 @@ class Config:
             "simulations",
             "fast_simulations",
             "fast_step_limit",
+            "local_step_limit",
+            "deep_ramp_games",
             "batch",
             "inference_batch",
             "inference_model_limit",

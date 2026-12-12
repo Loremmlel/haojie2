@@ -16,7 +16,7 @@ from ..profiling import Profile, TraceWindow
 from .gpu import Executor, Local, InferenceWaves
 from .evaluation import EvaluationSchedule, HistoryEvaluationSchedule, SharedRounds
 from .storage import GameBuffer, atomic_json
-from .config import HOT_FIELDS
+from .config import HOT_FIELDS, SEARCH_FIELDS
 from .trainer import DEFAULT_STEP_LIMIT
 
 
@@ -147,6 +147,8 @@ class Coordinator:
             sample = record.get("sample")
             kind = "warmup" if writer.game.get("warmup") else "slow" if record["slow"] else "fast"
             trainer.stats[kind + "_commands"] += 1
+            if kind == "slow":
+                trainer.stats["deep_commands" if record["deep"] else "local_commands"] += 1
             if "opening" in record:
                 recent = writer.metadata.setdefault("recent", [])
                 recent.append(dict(observation=record["opening"], metrics=record["info"]["metrics"]))
@@ -167,6 +169,7 @@ class Coordinator:
                     version=sample["version"], slow=sample["slow"],
                     decision=sample["decision"], wdl=sample["wdl"],
                     unit_ids=sample["unit_ids"], proven=sample["proven"],
+                    policy_weight=sample["policy_weight"],
                 )
             info = record["info"]
             writer.transition(info)
@@ -193,6 +196,7 @@ class Coordinator:
             elif writer.metadata["steps"] % config.chunk_commands == 0:
                 trainer.event({"type": "data", "data": writer.flush()})
         if ended:
+            self.pool.control("schedule", value=trainer.schedule())
             with self.profile.stage("coordinator.gpu_control_wait"):
                 self.local.call("release", lanes=ended)
             self.advance_curriculum()
@@ -212,7 +216,7 @@ class Coordinator:
             return
         try:
             if not isinstance(changes, dict) or set(changes) - HOT_FIELDS:
-                raise ValueError("在线修改支持学习率、温度和冻结推理模型上限")
+                raise ValueError("仅能在线修改标记为热调的参数")
             replace(self.trainer.config, **changes).validate()
             for key in ("learning_rate", "inference_model_limit"):
                 if key in changes:
@@ -221,6 +225,8 @@ class Coordinator:
                 self.pool.control("temperature", value=changes["temperature"])
             for key, value in changes.items():
                 setattr(self.trainer.config, key, value)
+            if changes.keys() & SEARCH_FIELDS:
+                self.pool.control("schedule", value=self.trainer.schedule())
             print(
                 json.dumps(
                     dict(event="configured", config=asdict(self.trainer.config))
@@ -434,6 +440,7 @@ def run(trainer):
     pool = NativePool(
         {
             **asdict(trainer.config),
+            **trainer.schedule(),
             "simulations": trainer.simulations,
             "step_limit": trainer.step_limit,
         },

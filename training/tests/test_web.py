@@ -10,14 +10,15 @@ import unittest
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
-from training.haojie.runtime.config import Config
+from training.haojie.runtime.config import Config, HOT_FIELDS
 from training.haojie.web.controller import Controller
 from training.haojie.web.server import server
 from training.haojie.web.settings import defaults, schema, validate
 
 
 class WebTests(unittest.TestCase):
-    def test_v7_fields_and_invalid_controls(self):
+    def test_v8_fields_and_invalid_controls(self):
+        self.assertEqual({f["key"] for f in schema() if f["hot"]}, HOT_FIELDS)
         self.assertEqual(
             {f["key"] for f in schema()} | {"device"}, set(asdict(Config()))
         )
@@ -40,6 +41,10 @@ class WebTests(unittest.TestCase):
             {"depth": 1},
             {"warmup": 2},
             {"slow_search_fraction":1.1},
+            {"deep_fraction": 0.1, "deep_final_fraction": 0.05},
+            {"deep_ramp_games": 0},
+            {"critical_multiplier": 0.5},
+            {"fast_step_limit": 5, "local_step_limit": 4},
             {"fast_step_limit":97},
             {"fast_simulations":0},
             {"endgame_fraction":-1},
@@ -86,13 +91,13 @@ class WebTests(unittest.TestCase):
                 child.stdin = io.StringIO()
                 control.control(
                     "apply",
-                    config={"learning_rate": 0.001, "inference_model_limit": 8},
+                    config={"learning_rate": 0.001, "inference_model_limit": 8, "deep_fraction": 0.04},
                     revision=0,
                     session=control.session,
                 )
                 self.assertEqual(
                     json.loads(child.stdin.getvalue()),
-                    {"learning_rate": 0.001, "inference_model_limit": 8},
+                    {"learning_rate": 0.001, "inference_model_limit": 8, "deep_fraction": 0.04},
                 )
                 self.assertEqual(control.state, "updating")
                 self.assertFalse((path / "STOP").exists())

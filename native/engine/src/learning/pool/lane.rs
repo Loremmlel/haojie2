@@ -37,6 +37,35 @@ pub enum Advanced {
     Record(Record),
 }
 
+// 只用公开状态判断是否值得看完整回应，不把局面评分或裁判随机状态带入调度。
+fn critical(s: &crate::model::State, catalog: &crate::model::Catalog) -> bool {
+    if !s.pending.is_empty()
+        || s.phase == "synthesis"
+        || s.bases[1].min(s.bases[2]) <= 60.
+        || !s.siphons.is_empty()
+        || s.hazards.iter().any(|h| h.due <= s.ply + 2.)
+        || s.ice_marks.iter().any(|m| m.due <= s.ply + 2.)
+    {
+        return true;
+    }
+    s.units.iter().any(|u| {
+        if u.side() == 0 || !u.live() {
+            return false;
+        }
+        if u.effects
+            .iter()
+            .any(|e| matches!(e.kind.as_str(), "execute" | "convert"))
+        {
+            return true;
+        }
+        let d = catalog.by_kind(&u.kind);
+        let base = crate::geometry::base_point(3 - u.owner);
+        d.attack > 0.
+            && crate::geometry::cell_iter(u, u.at())
+                .any(|at| crate::geometry::distance(at, base) <= d.range + u.range_bonus)
+    })
+}
+
 pub struct Lane {
     pub game: Value,
     pub steps: u64,
@@ -49,6 +78,7 @@ pub struct Lane {
     root_temperature: Option<f64>,
     root_simulations: Option<usize>,
     root_slow: Option<bool>,
+    root_deep: Option<bool>,
     root_step_limit: Option<usize>,
     root_teacher: Option<Value>,
     tree: Tree,
@@ -98,6 +128,7 @@ impl Lane {
             root_temperature: restored["root_temperature"].as_f64(),
             root_simulations: restored["root_simulations"].as_u64().map(|n| n as usize),
             root_slow: restored["root_slow"].as_bool(),
+            root_deep: restored["root_deep"].as_bool(),
             root_step_limit: restored["root_step_limit"].as_u64().map(|n| n as usize),
             root_teacher: None,
             tree: serde_json::from_value(
@@ -152,13 +183,24 @@ impl Lane {
                 return Ok(Advanced::Record(self.commit(command, None, None)?));
             }
             let warmup_game = !evaluation && self.game["warmup"].as_bool().unwrap_or(false);
-            let slow = *self.root_slow.get_or_insert_with(|| {
-                evaluation
-                    || (!warmup_game
-                        && (self.config.slow_search_fraction == 1.
-                            || self.rng.random() < self.config.slow_search_fraction))
-            });
-            // 快慢签只抽一次，暂停重算从签后、搜索前的 PCG64 状态开始。
+            if self.root_slow.is_none() {
+                let (slow, deep) = if evaluation || warmup_game {
+                    (evaluation, evaluation)
+                } else {
+                    let cfg = *self.config.schedule.lock().unwrap();
+                    let ticket = self.rng.random();
+                    let slow = ticket < cfg.policy;
+                    let deep = slow
+                        && (ticket < cfg.deep
+                            || (ticket < cfg.deep * cfg.critical
+                                && critical(self.host.public_state(), &self.host.catalog)));
+                    (slow, deep)
+                };
+                self.root_slow = Some(slow);
+                self.root_deep = Some(deep);
+            }
+            let slow = self.root_slow.unwrap();
+            // 三档共用一张签，热调只作用于随后新开的根。
             self.root_rng = Some(self.rng.clone());
             let step_limit = *self.root_step_limit.get_or_insert_with(|| {
                 if evaluation {
@@ -167,8 +209,12 @@ impl Lane {
                     1
                 } else if !slow {
                     self.config.fast_step_limit
-                } else {
+                } else if self.root_deep == Some(true) {
                     self.config.step_limit.load(Ordering::Relaxed)
+                } else {
+                    self.config
+                        .local_step_limit
+                        .min(self.config.step_limit.load(Ordering::Relaxed))
                 }
             });
             let simulations = *self.root_simulations.get_or_insert_with(|| {
@@ -195,6 +241,7 @@ impl Lane {
                     self.config.audit,
                 )
                 .with_step_limit(step_limit)
+                .with_warmup(warmup_game)
                 .with_policy(slow && !evaluation),
             );
         }
@@ -277,6 +324,11 @@ impl Lane {
             row["version"] = json!(version);
             row["decision"] = json!(result.decision);
             row["slow"] = json!(self.root_slow);
+            row["policy_weight"] = json!(if result.proven || self.root_deep == Some(true) {
+                1.
+            } else {
+                0.5
+            });
             row["proven"] = json!(result.proven);
             row["wdl"] = json!(result.root_wdl);
             row["unit_ids"] = json!(unit_ids);
@@ -307,6 +359,7 @@ impl Lane {
             metadata["info"]["unit_hp"] = json!(hp);
         }
         metadata["slow"] = json!(self.root_slow);
+        metadata["deep"] = json!(self.root_deep);
         if self.config.audit {
             let mut audit = result.map(|r| r.audit.clone()).unwrap_or_else(|| json!({}));
             audit["rng_after"] = self.rng.snapshot();
@@ -318,6 +371,7 @@ impl Lane {
         self.root_temperature = None;
         self.root_simulations = None;
         self.root_slow = None;
+        self.root_deep = None;
         self.root_step_limit = None;
         self.root_teacher = None;
         self.root_version = None;
@@ -336,7 +390,7 @@ impl Lane {
             "rng":self.root_rng.as_ref().unwrap_or(&self.rng).snapshot(),"root_version":self.root_version,"teacher":teacher,
             "tree":self.tree,"repetitions":self.repetitions,"root_temperature":self.root_temperature,
             "root_simulations":self.root_simulations,"root_step_limit":self.root_step_limit,
-            "root_slow":self.root_slow});
+            "root_slow":self.root_slow,"root_deep":self.root_deep});
         snapshot
     }
 }

@@ -82,6 +82,32 @@ class PipelineTests(unittest.TestCase):
                     self.assertIsNone(row["info"]["winner"])
                     self.assertEqual(row["audit"]["visits"], 4)
 
+    def test_elastic_budget_and_hot_schedule(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            trainer = Trainer(tmp, Config(deep_fraction=.02, deep_final_fraction=.12, deep_ramp_games=100))
+            trainer.stats.update(full_completed=50, completed=500, endgame_completed=450, truncated=900)
+            self.assertAlmostEqual(trainer.schedule()["deep_fraction"], .07)
+            self.assertAlmostEqual(trainer.curriculum()["critical_deep_fraction"], .21)
+            trainer.stats["full_completed"] = 500
+            self.assertEqual(trainer.curriculum()["critical_deep_fraction"], .25)
+        with Environment(713) as env:
+            start = env.call("observe")
+        cfg = dict(vars(self.config), deep_fraction=0., fast_step_limit=1, max_commands=1)
+        with NativePool(cfg, audit=True) as pool:
+            for i, (hp, base, fraction, expected) in enumerate([
+                (300, .1, 1., (True, False)),
+                (40, .1, 1., (True, True)),
+                (40, 1., 0., (False, False)),
+            ]):
+                pool.control("schedule", value=dict(slow_search_fraction=fraction,
+                             deep_fraction=base, critical_multiplier=10.))
+                start["bases"]["1"] = hp
+                # 同一张签约 0.64。单命令截断，下一局可复用 lane。
+                pool.assign(0, dict(self.game, id=i, endgame=True), opening=start,
+                            rng=np.random.default_rng(0).bit_generator.state)
+                row = command(pool)
+                self.assertEqual((row["slow"], row["deep"]), expected)
+
     def test_read_controls_leave_waves_running_and_release_waits_for_callbacks(self):
         pool, ex, waves = Mock(), Mock(), Mock()
         local = Local(pool)
@@ -265,6 +291,8 @@ class PipelineTests(unittest.TestCase):
             self.assertEqual(batch.requests[0].op, "decode")
             pool.control("simulations", value=7)
             pool.control("step_limit", value=96)
+            pool.control("schedule", value=dict(slow_search_fraction=1, deep_fraction=1,
+                                               critical_multiplier=1))
             pool.pause()
             with batch:
                 batch.reply([feedback(r) for r in batch.requests], [17])
@@ -279,7 +307,7 @@ class PipelineTests(unittest.TestCase):
             self.assertEqual(expected["audit"]["visits"], 4)
             self.assertEqual(expected["audit"]["max_depth"], 1)
         with NativePool(
-            dict(vars(self.config), simulations=7, step_limit=96), audit=True
+            dict(vars(self.config), simulations=7, step_limit=96, deep_fraction=1), audit=True
         ) as pool:
             pool.assign(0, lane["game"], lane)
             actual = command(pool)

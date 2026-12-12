@@ -2,7 +2,7 @@
 
 import math
 from dataclasses import asdict
-from ..runtime.config import Config
+from ..runtime.config import Config, HOT_FIELDS
 
 # 名称、分组和范围只描述可操作参数，最终组合约束由 Config 检查。
 FIELDS = [
@@ -54,7 +54,12 @@ FIELDS = [
         "与内存预算共同限制回放窗口",
     ),
     ("simulations", "每步模拟预算", "搜索", 1, 4096, 1, "根候选共用的连续减半预算"),
-    ("slow_search_fraction", "慢搜比例", "搜索", 0, 1, 0.05, "逐根随机分配，1 为全慢搜。仅慢搜产生策略标签"),
+    ("slow_search_fraction", "策略搜索总比例", "搜索", 0, 1, 0.01, "局部搜索与深搜合计，剩余使用快搜。确定胜招独立监督"),
+    ("deep_fraction", "初始深搜比例", "搜索", 0, 1, 0.000125, "占全部正式根，默认 1/64，受策略搜索总比例限制"),
+    ("deep_final_fraction", "成熟深搜比例", "搜索", 0, 1, 0.001, "随完整开局自然终局数线性提升，须不低于初始值"),
+    ("deep_ramp_games", "深搜成熟局数", "搜索", 1, 1000000, 1, "达到此局数后用成熟比例，排除分叉、人工课程和截断"),
+    ("critical_multiplier", "关键局面深搜倍率", "搜索", 1, 16, 0.25, "基地接战、反应、合成和延迟效果优先，不超过策略搜索总比例"),
+    ("local_step_limit", "局部搜索命令上限", "搜索", 1, 95, 1, "每次模拟的命令数，局部策略监督权重为深搜的一半"),
     ("fast_simulations", "快搜模拟数", "搜索", 1, 4096, 1, "不超过正式模拟预算"),
     ("fast_step_limit", "快搜命令上限", "搜索", 1, 96, 1, "快搜单次模拟的原子命令数"),
     ("endgame_fraction", "自产残局比例", "对局与目标", 0, 1, 0.05, "自然终局前 2–16 回合，新局独立结算，0 关闭"),
@@ -201,6 +206,7 @@ def schema():
             help=help_text,
             integer=Config.__annotations__[k] is int,
             initial=k in INITIAL,
+            hot=k in HOT_FIELDS,
         )
         for k, label, group, low, high, step, help_text in FIELDS
     ]

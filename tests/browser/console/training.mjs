@@ -76,6 +76,16 @@ try {
   );
   assert.equal((await state()).run, before.run);
   await page.getByRole('button', { name: /参数配置/ }).click();
+  await page.locator('#deep_fraction').fill('0.03');
+  await page.locator('#slow_search_fraction').fill('0.35');
+  await page.getByRole('button', { name: '在线热应用' }).click();
+  await wait(async () => {
+    const s = await state();
+    return s.state === 'running' && s.config.deep_fraction === 0.03 &&
+      s.config.slow_search_fraction === 0.35 && s.run === before.run;
+  }, '搜索比例在线生效');
+  const toggle = page.getByRole('button', { name: /参数配置/ });
+  if ((await toggle.getAttribute('aria-expanded')) === 'false') await toggle.click();
   await page.locator('#workers').fill('1');
   await page.locator('#games_per_worker').fill('1');
   await page.getByRole('button', { name: '保存并重启应用' }).click();
@@ -116,6 +126,7 @@ try {
   await wait(async () => (await state()).state === 'saved', '最终保存');
   const final = await state();
   assert.ok(final.stats.updates > before.stats.updates);
+  assert.equal(final.config.deep_fraction, 0.03);
   assert.deepEqual(errors, []);
   assert.deepEqual(external, []);
   console.log(

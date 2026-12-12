@@ -114,6 +114,9 @@ class TrainingTests(unittest.TestCase):
             return c.stats["loss"]
 
         baseline = loss([sample])
+        local = loss([replace(sample, policy_weight=0.5)])
+        self.assertAlmostEqual(local["policy"] * 2, baseline["policy"], places=5)
+        self.assertEqual(local["value"], baseline["value"])
         scaled = loss(
             [
                 replace(
