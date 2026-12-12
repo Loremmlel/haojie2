@@ -2,7 +2,7 @@
 use super::{
     evaluation::material,
     spatial::{action_window, stats_for},
-    threats::{hit_packets, pressure},
+    threats::{hit_packets, incoming, pressure, ready},
 };
 use crate::{
     geometry::{self, Target},
@@ -62,6 +62,57 @@ pub fn position(s: &State, u: &Unit, c: &Catalog) -> f64 {
         };
     }
     value
+}
+
+/// 移动占用一次行动，落点只计后续站位价值，不合并进本轮可用伤害。
+pub(super) fn siege(
+    s: &State,
+    u: &Unit,
+    base: &Target,
+    direct: f64,
+    c: &Catalog,
+) -> Option<(f64, crate::model::Point)> {
+    let value = |v: &Unit, damage: f64| {
+        damage.min(50.) * (0.25 + (1. - incoming(s, v, false, c) / v.hp).max(0.))
+    };
+    if direct > 0. {
+        return Some((value(u, direct), u.at()));
+    }
+    let st = stats_for(s, u, c);
+    if st.attack <= 0.
+        || st.movement < 1.
+        || u.mode != "none"
+        || geometry::distance(u.at(), base.at) > st.range + st.movement + 2. * (u.size - 1.)
+        || !ready(s, u, c)
+    {
+        return None;
+    }
+    let straight = u.has("13") && !u.silenced;
+    let mut best = None;
+    for p in geometry::all_cells() {
+        if geometry::distance(p, base.at) > st.range + 2. * (u.size - 1.)
+            || geometry::distance(p, u.at()) > st.movement
+            || geometry::movement_path(s, u, p, st.movement, straight, c).is_none()
+        {
+            continue;
+        }
+        let mut moved = u.fork();
+        moved.x = p.x;
+        moved.y = p.y;
+        let damage = pressure(s, &moved, base, "", c);
+        if damage <= 0. {
+            continue;
+        }
+        let score = value(&moved, damage) * 0.6;
+        if best.is_none_or(|(old, at)| {
+            score > old
+                || (score == old
+                    && geometry::distance(p, base.at) < geometry::distance(at, base.at))
+        }) {
+            best = Some((score, p));
+        }
+    }
+    best
 }
 
 /// 先找可以集火的目标，再按单位火力的交换收益分配攻击者。每名攻击者只用一次，
@@ -154,9 +205,12 @@ pub fn offense(
     let hp = s.bases[3 - owner];
     let mut fixed = 0.;
     let mut free = 0.;
+    let mut sustained = 0.;
     let mut spread = indexmap::IndexMap::<u64, f64>::new();
     for (i, u) in attackers.iter().enumerate() {
-        let amount = readiness[i] * pressure(&view, u, &base, "", c);
+        let direct = pressure(&view, u, &base, "", c);
+        sustained += readiness[i] * siege(&view, u, &base, direct, c).map_or(0., |r| r.0);
+        let amount = readiness[i] * direct;
         if amount <= 0. {
             continue;
         }
@@ -214,6 +268,6 @@ pub fn offense(
     let race = hp * 0.95 + hp.min(130.) * 0.95 + hp.min(55.) * 1.5;
     (
         threat + free.min(hp) * 0.65 - race,
-        gain * if urgent { 0.67 } else { 0.36 },
+        gain * if urgent { 0.67 } else { 0.36 } + sustained * 0.35,
     )
 }

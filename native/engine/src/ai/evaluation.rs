@@ -451,7 +451,14 @@ fn breakdown_inner(s: &State, side: usize, first: Option<usize>, c: &Catalog) ->
         let sign = if u.owner == side { 1. } else { -1. };
         force += sign * unit(s, u, &value_of, c);
         if first.is_some() {
-            position += sign * super::exchange::position(s, u, c);
+            let value = super::exchange::position(s, u, c);
+            // 休眠随从若预计会在行动前被击杀，只保留部分站位收益。
+            position += sign
+                * if value > 0. && exposed.contains(&u.id) && stats_for(s, u, c).sleeping {
+                    value * 0.5
+                } else {
+                    value
+                };
         } else {
             position += sign * placement(s, u, u.at(), true, Some(&value_of), c);
         }

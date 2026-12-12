@@ -10,10 +10,12 @@ import {
 } from '../../src/engine';
 import { applyRuntimeCommand } from '../../src/engine/commands/game';
 import { attackProfile } from '../../src/engine/core/attack-profile';
+import { basePoint } from '../../src/engine/core/geometry';
 import { asTarget } from '../../src/engine/core/state';
 import { importRuntimePosition } from '../../src/engine/runtime/position';
 import { allocateBudget, emptyBudget } from '../../src/ai/budget';
-import { hitPackets, incoming } from '../../src/ai/evaluation/threats';
+import { attackPressure, baseThreat, hitPackets, incoming } from '../../src/ai/evaluation/threats';
+import { siege } from '../../src/ai/evaluation/exchange';
 import { explainEvaluation } from '../../src/ai/evaluation/evaluate';
 import { decisionOwner, imagined, observe, planKey, positionKey } from '../../src/ai/observation';
 import { decide } from '../../src/ai/planning/search';
@@ -200,6 +202,63 @@ test('极难按先后手分配火力，一次攻击不重复计算两个击杀',
   // 两名伤害转化器均在杀手射程内，且都够不到杀手。
   add(s, 16, 2, 5, 7).hp = 20;
   assert.equal(explainEvaluation(s, 1, 1).formation, first);
+});
+
+test('极难预判直行侠下一次移动的射击位置，挡路和还击改变威胁，移动不算当回合伤害', () => {
+  for (const owner of [1, 2] as const) {
+    const side = owner === 1 ? 2 : 1;
+    const base = { id: `base-${side}`, owner: side, ...basePoint(side) } as const;
+    const start = () => {
+      const s = fixture();
+      s.active = owner;
+      const u = add(s, 13, owner, 5, 7);
+      return { s, u };
+    };
+    const y = owner === 1 ? 10 : 4;
+    const open = start();
+    assert.equal(attackPressure(open.s, open.u, base), 0);
+    const line = siege(open.s, open.u, base, 0);
+    assert.ok(line && line.score > 0);
+    assert.deepEqual(line.at, { x: 5, y });
+    const defended = start();
+    add(defended.s, 26, side, 2, y);
+    assert.ok(siege(defended.s, defended.u, base, 0)!.score < line.score);
+    const blocked = start();
+    add(blocked.s, 'wall', side, 5, owner === 1 ? 8 : 6);
+    assert.equal(siege(blocked.s, blocked.u, base, 0), undefined);
+  }
+});
+
+function homeDefense(enemy: Kind, y: number, fighter: Kind) {
+  const s = fixture();
+  s.active = 2;
+  s.ply = 8;
+  s.turns = { 1: 4, 2: 4 };
+  s.heads = { 1: 0, 2: 0 };
+  add(s, enemy, 1, 5, y);
+  card(s, fighter);
+  return s;
+}
+
+test('极难后手在基地满血时也会挡住持续攻击，并留下还击机会', () => {
+  const s = homeDefense(26, 9, 5);
+  assert.equal(baseThreat(s, 2), 20);
+  const d = decide(observe(s), 2, 'extreme', { mode: 'work', simulations: 700 });
+  assert.equal(d.command?.type, 'deploy');
+  const next = applyCommand(s, d.command!);
+  const guard = next.units.at(-1)!;
+  assert.equal(baseThreat(next, 2), 0);
+  assert.ok(incoming(next, guard) < guard.hp);
+  assert.ok(incoming(next, next.units[0], true) > 0);
+});
+
+test('极难模拟射手直攻后会跳过同一目标，继续推演其余合法行动', () => {
+  const s = homeDefense(13, 7, 9);
+  const d = decide(observe(s), 2, 'extreme', { mode: 'work', simulations: 1600 });
+  assert.equal(d.stats.replySamples, 10);
+  assert.equal(d.stats.counterSamples, 8);
+  assert.equal(d.stats.replies, 24);
+  assert.ok(d.command && isLegal(s, d.command));
 });
 
 test('极难按暴击概率估算基地集火，最低伤害足够时才按满额威胁评分', () => {

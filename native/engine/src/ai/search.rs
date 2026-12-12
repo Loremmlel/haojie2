@@ -135,7 +135,7 @@ fn terminal(s: &State) -> bool {
     s.winner.is_some_and(Winner::terminal)
 }
 /// 窄推演也要保留能活到下一回合的部署格，必须挡线时优先保住基地。
-fn cover_deployment(s: &State, commands: &mut [Command], catalog: &Catalog) {
+fn cover_deployment(s: &State, commands: &mut [Command], lean: bool, catalog: &Catalog) {
     if commands.len() < 2 || commands[0].kind != "deploy" || commands[0].charge == Some(true) {
         return;
     }
@@ -190,17 +190,69 @@ fn cover_deployment(s: &State, commands: &mut [Command], catalog: &Catalog) {
             })
         })
     };
-    if safe(&u) {
+    if !safe(&u) {
+        let slot =
+            usize::from(super::threats::base_threat(s, s.active, catalog) >= s.bases[s.active]);
+        for i in 1..commands.len() {
+            let p = at(&commands[i]);
+            u.x = p.x;
+            u.y = p.y;
+            if safe(&u) {
+                if i > slot {
+                    commands[slot..=i].rotate_right(1);
+                }
+                break;
+            }
+        }
+    }
+    // 保留原首选，另给可以存活并还击威胁基地者的部署位置一个名额。
+    if lean || commands.len() < 3 {
         return;
     }
-    let slot = usize::from(super::threats::base_threat(s, s.active, catalog) >= s.bases[s.active]);
-    for i in 1..commands.len() {
+    let foe = 3 - s.active;
+    let view = super::spatial::action_window(s, foe, false);
+    let home = geometry::find_target(&view, &format!("base-{}", s.active)).unwrap();
+    let mut raider = None;
+    let mut danger = 0.;
+    for v in view.units.iter().filter(|v| v.side() == foe) {
+        let risk = super::exchange::siege(
+            &view,
+            v,
+            &home,
+            super::threats::pressure(&view, v, &home, "", catalog),
+            catalog,
+        );
+        if let Some((score, landing)) = risk
+            && score > danger
+        {
+            danger = score;
+            raider = Some((v, landing));
+        }
+    }
+    let Some((raider, landing)) = raider else {
+        return;
+    };
+    let counter = super::spatial::action_window(s, s.active, true);
+    let Some(victim) = counter.unit(&raider.id) else {
+        return;
+    };
+    let mut moved = victim.fork();
+    moved.x = landing.x;
+    moved.y = landing.y;
+    let target = geometry::Target::from(&moved);
+    // 若对方还需移动，可先占住进攻落点，或者从安全位置瞄准该格。
+    for i in 0..commands.len() {
         let p = at(&commands[i]);
         u.x = p.x;
         u.y = p.y;
-        if safe(&u) {
-            if i > slot {
-                commands[slot..=i].rotate_right(1);
+        let range = super::spatial::stats_for(&counter, &u, catalog).range;
+        if geometry::distance(p, target.at) <= range + 2. * (u.size + victim.size - 2.)
+            && safe(&u)
+            && (p == landing
+                || super::threats::pressure(&counter, &u, &target, &victim.id, catalog) > 0.)
+        {
+            if i > 1 {
+                commands[1..=i].rotate_right(1);
             }
             break;
         }
@@ -254,18 +306,28 @@ fn expand_inner(
     }
     if raid && s.pending.is_empty() {
         let base = format!("base-{}", 3 - s.active);
-        if let Some((i, index)) = work.iter().enumerate().find_map(|(i, (g, _, _))| {
+        // 与 TS 一样先预检直攻，射手不能重复打基地时保留常规选择。
+        let mut shot = None;
+        'groups: for (i, (g, _, _)) in work.iter().enumerate() {
             if !g.family.ends_with(":attack") {
-                return None;
+                continue;
             }
-            g.commands
-                .iter()
-                .position(|cmd| cmd.target_id.as_deref() == Some(base.as_str()))
-                .map(|j| (i, j))
-        }) {
+            for (j, cmd) in g.commands.iter().enumerate() {
+                if cmd.target_id.as_deref() == Some(base.as_str())
+                    && super::spatial::with_queries(s, |q| {
+                        crate::options::inspect(s, s.active, cmd, ctx.catalog, q)
+                    })? != "invalid"
+                {
+                    shot = Some((i, j));
+                    break 'groups;
+                }
+            }
+        }
+        if let Some((i, index)) = shot {
             work.swap(0, i);
             work.truncate(1);
             work[0].0.commands.swap(0, index);
+            work[0].0.commands.truncate(1);
         }
     }
     if lean {
@@ -308,7 +370,7 @@ fn expand_inner(
             }
             let length = g.commands(s, ctx.catalog).len();
             if extreme && *index == 0 {
-                cover_deployment(s, &mut g.commands, ctx.catalog);
+                cover_deployment(s, &mut g.commands, lean, ctx.catalog);
             }
             if *index >= length {
                 continue;

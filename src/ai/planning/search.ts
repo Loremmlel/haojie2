@@ -1,10 +1,10 @@
 import { draftDecision } from './shrines';
 import { searchTurn, type Node } from './turn-tree';
 import { differentPlans, ReplyTree, rolloutValue } from './reply-tree';
-import { deploymentRows, other } from '../../engine/core/geometry';
-import { applyRuntimeCommand } from '../../engine/commands/game';
+import { basePoint, deploymentRows, distance, other } from '../../engine/core/geometry';
+import { applyRuntimeCommand, inspectCommand } from '../../engine/commands/game';
 import { importRuntimePosition } from '../../engine/runtime/position';
-import type { Command, GameState, Player } from '../../engine/types';
+import type { Command, GameState, Player, Point } from '../../engine/types';
 import {
   iterateCandidateGroups,
   attackCandidates,
@@ -13,8 +13,10 @@ import {
   type CandidateGroup,
 } from './candidates';
 import { DIFFICULTIES } from '../difficulty';
-import { analyzePayload, baseThreat, incoming } from '../evaluation/threats';
-import { template } from '../../engine/core/state';
+import { analyzePayload, attackPressure, baseThreat, incoming } from '../evaluation/threats';
+import { siege } from '../evaluation/exchange';
+import { actionWindow, statsFor } from '../evaluation/spatial';
+import { allegiance, asTarget, template } from '../../engine/core/state';
 import { evaluate, explainEvaluation, materialValue } from '../evaluation/evaluate';
 import { decisionOwner, imagined } from '../observation';
 import { structuredKey, structuredSeed } from '../simulation/structured-key';
@@ -84,7 +86,7 @@ function expectation(ctx: Context, out: Outcome[]): number {
   return mean - risk * out.reduce((v, o, i) => v + o.weight * Math.max(0, mean - scores[i]), 0);
 }
 /** 多张手牌连放时，威胁图按每次落子更新。保留挡线选项，并提前考虑能活到行动的落点。 */
-function coverDeployment(s: GameState, commands: Command[]) {
+function coverDeployment(s: GameState, commands: Command[], lean: boolean) {
   const first = commands[0];
   if (first?.type !== 'deploy' || first.charge || commands.length < 2) return;
   const card = s.hands[s.active].find((c) => c.id === first.cardId);
@@ -108,10 +110,37 @@ function coverDeployment(s: GameState, commands: Command[]) {
       ),
     );
   };
-  if (safe(first)) return;
-  const slot = baseThreat(s, s.active) >= s.bases[s.active] ? 1 : 0;
-  const index = commands.findIndex((c, i) => i > 0 && safe(c));
-  if (index > slot) commands.splice(slot, 0, ...commands.splice(index, 1));
+  if (!safe(first)) {
+    const slot = baseThreat(s, s.active) >= s.bases[s.active] ? 1 : 0;
+    const index = commands.findIndex((c, i) => i > 0 && safe(c));
+    if (index > slot) commands.splice(slot, 0, ...commands.splice(index, 1));
+  }
+  // 保留原本的首选，在第二个名额中比较能活到下回合、又能还击进攻者的落点。
+  if (lean || commands.length < 3) return;
+  const foe = other(s.active),
+    view = actionWindow(s, foe);
+  const home = { id: `base-${s.active}`, owner: s.active, ...basePoint(s.active) };
+  let raid: { id: string; at: Point; score: number } | undefined;
+  for (const v of view.units) {
+    if (allegiance(view, v) !== foe) continue;
+    const risk = siege(view, v, home, attackPressure(view, v, home));
+    if (risk && (!raid || risk.score > raid.score)) raid = { id: v.id, ...risk };
+  }
+  if (!raid) return;
+  const { id, at } = raid;
+  const counter = actionWindow(s, s.active, true);
+  const victim = counter.units.find((v) => v.id === id);
+  if (!victim) return;
+  const target = asTarget({ ...victim, x: at.x, y: at.y });
+  // 若对方还需移动，可先占住进攻落点，或者从安全位置瞄准该格。
+  const index = commands.findIndex((c) => {
+    const guard = { ...u, x: c.x!, y: c.y! };
+    if (guard.x === at.x && guard.y === at.y) return safe(c);
+    if (distance(guard, at) > statsFor(counter, guard).range + 2 * (guard.size + victim.size - 2))
+      return false;
+    return safe(c) && attackPressure(counter, guard, target, id) > 0;
+  });
+  if (index > 1) commands.splice(1, 0, ...commands.splice(index, 1));
 }
 /** 每次 yield 都是取消与协作调度边界；Worker 和主线程回退运行相同代码。 */
 function* expand(
@@ -133,7 +162,10 @@ function* expand(
     // 根需要保底合法命令，内部节点若在生成候选时到点，直接保留上一次完整估值。
     if (extreme && (lean || path.length) && stopped(ctx)) return [];
     if (base && group.family.endsWith(':attack')) {
-      const shot = group.commands.find((c) => c.targetId === base);
+      // 射手已打过基地时必须保留其他选择，不能因直攻候选非法而丢掉剩余推演。
+      const shot = group.commands.find(
+        (c) => c.targetId === base && inspectCommand(s, c).status !== 'invalid',
+      );
       if (shot) {
         work.length = 0;
         work.push({ family: group.family, commands: [shot], keep: 1, index: 0, accepted: 0 });
@@ -155,7 +187,7 @@ function* expand(
           resolved.some((c) => c.ultimate)
         )
           resolved = resolved.filter((c) => c.ultimate);
-        if (extreme) coverDeployment(s, resolved);
+        if (extreme) coverDeployment(s, resolved, lean);
         return resolved;
       },
       keep:

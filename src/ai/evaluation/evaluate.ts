@@ -390,8 +390,13 @@ export function explainEvaluation(s: GameState, side: Player, first?: Player): E
     if (!allegiance(s, u)) continue;
     const sign = u.owner === side ? 1 : -1;
     result.force += sign * unitValue(s, u, valueOf);
+    const position = first
+      ? strategicPosition(s, u, valueOf(u))
+      : placementValue(s, u, u, true, valueOf);
+    // 休眠随从要等到能行动才能兑现站位收益，若预计会被提前击杀就打折。
     result.position +=
-      sign * (first ? strategicPosition(s, u, valueOf(u)) : placementValue(s, u, u, true, valueOf));
+      sign *
+      (exposed.has(u.id) && statsFor(s, u).sleeping && position > 0 ? position * 0.5 : position);
     // 将明确的场面优势转化为对基地的接触压力，避免无休止地在附近换子。
     // 这是有界、对称的策略效用，并不保证每次推进都安全。
     const st = statsFor(s, u);

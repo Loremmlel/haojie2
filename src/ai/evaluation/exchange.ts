@@ -1,10 +1,54 @@
-import { basePoint, distance, other, topTarget } from '../../engine/core/geometry';
+import {
+  ALL_CELLS,
+  basePoint,
+  distance,
+  movementPath,
+  other,
+  topTarget,
+} from '../../engine/core/geometry';
 import { availableGuardians } from '../../engine/core/protection';
 import { allegiance, asTarget } from '../../engine/core/state';
-import { allPieces } from '../../engine/core/traits';
-import type { GameState, Player, Unit } from '../../engine/types';
+import { allPieces, hasTrait } from '../../engine/core/traits';
+import type { GameState, Player, Point, Target, Unit } from '../../engine/types';
 import { actionWindow, statsFor } from './spatial';
-import { attackPressure, hitPackets } from './threats';
+import { attackPressure, hitPackets, incoming, readyAttack } from './threats';
+
+/** 能留在基地旁持续开火的威胁更大。移动占用本次行动，只给下一轮的站位收益。 */
+export function siege(s: GameState, u: Unit, base: Target, direct: number) {
+  const pressure = (at: Unit, damage: number) =>
+    Math.min(50, damage) * (0.25 + Math.max(0, 1 - incoming(s, at) / at.hp));
+  if (direct > 0) return { score: pressure(u, direct), at: u };
+  const st = statsFor(s, u);
+  if (
+    st.attack <= 0 ||
+    st.move < 1 ||
+    u.mode !== 'none' ||
+    distance(u, base) > st.range + st.move + 2 * (u.size - 1) ||
+    !readyAttack(s, u)
+  )
+    return;
+  const straight = hasTrait(u, 13) && !u.silenced;
+  let best: { score: number; at: Point } | undefined;
+  for (const p of ALL_CELLS) {
+    if (
+      distance(p, base) > st.range + 2 * (u.size - 1) ||
+      distance(p, u) > st.move ||
+      !movementPath(s, u, p, st.move, straight)
+    )
+      continue;
+    const moved = { ...u, ...p };
+    const damage = attackPressure(s, moved, base);
+    if (damage <= 0) continue;
+    const score = pressure(moved, damage) * 0.6;
+    if (
+      !best ||
+      score > best.score ||
+      (score === best.score && distance(p, base) < distance(best.at, base))
+    )
+      best = { score, at: p };
+  }
+  return best;
+}
 
 /** 极难档更重视可以持续产生兵力、改判或滚动成长的随从，以及未消耗的保护。 */
 export function strategicPosition(s: GameState, u: Unit, asset: number): number {
@@ -116,10 +160,13 @@ export function offense(
   }
   const hp = s.bases[enemy];
   let fixed = 0,
-    free = 0;
+    free = 0,
+    sustained = 0;
   let spread: Map<number, number> | undefined;
   for (const [i, u] of attackers.entries()) {
-    const amount = readiness[i] * attackPressure(view, u, base);
+    const direct = attackPressure(view, u, base);
+    sustained += readiness[i] * (siege(view, u, base, direct)?.score ?? 0);
+    const amount = readiness[i] * direct;
     if (amount <= 0) continue;
     if (!spent.has(i)) free += amount;
     // 暴击的均伤达到基地余血不意味着必杀。只展开能由独立攻击完整描述的火力。
@@ -157,6 +204,6 @@ export function offense(
   const race = hp * 0.95 + Math.min(hp, 130) * 0.95 + Math.min(hp, 55) * 1.5;
   return {
     race: threat + Math.min(free, hp) * 0.65 - race,
-    exchange: gain * (urgent ? 0.67 : 0.36),
+    exchange: gain * (urgent ? 0.67 : 0.36) + sustained * 0.35,
   };
 }
