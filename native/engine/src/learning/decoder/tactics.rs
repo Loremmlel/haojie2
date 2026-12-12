@@ -12,7 +12,7 @@ mod tests {
         s.bases[2] = 10.;
         s.hands[1].push(serde_json::from_value(serde_json::json!({"id":"b","kind":8})).unwrap());
         crate::runtime::place_unit(&mut s, "u3", 2, 2., 7., "mage", &catalog);
-        let before = s.rng.clone();
+        let before = s.rng;
         let a = Decoder::new(&s, &catalog)
             .unwrap()
             .tactics(&s, &catalog)
@@ -41,6 +41,7 @@ struct Scan<'a> {
     actor: usize,
     base: String,
     at: Point,
+    detour: Option<Vec<Point>>,
     best: Tactics,
 }
 
@@ -79,10 +80,14 @@ impl Scan<'_> {
             "react" => direct || c.target_id.is_none() || s.summon_slots == -1.,
             "attack" => {
                 if let Some(path) = &c.path {
-                    // 普通指定目标保留自动路线。另查可避开反击者的朝基地最短穿透路线。
-                    return path
-                        .windows(2)
-                        .all(|p| distance(p[1], self.at) < distance(p[0], self.at));
+                    // 自动穿透之外也查绕开敌方占位的路径，避免直接穿过随机免伤或反击单位。
+                    return self
+                        .detour
+                        .as_ref()
+                        .is_some_and(|route| route.starts_with(path))
+                        || path
+                            .windows(2)
+                            .all(|p| distance(p[1], self.at) < distance(p[0], self.at));
                 }
                 direct || c.target_id.is_none() || source.is_some_and(|u| u.piercing())
             }
@@ -122,6 +127,7 @@ impl Decoder {
             actor,
             base: format!("base-{}", 3 - actor),
             at: base_point(3 - actor),
+            detour: None,
             best: Tactics::default(),
         };
         let sources = self.front(s, catalog, 0)?;
@@ -142,6 +148,17 @@ impl Decoder {
                 }
             });
             if possible {
+                scan.detour = self.nodes[p]
+                    .command
+                    .unit_id
+                    .as_deref()
+                    .and_then(|id| s.unit(id))
+                    .filter(|u| u.weapon("u28"))
+                    .and_then(|u| {
+                        let t = crate::geometry::find_target(s, &scan.base)?;
+                        let range = self.queries.attributes(s, u, catalog).range;
+                        crate::geometry::attack_path(s, u, &t, range, None, false)
+                    });
                 self.scan_tactics(&mut scan, &mut vec![p])?;
                 if scan.best.win.is_some() {
                     break;

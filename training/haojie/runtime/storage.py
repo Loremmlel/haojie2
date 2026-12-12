@@ -93,6 +93,7 @@ class TrainingSample:
     decision: bool = False
     unit_targets: np.ndarray | None = None
     policy_weight: float = 1.
+    course: bool = False
 
     def supervised(self):
         return (
@@ -236,7 +237,7 @@ class GameBuffer:
 
 
 class Replay:
-    source_bits = {"terminal": 1, "truncated": 2, "running": 4}
+    source_bits = {"terminal": 1, "truncated": 2, "running": 4, "course": 8}
     bootstrap_gamma = 0.98
 
     def __init__(
@@ -326,8 +327,9 @@ class Replay:
             index -= count
         raise RuntimeError("回放位置越界")
 
-    def batch(self, size, rng, *, balance=False):
+    def batch(self, size, rng, *, balance=False, course_fraction=0.):
         result = []
+        course_left = int(size * course_fraction)
         # 有库存时优先取最多两条真终局，另留四分之一批给不同的慢搜策略位置。
         policy = []
         counts = []
@@ -336,7 +338,8 @@ class Replay:
         if balance and size >= 4:
             terminal_slots = min(2, size // 4)
             for g in self.games:
-                if g["metadata"]["status"] == "running" and "soft_target" not in g["metadata"]:
+                if (g["metadata"]["status"] == "running" and not g["metadata"]["game"].get("course")
+                        and "soft_target" not in g["metadata"]):
                     for c in g["chunks"]:
                         if len(c["policy_rows"]):
                             total += len(c["policy_rows"])
@@ -347,7 +350,8 @@ class Replay:
             choice = int(rng.integers(len(self.games)))
             picked = None
             if len(result) < terminal_slots:
-                available = [j for j, g in enumerate(self.games) if g["metadata"]["winner"] is not None]
+                available = [j for j, g in enumerate(self.games) if g["metadata"]["winner"] is not None
+                             and not g["metadata"]["game"].get("course")]
                 if available:
                     choice = int(rng.choice(available))
             elif len(result) < terminal_slots + size // 4 and policy:
@@ -363,8 +367,15 @@ class Replay:
                         choice = next(j for j, item in enumerate(self.games) if item is g)
                         picked = (c, i)
                         break
+            if self.games[choice]["metadata"]["game"].get("course") and not course_left:
+                ordinary = [j for j,g in enumerate(self.games) if not g["metadata"]["game"].get("course")]
+                if not ordinary:
+                    break
+                choice = int(rng.choice(ordinary))
             game = self.games[choice]
             meta = game["metadata"]
+            course = bool(meta["game"].get("course"))
+            course_left -= int(course)
             chunk, i = picked or self._position(game, rng)
 
             def segment(key, offsets, index=i):
@@ -404,7 +415,7 @@ class Replay:
             )
             winner = meta["winner"]
             terminal = winner is not None
-            allow_soft = chunk["slow"][i] and not meta["game"].get("warmup")
+            allow_soft = chunk["slow"][i] and not meta["game"].get("warmup") and not course
             soft = meta.get("soft_target") if not terminal and allow_soft else None
             target = np.array([0.0, 1.0, 0.0], np.float32)
             weight = 0.0
@@ -413,9 +424,9 @@ class Replay:
                 target = np.eye(3, dtype=np.float32)[
                     1 if winner == "draw" else (0 if actor == winner else 2)
                 ]
-                weight = 1.0
+                weight = 0.25 if course else 1.0
                 meta["terminal_draws"] = meta.get("terminal_draws", 0) + 1
-                if meta["terminal_draws"] >= self.terminal_reuse:
+                if meta["terminal_draws"] >= (32 if course else self.terminal_reuse):
                     self._release(choice)
             elif soft or meta["status"] == "truncated":
                 if soft:
@@ -466,9 +477,10 @@ class Replay:
                 bool(chunk["choices"][i]),
                 unit_targets,
                 float(chunk["policy_weights"][i]),
+                course,
             )
             if sample.supervised():
-                source = (
+                source = "course" if course else (
                     "terminal" if terminal else "truncated" if soft else meta["status"]
                 )
                 bit = self.source_bits[source]

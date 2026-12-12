@@ -77,7 +77,12 @@ class Coordinator:
                 restored["buffer"] if restored else None,
             )
             opening = None
-            if restored is None and game.get("endgame"):
+            if restored is None and game.get("course"):
+                opening, metrics = self.trainer.course_opening()
+                self.writers[lane].metadata["initial_metrics"] = metrics
+                if game["ply_limit"]:
+                    game["ply_limit"] = int(opening["ply"]) + min(48, game["ply_limit"])
+            elif restored is None and game.get("endgame"):
                 pool = self.trainer.endgames
                 entry = pool[int(self.trainer.rng.integers(len(pool)))]
                 opening = entry["observation"]
@@ -90,7 +95,19 @@ class Coordinator:
 
     def fill(self, lane):
         restored = self.pending.popleft() if self.pending else None
-        game = restored["game"] if restored else self.trainer.game()
+        if restored:
+            game = restored["game"]
+        else:
+            t = self.trainer
+            quota = int(t.active_limit * t.course_fraction)
+            # 给首批自产中盘预留少数槽，不必等待第一盘 300 血长局自然结束。
+            count = sum(bool(g.get("course")) for g in self.active.values())
+            course = count < quota and bool(t.course_starts)
+            if (not course and count < quota and len(self.active) - count >= t.active_limit - quota
+                    and (not t.config.max_ply or t.config.max_ply > 8)
+                    and t.config.max_commands >= 64):
+                return
+            game = t.game(course=True) if course else t.game()
         if game is not None:
             self.assign(lane, game, restored)
 
@@ -150,9 +167,14 @@ class Coordinator:
             if kind == "slow":
                 trainer.stats["deep_commands" if record["deep"] else "local_commands"] += 1
             if "opening" in record:
-                recent = writer.metadata.setdefault("recent", [])
-                recent.append(dict(observation=record["opening"], metrics=record["info"]["metrics"]))
-                del recent[:-16]
+                entry = dict(observation=record["opening"], metrics=record["info"]["metrics"])
+                if writer.game.get("collect_endgame"):
+                    recent = writer.metadata.setdefault("recent", [])
+                    recent.append(entry)
+                    del recent[:-16]
+                if record.get("course_start") and trainer.course_fraction:
+                    trainer.course_starts.append(entry)
+                    del trainer.course_starts[:-64]
             if sample:
                 if sample["proven"]:
                     trainer.stats["proven_wins"] += 1
@@ -248,7 +270,8 @@ class Coordinator:
             "workers": status.get("threads", []),
         }
         self.trainer.stats.update(
-            active_games=len(self.active), queued_games=len(self.pending)
+            active_games=len(self.active), queued_games=len(self.pending),
+            course_active=sum(bool(g.get("course")) for g in self.active.values()),
         )
         if "queue_seconds" in status:
             self.trainer.stats["inference_queue_seconds"] = (

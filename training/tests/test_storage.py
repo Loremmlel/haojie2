@@ -270,6 +270,18 @@ class StorageTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "短展"):
             running.sample(empty_bundle(), batch[0].decisions, 1, 1, slow=False)
 
+    def test_course_is_capped_and_separate_from_true_positions(self):
+        ordinary = sample(GameBuffer(dict(id=1)), 1, 1)
+        course = sample(GameBuffer(dict(id=2, course=True, warmup=True)), 1, 1)
+        replay = Replay(games=[ordinary,course])
+        rows = replay.batch(32, np.random.default_rng(33), course_fraction=.25, balance=True)
+        self.assertEqual(sum(s.course for s in rows), 8)
+        self.assertTrue(all(s.value_weight == (.25 if s.course else 1.) for s in rows))
+        self.assertEqual(replay.contributions["terminal"]["draws"], 24)
+        self.assertEqual(replay.contributions["terminal"]["positions"], 1)
+        self.assertEqual(replay.contributions["course"]["draws"], 8)
+        self.assertFalse(any(r.course for r in replay.batch(16, np.random.default_rng(1))))
+
     def test_unit_targets_follow_public_ids_across_turns(self):
         writer = GameBuffer(dict(id=3))
         writer.sample(empty_bundle(8), [], 2, 10, unit_ids=["a", None, "b"])

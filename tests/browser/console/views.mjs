@@ -76,6 +76,7 @@ let state = {
       terminal: { games: 12, positions: 70, draws: 120, value_weight: 120 },
       truncated: { games: 9, positions: 54, draws: 61, value_weight: 13.25 },
       running: { games: 25, positions: 90, draws: 141, value_weight: 0 },
+      course: { games: 2, positions: 9, draws: 10, value_weight: 2.5 },
     },
   },
   running: true,

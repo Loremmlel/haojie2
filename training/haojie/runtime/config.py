@@ -48,6 +48,7 @@ class Config:
     fast_simulations: int = 4
     fast_step_limit: int = 1
     endgame_fraction: float = 0.2
+    course_fraction: float = 0.25
     depth: int = 2
     batch: int = 32
     inference_batch: int = 64
@@ -112,6 +113,8 @@ class Config:
             raise ValueError("一致性系数须在 0 到 0.2 内")
         if max(self.slow_search_fraction, self.endgame_fraction) > 1:
             raise ValueError("策略搜索和残局比例须在 0 到 1 内")
+        if self.course_fraction > 0.5:
+            raise ValueError("人工课程占比须在 0 到 0.5 内")
         if not self.deep_fraction <= self.deep_final_fraction <= 1:
             raise ValueError("初始深搜比例不得高于成熟深搜比例，两者至多为 1")
         if not 1 <= self.critical_multiplier <= 16:

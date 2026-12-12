@@ -550,7 +550,7 @@ export default function App() {
             <section className="evaluation replay-card" aria-labelledby="replay-heading">
               <div className="evaluation-heading">
                 <h2 id="replay-heading">回放贡献</h2>
-                <span className="eval-meta">按抽样时来源去重</span>
+                <span className="eval-meta">课程 {number(stat.course_active || 0, 0)} 局在途 · {number(stat.course_completed || 0, 0)} 局完成</span>
               </div>
               <div className="evaluation-table">
                 <table>
@@ -568,8 +568,10 @@ export default function App() {
                       terminal: '真终局',
                       truncated: '截断局',
                       running: '在途局',
+                      course: '人工课程',
                     }).map(([key, label]) => {
                       const source = stat.replay_sources[key];
+                      if (!source) return null;
                       return (
                         <tr key={key}>
                           <th scope="row">{label}</th>

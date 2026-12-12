@@ -104,11 +104,14 @@ impl Lane {
                 host.teacher_restore(&restored["teacher"]);
             }
         } else if let Some(opening) = input.get("opening").filter(|v| !v.is_null()) {
-            if game["endgame"] != true || game["opponent"] != "self" || game["evaluation"] == true {
-                return Err("只有自产残局自对弈可使用公开起点".into());
+            if (game["endgame"] == true) == (game["course"] == true)
+                || game["opponent"] != "self"
+                || game["evaluation"] == true
+            {
+                return Err("仅自产残局或低血量课程自对弈可使用公开起点".into());
             }
             host.start_from_public(opening)?;
-        } else if game["endgame"] == true {
+        } else if game["endgame"] == true || game["course"] == true {
             return Err("缺少残局公开起点".into());
         }
         let rng = Random::from_value(if restored.is_null() {
@@ -344,8 +347,20 @@ impl Lane {
         if truncation.is_some() {
             metadata["environment"] = self.host.snapshot();
         }
-        if self.game["collect_endgame"] == true && !self.done && info.ply != self.info.ply {
-            metadata["opening"] = self.host.public_opening()?;
+        if !self.done
+            && info.ply != self.info.ply
+            && self.game["opponent"] == "self"
+            && self.game["course"] != true
+            && self.game["endgame"] != true
+        {
+            let course = self.game["collect_course"] == true
+                && info.ply >= 8.
+                && (info.ply - 8.) % 5. == 0.
+                && self.host.public_state().units.len() >= 6;
+            if course || self.game["collect_endgame"] == true {
+                metadata["opening"] = self.host.public_opening()?;
+                metadata["course_start"] = json!(course);
+            }
         }
         if info.ply != self.info.ply && self.game["evaluation"] != true {
             let hp: std::collections::BTreeMap<_, _> = self

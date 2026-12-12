@@ -16,6 +16,7 @@ GPU_KEYS = (
     "updates",
     "trained_samples",
     "value_samples",
+    "course_value_samples",
     "soft_value_samples",
     "weighted_value_samples",
     "consistency_samples",

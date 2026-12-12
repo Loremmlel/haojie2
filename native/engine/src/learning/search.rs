@@ -702,7 +702,12 @@ impl Search {
                     Some(i) => i,
                     None => {
                         // 只在浅展冷启动鼓励探索确定的基地扣血，提供收官机会，不修改价值目标。
-                        let i = if self.warmup && self.tactics.damage > 0. && rng.random() < 0.5 {
+                        let i = if self.warmup
+                            && self.tactics.damage > 0.
+                            && node.root_rank(plan.winner(), completion, self.temperature, winning)
+                                != f64::INFINITY
+                            && rng.random() < 0.5
+                        {
                             0
                         } else {
                             plan.winner()

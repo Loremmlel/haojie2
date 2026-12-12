@@ -37,6 +37,7 @@ class Trainer:
         self.stats = defaultdict(int, commands=0, updates=0, completed=0, truncated=0)
         self.pool = Opponents()
         self.endgames = []
+        self.course_starts = []
         self.comparisons = deque(maxlen=64)
         self.stats.update(full_completed=0, endgame_completed=0, full_truncated=0, endgame_truncated=0,
                           slow_commands=0, deep_commands=0, local_commands=0, fast_commands=0,
@@ -66,6 +67,7 @@ class Trainer:
             self.stats.update(saved["stats"])
             self.pool = Opponents(saved["pool"])
             self.endgames = saved["endgames"]
+            self.course_starts = saved["course_starts"]
             self.published, self.next_game = saved["published"], saved["next_game"]
             self.rng.bit_generator.state = saved["rng"]
         elif path.exists() or any(self.models.iterdir()):
@@ -115,6 +117,18 @@ class Trainer:
                     (cfg.deep_final_fraction - cfg.deep_fraction) * self.maturity,
                     critical_multiplier=cfg.critical_multiplier)
 
+    @property
+    def course_fraction(self):
+        return self.config.course_fraction * (1. - self.maturity)
+
+    def course_opening(self):
+        entry = self.course_starts[int(self.rng.integers(len(self.course_starts)))]
+        # 修改公开起点的独立基地副本。裁判与搜索随机数在分配新局时分别绑定。
+        hp = self.rng.choice([20, 40, 80, 120], size=2).tolist()
+        opening = dict(entry["observation"], bases={"1": hp[0], "2": hp[1]})
+        metrics = [(hp[0] - hp[1]) / 40., *entry["metrics"][1:]]
+        return opening, metrics
+
     def curriculum(self):
         schedule = self.schedule()
         base = schedule["deep_fraction"]
@@ -132,16 +146,18 @@ class Trainer:
             maturity=self.maturity,
             deep_fraction=min(policy, base),
             critical_deep_fraction=min(policy, base * schedule["critical_multiplier"]),
+            course_fraction=self.course_fraction,
+            course_pool=len(self.course_starts),
         )
 
-    def game(self):
+    def game(self, *, course=False):
         number = self.next_game
         self.next_game += 1
-        endgame = bool(not self.warmup_active and self.endgames
+        endgame = bool(not course and not self.warmup_active and self.endgames
                        and self.rng.random() < self.config.endgame_fraction)
         version = (
             self.pool.choose(self.rng)
-            if not endgame and self.rng.random() < self.config.history_fraction
+            if not course and not endgame and self.rng.random() < self.config.history_fraction
             else None
         )
         history = version is not None and version != self.published
@@ -152,11 +168,14 @@ class Trainer:
             opponent="history" if history else "self",
             ply_limit=self.config.max_ply,
             endgame=endgame,
+            course=course,
+            collect_course=bool(self.course_fraction and not (history or endgame or course)),
             collect_endgame=bool(
                 self.config.endgame_fraction
                 and not self.warmup_active
                 and not history
                 and not endgame
+                and not course
             ),
         )
         if self.warmup_active:
@@ -189,7 +208,8 @@ class Trainer:
             4, cfg.batch, cfg.replay_games, cfg.workers * cfg.games_per_worker
         ):
             return []
-        batch = self.replay.batch(self.config.batch, self.rng, balance=not self.warmup_active)
+        batch = self.replay.batch(self.config.batch, self.rng, balance=not self.warmup_active,
+                                  course_fraction=self.course_fraction)
         # 内部确定胜招只补入策略行，不替换已抽到的终局，不获取信用或毕业计数。
         for _ in range(min(len(self.comparisons), len(batch) // 8)):
             extra = self.comparisons.popleft()
@@ -215,6 +235,9 @@ class Trainer:
             return
         game = event["game"]
         winner = event["winner"]
+        if game.get("course"):
+            self.stats["course_truncated" if winner is None else "course_completed"] += 1
+            return
         source = "endgame" if game.get("endgame") else "full"
         self.stats[source + ("_truncated" if winner is None else "_completed")] += 1
         recent = meta.pop("recent", [])
@@ -280,6 +303,7 @@ class Trainer:
                     rng=self.rng.bit_generator.state,
                     pool=self.pool.entries,
                     endgames=self.endgames,
+                    course_starts=self.course_starts,
                     published=self.published,
                     next_game=self.next_game,
                 )

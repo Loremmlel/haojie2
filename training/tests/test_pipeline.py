@@ -82,6 +82,78 @@ class PipelineTests(unittest.TestCase):
                     self.assertIsNone(row["info"]["winner"])
                     self.assertEqual(row["audit"]["visits"], 4)
 
+    def test_internal_win_only_supplies_policy_and_not_a_game_result(self):
+        with Environment(713) as env:
+            opening = env.call("observe")
+        opening.update(phase="play", summonSlots=0)
+        opening["bases"]["2"] = 40
+        opening["hands"]["1"] = [{"id":"b1","kind":8}, {"id":"b2","kind":8}]
+        config = dict(vars(self.config), temperature=0, deep_fraction=0, max_commands=1)
+        with NativePool(config, audit=True) as pool:
+            pool.assign(0, dict(self.game, endgame=True), opening=opening)
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                batch = pool.take_requests(1, wait_ms=2)
+                if batch:
+                    with batch:
+                        req, = batch.requests
+                        out = feedback(req)
+                        if req.op == "decode":
+                            features, ids, _ = req.arrays
+                            out = 10. * (features[:,18] + (ids[:,7] != 0))
+                        batch.reply([out], [17])
+                rows = pool.take_records()
+                if rows:
+                    pool.ack_records([0])
+                    break
+        row, = rows
+        self.assertIsNone(row["info"]["winner"])
+        self.assertEqual(row["truncation"], "command_limit")
+        self.assertFalse(row["sample"]["proven"])
+        extra = row["comparison"]
+        self.assertEqual(set(extra), {"bundle", "decisions"})
+        self.assertEqual(len(extra["bundle"][0]), 4)
+        self.assertEqual(len(row["sample"]["bundle"][0]), 5)
+        self.assertTrue(any(len(t)==96 and t.max()==1 for _,t,_ in extra["decisions"]))
+
+    def test_public_course_quota_restore_and_graduation_isolation(self):
+        from training.haojie.runtime.pipeline import Coordinator
+        with tempfile.TemporaryDirectory() as directory, Environment(17) as env:
+            cfg = tiny_trainer_config(workers=2, games_per_worker=4, warmup_games=1,
+                                      warmup_positions=1, deep_ramp_games=4)
+            trainer = Trainer(directory, cfg)
+            coord = Coordinator(trainer, Mock(), time.monotonic())
+            self.addCleanup(coord.checkpoint_writer.shutdown)
+            for i in range(8):
+                coord.fill(i)
+            self.assertEqual(len(coord.active), 6)
+            source = env.call("observe")
+            trainer.course_starts.append(dict(observation=source, metrics=[0., 1., 2., 3.]))
+            for i in (6, 7):
+                coord.fill(i)
+            self.assertEqual(sum(g["course"] for g in coord.active.values()), 2)
+            game = coord.active[7]
+            self.assertFalse(game["collect_course"] or game["collect_endgame"])
+            opening = coord.pool.assign.call_args.kwargs["opening"]
+            self.assertFalse(set(opening) & {"seed", "rng", "log", "events"})
+            self.assertEqual(source["bases"], {"1": 300, "2": 300})
+            self.assertTrue(set(opening["bases"].values()) <= {20,40,80,120})
+            initial = coord.writers[7].metadata["initial_metrics"]
+            self.assertEqual(initial, [(opening["bases"]["1"]-opening["bases"]["2"])/40.,1.,2.,3.])
+            for winner in [None, 1]:
+                trainer.event(dict(type="done",game=game,data={"metadata":{}},winner=winner))
+            self.assertEqual(trainer.stats["course_completed"], 1)
+            self.assertEqual(trainer.stats["course_truncated"], 1)
+            self.assertEqual(trainer.stats["completed"], 0)
+            coord.advance_curriculum()
+            self.assertTrue(trainer.warmup_active)
+            frozen = dict(trainer.initial, model=Network(tiny_config()).state_dict())
+            trainer.write_checkpoint(trainer.checkpoint_snapshot({}, frozen))
+            restored = Trainer(directory, cfg, resume=True)
+            self.assertEqual(restored.course_opening(), trainer.course_opening())
+            restored.stats["full_completed"] = 4
+            self.assertEqual(restored.course_fraction, 0.)
+
     def test_elastic_budget_and_hot_schedule(self):
         with tempfile.TemporaryDirectory() as tmp:
             trainer = Trainer(tmp, Config(deep_fraction=.02, deep_final_fraction=.12, deep_ramp_games=100))

@@ -345,6 +345,8 @@ impl Decoder {
                             children.push(self.push(next.clone(), stage));
                         }
                     }
+                    // 子节点已持有命令及后继索引，不再重复持有整组候选命令。
+                    self.completions[p.memo].branches = None;
                 }
                 Stage::Leaf => unreachable!(),
             }

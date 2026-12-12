@@ -39,6 +39,7 @@ def starting_positions(saved, *, midgame=False, commands=8, simulations=4):
         device=original.device,
         simulations=simulations,
         slow_search_fraction=1,
+        course_fraction=0,
         endgame_fraction=0,
         max_commands=commands,
     )
@@ -271,6 +272,7 @@ def execute(args):
         device=original_config.device,
         simulations=args.simulations or original_config.simulations,
         slow_search_fraction=1,
+        course_fraction=0,
         endgame_fraction=0,
         depth=original_config.depth,
         workers=args.workers,

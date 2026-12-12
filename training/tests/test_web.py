@@ -48,6 +48,7 @@ class WebTests(unittest.TestCase):
             {"fast_step_limit":97},
             {"fast_simulations":0},
             {"endgame_fraction":-1},
+            {"course_fraction":0.51},
             {"history_evaluation_games": 3},
             {"teacher_fraction": 0.2},
             {"workers": 128, "games_per_worker": 128},
