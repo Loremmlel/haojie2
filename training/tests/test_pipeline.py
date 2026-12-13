@@ -720,7 +720,7 @@ class PipelineTests(unittest.TestCase):
             ex.state_graphs = SimpleNamespace(model=ex.model, stats=GraphStats())
             with patch("training.haojie.runtime.gpu.StateGraphs", side_effect=torch.cuda.OutOfMemoryError) as create:
                 for version in (2, 3):
-                    self.assertIsNone(ex.bind_frozen_graphs(version, ex.model))
+                    self.assertIsNone(ex.bind_frozen_graphs(version, ex.model, 1))
             create.assert_called_once()
             self.assertEqual(ex.report()["cuda_graphs"]["state"]["fallback"], {"frozen_oom": 2})
 
@@ -778,6 +778,13 @@ class PipelineTests(unittest.TestCase):
             self.assertEqual(stats["frozen"]["switches"], 4)
             self.assertEqual(stats["frozen"]["reuse"], 3)
             self.assertEqual(list(ex.frozen_graphs.buckets), [(1, 8, 0)])
+            # 大批回退不能覆盖槽内版本或计为捕获。下一次小批仍可复用原图。
+            first = ex.frozen_graphs
+            self.assertIsNone(ex.bind_frozen_graphs(2, ex.inference_model(2), 4))
+            self.assertEqual(ex.frozen_version, 3)
+            self.assertIs(ex.bind_frozen_graphs(3, ex.inference_model(3), 3), first)
+            self.assertEqual(ex.frozen_switches, 4)
+            self.assertEqual(ex.report()["cuda_graphs"]["frozen"]["fallback"]["large_batch"], 1)
 
     def test_gpu_failure_records_original_error_without_checkpoint(self):
         from training.haojie.runtime.gpu import Executor

@@ -60,7 +60,7 @@ class Inference:
                     key = d.graph_b, d.graph_n, d.graph_m
                 else:
                     # 保留原 Eager 的实际形状，尤其不把分散的单局请求补齐到四局。
-                    graphs = self.bind_frozen_graphs(d.version, model)
+                    graphs = self.bind_frozen_graphs(d.version, model, b)
                     key = b, d.n, d.m
                 if graphs is not None:
                     result = graphs.evaluate(tensors, key, clone_context=False)

@@ -89,16 +89,21 @@ class Executor(Compute):
             self.state_graphs.publish(self.model)
         self.prune_models()
 
-    def bind_frozen_graphs(self, version, model):
+    def bind_frozen_graphs(self, version, model, count):
         # 历史对手和跨发布的在途根共用一个槽。只复制参数，策略头始终取自原冻结网络。
         if self.frozen_graphs is None and not self.frozen_oom:
             try:
                 # 发布图的骨架没有绑定 Rust 句柄，不能深拷贝带句柄的冻结网络。
-                self.frozen_graphs = StateGraphs(self.state_graphs.model)
+                self.frozen_graphs = StateGraphs(self.state_graphs.model, max_graphs=64)
             except torch.cuda.OutOfMemoryError:
                 self.frozen_oom = True
         if self.frozen_graphs is None:
             self.state_graphs.stats.miss("frozen_oom")
+            return None
+        # 1～3 条的历史批最常复用。发布切换期的较大批量按原形状直接跑，
+        # 避免短暂出现的 (B, N, M) 组合挤掉常用图，也不为它们切换槽内权重。
+        if count > 3:
+            self.frozen_graphs.stats.miss("large_batch")
             return None
         if version != self.frozen_version:
             self.frozen_graphs.publish(model)
