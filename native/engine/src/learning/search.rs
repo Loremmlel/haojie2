@@ -318,10 +318,13 @@ impl Node {
         (value + visits * mean) / (1. + visits)
     }
     fn targets(&self, completion: f64) -> Vec<Supervision> {
-        let mut delta: IndexMap<usize, Vec<f64>> = IndexMap::new();
+        let mut masses: IndexMap<usize, Vec<f64>> = IndexMap::new();
         let mut log_reach = HashMap::new();
         // 所有合法命令以混合完成值为基线，只回投实测叶相对基线的增量。
-        for (edge, gain) in self.edges.iter().zip(self.gains(completion)) {
+        for (index, edge) in self.edges.iter().enumerate() {
+            let gain = (ROOT_Q_SCALE * (edge.stats.q(completion) - completion)
+                + self.charge_adjustment(index))
+            .exp_m1();
             for path in &edge.paths {
                 // 先按原路径顺序登记标签，再从叶向根累乘条件质量，深前缀无需相除。
                 let mut log_mass = 0.;
@@ -329,33 +332,32 @@ impl Node {
                     let prefix = &self.prefixes[&p];
                     if prefix.prior.len() > 1 {
                         log_reach.insert(p, log_mass);
-                        delta
-                            .entry(p)
-                            .or_insert_with(|| vec![0.; prefix.prior.len()]);
+                        masses.entry(p).or_insert_with(|| prefix.prior.clone());
                     }
                     log_mass += prefix.prior[i].max(f64::MIN_POSITIVE).ln();
                 }
                 let mut change = gain;
                 for &(p, i) in path.path.iter().rev() {
                     change *= self.prefixes[&p].prior[i];
-                    if let Some(row) = delta.get_mut(&p) {
+                    if let Some(row) = masses.get_mut(&p) {
                         row[i] += change;
                     }
                 }
             }
         }
         // 前缀的目标质量正比于先验到达概率乘局部归一常数，公共根分母在步内约去。
-        let mut labels: Vec<_> = delta
+        self.adjust_stop(&mut masses);
+        let mut labels: Vec<_> = masses
             .into_iter()
-            .filter_map(|(p, d)| {
+            .filter_map(|(p, mut mass)| {
                 let prefix = &self.prefixes[&p];
-                let mass: Vec<_> = prefix
-                    .prior
-                    .iter()
-                    .zip(d)
-                    .map(|(base, d)| (base + d).max(0.))
-                    .collect();
+                for v in &mut mass {
+                    *v = v.max(0.);
+                }
                 let sum: f64 = mass.iter().sum();
+                if sum == 0. {
+                    return None;
+                }
                 let target: Vec<_> = mass.iter().map(|x| (x / sum) as f32).collect();
                 target
                     .iter()
@@ -705,7 +707,8 @@ impl Search {
                                 let paths = host.deployment_paths(source, &command, spread)?;
                                 if last && !paths.is_empty() {
                                     // 最后一个槽装不下整对时只取同格普通部署。未展开的概率仍在先验中。
-                                    self.proposals.extend(paths);
+                                    self.proposals.splice(..0, paths);
+                                    node.agenda.push(branch);
                                     continue;
                                 }
                                 self.proposals.extend(paths);

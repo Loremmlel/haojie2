@@ -87,6 +87,23 @@ class PipelineTests(unittest.TestCase):
             if kind == 1:
                 self.assertTrue(all(modes == {False, True} for modes in positions.values()))
 
+    def test_last_slot_prefers_the_same_square_without_paying_for_charge(self):
+        with Environment(713) as env:
+            view = env.call("observe")
+        view.update(phase="play", summonSlots=0)
+        view["hands"]["1"] = [{"id": "choice", "kind": 1}, {"id": "bomb", "kind": 8}]
+        second = []
+        for budget in (16, 4):
+            cfg = dict(vars(self.config), simulations=budget, temperature=1, step_limit=1)
+            with NativePool(cfg, audit=True) as pool:
+                pool.assign(0, dict(self.game, endgame=True), opening=view)
+                audit = command(pool, value=0)["audit"]
+            self.assertEqual(audit["visits"], budget)
+            self.assertEqual(audit["edges"][0]["command"]["type"], "cast")
+            second.append(audit["edges"][1]["command"])
+        self.assertTrue(second[0]["charge"])
+        self.assertEqual(second[1], dict(second[0], charge=False))
+
     def test_blast_clear_survives_high_base_prior(self):
         with Environment(713) as env:
             snap = env.call("snapshot")

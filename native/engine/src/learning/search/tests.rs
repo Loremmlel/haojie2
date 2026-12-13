@@ -811,6 +811,27 @@ fn stop_competes_against_continuation_and_supervises_the_source() {
         value: 1.,
     });
     assert_eq!(n.stop_decision(0, 1, None, 1.).winner, 1);
+
+    // 结束与另一种全局动作共用来源，两级先验均已舍入为 1，仍须保留极小的继续质量。
+    n.prefixes.get_mut(&0).unwrap().prior = vec![1., 3e-21, 5e-21];
+    n.prefixes.insert(
+        4,
+        Prefix {
+            options: Arc::default(),
+            prior: vec![1., 2e-21],
+        },
+    );
+    n.edges[0].paths[0].path.push((4, 0));
+    n.edges[0].paths[0].log_prior = 0.;
+    n.edges[1].paths[0].log_prior = 3e-21_f64.ln();
+    n.edges[1].stats.total = 0.;
+    n.stop.as_mut().unwrap().log_odds = 0.;
+    let rows = n.targets(0.);
+    assert_eq!(rows.len(), 2);
+    let src = &rows[0].target;
+    assert!((src[0] - 0.6).abs() < 1e-6);
+    assert!((src[1] - 0.15).abs() < 1e-6);
+    assert!((src[0] * rows[1].target[0] - 0.5).abs() < 1e-6);
 }
 
 #[test]

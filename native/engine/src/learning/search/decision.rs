@@ -122,31 +122,24 @@ impl Node {
         }
     }
 
-    // 先算继续组的改善质量，包含没被采样的先验。再按无噪声停止赔率回投完整命令。
-    pub(super) fn gains(&self, completion: f64) -> Vec<f64> {
-        let mut gains: Vec<_> = self
-            .edges
-            .iter()
-            .enumerate()
-            .map(|(i, e)| {
-                let q = e.stats.q(completion);
-                (ROOT_Q_SCALE * (q - completion) + self.charge_adjustment(i)).exp_m1()
-            })
-            .collect();
-        if let Some(decision) = &self.stop {
-            let p = self.edges[decision.stop].prior();
-            let rest = 1. - p
-                + self
-                    .edges
-                    .iter()
-                    .enumerate()
-                    .filter(|(i, _)| *i != decision.stop)
-                    .map(|(i, e)| e.prior() * gains[i])
-                    .sum::<f64>();
-            if p > 0. && rest > 0. {
-                gains[decision.stop] = (decision.log_odds.exp() * rest / p - 1.).max(-1. + 1e-14);
+    pub(super) fn adjust_stop(&self, masses: &mut super::IndexMap<usize, Vec<f64>>) {
+        let Some(d) = &self.stop else { return };
+        // 结束命令只有一条路径。逐层汇总其余分支，避免极高停手先验下 1 - p 舍入为零。
+        let path = &self.edges[d.stop].paths[0].path;
+        let mut rest = 0.;
+        for &(p, i) in path.iter().rev() {
+            if let Some(row) = masses.get_mut(&p) {
+                row[i] = self.prefixes[&p].prior[i] * rest;
+                rest = row.iter().sum();
             }
         }
-        gains
+        // 由根向下换算局部质量，保留与停手共享来源的其他动作及其改善比例。
+        let mut stop = rest * d.log_odds.exp();
+        for &(p, i) in path {
+            if let Some(row) = masses.get_mut(&p) {
+                row[i] += stop;
+                stop /= self.prefixes[&p].prior[i].max(f64::MIN_POSITIVE);
+            }
+        }
     }
 }
