@@ -28,6 +28,23 @@ mod tests {
     }
 
     #[test]
+    fn random_base_attack_must_win_on_every_roll() {
+        let (catalog, mut s) = crate::runtime::play_state(37);
+        crate::runtime::place_unit(&mut s, "1", 1, 5., 9., "u", &catalog);
+        let before = s.rng;
+        for (hp, proven) in [(20., true), (21., false)] {
+            s.bases[2] = hp;
+            let t = Decoder::new(&s, &catalog)
+                .unwrap()
+                .tactics(&s, &catalog)
+                .unwrap();
+            assert_eq!(t.win.is_some(), proven);
+            assert!(!t.path.is_empty());
+            assert_eq!(*before, *s.rng);
+        }
+    }
+
+    #[test]
     fn clear_and_face_are_separate_legal_blast_proposals() {
         let (catalog, mut s) = crate::runtime::play_state(37);
         s.hands[1].push(serde_json::from_value(serde_json::json!({"id":"bomb","kind":8})).unwrap());
@@ -124,7 +141,7 @@ impl Scan<'_> {
         }
     }
 
-    fn consider(&mut self, c: &Command, path: &[usize]) {
+    fn consider(&mut self, c: &Command, path: &[usize], queries: &mut crate::inspection::Queries) {
         // 空概率带使第一次需要随机数的结算立即停止。即使一次抽样碰巧获胜也不能认证。
         let ((next, _), drew) = crate::chance::track_draws(|| {
             crate::chance::using(&[], None, || {
@@ -143,9 +160,26 @@ impl Scan<'_> {
                 self.best.damage = damage;
                 self.best.path = path.to_vec();
             }
-        } else if drew && self.best.path.is_empty() && c.kind != "end" {
-            // 随机边只获得一次比较机会，后续使用真实模拟分布。
-            self.best.path = path.to_vec();
+        } else if drew {
+            // 暴击会掷骰，但输赢可能与骰点无关。面板仅用于筛选，必须由裁判完整枚举证明。
+            if c.kind == "attack"
+                && c.target_id.as_deref() == Some(self.base.as_str())
+                && let Some(u) = c.unit_id.as_deref().and_then(|id| self.state.unit(id))
+                && queries.attributes(self.state, u, self.catalog).attack
+                    >= self.state.bases[3 - self.actor]
+                && let Ok(d) =
+                    crate::ai::distribution::distribution(self.state, c, 8, None, self.catalog)
+                && !d.sampled
+                && !d.outcomes.is_empty()
+                && d.outcomes
+                    .iter()
+                    .all(|o| o.state.winner == Some(Winner::Side(self.actor)))
+            {
+                self.best.win = Some(c.clone());
+                self.best.path = path.to_vec();
+            } else if self.best.path.is_empty() && c.kind != "end" {
+                self.best.path = path.to_vec();
+            }
         }
     }
 
@@ -351,7 +385,7 @@ impl Decoder {
             let useful = scan.useful(&c);
             if leaf && useful {
                 if c.path.as_ref().is_none_or(|p| p.last() == Some(&scan.at)) {
-                    scan.consider(&c, path);
+                    scan.consider(&c, path, &mut self.queries);
                 }
             } else if !leaf && (useful || (c.kind == "attack" && c.path.is_none())) {
                 // 指定来向的攻击还差最后一层，不能把未完成的目标当作可执行命令。
