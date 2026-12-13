@@ -65,6 +65,7 @@ class EvaluationTests(unittest.TestCase):
         self.assertEqual(len({r["replay"] for r in results}), len(results))
         self.assertFalse(list(job.glob("*.tmp")))
         for result in results:
+            self.assertEqual(result["search_version"], "v9.1")
             self.assertNotIn("commands", result)
             self.assertEqual(result["truncation"], "command_limit")
             with gzip.open(job / result["replay"], "rt", encoding="utf-8") as stream:
@@ -76,6 +77,8 @@ class EvaluationTests(unittest.TestCase):
                     self.assertEqual((move["step"], move["actor"]), (step, info["actor"]))
                     self.assertEqual("search" in move, info["actor"] == result["learner"])
                     if "search" in move:
+                        self.assertIn("stop", move["search"])
+                        self.assertIsInstance(move["search"]["charge_trials"], int)
                         candidates = move["search"]["edges"]
                         self.assertIn(move["command"], [e["command"] for e in candidates])
                     self.assertNotRegex(json.dumps(move), '"(rng_after|seed|environment|snapshot)"')
@@ -124,6 +127,31 @@ class EvaluationTests(unittest.TestCase):
                 self.check_replays(job, results)
             finally:
                 shared.close()
+
+    def test_partial_v9_round_keeps_its_results_and_does_not_block_the_queue(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "history-evaluations"
+            old, new = root / "round-1", root / "round-2"
+            for job, count in ((old, 1), (new, 0)):
+                job.mkdir(parents=True)
+                manifest = dict(kind="history", games=2, opponents=[1], version=2)
+                atomic_json(job / "round.json", manifest)
+                atomic_json(job / "status.json", dict(state="queued", completed=count))
+            ledger = old / "results.jsonl"
+            original = '{"difficulty":"1","pair":0,"learner":1}\n'
+            ledger.write_text(original, encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "旧搜索"):
+                evaluate_round(old)
+            self.assertEqual(ledger.read_text(encoding="utf-8"), original)
+            self.assertEqual(read_evaluation(directory, "history-evaluations")["pending"], 1)
+            shared = Mock()
+            shared.launch.return_value.poll.return_value = None
+            schedule = HistoryEvaluationSchedule(directory, Config(), shared)
+            try:
+                schedule.tick()
+                shared.launch.assert_called_once_with(new, manifest)
+            finally:
+                schedule.close()
 
     def test_shared_round_hands_off_unfinished_pairs_and_resumes(self):
         torch.set_num_threads(1)
@@ -390,6 +418,7 @@ class EvaluationTests(unittest.TestCase):
                 manifests = [c.args[1] for c in shared.launch.call_args_list]
                 self.assertNotEqual(manifests[0]["seed"], manifests[1]["seed"])
                 self.assertEqual([m["simulations"] for m in manifests], [16,16])
+                self.assertTrue(all(m["search_version"] == "v9.1" for m in manifests))
             finally:
                 schedule.close()
 

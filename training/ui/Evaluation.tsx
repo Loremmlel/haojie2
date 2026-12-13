@@ -22,6 +22,7 @@ type Score = {
 export type EvaluationStatus = {
   state: string;
   version?: number;
+  search_version?: string;
   started_at: number;
   completed?: number;
   total?: number;
@@ -97,8 +98,8 @@ export function Evaluation({
           <span className="eval-meta">
             {status ? (
               <>
-                v{status.version ?? '—'} · {status.completed ?? 0} /{' '}
-                {status.total ?? (history ? 0 : 12)} 局
+                搜索 {status.search_version ?? 'v9'} · v{status.version ?? '—'} ·{' '}
+                {status.completed ?? 0} / {status.total ?? (history ? 0 : 12)} 局
                 {history && (
                   <>
                     {' '}

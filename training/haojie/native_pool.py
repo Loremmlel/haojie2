@@ -10,6 +10,7 @@ import math
 import numpy as np
 
 from .native import POLICY_WIDTH, library
+from .runtime.config import SEARCH_VERSION
 
 
 def rng_transport(state, to_native):
@@ -242,6 +243,12 @@ class NativePool:
         self.handle = self.lib.hc_pool_new(data, len(data))
         if not self.handle:
             raise RuntimeError("原生线程池初始化失败")
+        try:
+            if self.control("status").get("search_version") != SEARCH_VERSION:
+                raise RuntimeError(f"原生搜索版本不匹配，请重建 {SEARCH_VERSION} 原生库")
+        except BaseException:
+            self.close()
+            raise
 
     def control(self, op, **args):
         data = json.dumps(

@@ -13,7 +13,7 @@ import torch
 from ..native import Environment
 from ..model import Network, ModelConfig
 from .opponents import Opponents
-from .config import CHECKPOINT_FORMAT, Config
+from .config import CHECKPOINT_FORMAT, SEARCH_VERSION, Config
 from .storage import CheckpointPickle, Replay, TrainingSample, atomic_json, replace_saved_file
 
 WARMUP_SIMULATIONS = 4
@@ -64,6 +64,14 @@ class Trainer:
                 raise ValueError("续训架构必须与检查点一致")
             self.initial = {k: saved[k] for k in self.initial}
             self.saved_workers = saved["workers"]
+            previous_search = saved.get("search_version", "v9")
+            if previous_search == "v9":
+                # 只丢弃旧选招规则下的继承统计。保留正式局面、重复历史与根预算签，从根前随机流重算。
+                for lanes in self.saved_workers.values():
+                    for lane in lanes:
+                        lane.pop("tree", None)
+            elif previous_search != SEARCH_VERSION:
+                raise ValueError(f"不支持该检查点的搜索版本 {previous_search}")
             self.warmup_active = saved["warmup_active"]
             self.stats.update(saved["stats"])
             self.search_costs.extend(saved["search_costs"])
@@ -334,6 +342,7 @@ class Trainer:
             **copy.deepcopy(
                 dict(
                     format=CHECKPOINT_FORMAT,
+                    search_version=SEARCH_VERSION,
                     config=asdict(self.config),
                     warmup_active=self.warmup_active,
                     workers=compact,
@@ -374,6 +383,7 @@ class Trainer:
         minutes = max(elapsed, 0.001) / 60
         value = dict(
             self.stats,
+            search_version=SEARCH_VERSION,
             compute=dict(
                 **self.cost_summary(),
                 encodes_per_command=delta("root_encodes") / max(1, delta("commands")),

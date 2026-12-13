@@ -18,7 +18,7 @@ from training.haojie.native import ACTION_FEATURES
 from training.haojie.transfer import export_run
 from training.haojie.runtime.storage import GameBuffer, Replay, Weights, atomic_json
 from training.haojie.runtime.trainer import Trainer
-from training.tests.helpers import empty_bundle, tiny_config, tiny_trainer_config
+from training.tests.helpers import empty_bundle, equal_tree, tiny_config, tiny_trainer_config
 
 
 def sample(writer, step=1, winner=None):
@@ -314,13 +314,26 @@ class StorageTests(unittest.TestCase):
             path = Path(tmp) / "checkpoint.pt"
             a = torch.load(path, map_location="cpu", weights_only=False)
             self.assertEqual(a["stats"]["updates"], 2)
+            self.assertEqual(a.pop("search_version"), "v9.1")
+            # 无搜索标记的 v9 保存点可以原位恢复，唯独不继承旧边上的访问数。
+            for lanes in a["workers"].values():
+                for lane in lanes:
+                    lane["tree"] = {"old_search": True}
+            torch.save(a, path)
             t = Trainer(tmp, cfg, resume=True)
+            for index, lanes in t.saved_workers.items():
+                for lane, saved in zip(lanes, a["workers"][index], strict=True):
+                    self.assertNotIn("tree", lane)
+                    equal_tree(lane, {k: v for k, v in saved.items() if k != "tree"}, exact=True)
+            equal_tree(t.initial["optimizer"], a["optimizer"], exact=True)
             self.assertFalse(t.replay.games)
             self.assertEqual(t.replay.contributions, a["stats"]["replay_sources"])
             for key, v in a["optimizer"]["master"].items():
                 self.assertTrue(torch.equal(v, t.initial["optimizer"]["master"][key]))
             t.run()
             b = torch.load(path, map_location="cpu", weights_only=False)
+            self.assertEqual(b["search_version"], "v9.1")
+            equal_tree(Trainer(tmp, cfg, resume=True).saved_workers, b["workers"], exact=True)
             self.assertEqual(b["stats"]["updates"], 4)
             name = "norm.weight"
             self.assertTrue(

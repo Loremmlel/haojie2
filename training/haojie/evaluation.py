@@ -17,7 +17,7 @@ from .model import Network, device_for_bf16
 from .native_pool import NativePool
 from .profiling import Profile
 from .runtime.compute import Inference
-from .runtime.config import CHECKPOINT_FORMAT, Config
+from .runtime.config import CHECKPOINT_FORMAT, SEARCH_VERSION, Config
 from .runtime.storage import atomic_json, replace_saved_file
 
 def checkpoint_weights(saved):
@@ -423,6 +423,8 @@ def _review_move(record):
                 "inherited", "max_depth", "proven", "proposed", "edges",
             )
         }
+        move["search"]["stop"] = audit["stop"]
+        move["search"]["charge_trials"] = audit["charge_trials"]
     return move
 
 
@@ -446,6 +448,11 @@ def evaluate_round(directory, shared=None):
     ledger = directory / "results.jsonl"
     status["results"] = round_results(directory)
     status["completed"] = len(status["results"])
+    if any(r.get("search_version") != SEARCH_VERSION for r in status["results"]):
+        if status["completed"] == status["total"]:
+            return True
+        raise ValueError("不能向旧搜索轮次补写新算法的对局，请另开一轮")
+    status["search_version"] = SEARCH_VERSION
 
     def game_key(row):
         return row["difficulty"], row["pair"], row["learner"]
@@ -477,7 +484,8 @@ def evaluate_round(directory, shared=None):
     def write_result(output, row, result):
         record = {k: v for k, v in row.items() if k not in ("left", "right")}
         record.update(
-            result, version=manifest["version"], simulations=manifest["simulations"]
+            result, version=manifest["version"], simulations=manifest["simulations"],
+            search_version=SEARCH_VERSION,
         )
         record.pop("commands", None)
         key = game_key(row)
@@ -675,6 +683,7 @@ def evaluate(args):
                 "source_checkpoint": args.checkpoint,
                 "opponent": args.opponent if scripted else str(frozen_other),
                 "dtype": "bfloat16",
+                "search_version": SEARCH_VERSION,
             }
             output.write(json.dumps(record) + "\n")
             output.flush()

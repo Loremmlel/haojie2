@@ -16,7 +16,7 @@ from ..profiling import Profile, TraceWindow
 from .gpu import Executor, Local, InferenceWaves
 from .evaluation import EvaluationSchedule, HistoryEvaluationSchedule, SharedRounds
 from .storage import GameBuffer, atomic_json
-from .config import HOT_FIELDS, SEARCH_FIELDS
+from .config import HOT_FIELDS, SEARCH_FIELDS, SEARCH_VERSION
 from .trainer import DEFAULT_STEP_LIMIT
 
 
@@ -353,6 +353,7 @@ class Coordinator:
                         "directory": str(trainer.directory),
                         "config": asdict(config),
                         "runtime": "native-thread-pool",
+                        "search_version": SEARCH_VERSION,
                         "curriculum": trainer.curriculum(),
                         **trainer.description,
                     },

@@ -12,6 +12,15 @@ import threading
 
 import psutil
 
+from .config import SEARCH_VERSION
+
+
+def _runnable(status):
+    # 旧版已开打的镜像对保留原记录，不能反复占住历史评测队首。
+    return status["state"] == "queued" and (
+        not status.get("completed") or status.get("search_version") == SEARCH_VERSION
+    )
+
 
 def read_evaluation(directory, folder="evaluations"):
     path = Path(directory) / folder / "status.json"
@@ -23,7 +32,7 @@ def read_evaluation(directory, folder="evaluations"):
         queued = []
         for job in sorted(path.parent.glob("round-*/round.json")):
             item = json.loads(job.with_name("status.json").read_text(encoding="utf-8"))
-            if item["state"] == "queued":
+            if _runnable(item):
                 queued.append(item)
         if status is None and queued:
             status = queued[0]
@@ -231,6 +240,7 @@ class EvaluationSchedule:
         self.round_index += 1
         manifest = {
             "round_index": self.round_index,
+            "search_version": SEARCH_VERSION,
             "version": frozen["version"],
             "started_at": time.time(),
             "seed": (self.config.seed ^ 0xE7A1) + self.round_index,
@@ -276,6 +286,7 @@ class HistoryEvaluationSchedule:
         # 把配置也冻结在归档时；稍后启动不受运行中参数修改影响。
         manifest = dict(
             kind="history",
+            search_version=SEARCH_VERSION,
             version=version,
             opponents=opponents,
             started_at=time.time(),
@@ -327,7 +338,7 @@ class HistoryEvaluationSchedule:
                 status = json.loads(
                     path.with_name("status.json").read_text(encoding="utf-8")
                 )
-                if status["state"] == "queued":
+                if _runnable(status):
                     manifest = json.loads(path.read_text(encoding="utf-8"))
                     self.process = (
                         self.shared.launch(path.parent, manifest)
