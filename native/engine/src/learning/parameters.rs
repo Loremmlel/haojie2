@@ -7,6 +7,63 @@ use crate::{
 use std::borrow::Cow;
 use std::rc::Rc;
 
+// 同一不可变局面先排除几何上不可能完成的组合。继承技能有资源投影，仍走通用预检。
+fn skill_target(
+    s: &State,
+    c: &Command,
+    action: &str,
+    t: &geometry::Target,
+    catalog: &Catalog,
+    queries: &mut Queries,
+) -> bool {
+    if !matches!(
+        action,
+        "dash" | "siphon" | "hook" | "sacrifice" | "sacrifice-summon"
+    ) {
+        return true;
+    }
+    let Some(u) = c.unit_id.as_deref().and_then(|id| s.unit(id)) else {
+        return false;
+    };
+    let range = queries.attributes(s, u, catalog).range;
+    match action {
+        "dash" => {
+            let mut moved = u.fork();
+            moved.x = c.x.unwrap();
+            moved.y = c.y.unwrap();
+            // 原位置的遮挡语义与正式神行突袭一致，只移动射程查询的来源。
+            return geometry::attack_path(s, &moved, t, range, None, false).is_some();
+        }
+        "siphon" => {
+            if c.target_id.as_deref() == Some(t.id.as_str())
+                || (t.owner != u.owner && !geometry::top_target(s, t, catalog))
+            {
+                return false;
+            }
+        }
+        "hook" => {
+            if !geometry::top_target(s, t, catalog)
+                || t.unit
+                    .as_ref()
+                    .is_none_or(|v| catalog.traits.hook_immune(v))
+            {
+                return false;
+            }
+        }
+        _ => {
+            if t.id == u.id
+                || u.max_hp < catalog.combat.sacrifice_max_hp_cost
+                || t.unit.as_ref().is_none_or(|v| {
+                    v.kind.is("u25") || (action == "sacrifice-summon" && !v.kind.is("14"))
+                })
+            {
+                return false;
+            }
+        }
+    }
+    queries.attacks.path(s, u, t, range, None, false).is_some()
+}
+
 pub(super) fn needs_direction(s: &State, c: &Command) -> bool {
     c.unit_id
         .as_deref()
@@ -124,6 +181,9 @@ pub(super) fn expand(
                 {
                     continue;
                 }
+                if !skill_target(s, c, &action.id, &t, catalog, queries) {
+                    continue;
+                }
                 let mut next = c.clone();
                 match step.field {
                     "secondId" => next.second_id = Some(t.id),
@@ -151,6 +211,22 @@ pub(super) fn expand(
                     c.material_ids.as_deref().unwrap_or(&[]),
                     catalog,
                 )
+            } else if action.id == "dash" {
+                let Some(u) = c.unit_id.as_deref().and_then(|id| s.unit(id)) else {
+                    return Ok(values);
+                };
+                // 落点与目标无关。先做一次六格广搜，再按原棋盘顺序展开。
+                let field = geometry::MovementField::new(u, 6., false, |at| {
+                    geometry::can_place(s, u, at, catalog)
+                });
+                geometry::all_cells().filter(|&at| field.has(at)).collect()
+            } else if action.id == "hook" {
+                let Some(v) = c.target_id.as_deref().and_then(|id| s.unit(id)) else {
+                    return Ok(values);
+                };
+                geometry::all_cells()
+                    .filter(|&at| at != v.at() && geometry::can_place(s, v, at, catalog))
+                    .collect()
             } else if action.id == "giant" && c.target_id.is_some() {
                 s.unit(c.target_id.as_deref().unwrap())
                     .map(|u| geometry::expansion_anchors(s, u, catalog))

@@ -70,6 +70,7 @@ pub struct Decoder {
     nodes: Vec<Node>,
     queries: Queries,
     completions: Vec<Completion>,
+    revival_points: std::collections::HashMap<(usize, String), Vec<crate::model::Point>>,
 }
 
 impl Decoder {
@@ -101,6 +102,7 @@ impl Decoder {
             })
             .collect();
         Ok(Self {
+            revival_points: Default::default(),
             completions: (0..actions.len()).map(|_| Completion::default()).collect(),
             actions,
             steps,
@@ -141,15 +143,49 @@ impl Decoder {
             return Ok(branches.clone());
         }
         let last = p.offset + 1 == self.steps[p.action].len();
-        let choices = super::parameters::expand(
-            s,
-            c,
-            &self.actions[p.action],
-            self.steps[p.action][p.offset],
-            last,
-            catalog,
-            &mut self.queries,
-        )?;
+        // 只有规则预检能完整判定时才跨同模板亡者共享落点，濒死施法仍逐条裁决。
+        let revival = (last && self.actions[p.action].id == "revive")
+            .then(|| {
+                s.deaths
+                    .iter()
+                    .find(|r| r["id"].as_str() == c.death_id.as_deref())
+            })
+            .flatten()
+            .map(|r| (p.action, crate::preparation::kind(&r["kind"]).key()));
+        if let Some(key) = &revival
+            && !self.revival_points.contains_key(key)
+            && let Some(points) =
+                options::points(s, crate::runtime::viewer(s), c, catalog, &mut self.queries)?
+            && points.iter().all(|(_, status)| *status == "available")
+        {
+            self.revival_points
+                .insert(key.clone(), points.into_iter().map(|(at, _)| at).collect());
+        }
+        let choices = if let Some(points) = revival.and_then(|k| self.revival_points.get(&k)) {
+            points
+                .iter()
+                .map(|at| {
+                    (
+                        Command {
+                            x: Some(at.x),
+                            y: Some(at.y),
+                            ..c.clone()
+                        },
+                        false,
+                    )
+                })
+                .collect()
+        } else {
+            super::parameters::expand(
+                s,
+                c,
+                &self.actions[p.action],
+                self.steps[p.action][p.offset],
+                last,
+                catalog,
+                &mut self.queries,
+            )?
+        };
         let first = self.completions.len();
         self.completions
             .resize_with(first + choices.len(), Completion::default);
@@ -485,6 +521,67 @@ impl Decoder {
 mod tests {
     use super::*;
     use crate::runtime::{place_unit, play_state};
+
+    #[test]
+    fn skill_pruning_preserves_ordered_legal_leaves() {
+        for k in ["21", "7", "14", "u14", "u19"] {
+            let (catalog, mut s) = play_state(35);
+            let u = place_unit(&mut s, k, 1, 4., 6., "caster", &catalog);
+            if k == "21" {
+                u.reserve.charge = 2.;
+                u.reserve.ready_charge = 2.;
+                u.reserve.charge_type = crate::model::ChargeMode::parse("skill");
+            }
+            for (id, kind, p, x, y) in [
+                ("cannon", "14", 1, 3., 6.),
+                ("foe", "17p", 2, 4., 8.),
+                ("friend", "2", 1, 5., 6.),
+                ("block", "5", 2, 6., 7.),
+                ("far", "1", 2, 8., 12.),
+                ("neutral", "grave", 2, 4., 5.),
+            ] {
+                place_unit(&mut s, kind, p, x, y, id, &catalog);
+            }
+            for (id, kind) in [("d1", 1), ("d2", 1), ("d3", 5)] {
+                Rc::make_mut(&mut s.deaths)
+                    .push(Rc::new(json!({"id":id,"kind":kind,"owner":1,"ply":4})));
+            }
+            let view = crate::runtime::public_view(&s, 1).unwrap();
+            let s = view.position();
+            let leaves = |reference: bool| {
+                let mut d = Decoder::new(s, &catalog).unwrap();
+                if reference {
+                    // 仅关闭训练端的组合域捷径，保留原始参数序和完整规则预检。
+                    for a in &mut d.actions {
+                        if a.command.unit_id.as_deref() == Some("caster")
+                            && a.command.kind == "skill"
+                        {
+                            a.id = "unpruned".into();
+                        }
+                    }
+                }
+                let mut queue = vec![0];
+                let mut leaves = vec![];
+                while let Some(id) = queue.pop() {
+                    let f = d.front(s, &catalog, id).unwrap();
+                    for (next, c) in f.children.iter().zip(&f.commands).rev() {
+                        if c.unit_id.as_deref() == Some("caster")
+                            && (f.stage == 0 || c.kind == "skill")
+                        {
+                            queue.push(*next);
+                        }
+                    }
+                    if let Some(c) = f.command {
+                        leaves.push(serde_json::to_value(c).unwrap());
+                    }
+                }
+                leaves
+            };
+            let expected = leaves(true);
+            assert!(!expected.is_empty(), "{k}");
+            assert_eq!(leaves(false), expected, "{k}");
+        }
+    }
 
     #[test]
     fn attacks_have_one_representation_per_selectable_direction() {
