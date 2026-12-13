@@ -22,7 +22,7 @@ Linux 对应使用 `training/.venv/bin/python`。规则库默认为 `artifacts/n
 
 ## 运行与恢复
 
-在仓库根目录运行。新建时选择空目录，续训时使用同一目录。升级 v9.1.2 前保存停止训练并退出旧服务，按上文重建原生库。重开控制台选中原 v9、v9.1 或 v9.1.1 训练，点击“继续训练”，控制台自动移除 `STOP`。下列三行分别用于新建、命令行续训和启动控制台，按需选一行。
+在仓库根目录运行。新建时选择空目录，续训时使用同一目录。v9.1.3 只更新 Python 推理运行时，已使用 v9.1.2 原生库的训练可直接继续，保留在途搜索树。控制台与检查点仍显示搜索版本 v9.1.2。从更早版本升级时先保存停止训练并退出旧服务，按上文重建原生库。控制台选中原训练，点击“继续训练”，会自动移除 `STOP`。下列三行分别用于新建、命令行续训和启动控制台，按需选一行。
 
 ```powershell
 training/.venv/Scripts/python.exe -B -m training.haojie run --directory artifacts/selfplay-v9
@@ -102,4 +102,4 @@ foreach ($budget in 16,4) {
 
 使用 `--execute --feedback <文件>` 可运行单组，`--save-numerics <文件>` 与 `--compare-numerics <文件>` 分别记录、核对确定性 CUDA 下的正式命令、监督、随机状态、网络与完整优化器状态。普通吞吐使用正常的 CUDA 算子。独立剖析可在真实检查点副本上设置 `HAOJIE_PROFILE=1`、`HAOJIE_TRACE=<trace.json>` 后运行限时续训。
 
-学习步使用 Eager，活跃发布版推理默认自动分桶，重复出现的形状才捕获 CUDA Graph。训练用 Python 桥与原生库须来自同一版源码，批量 ABI 改动后需要重新构建原生库。本机验收数据见[训练状态](../docs/ai/STATUS.md)。
+学习步使用 Eager，活跃发布版推理默认自动分桶，历史对手与旧发布根共用独立的 1～3 条小批量图缓存。总计见 `cuda_graphs.state`，冻结槽明细见 `cuda_graphs.frozen`。训练用 Python 桥与原生库须匹配，批量 ABI 改动后需要重新构建原生库。详见[状态图](../docs/ai/TRAINING-RUNTIME.md#状态图)与[本机验收数据](../docs/ai/STATUS.md)。
