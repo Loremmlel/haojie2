@@ -589,7 +589,7 @@
   margin-top: 4px;
 }
 
-/* 右栏：回放贡献 + 手工/历史评测 + 运行记录，本地独立滚动 */
+/* 右栏的回放、价值监控、评测和运行记录独立滚动。 */
 .overview-pane {
   min-width: 0;
   min-height: 0;
@@ -680,6 +680,34 @@
 .evaluation tbody tr:last-child th,
 .evaluation tbody tr:last-child td {
   border-bottom: 0;
+}
+.value-metrics {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 4px 10px;
+  color: var(--text-secondary);
+  font-size: 11px;
+}
+.value-metrics b {
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+}
+.value-games {
+  max-height: 225px;
+}
+.value-games thead {
+  position: sticky;
+  top: 0;
+  background: var(--panel);
+}
+.value-deep {
+  border-top: 1px solid var(--line);
+  margin-top: 9px;
+  padding-top: 9px;
+}
+.value-monitor .evaluation-table {
+  margin-top: 5px;
 }
 .verdict-ahead {
   color: var(--teal);

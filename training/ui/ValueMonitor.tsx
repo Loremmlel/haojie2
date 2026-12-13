@@ -1,0 +1,154 @@
+import { number } from './charts';
+
+type Pair = { games: number; roots: number; before: number | null; after: number | null };
+type Game = {
+  game: number;
+  kind: 'full' | 'endgame' | 'history';
+  winner: 1 | 2 | 'draw';
+  partial: boolean;
+  positions: number;
+  p1: number;
+  brier: number;
+  wrong99: number | null;
+};
+type Monitor = {
+  games: number;
+  recent: Game[];
+  brier: number | null;
+  saturated: number | null;
+  wrong99: number | null;
+  top4_share: number | null;
+  live: { roots: number; v: number | null; q: number | null; gap: number | null };
+  deep: Pair;
+  first: Pair;
+  error: string | null;
+};
+
+const percent = (p: number | null) => (p == null ? '—' : `${number(100 * p, 1)}%`);
+const source = { full: '开局', endgame: '分叉', history: '历史' };
+const result = { 1: '一号胜', 2: '二号胜', draw: '和棋' };
+
+export function ValueMonitor({ data }: { data: Monitor }) {
+  const { live, recent } = data;
+  const worst = recent.reduce<Game | undefined>(
+    (a, b) => (!a || b.brier > a.brier ? b : a),
+    undefined,
+  );
+  return (
+    <section className="evaluation value-monitor" aria-labelledby="value-heading">
+      <div className="evaluation-heading">
+        <h2 id="value-heading">价值校准</h2>
+        <span className="eval-meta">近 {data.games} 局自然终局 · 每局等权</span>
+      </div>
+      {data.games ? (
+        <div className="value-metrics">
+          <span title="预测胜分与终局结果的均方误差，越低越好">
+            Brier 误差 <b>{number(data.brier, 4)}</b>
+          </span>
+          <span title="预期胜分至少 99% 或至多 1% 的位置占比">
+            极端置信 <b>{percent(data.saturated)}</b>
+          </span>
+          <span title="以至少 99% 押中负方的位置占全部位置的比例，排除和棋">
+            高置信判反 <b>{percent(data.wrong99)}</b>
+          </span>
+        </div>
+      ) : (
+        <p className="eval-empty">等待正式自对弈自然结束，截断和人工课程不计入误差。</p>
+      )}
+      {worst && (
+        <details className="evaluation-games">
+          <summary>
+            逐局明细 · 误差最高 #{worst.game}（{number(worst.brier, 4)}）
+          </summary>
+          <div className="eval-foot">
+            {data.top4_share != null && <>误差最高的四局占总误差 {percent(data.top4_share)}。 </>}
+            按结束时间倒序，* 表示从旧保存点接手，仅统计接手后的预测。
+          </div>
+          <div className="evaluation-table value-games" tabIndex={0} aria-label="最近自然终局">
+            <table>
+              <thead>
+                <tr>
+                  <th>局号</th>
+                  <th>结果</th>
+                  <th>位置</th>
+                  <th>一号均值</th>
+                  <th>Brier</th>
+                  <th>判反 ≥99%</th>
+                </tr>
+              </thead>
+              <tbody>
+                {recent.map((r) => (
+                  <tr key={r.game}>
+                    <th scope="row">
+                      #{r.game}
+                      {r.partial && '*'} · {source[r.kind]}
+                    </th>
+                    <td>{result[r.winner]}</td>
+                    <td>{number(r.positions, 0)}</td>
+                    <td>{percent(r.p1)}</td>
+                    <td>{number(r.brier, 4)}</td>
+                    <td>{percent(r.wrong99)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </details>
+      )}
+      <div className="evaluation-heading value-deep">
+        <h2>深搜回传</h2>
+        <span className="eval-meta">近 {number(live.roots, 0)} 根 · 决策方视角</span>
+      </div>
+      {live.roots ? (
+        <div
+          className="value-metrics"
+          title="V 为搜前胜率减负率，Q 只平均本根新增模拟。下表仅比较已有真实结果的同一批根。"
+        >
+          <span>
+            搜前 V <b>{number(live.v, 4)}</b>
+          </span>
+          <span>
+            搜后 Q <b>{number(live.q, 4)}</b>
+          </span>
+          <span>
+            平均 |Q − V| <b>{number(live.gap, 4)}</b>
+          </span>
+        </div>
+      ) : (
+        <p className="eval-empty">等待有实际模拟的深搜根。</p>
+      )}
+      {data.deep.roots > 0 && (
+        <div className="evaluation-table">
+          <table aria-label="同根终局误差对照">
+            <thead>
+              <tr>
+                <th>同根对照</th>
+                <th>局 / 根</th>
+                <th>搜前 Brier</th>
+                <th>搜后 Brier</th>
+              </tr>
+            </thead>
+            <tbody>
+              {(['deep', 'first'] as const).map((key) => (
+                <tr key={key}>
+                  <th
+                    scope="row"
+                    title={key === 'first' ? '每个单方回合首个学习根恰好是深搜的子集' : undefined}
+                  >
+                    {key === 'deep' ? '全部深搜' : '回合首根'}
+                  </th>
+                  <td>
+                    {data[key].games} / {number(data[key].roots, 0)}
+                  </td>
+                  <td>{number(data[key].before, 4)}</td>
+                  <td>{number(data[key].after, 4)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+      {data.error && <p className="eval-error">逐局监控记录写入失败，{data.error}</p>}
+    </section>
+  );
+}

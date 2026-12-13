@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { Chart, number, type Point, type Series } from './charts';
 import { Evaluation, type EvaluationStatus } from './Evaluation';
+import { ValueMonitor } from './ValueMonitor';
 
 type Config = Record<string, number | string>;
 type Field = {
@@ -580,7 +581,7 @@ export default function App() {
           </div>
         </main>
 
-        <section className="overview-pane" aria-label="回放、评测与运行记录">
+        <section className="overview-pane" aria-label="回放、价值监控、评测与运行记录">
           {stat.replay_sources && (
             <section className="evaluation replay-card" aria-labelledby="replay-heading">
               <div className="evaluation-heading">
@@ -625,6 +626,7 @@ export default function App() {
               </div>
             </section>
           )}
+          {stat.value_monitor && <ValueMonitor data={stat.value_monitor} />}
           <Evaluation
             status={state?.evaluation}
             interval={Number(

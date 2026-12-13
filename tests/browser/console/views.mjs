@@ -85,6 +85,39 @@ let state = {
       running: { games: 25, positions: 90, draws: 141, value_weight: 0 },
       course: { games: 2, positions: 9, draws: 10, value_weight: 2.5 },
     },
+    value_monitor: {
+      games: 2,
+      brier: 0.125,
+      saturated: 0.63,
+      wrong99: 0.025,
+      top4_share: null,
+      live: { roots: 126, v: 0.02, q: -0.015, gap: 0.043 },
+      deep: { games: 2, roots: 56, before: 0.1234, after: 0.0832 },
+      first: { games: 0, roots: 0, before: null, after: null },
+      recent: [
+        {
+          game: 381,
+          kind: 'full',
+          winner: 1,
+          partial: false,
+          positions: 261,
+          p1: 0.9,
+          brier: 0.05,
+          wrong99: 0,
+        },
+        {
+          game: 377,
+          kind: 'history',
+          winner: 2,
+          partial: true,
+          positions: 534,
+          p1: 0.395,
+          brier: 0.2,
+          wrong99: 0.05,
+        },
+      ],
+      error: null,
+    },
   },
   running: true,
   checkpoint: true,
@@ -229,6 +262,16 @@ try {
     .filter({ hasText: /正式 · 16 模拟 · 深 5 \/ 局部 20 \/ 快 75 · 深搜/ })
     .waitFor();
   assert.match(await page.getByRole('row', { name: /截断局/ }).innerText(), /13\.25/);
+  const monitor = page.getByRole('region', { name: '价值校准', exact: true });
+  assert.match(await monitor.innerText(), /2\.5%/);
+  assert.match(await monitor.innerText(), /-0\.015/);
+  assert.match(await monitor.getByRole('row', { name: /全部深搜/ }).innerText(), /0\.0832/);
+  assert.match(await monitor.getByRole('row', { name: /回合首根/ }).innerText(), /—/);
+  const games = monitor.locator('summary');
+  assert.match(await games.innerText(), /误差最高 #377/);
+  await games.click();
+  assert.match(await monitor.getByRole('row', { name: /#377/ }).innerText(), /377\*.*历史/);
+  await games.click();
   assert.match(
     await page.getByRole('region', { name: '手工 AI 对弈', exact: true }).innerText(),
     /12 \/ 12/,
