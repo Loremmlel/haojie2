@@ -163,6 +163,7 @@ class Coordinator:
             ):
                 raise RuntimeError("原生正式命令顺序与记录不一致")
             sample = record.get("sample")
+            trainer.value_monitor.observe(writer.metadata, record)
             kind = "warmup" if writer.game.get("warmup") else "slow" if record["slow"] else "fast"
             trainer.stats[kind + "_commands"] += 1
             if kind == "slow":

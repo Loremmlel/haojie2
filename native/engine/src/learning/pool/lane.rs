@@ -348,6 +348,10 @@ impl Lane {
             }
             row["proven"] = json!(result.proven);
             row["wdl"] = json!(result.root_wdl);
+            if self.root_deep == Some(true) && result.simulations > 0 {
+                row["root_return_sum"] = json!(result.root_return_sum);
+                row["simulations"] = json!(result.simulations);
+            }
             row["unit_ids"] = json!(unit_ids);
             row
         });

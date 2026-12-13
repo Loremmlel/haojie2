@@ -15,6 +15,7 @@ from ..model import Network, ModelConfig
 from .opponents import Opponents
 from .config import CHECKPOINT_FORMAT, SEARCH_VERSION, Config
 from .storage import CheckpointPickle, Replay, TrainingSample, atomic_json, replace_saved_file
+from .value_monitor import ValueMonitor
 
 WARMUP_SIMULATIONS = 4
 WARMUP_STEP_LIMIT = 1
@@ -94,6 +95,7 @@ class Trainer:
                 raise ValueError("检查点权重与配置架构不一致")
             config.width, config.layers, config.heads = arch.width, arch.layers, arch.heads
             config.validate()
+        self.value_monitor = ValueMonitor(self.directory, saved.get("value_monitor") if resume else None)
         self.replay = Replay(
             config.replay_games,
             max_bytes=config.replay_mib * 1024**2,
@@ -287,6 +289,7 @@ class Trainer:
         if game.get("course"):
             self.stats["course_truncated" if winner is None else "course_completed"] += 1
             return
+        self.value_monitor.finish(meta, self.stats["updates"])
         source = "endgame" if game.get("endgame") else "full"
         self.stats[source + ("_truncated" if winner is None else "_completed")] += 1
         recent = meta.pop("recent", [])
@@ -351,6 +354,7 @@ class Trainer:
                     workers=compact,
                     stats=dict(self.stats),
                     search_costs=list(self.search_costs),
+                    value_monitor=self.value_monitor.snapshot(),
                     rng=self.rng.bit_generator.state,
                     pool=self.pool.entries,
                     endgames=self.endgames,
@@ -388,6 +392,7 @@ class Trainer:
         value = dict(
             self.stats,
             search_version=SEARCH_VERSION,
+            value_monitor=self.value_monitor.report(),
             compute=dict(
                 **self.cost_summary(),
                 encodes_per_command=delta("root_encodes") / max(1, delta("commands")),

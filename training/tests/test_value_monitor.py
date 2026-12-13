@@ -1,0 +1,107 @@
+"""监控只读冻结根。用可手算的小局面覆盖换手、空窗和跨保存点恢复。"""
+
+import json
+from pathlib import Path
+import tempfile
+import unittest
+
+from training.haojie.runtime.storage import GameBuffer
+from training.haojie.runtime.value_monitor import ValueMonitor
+
+
+class ValueMonitorTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = Path(tmp.name)
+        self.monitor = ValueMonitor(self.path)
+        self.meta = GameBuffer(dict(id=7, opponent="self")).metadata
+
+    def observe(self, actor, ply, v, q=None):
+        row = dict(actor=actor, ply=ply, version=17, wdl=[(1+v)/2, 0, (1-v)/2])
+        if q is not None:
+            row.update(root_return_sum=q * 24, simulations=24)
+        self.meta["steps"] += 1
+        self.monitor.observe(self.meta, dict(sample=row, deep=q is not None, boundaries=8,
+                                             steps=self.meta["steps"]))
+        self.meta["predictions"].setdefault(ply, (actor, row["wdl"]))
+
+    def finish(self, winner):
+        self.meta["winner"] = winner
+        self.monitor.finish(self.meta, 28)
+
+    def test_actor_flip_and_paired_roots(self):
+        self.observe(1, 9, -1., .5)
+        self.observe(2, 9, -1., 0.)  # 反应换决策方，不是新的回合首根。
+        self.observe(1, 10, 0.)
+        self.observe(2, 10, 0., -.5)
+        self.assertEqual(self.monitor.report()["games"], 0)
+        self.finish(1)
+        r = self.monitor.report()
+        self.assertEqual(r["games"], 1)
+        self.assertEqual(r["recent"][0]["p1"], .5)
+        self.assertEqual(r["wrong99"], .25)
+        self.assertEqual(r["saturated"], .5)
+        self.assertEqual(r["brier"], .375)
+        self.assertEqual(r["live"]["gap"], 1.)
+        self.assertEqual(r["first"], dict(roots=1, games=1, before=1., after=.0625))
+        self.assertAlmostEqual(r["deep"]["before"], 1.25/3)
+        self.assertAlmostEqual(r["deep"]["after"], .375/3)
+        detail = json.loads(self.monitor.log.read_text(encoding="utf-8"))
+        self.assertEqual(detail["plies"], [[9, 2, .5], [10, 2, .5]])
+        self.assertEqual([d["first"] for d in detail["returns"]], [True, False, False])
+        self.assertEqual(detail["returns"][0]["simulations"], 24)
+        self.assertNotIn("value_monitor", self.meta)
+        self.assertEqual(self.meta["predictions"][9], (1, [0., 0, 1.]))
+
+    def test_unknown_result_and_no_comparison(self):
+        self.observe(2, 1, -1., .5)
+        self.finish(None)
+        self.assertEqual(self.monitor.report()["games"], 0)
+        self.assertIsNone(json.loads(self.monitor.log.read_text())["brier"])
+        self.meta = GameBuffer(dict(id=9, opponent="history")).metadata
+        self.observe(2, 2, .5)
+        self.finish("draw")
+        r = self.monitor.report()
+        self.assertEqual(r["brier"], .0625)
+        self.assertIsNone(r["wrong99"])
+        self.assertIsNone(r["deep"]["before"])
+        self.assertEqual(r["deep"]["roots"], 0)
+        self.assertEqual(r["live"]["roots"], 1)
+
+    def test_partial_game_survives_resume_and_is_weighted_once(self):
+        self.meta["steps"] = 27
+        self.meta["predictions"][2] = (2, [0., 0., 1.])
+        self.observe(2, 2, .25, .5)
+        self.monitor = ValueMonitor(self.path, self.monitor.snapshot())
+        self.observe(1, 3, -.25, -.5)
+        self.finish(2)
+        self.meta = GameBuffer(dict(id=8, opponent="self")).metadata
+        self.observe(1, 1, 1.)
+        self.finish(2)
+        r = self.monitor.report()
+        self.assertEqual(r["brier"], (.375**2 + 1)/2)
+        self.assertEqual(r["first"]["roots"], 1)
+        self.assertEqual(r["live"]["roots"], 2)
+        self.assertTrue(r["recent"][1]["partial"])
+        self.assertEqual(r, ValueMonitor(self.path, self.monitor.snapshot()).report())
+
+    def test_exclusions_bounded_windows_and_log_failure(self):
+        for key in ("warmup", "course"):
+            self.meta = GameBuffer(dict(id=1, opponent="self", **{key: True})).metadata
+            self.observe(1, 1, 1., 0.)
+            self.finish(1)
+        self.assertEqual(self.monitor.report()["live"]["roots"], 0)
+        self.assertFalse(self.monitor.log.exists())
+        self.monitor.log = self.path  # 模拟诊断文件不可写，不中断正式计数。
+        for i in range(65):
+            self.meta = GameBuffer(dict(id=i, opponent="self")).metadata
+            for j in range(16):
+                self.observe(1, j, -1. if i > 60 else 1., .25)
+            self.finish(1)
+        r = self.monitor.report()
+        self.assertEqual(r["games"], 64)
+        self.assertEqual(r["live"]["roots"], 1024)
+        self.assertEqual(r["recent"][-1]["game"], 1)
+        self.assertEqual(r["top4_share"], 1.)
+        self.assertTrue(r["error"])

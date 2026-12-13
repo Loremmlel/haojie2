@@ -141,6 +141,8 @@ pub struct Supervision {
 }
 pub struct SearchResult {
     pub root_wdl: Option<[f32; 3]>,
+    pub root_return_sum: f64,
+    pub simulations: usize,
     pub decision: bool,
     pub info: Info,
     pub bundle: Option<Arc<Bundle>>,
@@ -669,9 +671,10 @@ impl Search {
         }
         self.node = 0;
         self.decisions = 0;
+        // 已换算回根决策者视角，仅统计本次模拟（含复核），不重复计入继承访问。
+        self.root_return_sum += value;
         if self.audit {
             self.depth_sum += self.path.len();
-            self.root_return_sum += value;
         }
         self.path.clear();
         self.seen.clear();
@@ -1217,6 +1220,8 @@ impl Search {
         Progress::Done(Box::new(SearchResult {
             policy_quality,
             root_wdl: self.root_wdl,
+            root_return_sum: self.root_return_sum,
+            simulations: self.completed,
             encodes: self.encodes,
             cost: self.cost,
             boundaries: self.boundaries,

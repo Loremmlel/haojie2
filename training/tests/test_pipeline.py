@@ -75,6 +75,30 @@ class PipelineTests(unittest.TestCase):
     config = Config(workers=1, games_per_worker=1, simulations=4, depth=2, slow_search_fraction=1)
     game = dict(id=0, seed=713, learner=1, opponent="self", ply_limit=200)
 
+    def test_deep_returns_match_audit_without_changing_play(self):
+        cfg = dict(vars(self.config), deep_fraction=1., max_commands=4)
+        results = []
+        for audit in (False, True):
+            with NativePool(cfg, audit=audit) as pool:
+                pool.assign(0, self.game)
+                for _ in range(3):
+                    forced = command(pool)
+                    self.assertNotIn("simulations", forced["sample"])
+                results.append(command(pool))
+        plain, observed = results
+        self.assertNotIn("audit", plain)
+        self.assertEqual(plain["command"], observed["command"])
+        equal_tree(plain["sample"], observed["sample"], exact=True)
+        self.assertGreater(plain["sample"]["simulations"], 0)
+        for key, metric in (("simulations", "visits"), ("root_return_sum", "root_return_sum")):
+            self.assertEqual(plain["sample"][key], observed["audit"][metric])
+        with NativePool(dict(cfg, deep_fraction=0.), audit=True) as pool:
+            pool.assign(0, self.game)
+            for _ in range(4):
+                local = command(pool)
+            self.assertGreater(local["audit"]["visits"], 0)
+            self.assertNotIn("root_return_sum", local["sample"])
+
     def test_zero_temperature_spreads_deployment_and_pairs_charge(self):
         with Environment(713) as env:
             view = env.call("observe")
