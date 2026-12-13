@@ -40,6 +40,18 @@ class ProfilingTests(unittest.TestCase):
         self.assertEqual(result["recapture"], 1)
         self.assertEqual(result["shape"]["bucket_pairs"], 3072)
 
+        frozen = GraphStats()
+        frozen.executed((1, 8, 0), False)
+        frozen.executed((1, 8, 0), True)
+        frozen.miss("shape")
+        frozen.miss("cold")
+        combined = stats.report(frozen)
+        self.assertEqual(combined["batches"], 8)
+        self.assertEqual(combined["reuse_rate"], 0.25)
+        self.assertEqual(combined["shape"]["bucket_pairs"], 3200)
+        self.assertEqual(combined["fallback"], {"shape": 2, "cold": 1})
+        self.assertEqual(stats.report(), result)
+
     def test_bench_feedback_with_and_without_slots(self):
         import numpy as np
         from training.tests.bench_pipeline import Feedback

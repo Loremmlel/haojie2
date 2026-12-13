@@ -56,6 +56,10 @@ class Executor(Compute):
             resident=self.inference_models,
         )
         self.state_graphs = None
+        self.frozen_graphs = None
+        self.frozen_version = None
+        self.frozen_switches = 0
+        self.frozen_oom = False
         if initial["optimizer"] is None:
             self.publish(self.published)
         self.state_graphs = StateGraphs.create(
@@ -85,6 +89,23 @@ class Executor(Compute):
             self.state_graphs.publish(self.model)
         self.prune_models()
 
+    def bind_frozen_graphs(self, version, model):
+        # 历史对手和跨发布的在途根共用一个槽。只复制参数，策略头始终取自原冻结网络。
+        if self.frozen_graphs is None and not self.frozen_oom:
+            try:
+                # 发布图的骨架没有绑定 Rust 句柄，不能深拷贝带句柄的冻结网络。
+                self.frozen_graphs = StateGraphs(self.state_graphs.model)
+            except torch.cuda.OutOfMemoryError:
+                self.frozen_oom = True
+        if self.frozen_graphs is None:
+            self.state_graphs.stats.miss("frozen_oom")
+            return None
+        if version != self.frozen_version:
+            self.frozen_graphs.publish(model)
+            self.frozen_version = version
+            self.frozen_switches += 1
+        return self.frozen_graphs
+
     def report(self):
         host_stats = (
             torch.cuda.memory.host_memory_stats()
@@ -107,7 +128,12 @@ class Executor(Compute):
             "live_temp_versions": len(self.live_versions() - self.weights.history),
         }
         if self.state_graphs is not None:
-            result["cuda_graphs"] = dict(state=self.state_graphs.stats.report())
+            frozen = self.frozen_graphs.stats if self.frozen_graphs is not None else None
+            result["cuda_graphs"] = dict(state=self.state_graphs.stats.report(frozen))
+            if frozen is not None:
+                result["cuda_graphs"]["frozen"] = dict(
+                    **frozen.report(), switches=self.frozen_switches
+                )
         if self.profile.enabled:
             result["profile_gpu"] = self.profile.report()
         return result

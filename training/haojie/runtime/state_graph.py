@@ -1,4 +1,4 @@
-"""活跃发布版的状态编码图按 Rust 批描述分桶，LRU 限制捕获数。"""
+"""状态编码图按执行形状缓存，每个权重槽有独立的捕获流和显存池。"""
 
 from collections import OrderedDict
 import copy
@@ -34,7 +34,7 @@ class _WorkspacePool:
 
 
 class StateGraphs:
-    """为当前活跃发布版本按 (B, N, M) 分桶懒捕获 CUDA Graph，消除 Python Eager 逐算子发射开销。"""
+    """同一槽内的图共用固定参数地址，切换权重不需要重新捕获。"""
 
     @classmethod
     def create(cls, model, device, *, max_graphs=48):
@@ -45,6 +45,7 @@ class StateGraphs:
     @torch.inference_mode()
     def __init__(self, model, *, max_graphs=48):
         self.model = copy.deepcopy(model).eval().requires_grad_(False)
+        self.parameters = tuple(self.model.parameters())
         self.device = next(self.model.parameters()).device
         self.max_graphs = max(1, int(max_graphs))
         self.pool = torch.cuda.graph_pool_handle()
@@ -64,7 +65,7 @@ class StateGraphs:
     def publish(self, model):
         stream = torch.cuda.current_stream(self.device)
         stream.wait_event(self.consumed)
-        torch._foreach_copy_(list(self.model.parameters()), list(model.parameters()))
+        torch._foreach_copy_(self.parameters, tuple(model.parameters()))
         self.weights_ready.record(stream)
 
     def mark_consumed(self, stream=None):

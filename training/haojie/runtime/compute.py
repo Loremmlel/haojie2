@@ -46,17 +46,24 @@ class Inference:
         self.profile.observe("state.attention_pairs", d.pairs)
         sampled = self.profile.select("state", 32, b)
         graphs = getattr(self, "state_graphs", None)
+        # 提交时固定计费形状。异步回填前可能已有新版本发布。
+        use_bucket = graphs is not None and d.version == self.published
         result = None
         with self.profile.stage(
             "inference.state.network_submit",
             cuda=sampled and self.device.type == "cuda",
         ):
-            if graphs is not None:
-                if d.version == self.published:
-                    key = (d.graph_b, d.graph_n, d.graph_m) if d.graph_b else None
-                    result = graphs.evaluate(tensors, key, clone_context=False)
+            if graphs is not None and not d.graph_b:
+                graphs.stats.miss("shape")
+            elif graphs is not None:
+                if use_bucket:
+                    key = d.graph_b, d.graph_n, d.graph_m
                 else:
-                    graphs.stats.miss("other_version")
+                    # 保留原 Eager 的实际形状，尤其不把分散的单局请求补齐到四局。
+                    graphs = self.bind_frozen_graphs(d.version, model)
+                    key = b, d.n, d.m
+                if graphs is not None:
+                    result = graphs.evaluate(tensors, key, clone_context=False)
             graphed = result is not None
             if graphed:
                 graphs.stats.add_shape(
@@ -92,7 +99,8 @@ class Inference:
         self.profile.collect()
 
         def finish():
-            batch.reply(array, head, graphed)
+            # Rust 的标志选择图桶尺寸或原批尺寸，冻结图按后者执行并计入算力护栏。
+            batch.reply(array, head, graphed and use_bucket)
 
         if asynchronous:
             return ready, finish

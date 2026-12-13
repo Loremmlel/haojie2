@@ -7,6 +7,7 @@ import json
 import tempfile
 import threading
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 import torch
 from training.haojie.model import Network
@@ -705,6 +706,78 @@ class PipelineTests(unittest.TestCase):
                         self.assertEqual(rows[0]["sample"]["version"], step % 2)
                         pool.ack_records([0])
                         break
+
+    def test_frozen_slot_oom_keeps_eager_available(self):
+        from training.haojie.profiling import GraphStats
+        from training.haojie.runtime.gpu import Executor
+
+        with tempfile.TemporaryDirectory() as directory:
+            ex = Executor(directory, tiny_trainer_config(), dict(
+                model=None, optimizer=None, torch_rng=None, stats={},
+                published=1, history=[], weights={},
+            ))
+            self.assertIsNone(ex.state_graphs)
+            ex.state_graphs = SimpleNamespace(model=ex.model, stats=GraphStats())
+            with patch("training.haojie.runtime.gpu.StateGraphs", side_effect=torch.cuda.OutOfMemoryError) as create:
+                for version in (2, 3):
+                    self.assertIsNone(ex.bind_frozen_graphs(version, ex.model))
+            create.assert_called_once()
+            self.assertEqual(ex.report()["cuda_graphs"]["state"]["fallback"], {"frozen_oom": 2})
+
+    @unittest.skipUnless(torch.cuda.is_available(), "需要 CUDA 验证双槽冻结权重切换")
+    def test_frozen_graph_switch_across_waves_and_publish(self):
+        from training.haojie.model import collate_states
+        from training.haojie.runtime.gpu import Executor
+        from training.tests.helpers import empty_bundle
+
+        cfg = tiny_trainer_config(device="cuda", width=32, inference_batch=4)
+        with tempfile.TemporaryDirectory() as directory:
+            ex = Executor(directory, cfg, dict(
+                model=None, optimizer=None, torch_rng=None, cuda_rng=None, stats={},
+                published=3, history=[1, 2],
+                weights={v: Network(tiny_config(32, expansion=4)).state_dict() for v in (1, 2)},
+            ))
+            if ex.state_graphs is None:
+                self.skipTest("已禁用 CUDA Graph")
+            tensors = collate_states([empty_bundle(8)], ex.device)
+            ex.packed_inputs = Mock()
+            ex.packed_inputs.pack.return_value = tensors
+            ex.outputs = [None, None]
+            # 两个异步回复在版本切换后消费。发布前的根仍要用旧权重完成。
+            ex.bindings[0] = ((0, 1), 3)
+            for versions in ((1, 2), (2, 1), (3, 3), (3, 4)):
+                replies = []
+                for slot, version in enumerate(versions):
+                    model = ex.inference_model(version)
+                    with torch.inference_mode():
+                        (z, h), v, wdl = model.evaluate(*tensors)
+                        ref = torch.cat((v[:, None], wdl, z.flatten(1), h.flatten(1)), 1)
+                    desc = SimpleNamespace(
+                        version=version, n=8, m=0, graph_b=4, graph_n=8, graph_m=0,
+                        entities=8, records=0, pairs=64, boundaries=0,
+                    )
+                    batch = SimpleNamespace(count=1, slot=slot, desc=desc, reply=Mock())
+                    event, finish = ex.infer(batch, asynchronous=True)
+                    replies.append((event, finish, batch, ref, model._frozen_head))
+                if versions == (3, 3):
+                    with torch.no_grad():
+                        ex.model.projection.bias.add_(1)
+                    ex.publish(4)
+                for event, finish, batch, ref, original in replies:
+                    event.synchronize()
+                    finish()
+                    values, head, padded = batch.reply.call_args.args
+                    self.assertIs(head, original)
+                    self.assertEqual(head.version, batch.desc.version)
+                    self.assertEqual(padded, (versions == (3, 3) and batch.slot == 1) or head.version == 4)
+                    tol = 0.01 if padded else 0
+                    np.testing.assert_allclose(values, ref.cpu().numpy(), atol=tol, rtol=tol)
+            stats = ex.report()["cuda_graphs"]
+            self.assertEqual(stats["state"]["batches"], 8)
+            self.assertEqual(stats["frozen"]["batches"], 5)
+            self.assertEqual(stats["frozen"]["switches"], 4)
+            self.assertEqual(stats["frozen"]["reuse"], 3)
+            self.assertEqual(list(ex.frozen_graphs.buckets), [(1, 8, 0)])
 
     def test_gpu_failure_records_original_error_without_checkpoint(self):
         from training.haojie.runtime.gpu import Executor
