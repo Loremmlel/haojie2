@@ -64,6 +64,51 @@ class PipelineTests(unittest.TestCase):
     config = Config(workers=1, games_per_worker=1, simulations=4, depth=2, slow_search_fraction=1)
     game = dict(id=0, seed=713, learner=1, opponent="self", ply_limit=200)
 
+    def test_zero_temperature_spreads_deployment_and_pairs_charge(self):
+        with Environment(713) as env:
+            view = env.call("observe")
+        cfg = dict(vars(self.config), simulations=16, temperature=0, step_limit=1)
+        for kind in (1, 11):
+            view.update(phase="play", summonSlots=0)
+            view["hands"]["1"] = [{"id": "choice", "kind": kind}]
+            with NativePool(cfg, audit=True) as pool:
+                pool.assign(0, dict(self.game, endgame=True), opening=view)
+                row = command(pool)
+            edges = row["audit"]["edges"]
+            self.assertEqual((len(edges), row["audit"]["visits"]), (8, 16))
+            self.assertEqual(len({json.dumps(e["command"], sort_keys=True) for e in edges}), 8)
+            positions = {}
+            for edge in edges:
+                c = edge["command"]
+                positions.setdefault((c["x"], c["y"]), set()).add(c["charge"])
+                self.assertAlmostEqual(edge["prior"], 1 / (142 if kind == 1 else 71))
+            cols = {x for x, _ in positions}
+            self.assertTrue(min(cols) < 5 < max(cols) and 5 in cols)
+            if kind == 1:
+                self.assertTrue(all(modes == {False, True} for modes in positions.values()))
+
+    def test_blast_clear_survives_high_base_prior(self):
+        with Environment(713) as env:
+            snap = env.call("snapshot")
+            snap["state"].update(phase="play", summonSlots=0)
+            snap["state"]["hands"]["1"] = [{"id": str(i), "kind": 9} for i in range(2)]
+            env.call("restore", snapshot=snap)
+            for i in range(2):
+                env.call("apply", command=dict(type="deploy", cardId=str(i), x=6+i, y=6+i))
+            view = env.call("observe")
+        for u in view["units"]:
+            u.update(owner=2, hp=15)
+        view["hands"]["1"] = [{"id": "bomb", "kind": 8}]
+        cfg = dict(vars(self.config), simulations=16, temperature=0, step_limit=1)
+        with NativePool(cfg, audit=True) as pool:
+            pool.assign(0, dict(self.game, endgame=True), opening=view)
+            row = command(pool, bias=40)
+        edges = row["audit"]["edges"]
+        clear = next(e for e in edges if e["command"].get("x") == e["command"].get("y") == 6)
+        self.assertGreater(clear["visits"], 0)
+        self.assertTrue(0 < clear["prior"] < 1e-16)
+        self.assertTrue(any(e["command"]["type"] == "end" for e in edges))
+
     def test_zero_temperature_bomb_win_and_original_prior(self):
         with Environment(713) as env:
             opening = env.call("observe")

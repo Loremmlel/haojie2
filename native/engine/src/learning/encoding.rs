@@ -707,7 +707,7 @@ fn row_change(s: &State, c: &crate::model::Command, at: Point, catalog: &Catalog
 }
 
 /// 只计算公开面板和足迹，实际反制、免疫与逐包伤害留给模拟裁判。
-fn spatial_features(
+pub(super) fn spatial_features(
     s: &State,
     viewer: usize,
     c: &crate::model::Command,

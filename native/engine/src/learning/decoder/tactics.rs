@@ -26,6 +26,36 @@ mod tests {
         assert_eq!(b.win.unwrap().target_id.as_deref(), Some("base-2"));
         assert_eq!(*before, *s.rng);
     }
+
+    #[test]
+    fn clear_and_face_are_separate_legal_blast_proposals() {
+        let (catalog, mut s) = crate::runtime::play_state(37);
+        s.hands[1].push(serde_json::from_value(serde_json::json!({"id":"bomb","kind":8})).unwrap());
+        crate::runtime::place_unit(&mut s, "1", 2, 6., 6., "a", &catalog).hp = 10.;
+        crate::runtime::place_unit(&mut s, "9", 2, 7., 7., "b", &catalog).hp = 20.;
+        let mut d = Decoder::new(&s, &catalog).unwrap();
+        let t = d.tactics(&s, &catalog).unwrap();
+        assert_eq!(t.damage, 20.);
+        assert!(t.win.is_none() && t.area != t.path && !t.end.is_empty());
+        let c = &d.nodes[*t.area.last().unwrap()].command;
+        assert_eq!((c.x, c.y), (Some(6.), Some(6.)));
+    }
+
+    #[test]
+    fn an_unspent_charge_and_a_kill_get_an_attack_path() {
+        let (catalog, mut s) = crate::runtime::play_state(37);
+        let ply = s.ply;
+        let u = crate::runtime::place_unit(&mut s, "1", 1, 5., 6., "u", &catalog);
+        u.charged_on_deploy = true;
+        u.deployed_at = ply;
+        crate::runtime::place_unit(&mut s, "9", 2, 6., 6., "target", &catalog).hp = 10.;
+        let mut d = Decoder::new(&s, &catalog).unwrap();
+        let t = d.tactics(&s, &catalog).unwrap();
+        assert_eq!(t.rush.as_deref(), Some("u"));
+        let c = &d.nodes[*t.strike.last().unwrap()].command;
+        assert_eq!(c.target_id.as_deref(), Some("target"));
+        assert!(t.win.is_none() && !t.end.is_empty());
+    }
 }
 
 #[derive(Default)]
@@ -33,6 +63,10 @@ pub(crate) struct Tactics {
     pub win: Option<Command>,
     pub path: Vec<usize>,
     pub damage: f64,
+    pub end: Vec<usize>,
+    pub strike: Vec<usize>,
+    pub area: Vec<usize>,
+    pub rush: Option<String>,
 }
 
 struct Scan<'a> {
@@ -42,10 +76,54 @@ struct Scan<'a> {
     base: String,
     at: Point,
     detour: Option<Vec<Point>>,
+    strike_score: (bool, bool, bool),
+    area_score: (f32, f32, f32),
     best: Tactics,
 }
 
 impl Scan<'_> {
+    // 命中、免伤和反击仍由裁判决定。这里只给可能清场的落点争取一个比较机会。
+    fn area(&mut self, c: &Command, path: &[usize]) {
+        if c.kind != "cast"
+            || !crate::preparation::card(self.state, c)
+                .is_some_and(|v| v.kind.is("8") || v.kind.is("u9"))
+        {
+            return;
+        }
+        let mut f = [0.; super::super::encoding::ACTION_FEATURES];
+        super::super::encoding::spatial_features(self.state, self.actor, c, self.catalog, &mut f);
+        let score = (f[21], f[20], f[19]);
+        if f[19] > 0. && score > self.area_score {
+            self.area_score = score;
+            self.best.area = path.to_vec();
+        }
+    }
+
+    fn strike(&mut self, c: &Command, path: &[usize], queries: &mut crate::inspection::Queries) {
+        if c.kind != "attack" || c.mode.as_deref() == Some("heal") {
+            return;
+        }
+        let Some(u) = c.unit_id.as_deref().and_then(|id| self.state.unit(id)) else {
+            return;
+        };
+        let Some(v) = c.target_id.as_deref().and_then(|id| self.state.unit(id)) else {
+            return;
+        };
+        if v.side() != 3 - self.actor {
+            return;
+        }
+        let attack = queries.attributes(self.state, u, self.catalog).attack;
+        let score = (
+            self.best.rush.as_deref() == Some(u.id.as_str()),
+            attack >= v.hp,
+            u.shots > 0.,
+        );
+        if attack > 0. && score > self.strike_score {
+            self.strike_score = score;
+            self.best.strike = path.to_vec();
+        }
+    }
+
     fn consider(&mut self, c: &Command, path: &[usize]) {
         // 空概率带使第一次需要随机数的结算立即停止。即使一次抽样碰巧获胜也不能认证。
         let ((next, _), drew) = crate::chance::track_draws(|| {
@@ -128,8 +206,23 @@ impl Decoder {
             base: format!("base-{}", 3 - actor),
             at: base_point(3 - actor),
             detour: None,
+            strike_score: (false, false, false),
+            area_score: (0., 0., 0.),
             best: Tactics::default(),
         };
+        scan.best.rush = s
+            .units
+            .iter()
+            .rev()
+            .find(|u| {
+                u.owner == actor
+                    && u.kind.is("1")
+                    && u.charged_on_deploy
+                    && u.deployed_at == s.ply
+                    && u.mode == "none"
+                    && u.operations == 0.
+            })
+            .map(|u| u.id.clone());
         let sources = self.front(s, catalog, 0)?;
         for p in sources.children {
             let Stage::Source(group) = &self.nodes[p].stage else {
@@ -141,8 +234,20 @@ impl Decoder {
                 if c.kind == "attack"
                     && let Some(u) = c.unit_id.as_deref().and_then(|id| s.unit(id))
                 {
-                    let range = self.queries.attributes(s, u, catalog).range;
+                    let stats = self.queries.attributes(s, u, catalog);
+                    let range = stats.range;
                     cell_iter(u, u.at()).any(|at| distance(at, scan.at) <= range)
+                        || scan.best.rush.as_deref() == Some(u.id.as_str())
+                        || u.shots > 0.
+                        || (stats.attack > 0.
+                            && !scan.strike_score.1
+                            && s.units.iter().any(|v| {
+                                v.side() == 3 - actor
+                                    && v.hp <= stats.attack
+                                    && cell_iter(u, u.at()).any(|a| {
+                                        cell_iter(v, v.at()).any(|b| distance(a, b) <= range)
+                                    })
+                            }))
                 } else {
                     scan.useful(c)
                 }
@@ -171,15 +276,21 @@ impl Decoder {
     fn scan_tactics(&mut self, scan: &mut Scan, path: &mut Vec<usize>) -> Result<(), String> {
         let f = self.front(scan.state, scan.catalog, *path.last().unwrap())?;
         for ((id, c), leaf) in f.children.into_iter().zip(f.commands).zip(f.leaves) {
-            if !scan.useful(&c) {
-                continue;
-            }
             path.push(id);
             if leaf {
+                if c.kind == "end" {
+                    scan.best.end = path.clone();
+                }
+                scan.area(&c, path);
+                scan.strike(&c, path, &mut self.queries);
+            }
+            let useful = scan.useful(&c);
+            if leaf && useful {
                 if c.path.as_ref().is_none_or(|p| p.last() == Some(&scan.at)) {
                     scan.consider(&c, path);
                 }
-            } else {
+            } else if !leaf && (useful || (c.kind == "attack" && c.path.is_none())) {
+                // 指定来向的攻击还差最后一层，不能把未完成的目标当作可执行命令。
                 self.scan_tactics(scan, path)?;
             }
             path.pop();
@@ -188,5 +299,68 @@ impl Decoder {
             }
         }
         Ok(())
+    }
+
+    // 只在第一枚落点入围后取同牌的实际合法兄弟。普通与冲锋共用坐标、不共享概率。
+    pub(crate) fn deployment_paths(
+        &mut self,
+        s: &State,
+        catalog: &Catalog,
+        source: usize,
+        c: &Command,
+        spread: bool,
+    ) -> Result<Vec<Vec<usize>>, String> {
+        let actions = self.front(s, catalog, source)?;
+        let mut modes = vec![];
+        for (id, cmd) in actions.children.into_iter().zip(actions.commands) {
+            if cmd.kind == "deploy" && cmd.card_id == c.card_id {
+                modes.push((id, cmd.charge, self.front(s, catalog, id)?));
+            }
+        }
+        let mut paths = vec![];
+        let (Some(x), Some(y)) = (c.x, c.y) else {
+            return Ok(paths);
+        };
+        let mut points = vec![(x, y)];
+        if spread && let Some((_, _, front)) = modes.first() {
+            // 取中轴附近与横向最远的合法格，纵向尽可能接近首个候选，避免挤在同一角。
+            for center in [true, false] {
+                let best = front
+                    .commands
+                    .iter()
+                    .filter_map(|v| Some((v.x?, v.y?)))
+                    .filter(|pt| !points.contains(pt))
+                    .min_by_key(|&(col, row)| {
+                        let dx = if center {
+                            (col - 5.).abs() as i32
+                        } else {
+                            -points
+                                .iter()
+                                .map(|(px, _)| (col - px).abs() as i32)
+                                .min()
+                                .unwrap()
+                        };
+                        (dx, (row - y).abs() as i32)
+                    });
+                if let Some(pt) = best {
+                    points.push(pt);
+                }
+            }
+        }
+        for (col, row) in points {
+            for (id, charge, front) in &modes {
+                if col == x && row == y && c.charge == *charge {
+                    continue;
+                }
+                if let Some(i) = front
+                    .commands
+                    .iter()
+                    .position(|v| v.x == Some(col) && v.y == Some(row))
+                {
+                    paths.push(vec![source, *id, front.children[i]]);
+                }
+            }
+        }
+        Ok(paths)
     }
 }

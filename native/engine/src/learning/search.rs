@@ -23,6 +23,14 @@ pub(crate) trait Environment {
     fn tactics(&mut self) -> Result<super::decoder::Tactics, String> {
         Ok(Default::default())
     }
+    fn deployment_paths(
+        &mut self,
+        _source: usize,
+        _c: &Command,
+        _spread: bool,
+    ) -> Result<Vec<Vec<usize>>, String> {
+        Ok(vec![])
+    }
     fn release_scratch(&mut self, _id: u64, _complete: bool) {}
     fn info(&self, id: u64) -> Result<Info, String>;
     fn encode(&mut self, id: u64) -> Result<Arc<Bundle>, String>;
@@ -39,6 +47,14 @@ pub(crate) trait Environment {
     fn repetition(&self, id: u64) -> Result<u128, String>;
 }
 impl Environment for Host {
+    fn deployment_paths(
+        &mut self,
+        source: usize,
+        c: &Command,
+        spread: bool,
+    ) -> Result<Vec<Vec<usize>>, String> {
+        self.deployment_paths(source, c, spread)
+    }
     fn tactics(&mut self) -> Result<super::decoder::Tactics, String> {
         self.tactics()
     }
@@ -410,6 +426,7 @@ impl RootScenarios {
 pub struct Search {
     warmup: bool,
     tactics: super::decoder::Tactics,
+    proposals: Vec<Vec<usize>>,
     comparison: Option<(Arc<Bundle>, Vec<Supervision>)>,
     policy: bool,
     budget: usize,
@@ -445,6 +462,7 @@ impl Search {
         Self {
             warmup: false,
             tactics: Default::default(),
+            proposals: vec![],
             comparison: None,
             budget: budget.max(1),
             policy: true,
@@ -545,6 +563,38 @@ impl Search {
             if self.node == 0 {
                 self.root_wdl = Some(answer.values[1..4].try_into().unwrap());
                 self.tactics = host.tactics()?;
+                let t = &self.tactics;
+                // 先保证证明路径。其余名额只改变准入顺序，绝不改写原策略或增加模拟。
+                let width = Halving::candidates(self.budget);
+                if t.win.is_some() || width == 1 {
+                    self.proposals.push(t.path.clone());
+                } else {
+                    let pressure = if !t.area.is_empty() {
+                        &t.area
+                    } else {
+                        &t.strike
+                    };
+                    if width == 2 {
+                        let primary = if t.damage > 0. || pressure.is_empty() {
+                            &t.path
+                        } else {
+                            pressure
+                        };
+                        self.proposals.extend(
+                            [primary, &t.end]
+                                .into_iter()
+                                .filter(|p| !p.is_empty())
+                                .cloned(),
+                        );
+                    } else {
+                        self.proposals.extend(
+                            [&t.path, &t.end, &t.area, &t.strike]
+                                .into_iter()
+                                .filter(|p| !p.is_empty())
+                                .cloned(),
+                        );
+                    }
+                }
             }
             node.value = Some(answer.values[0] as f64);
             node.context = pending.then_some(answer.context);
@@ -595,11 +645,11 @@ impl Search {
                 1 + (node.visits as f64).sqrt() as usize
             };
             if node.edges.len() < width && !node.agenda.is_empty() {
-                // 只保留一个战术准入名额。仍按原始神经分布计算整条路径的先验与竞赛分数。
-                let preferred = if self.node == 0 && node.edges.is_empty() {
-                    self.tactics
-                        .path
+                // 沿合法前缀逐层取真实条件概率。走过的路径已从队列移除，自然去重。
+                let preferred = if self.node == 0 {
+                    self.proposals
                         .iter()
+                        .flatten()
                         .find_map(|p| node.agenda.iter().position(|b| b.prefix == *p))
                 } else {
                     None
@@ -616,6 +666,27 @@ impl Search {
                     if let Some(edge) = node.edges.iter_mut().find(|e| e.key == key) {
                         edge.paths.push(branch);
                     } else {
+                        if self.node == 0
+                            && width > 1
+                            && command.kind == "deploy"
+                            && !node.edges.iter().any(|e| same_square(&e.command, &command))
+                            && let Some(&(source, _)) = branch.path.get(1)
+                        {
+                            let last = node.edges.len() + 1 == width;
+                            let spread = !last
+                                && !noise
+                                && width >= 4
+                                && !node.edges.iter().any(|e| e.command.kind == "deploy");
+                            if !last || command.charge == Some(true) {
+                                let paths = host.deployment_paths(source, &command, spread)?;
+                                if last && !paths.is_empty() {
+                                    // 最后一个槽装不下整对时只取同格普通部署。未展开的概率仍在先验中。
+                                    self.proposals.extend(paths);
+                                    continue;
+                                }
+                                self.proposals.extend(paths);
+                            }
+                        }
                         let stats = if reuse {
                             past.nodes
                                 .get(&node.key)
@@ -875,6 +946,10 @@ impl Search {
         }
         tree
     }
+}
+
+fn same_square(a: &Command, b: &Command) -> bool {
+    a.kind == "deploy" && b.kind == "deploy" && a.card_id == b.card_id && a.x == b.x && a.y == b.y
 }
 
 // 确定性取胜是独立的充分监督。没有选择的前缀不计入损失，不把证明写成访问率或 WDL。
