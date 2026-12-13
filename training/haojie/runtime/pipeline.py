@@ -192,6 +192,12 @@ class Coordinator:
                     trainer.stats["tactical_comparisons"] += 1
                 if sample["decisions"]:
                     trainer.stats["policy_positions"] += 1
+                # 普通策略前缀按步内权重归约。确定胜招单独计数，不用差异大小筛选标签。
+                if "policy_kl" in sample:
+                    trainer.stats["policy_compared"] += 1
+                    trainer.stats["policy_kl_sum"] += sample["policy_kl"]
+                    trainer.stats["policy_tv_sum"] += sample["policy_tv"]
+                    trainer.stats["policy_quality_sum"] += sample["policy_weight"]
                 writer.sample(
                     sample["bundle"],
                     sample["decisions"],

@@ -42,7 +42,15 @@ def frozen_head(version, bias):
 
 def feedback(batch, *, bias=0, value=0.125):
     data = np.zeros(batch.shape, np.float32)
-    data[:, :4] = [value, (0.875 + value) / 2, 0.125, (0.875 - value) / 2]
+    if value is None:
+        # 强制后继跨越回合边界后，常数估值可能让所有候选同值。用公开占位构造非平坦估值。
+        from training.haojie.native_pool import PackedInputs
+        states = PackedInputs(torch.device("cpu"), 16).pack(batch)[0].float()
+        value = (states[:, :, 12] + 2 * states[:, :, 13]).sum(1).sin().numpy() / 2
+    data[:, 0] = value
+    data[:, 1] = (0.875 + value) / 2
+    data[:, 2] = 0.125
+    data[:, 3] = (0.875 - value) / 2
     records = 4 + batch.desc.n * ENTITY_WIDTH
     data[:, 4 + ENTITY_WIDTH:records:ENTITY_WIDTH] = 1
     data[:, records::POLICY_WIDTH] = 1
@@ -89,6 +97,60 @@ class PipelineTests(unittest.TestCase):
             self.assertTrue(min(cols) < 5 < max(cols) and 5 in cols)
             if kind == 1:
                 self.assertTrue(all(modes == {False, True} for modes in positions.values()))
+            self.assertGreaterEqual(max(y for x, y in positions) - min(y for x, y in positions), 6)
+
+    def test_blocking_admission_and_forced_loss_proofs(self):
+        from training.tests.probe_defense import at, blocking_cases, easy_case, siphon_cases
+
+        for noise in (0., 1.):
+            cfg = dict(vars(self.config), simulations=16, temperature=noise, max_commands=1,
+                       slow_search_fraction=1., deep_fraction=0., local_step_limit=1)
+            with NativePool(cfg, audit=True) as pool:
+                for view, blocks in [*blocking_cases(), (easy_case(), {(5, 2), (5, 3)})]:
+                    pool.assign(0, dict(self.game, endgame=True), opening=view)
+                    audit = command(pool)["audit"]
+                    self.assertTrue(any(at(e["command"]) in blocks for e in audit["edges"]))
+                    if noise:
+                        self.assertLessEqual(audit["proposal_count"], 4)
+                for view, point in siphon_cases():
+                    pool.assign(0, dict(self.game, endgame=True), opening=view)
+                    result = command(pool, value=-0.875)
+                    self.assertEqual(at(result["command"]), point)
+                    audit, sample = result["audit"], result["sample"]
+                    self.assertEqual(audit["max_decisions"], 1)
+                    self.assertGreater(audit["max_depth"], 1)
+                    self.assertIsNone(audit["review"])
+                    self.assertTrue(all(e["outcome"] == -1 for e in audit["edges"]
+                                        if at(e["command"]) != point))
+                    self.assertGreater(sample["policy_kl"], 0.)
+                    self.assertGreater(sample["policy_tv"], 0.)
+                    for _, target, _ in sample["decisions"]:
+                        self.assertEqual(float(target.max()), 1.)
+
+    def test_easy_pair1_p1_deployment_changes_last_attack_legality(self):
+        from training.tests.probe_defense import easy_case
+
+        with Environment(177) as env:
+            snap = env.call("snapshot")
+            snap["state"].update(easy_case())
+            for x, y in ((9, 8), (5, 2), (5, 3)):
+                env.call("restore", snapshot=snap)
+                for c in (
+                    dict(type="deploy", cardId="c0", charge=False, x=x, y=y),
+                    dict(type="deploy", cardId="c1", charge=False, x=8, y=8),
+                    dict(type="end"),
+                    dict(type="summon", ultimate=False),
+                    dict(type="summon", ultimate=False),
+                    dict(type="begin"),
+                    dict(type="attack", unitId="u0", targetId="base-1"),
+                ):
+                    self.assertFalse(env.call("apply", command=c).get("rejected"), c)
+                final = env.call("apply", command=dict(type="attack", unitId="u1", targetId="base-1"))
+                if x == 9:
+                    self.assertEqual(final["winner"], 2)
+                else:
+                    self.assertTrue(final["rejected"])
+                    self.assertEqual(env.call("observe")["bases"]["1"], 5)
 
     def test_last_slot_keeps_the_original_deployment_choice(self):
         with Environment(713) as env:
@@ -524,7 +586,7 @@ class PipelineTests(unittest.TestCase):
                 game = dict(self.game)
                 rng = np.random.default_rng(13).bit_generator.state
                 pool.assign(0, game, {"environment": snapshot, "rng": rng})
-                return command(pool)
+                return command(pool, value=None)
 
         a = run(snap)
         other = copy.deepcopy(snap)
@@ -618,7 +680,8 @@ class PipelineTests(unittest.TestCase):
                     self.assertEqual(row["audit"]["visits"], 4 if s["slow"] else 2)
                 if not s["slow"]:
                     self.assertEqual(s["decisions"], [])
-                    self.assertLessEqual(row["audit"]["max_depth"], 2)
+                    self.assertLessEqual(row["audit"]["max_decisions"], 2)
+                    self.assertLessEqual(row["audit"]["max_depth"], 96)
             self.assertEqual(seen, {False, True})
 
     def test_public_endgame_pool_only_after_natural_results(self):

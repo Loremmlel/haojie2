@@ -65,12 +65,12 @@ class Trainer:
             self.initial = {k: saved[k] for k in self.initial}
             self.saved_workers = saved["workers"]
             previous_search = saved.get("search_version", "v9")
-            if previous_search in ("v9", "v9.1", "v9.1.1"):
+            if previous_search in ("v9", "v9.1", "v9.1.1", "v9.1.2", "v9.2"):
                 # 只丢弃旧选招规则下的继承统计。保留正式局面、重复历史与根预算签，从根前随机流重算。
                 for lanes in self.saved_workers.values():
                     for lane in lanes:
                         lane.pop("tree", None)
-            elif previous_search not in ("v9.1.2", SEARCH_VERSION):
+            elif previous_search != SEARCH_VERSION:
                 raise ValueError(f"不支持该检查点的搜索版本 {previous_search}")
             self.warmup_active = saved["warmup_active"]
             self.stats.update(saved["stats"])
@@ -384,6 +384,7 @@ class Trainer:
             return self.stats.get(name, 0) - initial.get(name, 0)
 
         minutes = max(elapsed, 0.001) / 60
+        improvements = max(1, delta("policy_compared"))
         value = dict(
             self.stats,
             search_version=SEARCH_VERSION,
@@ -393,6 +394,9 @@ class Trainer:
                 deep_per_minute=delta("complete_deep") / minutes,
                 policy_per_minute=delta("policy_positions") / minutes,
                 natural_per_hour=delta("completed") * 60 / minutes,
+                policy_kl=delta("policy_kl_sum") / improvements,
+                policy_tv=delta("policy_tv_sum") / improvements,
+                policy_quality=delta("policy_quality_sum") / improvements,
             ),
             status=status,
             elapsed_seconds=elapsed,

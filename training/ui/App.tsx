@@ -361,7 +361,7 @@ export default function App() {
         </div>
         <div className="stage-track" aria-label="训练方式">
           <span>
-            纯自对弈 · {(!creating && stat.search_version) || 'v9.2'} ·{' '}
+            纯自对弈 · {(!creating && stat.search_version) || 'v9.3'} ·{' '}
             {!creating && stat.parameters
               ? `${(stat.parameters / 1e6).toFixed(2)}M`
               : `${draft.width}×${draft.layers}×${draft.heads}`}{' '}
@@ -486,7 +486,9 @@ export default function App() {
         <span title="至少一次抵达完整视野的深搜根">
           完整深搜 / 分 <b>{number(compute?.deep_per_minute, 1)}</b>
         </span>
-        <span title="产生有效策略标签的正式位置">
+        <span
+          title={`本次启动以来，普通策略目标相对冻结先验的平均 KL ${number(compute?.policy_kl, 5)} · 总变差 ${number(compute?.policy_tv, 5)} · 搜索监督权重 ${number(compute?.policy_quality, 3)}`}
+        >
           策略位置 / 分 <b>{number(compute?.policy_per_minute, 1)}</b>
         </span>
         <span title="不含人工课程和截断">

@@ -90,6 +90,7 @@ pub struct Info {
     pub winner: Option<Value>,
     pub key: Rc<StateKey>,
     pub metrics: [f64; 4],
+    pub reaction: bool,
 }
 
 impl Info {
@@ -214,6 +215,7 @@ impl Host {
                 let h = &s.heads;
                 Info {
                     id,
+                    reaction: !s.pending.is_empty(),
                     actor: runtime::viewer(s),
                     ply: s.ply,
                     winner,
@@ -254,6 +256,21 @@ impl Host {
             p.decoder = Some(super::decoder::Decoder::new(s, &self.catalog)?);
         }
         p.decoder.as_mut().unwrap().tactics(s, &self.catalog)
+    }
+    pub(super) fn immediate_win(&mut self, id: u64) -> Result<Option<Vec<(usize, usize)>>, String> {
+        let p = self.positions.get_mut(&id).ok_or("缺少内部局面")?;
+        let s = p.public.position();
+        let Some(command) = super::decoder::immediate_win(s, &self.catalog) else {
+            return Ok(None);
+        };
+        if p.decoder.is_none() {
+            p.decoder = Some(super::decoder::Decoder::new(s, &self.catalog)?);
+        }
+        p.decoder
+            .as_mut()
+            .unwrap()
+            .trace(s, &self.catalog, &command)
+            .map(Some)
     }
     pub(super) fn rush_attack(&mut self, id: u64, c: &Command) -> Result<Vec<usize>, String> {
         let _scope = timing::scope(Phase::Decoder);

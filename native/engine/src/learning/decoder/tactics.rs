@@ -1,4 +1,4 @@
-//! 只在正式根寻找战术候选。候选路径完全来自同一个合法解码器，不扩充命令域。
+//! 正式根的战术候选与内节点的直接致胜证明，共用合法解码器和公开裁判。
 use super::{Decoder, Stage};
 use crate::geometry::{base_point, cell_iter, distance};
 use crate::model::{Catalog, Command, Point, State, Winner};
@@ -84,6 +84,7 @@ pub(crate) struct Tactics {
     pub strike: Vec<usize>,
     pub area: Vec<usize>,
     pub rush: Option<String>,
+    pub blocks: Vec<Vec<usize>>,
 }
 
 struct Scan<'a> {
@@ -98,7 +99,20 @@ struct Scan<'a> {
     best: Tactics,
 }
 
-impl Scan<'_> {
+impl<'a> Scan<'a> {
+    fn new(s: &'a State, catalog: &'a Catalog, actor: usize) -> Self {
+        Self {
+            state: s,
+            catalog,
+            actor,
+            base: format!("base-{}", 3 - actor),
+            at: base_point(3 - actor),
+            detour: None,
+            strike_score: (false, false, false),
+            area_score: (0., 0., 0.),
+            best: Tactics::default(),
+        }
+    }
     // 命中、免伤和反击仍由裁判决定。这里只给可能清场的落点争取一个比较机会。
     fn area(&mut self, c: &Command, path: &[usize]) {
         if c.kind != "cast"
@@ -227,6 +241,65 @@ impl Scan<'_> {
     }
 }
 
+// 内节点只试常见的直接攻城及覆盖基地的法术，绝不枚举完整动作树。
+// 面板与距离只作廉价预筛。空概率带或完整概率分布证明后才可短路。
+pub(crate) fn immediate_win(s: &State, catalog: &Catalog) -> Option<Command> {
+    if s.phase != "play" || !s.pending.is_empty() || s.summon_slots == -1. {
+        return None;
+    }
+    let hp = s.bases[3 - s.active];
+    if hp > 80. {
+        return None;
+    }
+    let mut scan = Scan::new(s, catalog, s.active);
+    let mut queries = crate::inspection::Queries::default();
+    for u in &s.units {
+        if u.side() != s.active || !u.live() || !matches!(u.mode.as_str(), "none" | "attack") {
+            continue;
+        }
+        let stats = queries.attributes(s, u, catalog);
+        if stats.attack < hp
+            || !crate::combat::attacks_left(&stats)
+            || !cell_iter(u, u.at()).any(|p| distance(p, scan.at) <= stats.range)
+        {
+            continue;
+        }
+        let mut c = Command::new("attack");
+        c.unit_id = Some(u.id.as_str().into());
+        c.target_id = Some(scan.base.as_str().into());
+        scan.consider(&c, &[], &mut queries);
+        if scan.best.win.is_some() {
+            return scan.best.win;
+        }
+    }
+    if hp <= 20. {
+        for card in s.hands[s.active]
+            .iter()
+            .filter(|c| c.kind.is("8") || c.kind.is("u9"))
+        {
+            for col in [false, true] {
+                let mut c = Command::new("cast");
+                c.card_id = Some(card.id.as_str().into());
+                if card.kind.is("8") {
+                    c.x = Some(scan.at.x - f64::from(col));
+                    c.y = Some(scan.at.y.min(12.));
+                } else if col {
+                    c.mode = Some("column".into());
+                    c.column = Some(scan.at.x);
+                } else {
+                    c.mode = Some("row".into());
+                    c.row = Some(scan.at.y);
+                }
+                scan.consider(&c, &[], &mut queries);
+                if scan.best.win.is_some() {
+                    return scan.best.win;
+                }
+            }
+        }
+    }
+    None
+}
+
 impl Decoder {
     // 只探测刚落地的那枚棋子的首个可用攻击，后续按原搜索分配。不可跨过反应或换手。
     pub(crate) fn rush_attack(
@@ -297,17 +370,7 @@ impl Decoder {
             return Ok(Tactics::default());
         }
         let actor = crate::runtime::viewer(s);
-        let mut scan = Scan {
-            state: s,
-            catalog,
-            actor,
-            base: format!("base-{}", 3 - actor),
-            at: base_point(3 - actor),
-            detour: None,
-            strike_score: (false, false, false),
-            area_score: (0., 0., 0.),
-            best: Tactics::default(),
-        };
+        let mut scan = Scan::new(s, catalog, actor);
         scan.best.rush = s
             .units
             .iter()
@@ -368,6 +431,9 @@ impl Decoder {
                 }
             }
         }
+        if scan.best.win.is_none() && s.pending.is_empty() {
+            scan.best.blocks = self.blocking_paths(s, catalog)?;
+        }
         Ok(scan.best)
     }
 
@@ -421,7 +487,7 @@ impl Decoder {
         };
         let mut points = vec![(x, y)];
         if spread && let Some((_, _, front)) = modes.first() {
-            // 取中轴附近与横向最远的合法格，纵向尽可能接近首个候选，避免挤在同一角。
+            // 中轴取纵向远点，再取与已选落点的最小二维距离最大的合法格。
             for center in [true, false] {
                 let best = front
                     .commands
@@ -429,16 +495,16 @@ impl Decoder {
                     .filter_map(|v| Some((v.x?, v.y?)))
                     .filter(|pt| !points.contains(pt))
                     .min_by_key(|&(col, row)| {
-                        let dx = if center {
-                            (col - 5.).abs() as i32
+                        if center {
+                            ((col - 5.).abs() as i32, -((row - y).abs() as i32))
                         } else {
-                            -points
+                            let gap = points
                                 .iter()
-                                .map(|(px, _)| (col - px).abs() as i32)
+                                .map(|(px, py)| ((col - px).powi(2) + (row - py).powi(2)) as i32)
                                 .min()
-                                .unwrap()
-                        };
-                        (dx, (row - y).abs() as i32)
+                                .unwrap();
+                            (-gap, -((col - x).abs() as i32))
+                        }
                     });
                 if let Some(pt) = best {
                     points.push(pt);

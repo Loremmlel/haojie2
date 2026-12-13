@@ -6,8 +6,9 @@ use crate::{
 };
 use serde_json::{Value, json};
 use std::rc::Rc;
+mod blocking;
 mod tactics;
-pub(super) use tactics::Tactics;
+pub(super) use tactics::{Tactics, immediate_win};
 
 #[derive(Clone, Copy)]
 struct Parameter {
@@ -417,7 +418,6 @@ impl Decoder {
     pub(super) fn release_queries(&mut self) {
         self.queries = Queries::default();
     }
-    #[cfg(test)]
     pub fn trace(
         &mut self,
         s: &State,

@@ -22,6 +22,9 @@ const ROOT_PRIOR_SCALE: f64 = 0.75;
 const ROOT_Q_SCALE: f64 = 4.0;
 
 pub(crate) trait Environment {
+    fn immediate_win(&mut self, _id: u64) -> Result<Option<Vec<(usize, usize)>>, String> {
+        Ok(None)
+    }
     fn rush_attack(&mut self, _id: u64, _c: &Command) -> Result<Vec<usize>, String> {
         Ok(vec![])
     }
@@ -52,6 +55,9 @@ pub(crate) trait Environment {
     fn repetition(&self, id: u64) -> Result<u128, String>;
 }
 impl Environment for Host {
+    fn immediate_win(&mut self, id: u64) -> Result<Option<Vec<(usize, usize)>>, String> {
+        self.immediate_win(id)
+    }
     fn rush_attack(&mut self, id: u64, c: &Command) -> Result<Vec<usize>, String> {
         self.rush_attack(id, c)
     }
@@ -116,6 +122,8 @@ pub struct Supervision {
     pub options: Arc<Options>,
     pub target: Arc<[f32]>,
     pub weight: f64,
+    pub kl: f64,
+    pub tv: f64,
 }
 pub struct SearchResult {
     pub root_wdl: Option<[f32; 3]>,
@@ -132,6 +140,7 @@ pub struct SearchResult {
     pub encodes: usize,
     pub cost: f64,
     pub boundaries: usize,
+    pub policy_quality: f64,
 }
 
 #[derive(Clone)]
@@ -159,6 +168,16 @@ struct Edge {
     cached: Option<Child>,
 }
 impl Edge {
+    fn outcome(&self, actor: usize) -> Option<f64> {
+        match self.cached {
+            Some(Child::Terminal {
+                actor: owner,
+                value,
+            }) => Some(if actor == owner { value } else { -value }),
+            _ => None,
+        }
+    }
+
     fn log_prior(&self) -> f64 {
         self.paths
             .iter()
@@ -208,6 +227,8 @@ struct Node {
     visits: u64,
     tried_attack: u16,
     stop: Option<decision::StopDecision>,
+    checked_win: bool,
+    immediate: bool,
 }
 impl Node {
     fn new(info: Info, noise: bool, rng: &mut Random) -> Self {
@@ -230,20 +251,38 @@ impl Node {
             visits: 0,
             tried_attack: 0,
             stop: None,
+            checked_win: false,
+            immediate: false,
         }
     }
     fn root_rank(&self, i: usize, completion: f64, temperature: f64, winning: bool) -> f64 {
         let edge = &self.edges[i];
-        if let Some(Child::Terminal { actor, value }) = edge.cached
-            && (if actor == self.info.actor {
-                value
-            } else {
-                -value
-            }) > 0.
-        {
+        if edge.outcome(self.info.actor) == Some(1.) {
             return f64::INFINITY;
         }
+        if self.lost(i) {
+            return f64::NEG_INFINITY;
+        }
         edge.rank(completion, temperature, winning)
+    }
+    fn lost(&self, i: usize) -> bool {
+        self.edges[i].outcome(self.info.actor) == Some(-1.)
+    }
+    // 有必胜着即可证明胜利。必败或和局需要穷尽全部合法前缀。
+    fn solved(&self) -> Option<f64> {
+        if self.immediate {
+            return Some(1.);
+        }
+        let mut known = self.agenda.is_empty() && !self.edges.is_empty();
+        let mut best = -1.0_f64;
+        for e in &self.edges {
+            match e.outcome(self.info.actor) {
+                Some(1.) => return Some(1.),
+                Some(v) => best = best.max(v),
+                None => known = false,
+            }
+        }
+        known.then_some(best)
     }
     fn select(&self) -> usize {
         if self.edges.len() == 1 {
@@ -259,7 +298,13 @@ impl Node {
         let scale = (1. + self.visits as f64).sqrt();
         let score =
             |e: &Edge| e.stats.q(fpu) + 1.5 * scale * e.prior() / (1. + e.stats.visits as f64);
-        best(self.edges.len(), |i| score(&self.edges[i]))
+        best(self.edges.len(), |i| {
+            match self.edges[i].outcome(self.info.actor) {
+                Some(1.) => f64::INFINITY,
+                Some(-1.) => f64::NEG_INFINITY,
+                _ => score(&self.edges[i]),
+            }
+        })
     }
     fn branch(
         &mut self,
@@ -303,7 +348,11 @@ impl Node {
     }
     fn mixed_value(&self) -> f64 {
         let value = self.value.unwrap();
-        let visited = || self.edges.iter().filter(|e| e.stats.visits > 0);
+        let visited = || {
+            self.edges
+                .iter()
+                .filter(|e| e.stats.visits > 0 && e.outcome(self.info.actor) != Some(-1.))
+        };
         let mass: f64 = visited().map(Edge::prior).sum();
         if mass == 0. {
             return value;
@@ -312,15 +361,28 @@ impl Node {
         let mean: f64 = visited()
             .map(|e| (e.prior() / mass) * e.stats.q(value))
             .sum();
-        let visits = self.visits as f64;
+        let visits = visited().map(|e| e.stats.visits).sum::<u64>() as f64;
         (value + visits * mean) / (1. + visits)
     }
     fn targets(&self, completion: f64) -> Vec<Supervision> {
+        if self
+            .edges
+            .iter()
+            .all(|e| e.outcome(self.info.actor) == Some(-1.))
+            && self.agenda.is_empty()
+        {
+            return vec![];
+        }
         let mut masses: IndexMap<usize, Vec<f64>> = IndexMap::new();
         let mut log_reach = HashMap::new();
         // 所有合法命令以混合完成值为基线，只回投实测叶相对基线的增量。
         for edge in &self.edges {
-            let gain = (ROOT_Q_SCALE * (edge.stats.q(completion) - completion)).exp_m1();
+            let gain = match edge.outcome(self.info.actor) {
+                Some(-1.) => -1.,
+                outcome => (ROOT_Q_SCALE
+                    * (outcome.unwrap_or_else(|| edge.stats.q(completion)) - completion))
+                    .exp_m1(),
+            };
             for path in &edge.paths {
                 // 先按原路径顺序登记标签，再从叶向根累乘条件质量，深前缀无需相除。
                 let mut log_mass = 0.;
@@ -359,9 +421,19 @@ impl Node {
                     .zip(&prefix.prior)
                     .any(|(a, b)| (*a - *b as f32).abs() > 1e-7)
                     .then(|| {
+                        let (mut kl, mut tv) = (0., 0.);
+                        for (x, &prior) in mass.iter().zip(&prefix.prior) {
+                            let t = x / sum;
+                            if t > 0. {
+                                kl += t * (t.ln() - prior.max(f64::MIN_POSITIVE).ln());
+                            }
+                            tv += 0.5 * (t - prior).abs();
+                        }
                         (
                             p,
                             Supervision {
+                                kl: kl.max(0.),
+                                tv,
                                 options: prefix.options.clone(),
                                 target: target.into(),
                                 weight: 0.5 * (log_reach[&p] + sum.ln()),
@@ -453,6 +525,7 @@ pub struct Search {
     graph: HashMap<std::rc::Rc<StateKey>, usize>,
     node: usize,
     path: Vec<(usize, usize)>,
+    decisions: usize,
     seen: HashSet<u128>,
     pending: Option<bool>,
     encodes: usize,
@@ -465,6 +538,7 @@ pub struct Search {
     version: i64,
     completed: usize,
     max_depth: usize,
+    max_decisions: usize,
     depth_sum: usize,
     root_return_sum: f64,
     inherited: usize,
@@ -493,6 +567,7 @@ impl Search {
             graph: HashMap::new(),
             node: 0,
             path: vec![],
+            decisions: 0,
             seen: HashSet::new(),
             pending: None,
             encodes: 0,
@@ -505,6 +580,7 @@ impl Search {
             version: -1,
             completed: 0,
             max_depth: 0,
+            max_decisions: 0,
             depth_sum: 0,
             root_return_sum: 0.,
             inherited: 0,
@@ -532,8 +608,16 @@ impl Search {
     }
     fn backup(&mut self, mut actor: usize, mut value: f64) {
         self.max_depth = self.max_depth.max(self.path.len());
+        self.max_decisions = self.max_decisions.max(self.decisions);
+        let mut proof = self.nodes[self.node].immediate.then_some(1.);
         for &(n, e) in self.path.iter().rev() {
             let parent = &mut self.nodes[n];
+            // 只有确定性转移才会缓存子节点。随机抽样、估值、环和截断一律不能传递证明。
+            if let Some(v) = proof
+                && matches!(parent.edges[e].cached, Some(Child::Node(_)))
+            {
+                parent.edges[e].cached = Some(Child::Terminal { actor, value: v });
+            }
             if parent.info.actor != actor {
                 value = -value;
             }
@@ -541,8 +625,14 @@ impl Search {
             parent.visits += 1;
             parent.edges[e].stats.total += value;
             parent.edges[e].stats.visits += 1;
+            proof = if matches!(parent.edges[e].cached, Some(Child::Terminal { .. })) {
+                parent.solved()
+            } else {
+                None
+            };
         }
         self.node = 0;
+        self.decisions = 0;
         if self.audit {
             self.depth_sum += self.path.len();
             self.root_return_sum += value;
@@ -590,30 +680,21 @@ impl Search {
                 if t.win.is_some() || width == 1 {
                     self.proposals.push(t.path.clone());
                 } else {
-                    let pressure = if !t.area.is_empty() {
-                        &t.area
-                    } else {
-                        &t.strike
-                    };
-                    if width == 2 {
-                        let primary = if t.damage > 0. || pressure.is_empty() {
-                            &t.path
-                        } else {
-                            pressure
-                        };
-                        self.proposals.extend(
-                            [primary, &t.end]
-                                .into_iter()
-                                .filter(|p| !p.is_empty())
-                                .cloned(),
-                        );
-                    } else {
-                        self.proposals.extend(
-                            [&t.path, &t.end, &t.area, &t.strike]
-                                .into_iter()
-                                .filter(|p| !p.is_empty())
-                                .cloned(),
-                        );
+                    // 战术只影响准入。快根留一席、带噪声的宽根至少留一半给原策略。
+                    let end = (!t.end.is_empty()).then_some(&t.end);
+                    let paths = [&t.path]
+                        .into_iter()
+                        .chain(t.blocks.iter())
+                        .chain(end.filter(|_| width > 2))
+                        .chain([&t.area, &t.strike])
+                        .chain(end.filter(|_| width == 2));
+                    for path in paths {
+                        if !path.is_empty() && !self.proposals.contains(path) {
+                            self.proposals.push(path.clone());
+                            if self.proposals.len() == width / 2 {
+                                break;
+                            }
+                        }
                     }
                 }
             }
@@ -627,8 +708,37 @@ impl Search {
             let root_ply = self.nodes[0].info.ply;
             let node = &mut self.nodes[self.node];
             let id = node.info.id;
-            let boundary = node.info.ply >= root_ply + self.ply_depth as f64
-                || self.path.len() >= self.step_limit;
+            let fuse = self.path.len() >= DEFAULT_STEP_LIMIT;
+            let horizon = node.info.ply >= root_ply + self.ply_depth as f64;
+            if self.node != 0 && !fuse && !horizon && !self.warmup {
+                if !node.checked_win {
+                    node.checked_win = true;
+                    if let Some(path) = host.immediate_win(id)? {
+                        node.immediate = true;
+                        if self.policy && self.comparison.is_none() {
+                            let labels = proof_labels(host, id, &path)?;
+                            if !labels.is_empty() {
+                                self.comparison = Some((host.encode(id)?, labels));
+                            }
+                        }
+                        host.release_scratch(id, true);
+                    }
+                }
+                if node.immediate {
+                    let actor = node.info.actor;
+                    self.backup(actor, 1.);
+                    continue;
+                }
+            }
+            // 局部深度只计多选决策。预算用尽时仍须沿单选前缀查到下一处选择或终局。
+            let has_choice = node.deferred.is_some() || node.context.is_some();
+            let boundary = fuse
+                || horizon
+                || if self.warmup {
+                    self.path.len() >= self.step_limit
+                } else {
+                    self.decisions >= self.step_limit && !node.info.reaction && has_choice
+                };
             // 内部先沿唯一前缀走到底。只有出现分支才需要上下文，视野边界始终读取真实估值。
             if (boundary && node.value.is_none())
                 || (!boundary
@@ -650,7 +760,7 @@ impl Search {
                 let actor = node.info.actor;
                 let value = node.value.unwrap();
                 host.release_scratch(id, node.agenda.is_empty());
-                if self.path.len() >= self.step_limit {
+                if fuse || !horizon {
                     self.cutoffs += 1;
                 } else {
                     self.boundaries += 1;
@@ -665,7 +775,15 @@ impl Search {
             } else {
                 1 + (node.visits as f64).sqrt() as usize
             };
-            if node.edges.len() < width && !node.agenda.is_empty() {
+            // 已入围的着法全部有败证时，允许优先取出下一个未证明的合法选项。
+            // 不追加模拟，也不把尚未搜索的候选当成胜着。
+            let escape = self.node == 0
+                && self.completed >= self.budget
+                && node
+                    .edges
+                    .iter()
+                    .all(|e| e.outcome(node.info.actor) == Some(-1.));
+            if (node.edges.len() < width || escape) && !node.agenda.is_empty() {
                 // 沿合法前缀逐层取真实条件概率。走过的路径已从队列移除，自然去重。
                 let preferred = if self.node == 0 {
                     self.proposals
@@ -694,17 +812,28 @@ impl Search {
                         edge.paths.push(branch);
                     } else {
                         // 还有空位才补同格对照。最后一席保留原策略竞赛选中的部署方式。
+                        let cap = if noise || width <= 2 {
+                            width / 2
+                        } else {
+                            width - 2
+                        };
                         if self.node == 0
+                            && self.proposals.len() < cap
                             && node.edges.len() + 1 < width
                             && command.kind == "deploy"
                             && !node.edges.iter().any(|e| same_square(&e.command, &command))
                             && let Some(&(source, _)) = branch.path.get(1)
                         {
-                            let spread = !noise
-                                && width >= 4
+                            let spread = width >= 4
                                 && !node.edges.iter().any(|e| e.command.kind == "deploy");
-                            self.proposals
-                                .extend(host.deployment_paths(source, &command, spread)?);
+                            for path in host.deployment_paths(source, &command, spread)? {
+                                if !self.proposals.contains(&path) {
+                                    self.proposals.push(path);
+                                    if self.proposals.len() == cap {
+                                        break;
+                                    }
+                                }
+                            }
                         }
                         let stats = if reuse {
                             past.nodes
@@ -773,7 +902,7 @@ impl Search {
                     if serde_json::to_string(win).map_err(|e| e.to_string())? != node.edges[0].key {
                         return Err("战术证明与合法前缀不一致".into());
                     }
-                    let labels = proof_labels(host, id, &node.edges[0].paths[0])?;
+                    let labels = proof_labels(host, id, &node.edges[0].paths[0].path)?;
                     return Ok(self.finish(0, labels, past, reuse));
                 }
                 if node.agenda.is_empty() && node.edges.len() == 1 {
@@ -788,7 +917,8 @@ impl Search {
                 // 停止保留到最后一轮；其他命令仍按真实 Q 和原竞赛逐轮减半。
                 let stop = (!self.tactics.end.is_empty())
                     .then(|| node.edges.iter().position(|e| e.command.kind == "end"))
-                    .flatten();
+                    .flatten()
+                    .filter(|&i| !node.lost(i));
                 if let Some(pair) = plan.finalists() {
                     // 正常筛选已用完原预算。仅完整深搜的两名决赛者有分歧时追加一次复核。
                     if self.completed == self.budget
@@ -799,12 +929,13 @@ impl Search {
                         self.review = node.review_conflict(pair, stop);
                     }
                     if let Some(review) = &mut self.review
+                        && !review.resolved(node)
                         && let Some(i) = review.next(self.completed - self.budget)
                     {
                         self.descend(host, rng, history, i)?;
                         continue;
                     }
-                    if let Some(end) = stop {
+                    if let Some(end) = stop.filter(|i| pair.contains(i)) {
                         let play = if end == pair[0] { pair[1] } else { pair[0] };
                         node.stop = Some(node.stop_decision(end, play, self.temperature));
                     }
@@ -815,9 +946,16 @@ impl Search {
                     Some(i) => i,
                     None => {
                         // 只在浅展冷启动鼓励探索确定的基地扣血，提供收官机会，不修改价值目标。
-                        let winner = node.stop.as_ref().map_or(plan.winner(), |d| d.winner);
+                        let mut winner = node.stop.as_ref().map_or(plan.winner(), |d| d.winner);
+                        // 决赛后才证明两边都输时，回看更早被淘汰、尚未判负的边。
+                        if node.lost(winner) {
+                            winner = best(node.edges.len(), |i| {
+                                node.root_rank(i, completion, self.temperature, winning)
+                            });
+                        }
                         let i = if self.warmup
                             && self.tactics.damage > 0.
+                            && !node.lost(0)
                             && node.root_rank(winner, completion, self.temperature, winning)
                                 != f64::INFINITY
                             && rng.random() < 0.5
@@ -863,6 +1001,10 @@ impl Search {
     ) -> Result<(), String> {
         let parent = self.node;
         let id = self.nodes[parent].info.id;
+        let node = &self.nodes[parent];
+        if !node.info.reaction && (node.edges.len() > 1 || !node.agenda.is_empty()) {
+            self.decisions += 1;
+        }
         self.seen.insert(host.repetition(id)?);
         self.path.push((parent, choice));
         let edge = &self.nodes[parent].edges[choice];
@@ -912,7 +1054,7 @@ impl Search {
                     && winner.as_u64() == Some(self.nodes[parent].info.actor as u64)
                 {
                     let labels =
-                        proof_labels(host, id, &self.nodes[parent].edges[choice].paths[0])?;
+                        proof_labels(host, id, &self.nodes[parent].edges[choice].paths[0].path)?;
                     if !labels.is_empty() {
                         self.comparison = Some((host.encode(id)?, labels));
                     }
@@ -993,21 +1135,34 @@ impl Search {
     ) -> Progress {
         let tree = self.updated_tree(past, reuse);
         let root = &self.nodes[0];
+        let resolved = root
+            .edges
+            .iter()
+            .any(|e| matches!(e.cached, Some(Child::Terminal { .. })));
+        // 只用到达完整视野或终局的比例衡量搜索质量，标签差异只作观测。
+        let policy_quality = if self.tactics.win.is_some() || resolved {
+            1.
+        } else {
+            0.25 + 0.75 * (1. - (self.cutoffs + self.cycles) as f64 / self.completed.max(1) as f64)
+        };
         let audit = if self.audit {
             serde_json::json!({
                 "proven": self.tactics.win.is_some(), "proposed": !self.tactics.path.is_empty(),
                 "visits": self.completed, "depth_sum": self.depth_sum, "max_depth": self.max_depth,
+                "max_decisions": self.max_decisions,
                 "root_value": root.value, "root_return_sum": self.root_return_sum,
                 "completed_value": root.mixed_value(),
                 "stop": root.stop.as_ref().map(|d| serde_json::json!({
                     "end":d.stop,"continue":d.play,"log_odds":d.log_odds,"winner":d.winner
                 })),
                 "charge_trials":root.tried_attack,
+                "proposal_count":self.proposals.len(), "blocks":self.tactics.blocks.len(),
                 "review":self.review.as_ref().map(|r| r.audit(root)),
                 "boundaries": self.boundaries, "cutoffs": self.cutoffs, "cycles": self.cycles,
                 "inherited": self.inherited, "inherited_edges": self.inherited_edges,
                 "edges": root.edges.iter().map(|e| serde_json::json!({
-                    "command": e.command, "prior": e.prior(), "visits": e.stats.visits,
+                "command": e.command, "prior": e.prior(), "visits": e.stats.visits,
+                "outcome": e.outcome(root.info.actor),
                     "total": e.stats.total, "repeat": e.repeats
                 })).collect::<Vec<_>>()
             })
@@ -1015,6 +1170,7 @@ impl Search {
             serde_json::Value::Null
         };
         Progress::Done(Box::new(SearchResult {
+            policy_quality,
             root_wdl: self.root_wdl,
             encodes: self.encodes,
             cost: self.cost,
@@ -1056,15 +1212,17 @@ fn same_square(a: &Command, b: &Command) -> bool {
 fn proof_labels(
     host: &mut impl Environment,
     id: u64,
-    path: &Branch,
+    path: &[(usize, usize)],
 ) -> Result<Vec<Supervision>, String> {
     let mut rows = vec![];
-    for &(p, i) in &path.path {
+    for &(p, i) in path {
         let front = host.decode(id, p)?;
         if front.next.len() > 1 {
             let mut target = vec![0.; front.next.len()];
             target[i] = 1.;
             rows.push(Supervision {
+                kl: 0.,
+                tv: 0.,
                 options: front.options,
                 target: target.into(),
                 weight: 1.,

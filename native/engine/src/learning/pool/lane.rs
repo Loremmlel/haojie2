@@ -338,11 +338,14 @@ impl Lane {
             row["version"] = json!(version);
             row["decision"] = json!(result.decision);
             row["slow"] = json!(self.root_slow);
-            row["policy_weight"] = json!(if result.proven || self.root_deep == Some(true) {
-                1.
-            } else {
-                0.5
-            });
+            row["policy_weight"] = json!(result.policy_quality);
+            if !result.proven && !decisions.is_empty() {
+                let den = decisions.iter().map(|r| r.weight).sum::<f64>();
+                row["policy_kl"] =
+                    json!(decisions.iter().map(|r| r.weight * r.kl).sum::<f64>() / den);
+                row["policy_tv"] =
+                    json!(decisions.iter().map(|r| r.weight * r.tv).sum::<f64>() / den);
+            }
             row["proven"] = json!(result.proven);
             row["wdl"] = json!(result.root_wdl);
             row["unit_ids"] = json!(unit_ids);

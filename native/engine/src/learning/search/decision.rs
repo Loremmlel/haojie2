@@ -4,6 +4,7 @@ use super::{Node, ROOT_PRIOR_SCALE, ROOT_Q_SCALE, Random, TransitionOrigin, log_
 const REVIEW_PAIRS: usize = 4;
 
 pub(super) struct Review {
+    extra: usize,
     pair: [usize; 2],
     initial_q: [f64; 2],
     tape: Vec<u32>,
@@ -11,6 +12,11 @@ pub(super) struct Review {
 }
 
 impl Review {
+    pub fn resolved(&self, node: &Node) -> bool {
+        self.pair
+            .iter()
+            .any(|&i| node.edges[i].outcome(node.info.actor).is_some())
+    }
     pub fn next(&mut self, extra: usize) -> Option<usize> {
         if extra >= REVIEW_PAIRS * 2 {
             return None;
@@ -19,6 +25,7 @@ impl Review {
             self.tape.clear();
         }
         self.cursor = 0;
+        self.extra = extra + 1;
         Some(self.pair[extra % 2])
     }
 
@@ -36,7 +43,7 @@ impl Review {
 
     pub fn audit(&self, node: &Node) -> serde_json::Value {
         serde_json::json!({
-            "pair":self.pair, "extra":REVIEW_PAIRS*2, "initial_q":self.initial_q,
+            "pair":self.pair, "extra":self.extra, "initial_q":self.initial_q,
             "final_q":self.pair.map(|i| node.edges[i].stats.q(0.)),
         })
     }
@@ -69,6 +76,7 @@ impl Node {
             None => self.root_rank(a, 0., 0., winning) - self.root_rank(b, 0., 0., winning),
         };
         ((q[0] - q[1]) * diff < 0.).then_some(Review {
+            extra: 0,
             pair,
             initial_q: q,
             tape: Vec::new(),
@@ -85,12 +93,16 @@ impl Node {
             .edges
             .iter()
             .enumerate()
-            .filter(|(i, _)| *i != stop)
+            .filter(|(i, _)| *i != stop && !self.lost(*i))
             .flat_map(|(_, e)| &e.paths)
             .chain(&self.agenda)
         {
             log_mass = log_add_exp(log_mass, b.log_prior);
             first = first.max(b.score);
+        }
+        if log_mass == f64::NEG_INFINITY {
+            log_mass = action.log_prior();
+            first = action.paths[0].score;
         }
         let prior = end.log_prior() - log_mass;
         let noise = if temperature > 0. {
@@ -102,7 +114,11 @@ impl Node {
         let log_odds =
             ROOT_PRIOR_SCALE * prior + ROOT_Q_SCALE * (end.stats.q(0.) - action.stats.q(0.));
         let winning = self.value.unwrap() > 0.;
-        let winner = if self.root_rank(play, 0., 0., winning) == f64::INFINITY {
+        let winner = if self.lost(stop) {
+            play
+        } else if self.lost(play) {
+            stop
+        } else if self.root_rank(play, 0., 0., winning) == f64::INFINITY {
             play
         } else if self.root_rank(stop, 0., 0., winning) == f64::INFINITY
             || log_odds + noise + action.repeat_penalty(winning) - end.repeat_penalty(winning) > 0.

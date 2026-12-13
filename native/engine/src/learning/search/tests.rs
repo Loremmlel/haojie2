@@ -13,6 +13,7 @@ impl Environment for Line {
         let ply = 1 + absolute / self.ply_every;
         Ok(Info {
             id,
+            reaction: false,
             ply: ply as f64,
             actor: if ply % 2 == 1 { 1 } else { 2 },
             winner: None,
@@ -984,4 +985,75 @@ fn stop_reserves_search_budget_without_overriding_the_final_rank() {
     assert_eq!(plan.finalists(), Some([0, 7]));
     assert!(plan.next(Some(0), |i| i as f64).is_none());
     assert_eq!(plan.winner(), 7);
+}
+
+#[test]
+fn losing_stop_cannot_reserve_review_or_distort_the_completion() {
+    let env = Line {
+        width: 3,
+        ply_every: 1,
+        cycle: false,
+        start: 0,
+    };
+    let mut node = Node::new(env.info(0).unwrap(), false, &mut testing());
+    node.value = Some(0.25);
+    let prior = vec![0.99_f64, 0.007, 0.003];
+    node.prefixes.insert(
+        0,
+        Prefix {
+            options: Arc::default(),
+            prior: prior.clone(),
+        },
+    );
+    for (i, p) in prior.into_iter().enumerate() {
+        node.edges.push(Edge {
+            command: Command::new(if i == 0 { "end" } else { "move" }),
+            key: i.to_string(),
+            paths: vec![Branch {
+                prefix: i + 1,
+                path: vec![(0, i)],
+                log_prior: p.ln(),
+                score: p.ln(),
+            }],
+            stats: Stats {
+                visits: 1,
+                total: if i == 0 { -1. } else { 0.25 },
+                child: None,
+            },
+            repeats: false,
+            cached: (i == 0).then_some(Child::Terminal {
+                actor: 2,
+                value: 1.,
+            }),
+        });
+    }
+    node.visits = 3;
+    assert!(node.lost(0));
+    assert_eq!(node.stop_decision(0, 1, 0.).winner, 1);
+    assert_eq!(node.stop_decision(1, 0, 1.).winner, 1);
+    assert!(node.review_conflict([0, 1], Some(0)).is_none());
+    assert_eq!(node.mixed_value(), 0.25);
+    let labels = node.targets(node.mixed_value());
+    assert_eq!(&*labels[0].target, &[0., 0.7, 0.3]);
+    assert!((labels[0].tv - 0.99).abs() < 1e-6 && labels[0].kl > 4.);
+    let mut plan = Halving::new(3, 8);
+    while plan
+        .next((!node.lost(0)).then_some(0), |i| {
+            node.root_rank(i, 0., 1., true)
+        })
+        .is_some()
+    {}
+    assert_eq!(plan.winner(), 1);
+    assert_eq!(node.solved(), None);
+    node.agenda.clear();
+    for edge in &mut node.edges {
+        edge.cached = Some(Child::Terminal {
+            actor: 1,
+            value: -1.,
+        });
+    }
+    assert!(node.targets(0.).is_empty());
+    assert_eq!(node.solved(), Some(-1.));
+    node.edges[1].cached = None;
+    assert_eq!(node.solved(), None);
 }
