@@ -522,7 +522,7 @@ fn aliases_rank_by_joint_log_mass_at_zero_temperature_and_never_sort_nan_first()
     for (temperature, winner) in [(0., 2), (-1., 2), (1., 1)] {
         let mut plan = Halving::new(edges.len(), 8);
         while plan
-            .next(|i| edges[i].rank(0., temperature, false))
+            .next(None, |i| edges[i].rank(0., temperature, false))
             .is_some()
         {}
         assert_eq!(plan.winner(), winner);
@@ -618,7 +618,7 @@ fn halving_spends_exact_budget_and_prior_rounds_count() {
         let n = Halving::candidates(budget);
         let mut schedule = Halving::new(n, budget);
         let mut visits = vec![0; n];
-        while let Some(i) = schedule.next(|i| i as f64) {
+        while let Some(i) = schedule.next(None, |i| i as f64) {
             visits[i] += 1
         }
         assert_eq!(visits.iter().sum::<usize>(), budget);
@@ -747,7 +747,7 @@ fn advantageous_root_penalizes_repeated_successor_and_fpu_uses_visited_prior() {
 }
 
 #[test]
-fn stop_competes_against_continuation_and_supervises_the_source() {
+fn stop_compares_raw_group_priors_without_relabeling_moves() {
     let env = Line {
         width: 3,
         ply_every: 2,
@@ -792,50 +792,47 @@ fn stop_competes_against_continuation_and_supervises_the_source() {
         log_prior: 0.05_f64.ln(),
         score: 0.05_f64.ln(),
     }];
-    assert_eq!(n.stop_decision(0, 1, None, 0.).winner, 0);
-    let paid = n.stop_decision(0, 1, Some("paid"), 0.);
-    assert_eq!(paid.winner, 1);
-    let p_end = 1. / (1. + (-paid.log_odds).exp());
-    n.stop = Some(paid);
+    // 已付费不产生额外偏好。平值时原始 92% 停手先验保持不变。
+    n.stop = Some(n.stop_decision(0, 1, 0.));
+    let d = n.stop.as_ref().unwrap();
+    assert_eq!(d.winner, 0);
+    let prior_odds = (0.92_f64 / 0.08).ln();
+    assert!((d.log_odds - prior_odds).abs() < 1e-12);
+    assert!(n.targets(0.).is_empty());
+
+    // 合并未展开的 5% 后，0.65 的 Q 优势足以使继续组晋级。
+    // 标签仍逐完整命令按真实先验和 Q 计算，不能把组内胜者的 Q 送给未展开命令。
+    n.edges[1].stats.total = 2.6;
+    n.stop = Some(n.stop_decision(0, 1, 0.));
+    let d = n.stop.as_ref().unwrap();
+    assert_eq!(d.winner, 1);
+    assert!((d.log_odds - (prior_odds - 2.6)).abs() < 1e-12);
     let rows = n.targets(0.);
     let t = &rows[0].target;
-    assert!((t[0] as f64 - p_end).abs() < 1e-6);
-    assert!((t[1] / t[2] - 0.6).abs() < 1e-6);
-    assert!((t.iter().sum::<f32>() - 1.).abs() < 1e-6);
+    let attack = 0.03 * 2.6_f64.exp();
+    let sum = 0.92 + attack + 0.05;
+    for (actual, expected) in t.iter().zip([0.92, attack, 0.05]) {
+        assert!((*actual as f64 - expected / sum).abs() < 1e-6);
+    }
     n.edges[1].stats.total = -2.;
-    assert_eq!(n.stop_decision(0, 1, Some("paid"), 0.).winner, 0);
-    n.edges[1].stats.total = 1.;
-    assert_eq!(n.stop_decision(0, 1, None, 0.).winner, 1);
+    assert_eq!(n.stop_decision(0, 1, 0.).winner, 0);
     n.edges[1].cached = Some(Child::Terminal {
         actor: 1,
         value: 1.,
     });
-    assert_eq!(n.stop_decision(0, 1, None, 1.).winner, 1);
+    assert_eq!(n.stop_decision(0, 1, 1.).winner, 1);
 
-    // 结束与另一种全局动作共用来源，两级先验均已舍入为 1，仍须保留极小的继续质量。
-    n.prefixes.get_mut(&0).unwrap().prior = vec![1., 3e-21, 5e-21];
-    n.prefixes.insert(
-        4,
-        Prefix {
-            options: Arc::default(),
-            prior: vec![1., 2e-21],
-        },
-    );
-    n.edges[0].paths[0].path.push((4, 0));
+    // 即使停手线性先验已经舍入为 1，继续组的对数质量仍来自实际分支。
+    n.edges[1].cached = None;
     n.edges[0].paths[0].log_prior = 0.;
     n.edges[1].paths[0].log_prior = 3e-21_f64.ln();
+    n.agenda[0].log_prior = 5e-21_f64.ln();
     n.edges[1].stats.total = 0.;
-    n.stop.as_mut().unwrap().log_odds = 0.;
-    let rows = n.targets(0.);
-    assert_eq!(rows.len(), 2);
-    let src = &rows[0].target;
-    assert!((src[0] - 0.6).abs() < 1e-6);
-    assert!((src[1] - 0.15).abs() < 1e-6);
-    assert!((src[0] * rows[1].target[0] - 0.5).abs() < 1e-6);
+    assert!((n.stop_decision(0, 1, 0.).log_odds + 8e-21_f64.ln()).abs() < 1e-12);
 }
 
 #[test]
-fn paired_charge_needs_a_benefit_and_keeps_the_original_prior() {
+fn paired_charge_uses_the_same_prior_and_q_as_plain_deployment() {
     let env = Line {
         width: 2,
         ply_every: 2,
@@ -875,20 +872,21 @@ fn paired_charge_needs_a_benefit_and_keeps_the_original_prior() {
             },
         });
     }
-    assert!(n.root_rank(1, 0., 0., false) < n.root_rank(0, 0., 0., false));
-    assert!(n.targets(0.)[0].target[1] < 0.5);
-    assert_eq!(n.edges[1].prior(), 0.52);
-    n.edges[1].stats.total = 0.05;
-    assert!(n.root_rank(1, 0., 0., false) < n.root_rank(0, 0., 0., false));
-    n.tried_attack = 2;
-    assert!(n.root_rank(1, 0., 0., false) > n.root_rank(0, 0., 0., false));
-    assert!(n.targets(0.)[0].target[1] > 0.5);
-    n.edges[1].command.y = Some(6.);
-    assert_eq!(n.charge_adjustment(1), 0.);
+    for tried in [0, 2] {
+        n.tried_attack = tried;
+        n.edges[1].stats.total = 0.;
+        assert!(n.root_rank(1, 0., 0., false) > n.root_rank(0, 0., 0., false));
+        assert!(n.targets(0.).is_empty());
+        n.edges[1].stats.total = -0.05;
+        assert!(n.root_rank(1, 0., 0., false) < n.root_rank(0, 0., 0., false));
+        let charge = 0.52 * (-0.2_f64).exp();
+        let t = n.targets(0.)[0].target[1];
+        assert!((t as f64 - charge / (0.48 + charge)).abs() < 1e-6);
+    }
 }
 
 #[test]
-fn zero_temperature_compares_spell_points_without_borrowing_mass() {
+fn spell_points_keep_their_full_prior_gap_at_zero_temperature() {
     let env = Line {
         width: 3,
         ply_every: 2,
@@ -919,17 +917,24 @@ fn zero_temperature_compares_spell_points_without_borrowing_mass() {
             },
         });
     }
-    assert!(
-        (n.edges
-            .iter()
-            .enumerate()
-            .map(|(i, e)| e.prior() * n.point_adjustment(i).exp())
-            .sum::<f64>()
-            - 1.)
-            .abs()
-            < 1e-12
-    );
-    assert_eq!(n.point_adjustment(2), 0.);
+    for temp in [0., 1.] {
+        assert!((n.root_rank(1, 0., temp, false) - (0.3_f64.ln() + 0.24)).abs() < 1e-12);
+        assert!(n.root_rank(1, 0., temp, false) < n.root_rank(0, 0., temp, false));
+    }
+    n.edges[1].stats.total = 0.2;
     assert!(n.root_rank(1, 0., 0., false) > n.root_rank(0, 0., 0., false));
-    assert!(n.root_rank(1, 0., 1., false) < n.root_rank(0, 0., 1., false));
+}
+
+#[test]
+fn stop_reserves_search_budget_without_overriding_the_final_rank() {
+    let mut plan = Halving::new(8, 16);
+    let mut visits = [0; 8];
+    for _ in 0..16 {
+        visits[plan.next(Some(0), |i| i as f64).unwrap()] += 1;
+    }
+    assert!(visits[0] > 1);
+    assert!(visits.iter().all(|n| *n > 0));
+    assert_eq!(plan.challenger(0), Some(7));
+    assert!(plan.next(Some(0), |i| i as f64).is_none());
+    assert_eq!(plan.winner(), 7);
 }

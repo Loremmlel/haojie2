@@ -87,7 +87,7 @@ class PipelineTests(unittest.TestCase):
             if kind == 1:
                 self.assertTrue(all(modes == {False, True} for modes in positions.values()))
 
-    def test_last_slot_prefers_the_same_square_without_paying_for_charge(self):
+    def test_last_slot_keeps_the_original_deployment_choice(self):
         with Environment(713) as env:
             view = env.call("observe")
         view.update(phase="play", summonSlots=0)
@@ -102,7 +102,7 @@ class PipelineTests(unittest.TestCase):
             self.assertEqual(audit["edges"][0]["command"]["type"], "cast")
             second.append(audit["edges"][1]["command"])
         self.assertTrue(second[0]["charge"])
-        self.assertEqual(second[1], dict(second[0], charge=False))
+        self.assertEqual(second[1], second[0])
 
     def test_blast_clear_survives_high_base_prior(self):
         with Environment(713) as env:
@@ -126,7 +126,7 @@ class PipelineTests(unittest.TestCase):
         self.assertTrue(0 < clear["prior"] < 1e-16)
         self.assertTrue(any(e["command"]["type"] == "end" for e in edges))
 
-    def test_paid_charge_gets_a_trial_and_a_separate_stop_target(self):
+    def test_charge_trial_and_stop_comparison_do_not_inject_policy_targets(self):
         with Environment(713) as env:
             snap = env.call("snapshot")
             snap["state"].update(phase="play", summonSlots=0)
@@ -150,17 +150,16 @@ class PipelineTests(unittest.TestCase):
                 r = command(pool, value=0)
             audit = r["audit"]
             self.assertEqual(audit["visits"], 16)
+            # 所有叶值相同，单靠候选准入、试走或停手分组不能制造策略梯度。
+            self.assertEqual(len(r["sample"]["decisions"]), 0)
             if view is opening:
                 self.assertGreater(audit["charge_trials"], 0)
-                self.assertFalse(r["command"]["charge"])
             else:
                 stop = audit["stop"]
                 self.assertIsNotNone(stop)
-                self.assertNotEqual(stop["winner"], stop["end"])
-                self.assertGreater(audit["edges"][stop["end"]]["visits"], 0)
-                root = next(target for (features, ids, paths), target, _ in r["sample"]["decisions"]
-                            if ids[0, 6] == 0)
-                self.assertAlmostEqual(root[0], 1 / (1 + np.exp(-stop["log_odds"])), places=6)
+                end = audit["edges"][stop["end"]]
+                self.assertGreater(end["visits"], 0)
+                self.assertAlmostEqual(end["prior"], 1 / (1 + np.exp(-stop["log_odds"])), places=6)
 
     def test_zero_temperature_bomb_win_and_original_prior(self):
         with Environment(713) as env:

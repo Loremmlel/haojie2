@@ -91,9 +91,15 @@ impl Halving {
             .min(self.remaining);
         self.used = 0;
     }
-    pub fn next(&mut self, rank: impl Fn(usize) -> f64) -> Option<usize> {
+    pub fn next(&mut self, reserved: Option<usize>, rank: impl Fn(usize) -> f64) -> Option<usize> {
         if self.used == self.quota {
-            self.active.sort_by(|&a, &b| rank(b).total_cmp(&rank(a)));
+            // 中间轮为停手组保留一个访问名额，其余名额按原分数分配。
+            let seat = reserved.filter(|_| self.remaining > 0);
+            self.active.sort_by(|&a, &b| {
+                (Some(b) == seat)
+                    .cmp(&(Some(a) == seat))
+                    .then_with(|| rank(b).total_cmp(&rank(a)))
+            });
             self.active.truncate(self.active.len().div_ceil(2));
             self.allocate();
         }

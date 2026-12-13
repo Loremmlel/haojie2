@@ -168,6 +168,9 @@ impl Edge {
     fn prior(&self) -> f64 {
         self.log_prior().exp()
     }
+    fn repeat_penalty(&self, winning: bool) -> f64 {
+        if winning && self.repeats { 100. } else { 0. }
+    }
     fn rank(&self, completion: f64, temperature: f64, winning: bool) -> f64 {
         let logp = self.log_prior();
         let prior_score = if temperature <= 0. {
@@ -180,8 +183,8 @@ impl Edge {
             }
             (temperature - 1.).mul_add(first - logp, first)
         };
-        let penalty = if winning && self.repeats { 100. } else { 0. };
-        let rank = prior_score + ROOT_Q_SCALE * self.stats.q(completion) - penalty;
+        let rank =
+            prior_score + ROOT_Q_SCALE * self.stats.q(completion) - self.repeat_penalty(winning);
         if rank.is_finite() {
             rank
         } else {
@@ -240,12 +243,6 @@ impl Node {
             return f64::INFINITY;
         }
         edge.rank(completion, temperature, winning)
-            + self.charge_adjustment(i)
-            + if temperature == 0. {
-                self.point_adjustment(i)
-            } else {
-                0.
-            }
     }
     fn select(&self) -> usize {
         if self.edges.len() == 1 {
@@ -321,10 +318,8 @@ impl Node {
         let mut masses: IndexMap<usize, Vec<f64>> = IndexMap::new();
         let mut log_reach = HashMap::new();
         // 所有合法命令以混合完成值为基线，只回投实测叶相对基线的增量。
-        for (index, edge) in self.edges.iter().enumerate() {
-            let gain = (ROOT_Q_SCALE * (edge.stats.q(completion) - completion)
-                + self.charge_adjustment(index))
-            .exp_m1();
+        for edge in &self.edges {
+            let gain = (ROOT_Q_SCALE * (edge.stats.q(completion) - completion)).exp_m1();
             for path in &edge.paths {
                 // 先按原路径顺序登记标签，再从叶向根累乘条件质量，深前缀无需相除。
                 let mut log_mass = 0.;
@@ -346,7 +341,6 @@ impl Node {
             }
         }
         // 前缀的目标质量正比于先验到达概率乘局部归一常数，公共根分母在步内约去。
-        self.adjust_stop(&mut masses);
         let mut labels: Vec<_> = masses
             .into_iter()
             .filter_map(|(p, mut mass)| {
@@ -692,27 +686,18 @@ impl Search {
                     if let Some(edge) = node.edges.iter_mut().find(|e| e.key == key) {
                         edge.paths.push(branch);
                     } else {
+                        // 还有空位才补同格对照。最后一席保留原策略竞赛选中的部署方式。
                         if self.node == 0
-                            && width > 1
+                            && node.edges.len() + 1 < width
                             && command.kind == "deploy"
                             && !node.edges.iter().any(|e| same_square(&e.command, &command))
                             && let Some(&(source, _)) = branch.path.get(1)
                         {
-                            let last = node.edges.len() + 1 == width;
-                            let spread = !last
-                                && !noise
+                            let spread = !noise
                                 && width >= 4
                                 && !node.edges.iter().any(|e| e.command.kind == "deploy");
-                            if !last || command.charge == Some(true) {
-                                let paths = host.deployment_paths(source, &command, spread)?;
-                                if last && !paths.is_empty() {
-                                    // 最后一个槽装不下整对时只取同格普通部署。未展开的概率仍在先验中。
-                                    self.proposals.splice(..0, paths);
-                                    node.agenda.push(branch);
-                                    continue;
-                                }
-                                self.proposals.extend(paths);
-                            }
+                            self.proposals
+                                .extend(host.deployment_paths(source, &command, spread)?);
                         }
                         let stats = if reuse {
                             past.nodes
@@ -792,19 +777,10 @@ impl Search {
                 if let Some(end) = stop
                     && let Some(play) = plan.challenger(end)
                 {
-                    node.stop = Some(node.stop_decision(
-                        end,
-                        play,
-                        self.tactics.rush.as_deref(),
-                        self.temperature,
-                    ));
+                    node.stop = Some(node.stop_decision(end, play, self.temperature));
                 }
-                match plan.next(|i| {
-                    if Some(i) == stop {
-                        f64::INFINITY
-                    } else {
-                        node.root_rank(i, completion, self.temperature, winning)
-                    }
+                match plan.next(stop, |i| {
+                    node.root_rank(i, completion, self.temperature, winning)
                 }) {
                     Some(i) => i,
                     None => {
