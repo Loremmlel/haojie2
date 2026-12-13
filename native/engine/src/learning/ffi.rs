@@ -255,6 +255,16 @@ impl Host {
         }
         p.decoder.as_mut().unwrap().tactics(s, &self.catalog)
     }
+    pub(super) fn rush_attack(&mut self, id: u64, c: &Command) -> Result<Vec<usize>, String> {
+        let _scope = timing::scope(Phase::Decoder);
+        let p = self.positions.get_mut(&id).ok_or("缺少冲锋后继")?;
+        let s = p.public.position();
+        if p.decoder.is_none() {
+            p.decoder = Some(super::decoder::Decoder::new(s, &self.catalog)?);
+        }
+        p.decoder.as_mut().unwrap().rush_attack(s, &self.catalog, c)
+    }
+
     pub(super) fn deployment_paths(
         &mut self,
         source: usize,

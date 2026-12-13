@@ -745,3 +745,170 @@ fn advantageous_root_penalizes_repeated_successor_and_fpu_uses_visited_prior() {
     });
     assert!(n.root_rank(1, 0., 0., false) < n.root_rank(0, 0., 0., false));
 }
+
+#[test]
+fn stop_competes_against_continuation_and_supervises_the_source() {
+    let env = Line {
+        width: 3,
+        ply_every: 2,
+        cycle: false,
+        start: 0,
+    };
+    let mut n = Node::new(env.info(0).unwrap(), false, &mut testing());
+    n.value = Some(0.);
+    n.prefixes.insert(
+        0,
+        Prefix {
+            options: Arc::default(),
+            prior: vec![0.92, 0.03, 0.05],
+        },
+    );
+    for (i, p) in [0.92_f64, 0.03].into_iter().enumerate() {
+        let mut c = Command::new(if i == 0 { "end" } else { "attack" });
+        if i == 1 {
+            c.unit_id = Some("paid".into())
+        }
+        n.edges.push(Edge {
+            command: c,
+            key: i.to_string(),
+            repeats: false,
+            cached: None,
+            paths: vec![Branch {
+                prefix: i + 1,
+                path: vec![(0, i)],
+                log_prior: p.ln(),
+                score: p.ln(),
+            }],
+            stats: Stats {
+                visits: 4,
+                total: 0.,
+                child: None,
+            },
+        });
+    }
+    n.agenda = vec![Branch {
+        prefix: 3,
+        path: vec![(0, 2)],
+        log_prior: 0.05_f64.ln(),
+        score: 0.05_f64.ln(),
+    }];
+    assert_eq!(n.stop_decision(0, 1, None, 0.).winner, 0);
+    let paid = n.stop_decision(0, 1, Some("paid"), 0.);
+    assert_eq!(paid.winner, 1);
+    let p_end = 1. / (1. + (-paid.log_odds).exp());
+    n.stop = Some(paid);
+    let rows = n.targets(0.);
+    let t = &rows[0].target;
+    assert!((t[0] as f64 - p_end).abs() < 1e-6);
+    assert!((t[1] / t[2] - 0.6).abs() < 1e-6);
+    assert!((t.iter().sum::<f32>() - 1.).abs() < 1e-6);
+    n.edges[1].stats.total = -2.;
+    assert_eq!(n.stop_decision(0, 1, Some("paid"), 0.).winner, 0);
+    n.edges[1].stats.total = 1.;
+    assert_eq!(n.stop_decision(0, 1, None, 0.).winner, 1);
+    n.edges[1].cached = Some(Child::Terminal {
+        actor: 1,
+        value: 1.,
+    });
+    assert_eq!(n.stop_decision(0, 1, None, 1.).winner, 1);
+}
+
+#[test]
+fn paired_charge_needs_a_benefit_and_keeps_the_original_prior() {
+    let env = Line {
+        width: 2,
+        ply_every: 2,
+        cycle: false,
+        start: 0,
+    };
+    let mut n = Node::new(env.info(0).unwrap(), false, &mut testing());
+    n.value = Some(0.);
+    n.prefixes.insert(
+        0,
+        Prefix {
+            options: Arc::default(),
+            prior: vec![0.48, 0.52],
+        },
+    );
+    for (i, p) in [0.48_f64, 0.52].into_iter().enumerate() {
+        let mut c = Command::new("deploy");
+        c.card_id = Some("c".into());
+        c.x = Some(3.);
+        c.y = Some(7.);
+        c.charge = Some(i == 1);
+        n.edges.push(Edge {
+            command: c,
+            key: i.to_string(),
+            repeats: false,
+            cached: None,
+            paths: vec![Branch {
+                prefix: i + 1,
+                path: vec![(0, i)],
+                log_prior: p.ln(),
+                score: p.ln(),
+            }],
+            stats: Stats {
+                visits: 1,
+                total: 0.,
+                child: None,
+            },
+        });
+    }
+    assert!(n.root_rank(1, 0., 0., false) < n.root_rank(0, 0., 0., false));
+    assert!(n.targets(0.)[0].target[1] < 0.5);
+    assert_eq!(n.edges[1].prior(), 0.52);
+    n.edges[1].stats.total = 0.05;
+    assert!(n.root_rank(1, 0., 0., false) < n.root_rank(0, 0., 0., false));
+    n.tried_attack = 2;
+    assert!(n.root_rank(1, 0., 0., false) > n.root_rank(0, 0., 0., false));
+    assert!(n.targets(0.)[0].target[1] > 0.5);
+    n.edges[1].command.y = Some(6.);
+    assert_eq!(n.charge_adjustment(1), 0.);
+}
+
+#[test]
+fn zero_temperature_compares_spell_points_without_borrowing_mass() {
+    let env = Line {
+        width: 3,
+        ply_every: 2,
+        cycle: false,
+        start: 0,
+    };
+    let mut n = Node::new(env.info(0).unwrap(), false, &mut testing());
+    for (i, p) in [0.6_f64, 0.3, 0.1].into_iter().enumerate() {
+        let mut c = Command::new("cast");
+        c.card_id = Some(if i == 2 { "other" } else { "bomb" }.into());
+        c.x = Some(i as f64 + 1.);
+        c.y = Some(1.);
+        n.edges.push(Edge {
+            command: c,
+            key: i.to_string(),
+            repeats: false,
+            cached: None,
+            paths: vec![Branch {
+                prefix: i + 1,
+                path: vec![(0, i)],
+                log_prior: p.ln(),
+                score: p.ln(),
+            }],
+            stats: Stats {
+                visits: 1,
+                total: if i == 1 { 0.06 } else { 0. },
+                child: None,
+            },
+        });
+    }
+    assert!(
+        (n.edges
+            .iter()
+            .enumerate()
+            .map(|(i, e)| e.prior() * n.point_adjustment(i).exp())
+            .sum::<f64>()
+            - 1.)
+            .abs()
+            < 1e-12
+    );
+    assert_eq!(n.point_adjustment(2), 0.);
+    assert!(n.root_rank(1, 0., 0., false) > n.root_rank(0, 0., 0., false));
+    assert!(n.root_rank(1, 0., 1., false) < n.root_rank(0, 0., 1., false));
+}

@@ -108,4 +108,11 @@ impl Halving {
     pub fn winner(&self) -> usize {
         self.active[0]
     }
+    pub fn challenger(&self, stop: usize) -> Option<usize> {
+        if self.remaining == 0 && self.active.len() == 2 && self.active.contains(&stop) {
+            self.active.iter().copied().find(|&i| i != stop)
+        } else {
+            None
+        }
+    }
 }

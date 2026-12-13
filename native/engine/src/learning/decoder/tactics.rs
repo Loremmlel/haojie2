@@ -194,6 +194,70 @@ impl Scan<'_> {
 }
 
 impl Decoder {
+    // 只探测刚落地的那枚棋子的首个可用攻击，后续按原搜索分配。不可跨过反应或换手。
+    pub(crate) fn rush_attack(
+        &mut self,
+        s: &State,
+        catalog: &Catalog,
+        c: &Command,
+    ) -> Result<Vec<usize>, String> {
+        if s.phase != "play" || !s.pending.is_empty() {
+            return Ok(vec![]);
+        }
+        let Some(u) = s.units.iter().rev().find(|u| {
+            u.owner == s.active
+                && u.kind.is("1")
+                && u.charged_on_deploy
+                && u.deployed_at == s.ply
+                && Some(u.x) == c.x
+                && Some(u.y) == c.y
+        }) else {
+            return Ok(vec![]);
+        };
+        let sources = self.front(s, catalog, 0)?;
+        let Some(index) = sources
+            .commands
+            .iter()
+            .position(|src| src.unit_id.as_deref() == Some(u.id.as_str()))
+        else {
+            return Ok(vec![]);
+        };
+        let source = sources.children[index];
+        let actions = self.front(s, catalog, source)?;
+        let mut choice = vec![];
+        let mut best = None;
+        for (id, a) in actions.children.into_iter().zip(actions.commands) {
+            if a.kind != "attack" {
+                continue;
+            }
+            let front = self.front(s, catalog, id)?;
+            for (i, attack) in front.commands.iter().enumerate() {
+                let Some(t) = attack
+                    .target_id
+                    .as_deref()
+                    .and_then(|tid| crate::geometry::find_target(s, tid))
+                else {
+                    continue;
+                };
+                if t.unit.as_ref().map_or(t.owner, |v| v.side()) != 3 - u.owner {
+                    continue;
+                }
+                let hp = t.unit.as_ref().map_or(s.bases[t.owner], |v| v.hp);
+                let lethal = hp <= self.queries.attributes(s, u, catalog).attack;
+                let score = (lethal, t.unit.is_none(), -hp);
+                if best.is_none_or(|v| score > v) {
+                    best = Some(score);
+                    let target = front.children[i];
+                    choice = vec![source, id, target];
+                    if !front.leaves[i] {
+                        choice.push(self.front(s, catalog, target)?.children[0]);
+                    }
+                }
+            }
+        }
+        Ok(choice)
+    }
+
     pub(crate) fn tactics(&mut self, s: &State, catalog: &Catalog) -> Result<Tactics, String> {
         if s.phase != "play" && s.pending.is_empty() {
             return Ok(Tactics::default());

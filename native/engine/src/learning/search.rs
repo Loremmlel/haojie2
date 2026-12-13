@@ -1,4 +1,5 @@
 //! 公开信息上的完整命令搜索。在条件策略前缀上按需展开 Gumbel 排名。
+mod decision;
 mod repetition;
 mod tree;
 use super::{
@@ -20,6 +21,9 @@ use tree::{Halving, Stats};
 const ROOT_Q_SCALE: f64 = 4.0;
 
 pub(crate) trait Environment {
+    fn rush_attack(&mut self, _id: u64, _c: &Command) -> Result<Vec<usize>, String> {
+        Ok(vec![])
+    }
     fn tactics(&mut self) -> Result<super::decoder::Tactics, String> {
         Ok(Default::default())
     }
@@ -47,6 +51,9 @@ pub(crate) trait Environment {
     fn repetition(&self, id: u64) -> Result<u128, String>;
 }
 impl Environment for Host {
+    fn rush_attack(&mut self, id: u64, c: &Command) -> Result<Vec<usize>, String> {
+        self.rush_attack(id, c)
+    }
     fn deployment_paths(
         &mut self,
         source: usize,
@@ -195,6 +202,8 @@ struct Node {
     prefixes: IndexMap<usize, Prefix>,
     edges: Vec<Edge>,
     visits: u64,
+    tried_attack: u16,
+    stop: Option<decision::StopDecision>,
 }
 impl Node {
     fn new(info: Info, noise: bool, rng: &mut Random) -> Self {
@@ -215,6 +224,8 @@ impl Node {
             prefixes: IndexMap::new(),
             edges: vec![],
             visits: 0,
+            tried_attack: 0,
+            stop: None,
         }
     }
     fn root_rank(&self, i: usize, completion: f64, temperature: f64, winning: bool) -> f64 {
@@ -229,6 +240,12 @@ impl Node {
             return f64::INFINITY;
         }
         edge.rank(completion, temperature, winning)
+            + self.charge_adjustment(i)
+            + if temperature == 0. {
+                self.point_adjustment(i)
+            } else {
+                0.
+            }
     }
     fn select(&self) -> usize {
         if self.edges.len() == 1 {
@@ -304,8 +321,7 @@ impl Node {
         let mut delta: IndexMap<usize, Vec<f64>> = IndexMap::new();
         let mut log_reach = HashMap::new();
         // 所有合法命令以混合完成值为基线，只回投实测叶相对基线的增量。
-        for edge in &self.edges {
-            let gain = (ROOT_Q_SCALE * (edge.stats.q(completion) - completion)).exp_m1();
+        for (edge, gain) in self.edges.iter().zip(self.gains(completion)) {
             for path in &edge.paths {
                 // 先按原路径顺序登记标签，再从叶向根累乘条件质量，深前缀无需相除。
                 let mut log_mass = 0.;
@@ -427,6 +443,7 @@ pub struct Search {
     warmup: bool,
     tactics: super::decoder::Tactics,
     proposals: Vec<Vec<usize>>,
+    rush_trial: Option<(usize, Vec<usize>)>,
     comparison: Option<(Arc<Bundle>, Vec<Supervision>)>,
     policy: bool,
     budget: usize,
@@ -463,6 +480,7 @@ impl Search {
             warmup: false,
             tactics: Default::default(),
             proposals: vec![],
+            rush_trial: None,
             comparison: None,
             budget: budget.max(1),
             policy: true,
@@ -651,6 +669,12 @@ impl Search {
                         .iter()
                         .flatten()
                         .find_map(|p| node.agenda.iter().position(|b| b.prefix == *p))
+                } else if let Some((child, path)) = &self.rush_trial
+                    && *child == self.node
+                    && node.edges.is_empty()
+                {
+                    path.iter()
+                        .find_map(|p| node.agenda.iter().position(|b| b.prefix == *p))
                 } else {
                     None
                 };
@@ -758,19 +782,40 @@ impl Search {
                 let completion = node.mixed_value();
                 // 重复惩罚沿用网络对当前根的胜势判断。
                 let winning = node.value.unwrap() > 0.;
-                match plan.next(|i| node.root_rank(i, completion, self.temperature, winning)) {
+                // 停止保留到最后一轮；其他命令仍按真实 Q 和原竞赛逐轮减半。
+                let stop = (!self.tactics.end.is_empty())
+                    .then(|| node.edges.iter().position(|e| e.command.kind == "end"))
+                    .flatten();
+                if let Some(end) = stop
+                    && let Some(play) = plan.challenger(end)
+                {
+                    node.stop = Some(node.stop_decision(
+                        end,
+                        play,
+                        self.tactics.rush.as_deref(),
+                        self.temperature,
+                    ));
+                }
+                match plan.next(|i| {
+                    if Some(i) == stop {
+                        f64::INFINITY
+                    } else {
+                        node.root_rank(i, completion, self.temperature, winning)
+                    }
+                }) {
                     Some(i) => i,
                     None => {
                         // 只在浅展冷启动鼓励探索确定的基地扣血，提供收官机会，不修改价值目标。
+                        let winner = node.stop.as_ref().map_or(plan.winner(), |d| d.winner);
                         let i = if self.warmup
                             && self.tactics.damage > 0.
-                            && node.root_rank(plan.winner(), completion, self.temperature, winning)
+                            && node.root_rank(winner, completion, self.temperature, winning)
                                 != f64::INFINITY
                             && rng.random() < 0.5
                         {
                             0
                         } else {
-                            plan.winner()
+                            winner
                         };
                         let supervision = if self.policy {
                             node.targets(completion)
@@ -783,6 +828,19 @@ impl Search {
             } else {
                 node.select()
             };
+            if let Some((child, path)) = &self.rush_trial
+                && *child == self.node
+            {
+                if self.path.len() == 1
+                    && node.edges[choice]
+                        .paths
+                        .iter()
+                        .any(|b| Some(&b.prefix) == path.last())
+                {
+                    self.nodes[0].tried_attack |= 1 << self.path[0].1;
+                }
+                self.rush_trial = None;
+            }
             self.descend(host, rng, history, choice)?;
         }
     }
@@ -875,6 +933,16 @@ impl Search {
             self.nodes.push(Node::new(next, self.temperature > 0., rng));
             n
         };
+        // 在现有模拟预算内试走即时攻击。只引导第一条延伸，不向正式环境提交后续计划。
+        if parent == 0 && self.step_limit > 1 && self.nodes[child].edges.is_empty() {
+            let command = &self.nodes[parent].edges[choice].command;
+            if command.kind == "deploy" && command.charge == Some(true) {
+                let path = host.rush_attack(self.nodes[child].info.id, command)?;
+                if !path.is_empty() {
+                    self.rush_trial = Some((child, path));
+                }
+            }
+        }
         if origin != TransitionOrigin::Stochastic {
             let child_id = self.nodes[child].info.id;
             let child_key = self.nodes[child].key.clone();
@@ -904,6 +972,10 @@ impl Search {
                 "visits": self.completed, "depth_sum": self.depth_sum, "max_depth": self.max_depth,
                 "root_value": root.value, "root_return_sum": self.root_return_sum,
                 "completed_value": root.mixed_value(),
+                "stop": root.stop.as_ref().map(|d| serde_json::json!({
+                    "end":d.stop,"continue":d.play,"log_odds":d.log_odds,"winner":d.winner
+                })),
+                "charge_trials":root.tried_attack,
                 "boundaries": self.boundaries, "cutoffs": self.cutoffs, "cycles": self.cycles,
                 "inherited": self.inherited, "inherited_edges": self.inherited_edges,
                 "edges": root.edges.iter().map(|e| serde_json::json!({

@@ -39,20 +39,20 @@ def frozen_head(version, bias):
     return FrozenHead(version, net.policy_weights())
 
 
-def feedback(batch, *, bias=0):
+def feedback(batch, *, bias=0, value=0.125):
     data = np.zeros(batch.shape, np.float32)
-    data[:, :4] = [0.125, 0.5, 0.125, 0.375]
+    data[:, :4] = [value, (0.875 + value) / 2, 0.125, (0.875 - value) / 2]
     data[:, 36::32] = 1
     batch.reply(data, frozen_head(batch.desc.version, bias))
 
 
-def command(pool, *, bias=0):
+def command(pool, *, bias=0, value=0.125):
     deadline = time.monotonic() + 20
     while time.monotonic() < deadline:
         batch = pool.take_requests(16, wait_ms=5, published=17)
         if batch:
             with batch:
-                feedback(batch, bias=bias)
+                feedback(batch, bias=bias, value=value)
         records = pool.take_records()
         if records:
             pool.ack_records([r["lane"] for r in records])
@@ -108,6 +108,42 @@ class PipelineTests(unittest.TestCase):
         self.assertGreater(clear["visits"], 0)
         self.assertTrue(0 < clear["prior"] < 1e-16)
         self.assertTrue(any(e["command"]["type"] == "end" for e in edges))
+
+    def test_paid_charge_gets_a_trial_and_a_separate_stop_target(self):
+        with Environment(713) as env:
+            snap = env.call("snapshot")
+            snap["state"].update(phase="play", summonSlots=0)
+            snap["state"]["hands"]["1"] = [{"id": "rush", "kind": 1}]
+            env.call("restore", snapshot=snap)
+            opening = env.call("observe")
+            self.assertFalse(env.call("apply", command=dict(
+                type="deploy", cardId="rush", charge=True, x=5, y=8
+            )).get("rejected"))
+            paid = env.call("observe")
+        # 敌方在冲锋怪射程内。用同一个已初始化单位构造合法的非疲劳目标。
+        foe = dict(paid["units"][0], id="foe", owner=2, x=5, y=7,
+                   chargedOnDeploy=False, hp=50, maxHp=50)
+        cfg = dict(vars(self.config), simulations=16, temperature=0,
+                   deep_fraction=0, local_step_limit=2, max_commands=1)
+        for view in (opening, paid):
+            view["units"].append(foe)
+            with NativePool(cfg, audit=True) as pool:
+                pool.assign(0, dict(self.game, endgame=True), opening=view)
+                # 零估值在换边后依旧为零，隔离冲锋决策与深度截断对视角的影响。
+                r = command(pool, value=0)
+            audit = r["audit"]
+            self.assertEqual(audit["visits"], 16)
+            if view is opening:
+                self.assertGreater(audit["charge_trials"], 0)
+                self.assertFalse(r["command"]["charge"])
+            else:
+                stop = audit["stop"]
+                self.assertIsNotNone(stop)
+                self.assertNotEqual(stop["winner"], stop["end"])
+                self.assertGreater(audit["edges"][stop["end"]]["visits"], 0)
+                root = next(target for (features, ids, paths), target, _ in r["sample"]["decisions"]
+                            if ids[0, 6] == 0)
+                self.assertAlmostEqual(root[0], 1 / (1 + np.exp(-stop["log_odds"])), places=6)
 
     def test_zero_temperature_bomb_win_and_original_prior(self):
         with Environment(713) as env:
