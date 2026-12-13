@@ -324,7 +324,7 @@ class StorageTests(unittest.TestCase):
             path = Path(tmp) / "checkpoint.pt"
             a = torch.load(path, map_location="cpu", weights_only=False)
             self.assertEqual(a["stats"]["updates"], 2)
-            self.assertEqual(a.pop("search_version"), "v9.1.2")
+            self.assertEqual(a.pop("search_version"), "v9.2")
             # 旧搜索版本都只清除旧树。
             for lanes in a["workers"].values():
                 for lane in lanes:
@@ -343,7 +343,7 @@ class StorageTests(unittest.TestCase):
                 self.assertTrue(torch.equal(v, t.initial["optimizer"]["master"][key]))
             t.run()
             b = torch.load(path, map_location="cpu", weights_only=False)
-            self.assertEqual(b["search_version"], "v9.1.2")
+            self.assertEqual(b["search_version"], "v9.2")
             equal_tree(Trainer(tmp, cfg, resume=True).saved_workers, b["workers"], exact=True)
             self.assertEqual(b["stats"]["updates"], 4)
             name = "norm.weight"

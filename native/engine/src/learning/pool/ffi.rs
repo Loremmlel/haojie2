@@ -46,7 +46,7 @@ impl CArray {
 }
 
 pub(super) use crate::learning::ffi::{input, span};
-use crate::learning::policy::{Context, Head, WIDTH};
+use crate::learning::policy::{Context, ENTITY_WIDTH, Head, WIDTH};
 use std::sync::Arc;
 /// # Safety
 /// 非空输出区须已初始化，调用期间归调用方独占。
@@ -171,7 +171,7 @@ pub unsafe extern "C" fn hc_pool_reply_states(
         let head = &unsafe { input(head, 1)? }[0];
         let mut held = pool.request_batch(slot)?.lock().unwrap();
         let desc = super::packing::Batch::describe(&held)?;
-        let stride = 4 + (desc.n + desc.m) * WIDTH;
+        let stride = 4 + desc.n * ENTITY_WIDTH + desc.m * WIDTH;
         if desc.version != head.version
             || len != stride * held.len()
             || (graphed && desc.graph_b == 0)
@@ -193,18 +193,18 @@ pub unsafe extern "C" fn hc_pool_reply_states(
             if item.replied {
                 return Err("重复神经回应".into());
             }
-            let mut rows = vec![];
-            let entities = item.request.bundle.states.len() / 128;
-            if !item.request.boundary {
+            let context = if item.request.boundary {
+                Context::new(head.clone(), &[], &[])?
+            } else {
+                let entities = item.request.bundle.states.len() / 128;
                 let m = item.request.bundle.owners.len();
-                let packed = raw[4..].as_chunks::<WIDTH>().0;
-                rows.reserve_exact(entities + m);
-                rows.extend_from_slice(&packed[..entities]);
-                rows.extend_from_slice(&packed[desc.n..desc.n + m]);
-                if rows.iter().flatten().any(|v| !v.is_finite()) {
-                    return Err("非有限策略表示".into());
-                }
-            }
+                let (tokens, records) = raw[4..].split_at(desc.n * ENTITY_WIDTH);
+                Context::new(
+                    head.clone(),
+                    &tokens[..entities * ENTITY_WIDTH],
+                    &records[..m * WIDTH],
+                )?
+            };
             let (worker, local) = pool.destination(item.lane)?;
             work[worker].push((
                 local,
@@ -212,11 +212,7 @@ pub unsafe extern "C" fn hc_pool_reply_states(
                 Reply {
                     values: raw[..4].try_into().unwrap(),
                     cost,
-                    context: Context {
-                        head: head.clone(),
-                        entities,
-                        rows,
-                    },
+                    context,
                 },
             ));
         }
@@ -384,7 +380,7 @@ mod tests {
         let desc =
             super::super::packing::Batch::describe(&pool.requests[0].lock().unwrap()).unwrap();
         let head = Head::new(version, &vec![0.; crate::learning::policy::WEIGHTS]).unwrap();
-        let data = vec![0.; count * (4 + (desc.n + desc.m) * WIDTH)];
+        let data = vec![0.; count * (4 + desc.n * ENTITY_WIDTH + desc.m * WIDTH)];
         assert_eq!(
             unsafe { hc_pool_reply_states(pool, 0, &head, data.as_ptr(), data.len(), false) },
             1

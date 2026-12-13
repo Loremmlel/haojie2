@@ -40,7 +40,7 @@ class Executor(Compute):
         self.models = Path(directory) / "models"
         self.initialize_network(config.device, initial["model"])
         if initial["optimizer"] is not None:
-            self.restore_optimizer(initial["optimizer"])
+            self.restore_optimizer(initial["optimizer"], legacy="architecture_v9" in initial["model"])
         if initial["torch_rng"] is not None:
             torch.set_rng_state(initial["torch_rng"])
         if self.device.type == "cuda" and initial["cuda_rng"] is not None:
@@ -94,7 +94,7 @@ class Executor(Compute):
         if self.frozen_graphs is None and not self.frozen_oom:
             try:
                 # 发布图的骨架没有绑定 Rust 句柄，不能深拷贝带句柄的冻结网络。
-                self.frozen_graphs = StateGraphs(self.state_graphs.model, max_graphs=64)
+                self.frozen_graphs = StateGraphs(self.state_graphs.model, max_graphs=96)
             except torch.cuda.OutOfMemoryError:
                 self.frozen_oom = True
         if self.frozen_graphs is None:
@@ -106,6 +106,8 @@ class Executor(Compute):
             self.frozen_graphs.stats.miss("large_batch")
             return None
         if version != self.frozen_version:
+            if not hasattr(model, "_frozen_parameters"):
+                model._frozen_parameters = tuple(model.parameters())
             self.frozen_graphs.publish(model)
             self.frozen_version = version
             self.frozen_switches += 1

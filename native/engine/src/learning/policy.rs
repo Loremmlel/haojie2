@@ -1,25 +1,29 @@
-//! v9 冻结动作头。每个网络版本一次导入，搜索节点只保留实际实体和记录行。
+//! v9.2 冻结动作头。每个网络版本一次导入，搜索节点只保留实际实体和记录行。
+mod local;
 use super::encoding::{ACTION_FEATURES, ACTION_IDS};
 use super::ffi::{input, span};
 use std::sync::Arc;
 
 pub const WIDTH: usize = 32;
+pub const ENTITY_WIDTH: usize = WIDTH + local::EXTRA;
 const CATEGORIES: usize = ACTION_FEATURES + 1;
 const SLOTS: usize = CATEGORIES + 7 * 128;
 const GATES: usize = SLOTS + 7;
 const PATH: usize = GATES + 4;
 const OUTPUT: usize = PATH + 4;
-pub const WEIGHTS: usize = (OUTPUT + 1) * WIDTH;
+const MAIN: usize = (OUTPUT + 1) * WIDTH;
+pub const WEIGHTS: usize = MAIN + local::WEIGHTS;
 type Row = [f32; WIDTH];
 
 pub struct Head {
     pub version: i64,
     rows: Vec<Row>,
+    local: local::Head,
 }
 pub struct Context {
     pub head: Arc<Head>,
-    pub entities: usize,
-    pub rows: Vec<Row>,
+    extra: Vec<[f32; local::EXTRA]>,
+    rows: Vec<Row>,
 }
 
 impl Head {
@@ -29,7 +33,8 @@ impl Head {
         }
         Ok(Arc::new(Self {
             version,
-            rows: raw.as_chunks::<WIDTH>().0.to_vec(),
+            rows: raw[..MAIN].as_chunks::<WIDTH>().0.to_vec(),
+            local: local::Head::new(&raw[MAIN..]),
         }))
     }
 }
@@ -44,10 +49,28 @@ fn bf16(x: f32) -> f32 {
     f32::from_bits(bits.wrapping_add(0x7fff + ((bits >> 16) & 1)) & 0xffff0000)
 }
 impl Context {
+    pub fn new(head: Arc<Head>, entities: &[f32], records: &[f32]) -> Result<Self, String> {
+        if !entities.len().is_multiple_of(ENTITY_WIDTH)
+            || !records.len().is_multiple_of(WIDTH)
+            || entities.iter().chain(records).any(|v| !v.is_finite())
+        {
+            return Err("非有限策略表示或策略表宽度错误".into());
+        }
+        let n = entities.len() / ENTITY_WIDTH;
+        let mut rows = Vec::with_capacity(n + records.len() / WIDTH);
+        let mut extra = Vec::with_capacity(n);
+        for token in entities.as_chunks::<ENTITY_WIDTH>().0 {
+            rows.push(token[..WIDTH].try_into().unwrap());
+            extra.push(token[WIDTH..].try_into().unwrap());
+        }
+        rows.extend_from_slice(records.as_chunks::<WIDTH>().0);
+        Ok(Self { head, extra, rows })
+    }
+
     fn lookup(&self, i: i32) -> Result<&Row, String> {
         let row = if i < 0 {
-            self.entities + i.unsigned_abs() as usize - 1
-        } else if (i as usize) < self.entities {
+            self.extra.len() + i.unsigned_abs() as usize - 1
+        } else if (i as usize) < self.extra.len() {
             i as usize
         } else {
             return Err("策略实体引用越界".into());
@@ -83,6 +106,7 @@ impl Context {
             }
         }
         let mut scores = Vec::with_capacity(count);
+        let mut local = local::Query::default();
         for (k, (a, index)) in features
             .as_chunks::<ACTION_FEATURES>()
             .0
@@ -134,7 +158,7 @@ impl Context {
                     + w[GATES + 3][j] * source[j] * target[j];
                 sum += h.max(0.) * w[OUTPUT][j];
             }
-            scores.push(sum);
+            scores.push(sum + local.score(&self.head.local, &self.extra, index, a));
         }
         Ok(scores)
     }
@@ -180,16 +204,13 @@ pub unsafe extern "C" fn hc_head_score(
         let table = unsafe {
             input(
                 table,
-                n.checked_add(m)
-                    .and_then(|x| x.checked_mul(WIDTH))
+                n.checked_mul(ENTITY_WIDTH)
+                    .and_then(|x| x.checked_add(m.checked_mul(WIDTH)?))
                     .ok_or("策略表过大")?,
             )?
         };
-        let ctx = Context {
-            head,
-            entities: n,
-            rows: table.as_chunks::<WIDTH>().0.to_vec(),
-        };
+        let (entities, records) = table.split_at(n * ENTITY_WIDTH);
+        let ctx = Context::new(head, entities, records)?;
         let logits = ctx.score(
             unsafe {
                 input(

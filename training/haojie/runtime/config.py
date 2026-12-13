@@ -24,7 +24,7 @@ def cpu_limit():
 
 
 CHECKPOINT_FORMAT = "haojie-selfplay-training-v9"
-SEARCH_VERSION = "v9.1.2"
+SEARCH_VERSION = "v9.2"
 SEARCH_FIELDS = frozenset({
     "slow_search_fraction", "deep_fraction", "deep_final_fraction",
     "deep_ramp_games", "critical_multiplier", "deep_cost_limit", "deep_floor",

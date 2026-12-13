@@ -20,26 +20,27 @@ from .runtime.compute import Inference
 from .runtime.config import CHECKPOINT_FORMAT, SEARCH_VERSION, Config
 from .runtime.storage import atomic_json, replace_saved_file
 
-def checkpoint_weights(saved):
+def checkpoint_weights(saved, *, frozen=False):
     fmt = saved.get("format")
     if fmt != CHECKPOINT_FORMAT:
         raise ValueError(f"仅支持 v9 评测检查点格式: {fmt}")
-    weights = saved["model"]
+    weights = Network.upgrade_weights(saved["model"], frozen=frozen)
     if Network.architecture_key not in weights:
         raise ValueError(f"检查点格式与权重架构不符 {fmt}")
     return weights
 
 
-def read_weights(path):
+def read_weights(path, *, frozen=False):
     saved = torch.load(path, map_location="cpu", weights_only=False)
-    weights = checkpoint_weights(saved) if "format" in saved else saved
+    weights = (checkpoint_weights(saved, frozen=frozen) if "format" in saved
+               else Network.upgrade_weights(saved, frozen=frozen))
     if Network.architecture_key not in weights:
         raise ValueError("仅支持 v9 权重")
     return weights
 
 
 def load(path, device):
-    return Network.from_weights(read_weights(path), device)
+    return Network.from_weights(read_weights(path, frozen=True), device)
 
 
 def average_recent_weights(directory, output, count=4):

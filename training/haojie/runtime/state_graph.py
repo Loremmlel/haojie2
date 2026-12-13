@@ -37,13 +37,13 @@ class StateGraphs:
     """同一槽内的图共用固定参数地址，切换权重不需要重新捕获。"""
 
     @classmethod
-    def create(cls, model, device, *, max_graphs=48):
+    def create(cls, model, device, *, max_graphs=72):
         if device.type != "cuda" or os.environ.get("HAOJIE_CUDA_GRAPH") == "0":
             return None
         return cls(model, max_graphs=max_graphs)
 
     @torch.inference_mode()
-    def __init__(self, model, *, max_graphs=48):
+    def __init__(self, model, *, max_graphs=72):
         self.model = copy.deepcopy(model).eval().requires_grad_(False)
         self.parameters = tuple(self.model.parameters())
         self.device = next(self.model.parameters()).device
@@ -65,7 +65,9 @@ class StateGraphs:
     def publish(self, model):
         stream = torch.cuda.current_stream(self.device)
         stream.wait_event(self.consumed)
-        torch._foreach_copy_(self.parameters, tuple(model.parameters()))
+        # 冻结模型可能每批轮换，参数地址在驻留期间不变。
+        source = getattr(model, "_frozen_parameters", None)
+        torch._foreach_copy_(self.parameters, source or tuple(model.parameters()))
         self.weights_ready.record(stream)
 
     def mark_consumed(self, stream=None):

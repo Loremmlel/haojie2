@@ -9,7 +9,7 @@ import math
 
 import numpy as np
 
-from .native import POLICY_WIDTH, library
+from .native import ENTITY_WIDTH, POLICY_WIDTH, library
 from .runtime.config import SEARCH_VERSION
 
 
@@ -160,7 +160,7 @@ class StateBatch:
 
     @property
     def shape(self):
-        return self.count, 4 + (self.desc.n + self.desc.m) * POLICY_WIDTH
+        return self.count, 4 + self.desc.n * ENTITY_WIDTH + self.desc.m * POLICY_WIDTH
 
     def reply(self, values, head, graphed=False):
         pool = self.owner()

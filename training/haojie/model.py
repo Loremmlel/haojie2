@@ -8,6 +8,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from .local_policy import LocalPolicy, board_coordinates
 from .native import (
     STATE_WIDTH, ACTION_FEATURES, ACTION_IDS, ROLE_COUNT, KIND_COUNT,
     check_state_indices, kind_attributes, POLICY_WIDTH,
@@ -79,8 +80,8 @@ def masked_mean(values, mask):
 
 
 class EntityWDLNetwork(nn.Module):
-    architecture_key = "architecture_v9"
-    format = "entity-wdl-v9"
+    architecture_key = "architecture_v92"
+    format = "entity-wdl-v9.2"
 
     def __init__(self, config=None, *, dtype=torch.bfloat16):
         super().__init__()
@@ -126,6 +127,7 @@ class EntityWDLNetwork(nn.Module):
         self.gates = nn.Parameter(torch.tensor([1., -.6, .5, .25])[:, None].repeat(1, p))
         self.slot_roles = nn.Embedding(7, p)
         nn.init.normal_(self.slot_roles.weight, mean=1.0, std=0.1)
+        self.local_policy = LocalPolicy(d)
         self._init_static_buffers(dtype=dtype)
         self.to(dtype=dtype)
 
@@ -228,13 +230,23 @@ class EntityWDLNetwork(nn.Module):
         context, logits, _ = self.encode(*inputs)
         probabilities = logits.float().softmax(-1)
         return (
-            self.policy_context(context),
+            self.policy_context(context, inputs),
             probabilities[:, 0] - probabilities[:, 2],
             probabilities,
         )
 
-    def policy_context(self, context):
-        return tuple(self.projection(x) for x in context)
+    def policy_context(self, context, inputs, *, spatial=True):
+        x, records = context
+        extra = self.local_policy
+        # 复用主干牌种嵌入，区分站在同一位置的不同单位。全局槽与基地不加牌种。
+        kind = inputs[5][..., 1]
+        mixed = x + self.kinds(kind) * (kind != 0)[..., None]
+        parts = [self.projection(x), extra.condition(mixed)]
+        if spatial:
+            # 限制局部键值的幅度，避免空间分支在小样本上压过来源与全局信息。
+            parts.extend((extra.kv(mixed).tanh() * 0.25,
+                          board_coordinates(inputs[0], inputs[5], inputs[1])))
+        return torch.cat(parts, -1), self.projection(records)
 
     @torch.no_grad()
     def policy_weights(self):
@@ -252,6 +264,7 @@ class EntityWDLNetwork(nn.Module):
                         self.path.weight.T,
                         self.path.bias,
                         self.policy.weight,
+                        *self.local_policy.export(),
                     )
                 ]
             )
@@ -266,8 +279,10 @@ class EntityWDLNetwork(nn.Module):
             valid.sum(-1, keepdim=True).clamp_min(1)
         )
 
-    def decode(self, context, actions, mask, ids, paths):
-        entities, records = context
+    def decode(self, context, actions, mask, ids, paths, *, spatial=True):
+        all_entities, records = context
+        entities = all_entities[..., :POLICY_WIDTH]
+        categories = ids[..., :7] + self.category_offsets
         b, k, _ = actions.shape
         refs = ids[..., 7:]
         table = torch.cat((records.flip(1), entities), 1)
@@ -281,7 +296,7 @@ class EntityWDLNetwork(nn.Module):
         u, v, g, pair = self.gates.float().unbind()
         z = (
             self.action(actions)
-            + self.categories(ids[..., :7] + self.category_offsets).float().sum(2)
+            + self.categories(categories).float().sum(2)
             + u * source
             + v * target
             + g * entities[:, :1].float()
@@ -296,7 +311,8 @@ class EntityWDLNetwork(nn.Module):
             z = z + total.reshape_as(z) / (actions[..., 10:11].float() * 256).clamp_min(
                 1
             )
-        return self.policy(z.relu()).squeeze(-1).masked_fill(~mask, -torch.inf)
+        residual = self.local_policy(all_entities, actions, ids, categories, spatial)
+        return (self.policy(z.relu()).squeeze(-1) + residual).masked_fill(~mask, -torch.inf)
 
     def description(self):
         return dict(
@@ -309,7 +325,24 @@ class EntityWDLNetwork(nn.Module):
         )
 
     @classmethod
-    def from_weights(cls, weights, device):
+    def upgrade_weights(cls, weights, *, frozen=False):
+        if "architecture_v9" not in weights:
+            return weights
+        if cls.architecture_key in weights or any(k.startswith("local_policy.") for k in weights):
+            raise ValueError("v9 归档混入新版策略参数")
+        result = dict(weights)
+        arch = result[cls.architecture_key] = result.pop("architecture_v9")
+        # 迁移不推进行动、学习或 CUDA 随机流。只读归档的整条旁路保持为零。
+        with torch.random.fork_rng(devices=[]):
+            torch.random.default_generator.manual_seed(92017)
+            branch = LocalPolicy(int(arch[0])).bfloat16()
+        for name, param in branch.state_dict().items():
+            result["local_policy." + name] = torch.zeros_like(param) if frozen else param
+        return result
+
+    @classmethod
+    def from_weights(cls, weights, device, *, frozen=False):
+        weights = cls.upgrade_weights(weights, frozen=frozen)
         if cls.architecture_key not in weights:
             raise ValueError("仅支持 v9 权重")
         target = torch.device(device)

@@ -155,8 +155,9 @@ class Compute(Inference):
         }
 
     @torch.no_grad()
-    def restore_optimizer(self, state):
-        if self.master.keys() != state["master"].keys():
+    def restore_optimizer(self, state, *, legacy=False):
+        expected = [k for k in self.master if not (legacy and k.startswith("local_policy."))]
+        if expected != list(state["master"]):
             raise ValueError("FP32 主权重与网络结构不符")
         for name, saved in state["master"].items():
             param = self.master[name]
@@ -169,6 +170,20 @@ class Compute(Inference):
             dict(g, fused=self.device.type == "cuda", lr=self.config.learning_rate)
             for g in adamw["param_groups"]
         ]
+        if legacy:
+            # AdamW 按组而非按名字编号。每组末尾新增的参数都会移动后续组的编号。
+            old = {self.master[name] for name in expected}
+            mapping = {}
+            for saved, live, current in zip(
+                adamw["param_groups"], self.optimizer.param_groups,
+                self.optimizer.state_dict()["param_groups"], strict=True,
+            ):
+                ids = [i for i, p in zip(current["params"], live["params"], strict=True) if p in old]
+                mapping.update(zip(saved["params"], ids, strict=True))
+                saved["params"] = current["params"]
+            if len(mapping) != len(old) or not adamw["state"].keys() <= mapping.keys():
+                raise ValueError("v9 优化器参数编号无效")
+            adamw["state"] = {mapping[k]: v for k, v in adamw["state"].items()}
         self.optimizer.load_state_dict(adamw)
 
     @torch.no_grad()
@@ -202,7 +217,7 @@ class Compute(Inference):
     def inference_model(self, version):
         if version not in self.inference_models:
             self.trim_inference_models(self.config.inference_model_limit - 1)
-            network = Network.from_weights(self.weights.get(version), self.device)
+            network = Network.from_weights(self.weights.get(version), self.device, frozen=True)
             self.inference_models[version] = network.eval()
             self.weights.prune(self.live_versions())
         network = self.inference_models.pop(version)
@@ -277,7 +292,10 @@ class Compute(Inference):
                 for options, target, weight in row.decisions:
                     check_option_indices(options[1], len(row.state[0]), len(row.state[1]), options[2])
                     stages[int(options[1][0, 6])] += 1
-                    groups.setdefault(max(1, len(options[0])).bit_length(), []).append(
+                    spatial = bool(options[0][:, 6:10].any())
+                    # 常见小前缀共用一次前反向。极宽候选仍按二次幂分开，限制补齐开销。
+                    size = (max(32, len(options[0])) - 1).bit_length()
+                    groups.setdefault((size, spatial), []).append(
                         (sample, options, target, weight)
                     )
             policy_losses = torch.zeros(
@@ -286,8 +304,10 @@ class Compute(Inference):
             policy_weights = torch.zeros_like(policy_losses)
             entropies = torch.zeros_like(policy_losses)
             if groups:
-                policy_context = self.model.policy_context(context)
-            for decisions in groups.values():
+                policy_context = self.model.policy_context(
+                    context, tensors, spatial=any(spatial for _, spatial in groups)
+                )
+            for (_, spatial), decisions in groups.items():
                 options = collate_options(
                     [d[1] for d in decisions],
                     self.device,
@@ -307,7 +327,7 @@ class Compute(Inference):
                     [d[3] for d in decisions], dtype=torch.float32, pin_memory=pinned
                 ).to(self.device, non_blocking=pinned)
                 logits = self.model.decode(
-                    tuple(t.index_select(0, indices) for t in policy_context), *options
+                    tuple(t.index_select(0, indices) for t in policy_context), *options, spatial=spatial
                 )
                 logp = F.log_softmax(logits, -1).masked_fill(~options[1], 0)
                 selected_logp = (target * logp).sum(-1)

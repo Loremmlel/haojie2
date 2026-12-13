@@ -99,11 +99,12 @@ fn drive(
                 reply = Some(Reply {
                     values: [0.75, 0., 0., 0.],
                     cost: 1.,
-                    context: Context {
-                        head: Head::new(1, &vec![0.; WEIGHTS]).unwrap(),
-                        entities: 1,
-                        rows: vec![[0.; WIDTH]],
-                    },
+                    context: Context::new(
+                        Head::new(1, &vec![0.; WEIGHTS]).unwrap(),
+                        &[0.; ENTITY_WIDTH],
+                        &[],
+                    )
+                    .unwrap(),
                 });
             }
         }

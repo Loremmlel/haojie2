@@ -37,7 +37,20 @@ class ModelTests(unittest.TestCase):
             net = Network(tiny_config(48)).to(device).eval()
             x = torch.randn((1, 14, 48), device=device, dtype=torch.bfloat16)
             y = torch.randn((1, 5, 48), device=device, dtype=torch.bfloat16)
-            context = net.policy_context((x, y))
+            states = torch.zeros(1, 14, 128, device=device, dtype=x.dtype)
+            roles = torch.zeros(1, 14, 3, device=device, dtype=torch.long)
+            roles[0, 1:3, 0] = 1
+            states[0, 1:3, 8] = torch.tensor([2, 1], device=device) / 256
+            roles[0, 3:10, 0] = 2
+            roles[0, 3:10, 1] = 4
+            states[0, 3:10, 2] = 1
+            states[0, 3:10, 12:15] = torch.arange(1., 8., device=device)[:, None].log1p() / 8
+            with torch.no_grad():
+                net.local_policy.interaction.uniform_(-1, 1)
+                net.local_policy.spatial.uniform_(-1, 1)
+            context = net.policy_context(
+                (x, y), (states, roles[..., 0] != 0, None, None, None, roles)
+            )
             a = rng.normal(size=(65, ACTION_FEATURES)).astype(np.float32)
             a[:, 10] = 0
             a[1, 10], a[64, 10] = 3 / 256, 1 / 256
@@ -45,6 +58,10 @@ class ModelTests(unittest.TestCase):
             ids[:, :7] = rng.integers(0, 128, (65, 7))
             ids[:, 6] %= 3
             ids[::2, 9:] = 0
+            # 同源连续候选混合无坐标、单行、单列与点，切换来源时不得沿用旧空间点积。
+            ids[:5, :9] = ids[0, :9]
+            a[:5, 6:10] = [[0, 0, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1],
+                           [1, 1, 0, 0], [1, 1, 0, 0]]
             paths = np.array(
                 [[1, 2, 5, 0], [1, 2, 6, 1], [1, 2, 7, 2], [64, 9, 13, 0]], np.int32
             )
@@ -62,10 +79,15 @@ class ModelTests(unittest.TestCase):
                 net.policy.weight,
                 net.path.weight,
                 net.gates,
+                net.local_policy.condition.weight,
+                net.local_policy.kv.weight,
+                net.local_policy.relative.weight,
             ):
                 self.assertGreater(p.grad.abs().sum().item(), 0)
             with torch.no_grad():
                 net.policy.weight.neg_()
+                net.local_policy.interaction.neg_()
+                net.local_policy.spatial.neg_()
             other = FrozenHead(8, net.policy_weights())
             np.testing.assert_allclose(
                 other.score(*inputs, opts), -ref, atol=3e-5, rtol=1e-5
@@ -77,6 +99,85 @@ class ModelTests(unittest.TestCase):
                 ids[0, 7] = bad
                 with self.assertRaisesRegex(ValueError, "候选"):
                     first.score(*inputs, opts)
+
+    def test_board_coordinates_and_relative_axes(self):
+        from training.haojie.local_policy import board_coordinates, relative_index
+
+        states = torch.zeros(1, 9, 128, dtype=torch.bfloat16)
+        roles = torch.zeros(1, 9, 3, dtype=torch.long)
+        roles[0, :, 0] = torch.tensor([0, 1, 1, 2, 2, 2, 2, 3, 2])
+        states[0, 1:3, 8] = torch.tensor([2, 1]) / 256
+        states[0, 3:, 12:15] = torch.tensor([8., 12., 10.]).log1p() / 8
+        states[0, 3:, 2] = -1
+        states[0, 4, 14] = 0
+        states[0, 5, 4] = 1
+        states[0, 6, 2] = 0
+        xy = board_coordinates(states, roles, torch.arange(9)[None] < 8)
+        self.assertEqual(xy[0, :4].tolist(), [[0, 0], [5, 13], [5, 1], [8, 12]])
+        self.assertEqual(xy[0, 4:].count_nonzero(), 0)
+        a = torch.zeros(1, 3, ACTION_FEATURES, dtype=torch.bfloat16)
+        a[0, :, 2:6] = torch.tensor([6., 9., 9., 6.]) / 13
+        a[0, :, 6:10] = torch.tensor([[1, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]])
+        self.assertEqual(relative_index(a, xy)[0, :, 3].tolist(), [163, 161, 214])
+
+    def test_legacy_migration_preserves_adam_and_unblocks_local_gradients(self):
+        from training.tests.helpers import equal_tree
+
+        base = make_compute(width=16)
+        old = {k: v for k, v in base.model.state_dict().items() if not k.startswith("local_policy.")}
+        old["architecture_v9"] = old.pop(Network.architecture_key)
+        masters = {k: v for k, v in base.master.items() if k in old}
+        groups = [
+            dict(group, params=[p for p in group["params"] if p in set(masters.values())])
+            for group in base.optimizer.param_groups
+        ]
+        legacy = torch.optim.AdamW(groups)
+        for i, p in enumerate(masters.values()):
+            p.grad = torch.full_like(p, (i + 1) / 100)
+        legacy.step()
+        saved = dict(adamw=legacy.state_dict(), master=masters)
+        rng = torch.get_rng_state()
+        frozen = Network.from_weights(old, "cpu", frozen=True)
+        trainable = Network.from_weights(old, "cpu")
+        self.assertTrue(torch.equal(rng, torch.get_rng_state()))
+        self.assertTrue(all(p.count_nonzero() == 0 for p in frozen.local_policy.parameters()))
+        self.assertTrue(trainable.local_policy.condition.weight.count_nonzero() > 0)
+        self.assertEqual(trainable.local_policy.interaction.count_nonzero(), 0)
+        self.assertEqual(trainable.local_policy.spatial.count_nonzero(), 0)
+        c = make_compute(old)
+        with self.assertRaisesRegex(ValueError, "主权重"):
+            c.restore_optimizer(saved)
+        c.restore_optimizer(saved, legacy=True)
+        for k, p in c.master.items():
+            if k in masters:
+                equal_tree(c.optimizer.state[p], legacy.state[masters[k]], exact=True)
+                equal_tree(p, masters[k], exact=True)
+            else:
+                self.assertNotIn(p, c.optimizer.state)
+
+        with Environment(42) as env:
+            _, state = env.encode()
+        a = np.zeros((2, ACTION_FEATURES), np.float32)
+        a[:, 2:4] = np.array([[5, 2], [5, 12]]) / 13
+        a[:, 6:8] = 1
+        opts = (a, np.zeros((2, 22), np.int32), np.empty((0, 4), np.int32))
+        row = TrainingSample(state, [(opts, np.array([1., 0.], np.float32), 1.)],
+                             np.zeros(3), 0., np.zeros(4), False, False, False)
+        with torch.no_grad():
+            inputs = collate_states([state], "cpu")
+            def scores(net):
+                return net.decode(net.evaluate(*inputs)[0], *collate_options([opts], "cpu"))
+            self.assertTrue(torch.equal(scores(frozen), scores(trainable)))
+        c.update([row])
+        for k in ("interaction", "spatial"):
+            self.assertGreater(c.master["local_policy." + k].count_nonzero(), 0)
+        c.update([row])
+        for k in ("condition.weight", "action.weight", "kv.weight", "relative.weight"):
+            self.assertGreater(c.master["local_policy." + k].grad.count_nonzero(), 0)
+        a[:, 6:8] = 0
+        c.update([row])
+        for k in ("kv.weight", "relative.weight", "spatial"):
+            self.assertIsNone(c.master["local_policy." + k].grad)
 
     def test_foreach_gradient_buffers_preserve_absent_adamw_steps(self):
         for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
@@ -186,7 +287,7 @@ class ModelTests(unittest.TestCase):
 
     def test_slot_roles_mask_counts_dropout(self):
         net = EntityWDLNetwork(tiny_config(32)).eval()
-        self.assertEqual(net.description()["format"], "entity-wdl-v9")
+        self.assertEqual(net.description()["format"], "entity-wdl-v9.2")
         self.assertEqual(net.kind_table.shape, (128, 16))
         self.assertEqual(net.kind_table.dtype, torch.bfloat16)
         self.assertNotIn("kind_table", net.state_dict())

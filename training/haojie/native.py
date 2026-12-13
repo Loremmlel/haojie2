@@ -9,6 +9,7 @@ from pathlib import Path
 import numpy as np
 
 POLICY_WIDTH = 32
+ENTITY_WIDTH = 66
 STATE_WIDTH = 128
 ACTION_FEATURES = 26
 ACTION_IDS = 22
@@ -176,13 +177,14 @@ class FrozenHead:
             self.lib.hc_head_close(self.handle)
 
     def score(self, entities, records, options):
-        table = np.ascontiguousarray(np.concatenate((entities, records)), np.float32)
+        table = np.ascontiguousarray(np.concatenate((entities.ravel(), records.ravel())), np.float32)
         a, ids, paths = (
             np.ascontiguousarray(x, dtype)
             for x, dtype in zip(options, (np.float32, np.int32, np.int32), strict=True)
         )
         if (
-            table.shape != (len(entities) + len(records), POLICY_WIDTH)
+            entities.shape != (len(entities), ENTITY_WIDTH)
+            or records.shape != (len(records), POLICY_WIDTH)
             or a.shape != (len(a), ACTION_FEATURES)
             or ids.shape != (len(a), ACTION_IDS)
             or paths.shape != (len(paths), 4)

@@ -70,7 +70,7 @@ class Trainer:
                 for lanes in self.saved_workers.values():
                     for lane in lanes:
                         lane.pop("tree", None)
-            elif previous_search != SEARCH_VERSION:
+            elif previous_search not in ("v9.1.2", SEARCH_VERSION):
                 raise ValueError(f"不支持该检查点的搜索版本 {previous_search}")
             self.warmup_active = saved["warmup_active"]
             self.stats.update(saved["stats"])
@@ -84,9 +84,12 @@ class Trainer:
             raise ValueError("目录已有训练，请使用 --resume 或新目录")
         if resume or initial_weights is not None:
             weights = self.initial["model"]
-            if not isinstance(weights, dict) or Network.architecture_key not in weights:
+            if not isinstance(weights, dict):
                 raise ValueError("训练初始化需要 v9 权重")
-            arch = ModelConfig(*weights[Network.architecture_key].tolist())
+            marker = weights.get(Network.architecture_key, weights.get("architecture_v9"))
+            if marker is None:
+                raise ValueError("训练初始化需要 v9 权重")
+            arch = ModelConfig(*marker.tolist())
             if resume and (config.width, config.layers, config.heads) != (arch.width, arch.layers, arch.heads):
                 raise ValueError("检查点权重与配置架构不一致")
             config.width, config.layers, config.heads = arch.width, arch.layers, arch.heads

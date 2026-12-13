@@ -232,7 +232,7 @@ class TrainingTests(unittest.TestCase):
             compute = make_compute()
             compute.config = cfg
             compute.initialize_network("cpu")
-            self.assertEqual(compute.model.architecture_v9.tolist(), [48, 2, 3, 4])
+            self.assertEqual(compute.model.architecture_v92.tolist(), [48, 2, 3, 4])
             self.assertEqual(Config().width, 256)
         with tempfile.TemporaryDirectory() as directory:
             for cfg, expected in (

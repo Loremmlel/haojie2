@@ -17,7 +17,7 @@ import unittest
 
 import numpy as np
 
-from training.haojie.native import Environment
+from training.haojie.native import ENTITY_WIDTH, POLICY_WIDTH, Environment
 from training.haojie.native_pool import NativePool
 from training.haojie.runtime.config import Config
 from training.haojie.runtime.gpu import Local
@@ -43,7 +43,9 @@ def frozen_head(version, bias):
 def feedback(batch, *, bias=0, value=0.125):
     data = np.zeros(batch.shape, np.float32)
     data[:, :4] = [value, (0.875 + value) / 2, 0.125, (0.875 - value) / 2]
-    data[:, 36::32] = 1
+    records = 4 + batch.desc.n * ENTITY_WIDTH
+    data[:, 4 + ENTITY_WIDTH:records:ENTITY_WIDTH] = 1
+    data[:, records::POLICY_WIDTH] = 1
     batch.reply(data, frozen_head(batch.desc.version, bias))
 
 
@@ -731,11 +733,16 @@ class PipelineTests(unittest.TestCase):
         from training.tests.helpers import empty_bundle
 
         cfg = tiny_trainer_config(device="cuda", width=32, inference_batch=4)
+        old = Network(tiny_config(32, expansion=4)).state_dict()
+        old = {k: p for k, p in old.items() if not k.startswith("local_policy.")}
+        old["architecture_v9"] = old.pop(Network.architecture_key)
+        new = Network(tiny_config(32, expansion=4)).state_dict()
+        new["local_policy.spatial"].fill_(0.2)
         with tempfile.TemporaryDirectory() as directory:
             ex = Executor(directory, cfg, dict(
                 model=None, optimizer=None, torch_rng=None, cuda_rng=None, stats={},
                 published=3, history=[1, 2],
-                weights={v: Network(tiny_config(32, expansion=4)).state_dict() for v in (1, 2)},
+                weights={1: old, 2: new},
             ))
             if ex.state_graphs is None:
                 self.skipTest("已禁用 CUDA Graph")
@@ -749,6 +756,8 @@ class PipelineTests(unittest.TestCase):
                 replies = []
                 for slot, version in enumerate(versions):
                     model = ex.inference_model(version)
+                    if version in (1, 2):
+                        self.assertEqual(bool(model.local_policy.spatial.count_nonzero()), version == 2)
                     with torch.inference_mode():
                         (z, h), v, wdl = model.evaluate(*tensors)
                         ref = torch.cat((v[:, None], wdl, z.flatten(1), h.flatten(1)), 1)
