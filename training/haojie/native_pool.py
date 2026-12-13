@@ -9,7 +9,7 @@ import math
 
 import numpy as np
 
-from .native import ENTITY_WIDTH, POLICY_WIDTH, library
+from .native import ENTITY_WIDTH, POLICY_WIDTH, RELATION_WIDTH, library
 from .runtime.config import SEARCH_VERSION
 
 
@@ -56,6 +56,7 @@ class BatchDescription(C.Structure):
             "entities",
             "records",
             "pairs",
+            "links",
         )
     ]
 
@@ -92,13 +93,33 @@ class PackedInputs:
             for _ in range(2)
         ]
         self.layout = {}
+        self.device_slots = [None, None]
+        self.views = [{}, {}]
+
+    @staticmethod
+    def expand(tensors, links):
+        # 与离线编码和训练完全相同的稠密表。只在传输时压缩，不增加图桶维度。
+        from torch.nn.functional import pad
+        geometry, index, features = tensors[7:]
+        relations = pad(geometry, (0, RELATION_WIDTH - 8))
+        if links:
+            relations.view(-1, RELATION_WIDTH)[:, 8:].index_copy_(0, index[:links], features[:links])
+        return tensors[:7] + (relations,)
 
     def pack(self, batch):
         import torch
 
         b, d, slot = batch.count, batch.desc, batch.slot
         n, m = d.n, d.m
-        key = b, n, m
+        links = 1 << max(0, d.links - 1).bit_length() if d.links else 0
+        key = b, n, m, links
+        pool = batch.owner()
+        cached = self.views[slot].get(key)
+        if cached is not None:
+            host, buffers, device, tensors = cached
+            pool.check(pool.lib.hc_pool_pack(pool.handle, slot, buffers, len(buffers)))
+            device.copy_(host, non_blocking=True)
+            return self.expand(tensors, d.links)
         if key not in self.layout:
             bf, mask, ids = torch.bfloat16, torch.bool, torch.long
             layout = (
@@ -110,6 +131,8 @@ class PackedInputs:
                 (ids, (b, n, 3)),
                 (ids, (b, m, 3)),
                 (bf, (b, n, n, 8)),
+                (ids, (links,)),
+                (bf, (links, RELATION_WIDTH - 8)),
             )
             size, spans = 0, []
             for dtype, shape in layout:
@@ -120,23 +143,34 @@ class PackedInputs:
             self.layout[key] = size, spans
         size, spans = self.layout[key]
         if self.host[slot].numel() < size:
+            self.views[slot].clear()
             self.host[slot] = torch.zeros(
                 size, dtype=torch.uint8, pin_memory=self.pinned
             )
         host = self.host[slot][:size]
         addr = host.data_ptr()
-        buffers = (Buffer * 8)(
+        buffers = (Buffer * len(spans))(
             *(Buffer(addr + lo, count) for lo, _, _, _, count in spans)
         )
-        pool = batch.owner()
-        pool.check(pool.lib.hc_pool_pack(pool.handle, slot, buffers, 8))
-        device = (
-            host.to(self.device, non_blocking=True) if self.pinned else host.clone()
-        )
-        return tuple(
+        pool.check(pool.lib.hc_pool_pack(pool.handle, slot, buffers, len(buffers)))
+        if self.pinned:
+            # 设备缓冲与锁页区共用双波槽的借用期，换大缓冲后旧地址的视图一并失效。
+            buf = self.device_slots[slot]
+            if buf is None or buf.numel() < size:
+                buf = self.device_slots[slot] = torch.empty_like(self.host[slot], device=self.device)
+            device = buf[:size]
+            device.copy_(host, non_blocking=True)
+        else:
+            device = host.clone()
+        tensors = tuple(
             device[lo:hi].view(dtype).reshape(shape)
             for lo, hi, dtype, shape, _ in spans
         )
+        if self.pinned:
+            if len(self.views[slot]) >= 512:
+                self.views[slot].pop(next(iter(self.views[slot])))
+            self.views[slot][key] = host, buffers, device, tensors
+        return self.expand(tensors, d.links)
 
 
 class StateBatch:

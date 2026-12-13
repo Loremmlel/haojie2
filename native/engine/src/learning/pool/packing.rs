@@ -3,6 +3,7 @@ use super::{
     Pool,
     ffi::{checked, output, pool_ref, span},
 };
+use crate::learning::encoding::RELATION_WIDTH;
 use std::ffi::c_void;
 
 #[repr(C)]
@@ -38,6 +39,31 @@ fn ids(src: &[i32], dst: &mut [i64]) {
         *to = i64::from(from);
     }
 }
+const GEOMETRY: usize = 8;
+const LINKS: usize = RELATION_WIDTH - GEOMETRY;
+pub(super) struct Relations {
+    geometry: Vec<u16>,
+    links: Vec<(usize, [u16; LINKS])>,
+}
+// 几何稠密，但指向关系通常只占实体对的百分之一。每个非空对只发送一次，保留叠层值。
+pub(super) fn relations(b: &super::Bundle) -> Relations {
+    let pairs = b.relations.as_chunks::<RELATION_WIDTH>().0;
+    let mut geometry = vec![0; pairs.len() * GEOMETRY];
+    let mut links = Vec::new();
+    for (i, (src, dst)) in pairs
+        .iter()
+        .zip(geometry.as_chunks_mut::<GEOMETRY>().0)
+        .enumerate()
+    {
+        bf16(&src[..GEOMETRY], dst);
+        if src[GEOMETRY..].iter().any(|&x| x != 0.) {
+            let mut values = [0; LINKS];
+            bf16(&src[GEOMETRY..], &mut values);
+            links.push((i, values));
+        }
+    }
+    Relations { geometry, links }
+}
 fn mask(dst: &mut [u8], rows: usize) {
     let (valid, padding) = dst.split_at_mut(rows);
     valid.fill(1);
@@ -57,6 +83,7 @@ pub(super) struct Batch {
     pub entities: usize,
     pub records: usize,
     pub pairs: usize,
+    pub links: usize,
 }
 
 impl Batch {
@@ -75,8 +102,9 @@ impl Batch {
                 || b.records.len() != m * 128
                 || b.state_ids.len() != n * 3
                 || b.record_ids.len() != m * 3
-                || b.relation_shape != [n, 8]
-                || b.relations.len() != n * n * 8
+                || b.relation_shape != [n, RELATION_WIDTH]
+                || b.relations.len() != n * n * RELATION_WIDTH
+                || item.relations.geometry.len() != n * n * GEOMETRY
                 || item.model != batch.version
             {
                 return Err("状态布局或批次版本错误".into());
@@ -88,6 +116,7 @@ impl Batch {
             batch.entities += n;
             batch.records += m;
             batch.pairs += n * n;
+            batch.links += item.relations.links.len();
         }
         batch.n = batch.n.next_multiple_of(8);
         batch.m = batch.m.next_multiple_of(8);
@@ -172,7 +201,7 @@ fn valid_ids(ids: &[i32]) -> bool {
 }
 
 /// # Safety
-/// buffers 指向八段互不重叠且独占的已初始化缓冲区。
+/// buffers 指向十段互不重叠且独占的已初始化缓冲区。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hc_pool_pack(
     pool: *const Pool,
@@ -184,10 +213,15 @@ pub unsafe extern "C" fn hc_pool_pack(
         let requests = pool.request_batch(slot)?.lock().unwrap();
         let batch = Batch::describe(&requests)?;
         let (n, m) = (batch.n, batch.m);
-        if len != 8 {
+        if len != 10 {
             return Err("拼批缓冲段数错误".into());
         }
         let out = unsafe { output(buffers, len)? };
+        let (out, sparse) = out.split_at_mut(8);
+        let (indices, values) = sparse.split_at_mut(1);
+        let indices = indices[0].row::<i64>(0, batch.links)?;
+        let values = values[0].row::<u16>(0, batch.links * LINKS)?;
+        let mut links = indices.iter_mut().zip(values.as_chunks_mut::<LINKS>().0);
         for (i, item) in requests.iter().enumerate() {
             let bundle = &item.request.bundle;
             let size = bundle.states.len() / 128;
@@ -207,10 +241,26 @@ pub unsafe extern "C" fn hc_pool_pack(
                 ids(categories, out[id_buf].row::<i64>(i, max * 3)?);
             }
             ids(&bundle.owners, out[4].row::<i64>(i, m)?);
-            let dst = out[7].row::<u16>(i, n * n * 8)?;
-            dst[size * n * 8..].fill(0);
-            for (j, row) in bundle.relations.chunks_exact(size * 8).enumerate() {
-                bf16(row, &mut dst[j * n * 8..(j + 1) * n * 8]);
+            for &(index, features) in &item.relations.links {
+                let (offset, row) = links.next().ok_or("指向关系过多")?;
+                *offset = ((i * n + index / size) * n + index % size) as i64;
+                row.copy_from_slice(&features);
+            }
+            let stride = n * GEOMETRY;
+            let dst = out[7].row::<u16>(i, n * stride)?;
+            dst[size * stride..].fill(0);
+            if size == n {
+                dst.copy_from_slice(&item.relations.geometry);
+            } else {
+                for (src, row) in item
+                    .relations
+                    .geometry
+                    .chunks_exact(size * GEOMETRY)
+                    .zip(dst.chunks_exact_mut(stride))
+                {
+                    row[..src.len()].copy_from_slice(src);
+                    row[src.len()..].fill(0);
+                }
             }
         }
         Ok(1)
@@ -238,6 +288,7 @@ mod tests {
                 model: 7,
                 at: Instant::now(),
                 replied: false,
+                relations: relations(&bundle),
                 request: Request {
                     context: id,
                     boundary: id == 1,
@@ -249,8 +300,19 @@ mod tests {
         let (n, m) = (desc.n, desc.m);
         assert_eq!((desc.roots, desc.boundaries), (1, 1));
         assert!(!valid_ids(&[32, 1, 0]) && !valid_ids(&[0, -1, 0]));
-        let strides = [n * 128, n, m * 128, m, m, n * 3, m * 3, n * n * 8];
-        let widths = [2, 1, 2, 1, 8, 8, 8, 2];
+        let strides = [
+            n * 128,
+            n,
+            m * 128,
+            m,
+            m,
+            n * 3,
+            m * 3,
+            n * n * GEOMETRY,
+            0,
+            0,
+        ];
+        let widths = [2, 1, 2, 1, 8, 8, 8, 2, 8, 2];
         let mut storage: Vec<Vec<u64>> = strides
             .iter()
             .zip(widths)
@@ -270,7 +332,7 @@ mod tests {
             .collect();
 
         assert_eq!(
-            unsafe { hc_pool_pack(&pool, 1, buffers.as_mut_ptr(), 8,) },
+            unsafe { hc_pool_pack(&pool, 1, buffers.as_mut_ptr(), buffers.len()) },
             1
         );
         for ((buf, stride), width) in buffers.iter().zip(strides).zip(widths) {

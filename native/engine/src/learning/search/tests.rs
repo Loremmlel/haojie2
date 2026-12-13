@@ -29,7 +29,7 @@ impl Environment for Line {
             relations: Arc::default(),
             state_ids: Arc::default(),
             record_ids: Arc::default(),
-            relation_shape: [0, 8],
+            relation_shape: [0, crate::learning::encoding::RELATION_WIDTH],
         }))
     }
     fn decode(&mut self, _: u64, p: usize) -> Result<Front, String> {
@@ -43,7 +43,7 @@ impl Environment for Line {
                 vec![]
             },
             options: Arc::new(Options {
-                features: vec![0.; self.width * 26].into(),
+                features: vec![0.; self.width * crate::learning::encoding::ACTION_FEATURES].into(),
                 ids: vec![0; self.width * 22].into(),
                 paths: Arc::default(),
             }),

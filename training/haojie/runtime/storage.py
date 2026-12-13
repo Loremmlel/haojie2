@@ -13,7 +13,7 @@ from pathlib import Path
 from dataclasses import dataclass
 import numpy as np
 import torch
-from ..native import ACTION_FEATURES
+from ..native import ACTION_FEATURES, RELATION_WIDTH
 
 
 def _array_storage(array):
@@ -184,9 +184,7 @@ class GameBuffer:
             )
             packed_states, state_blob_offsets = _pack_bf16_steps(states)
             packed_records, record_blob_offsets = _pack_bf16_steps(records)
-            packed_relations, relation_blob_offsets = _pack_bf16_steps(
-                [r.reshape(-1, 8) for r in relations]
-            )
+            packed_relations, relation_blob_offsets = _pack_bf16_steps(relations)
             chunk = dict(
                 states=packed_states,
                 state_blob_offsets=state_blob_offsets,
@@ -390,7 +388,7 @@ class Replay:
             m = int(chunk["record_offsets"][i + 1] - chunk["record_offsets"][i])
             s = _unpack_bf16_step(chunk["states"], chunk["state_blob_offsets"], i, (n, 128))
             r = _unpack_bf16_step(chunk["records"], chunk["record_blob_offsets"], i, (m, 128))
-            g = _unpack_bf16_step(chunk["relations"], chunk["relation_blob_offsets"], i, (n, n, 8))
+            g = _unpack_bf16_step(chunk["relations"], chunk["relation_blob_offsets"], i, (n, n, RELATION_WIDTH))
             state = (
                 s,
                 r,

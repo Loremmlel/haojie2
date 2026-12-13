@@ -14,7 +14,7 @@ import { definition } from '../../src/engine/catalog';
 import { RuleError } from '../../src/engine/core/state';
 import { allocateBudget, emptyBudget } from '../../src/ai/budget';
 import { decoderFrontier, decoderTree } from '../../src/ai/classic/decoder';
-import { classicRelations } from '../../src/ai/classic/relations';
+import { learningRelations } from './engine/validation/learning';
 import { explainEvaluation } from '../../src/ai/evaluation/evaluate';
 import { decisionOwner, imagined, observe, planKey, positionKey } from '../../src/ai/observation';
 import { iterateCandidateGroups } from '../../src/ai/planning/candidates';
@@ -245,7 +245,7 @@ try {
           assert.deepEqual(nativeTree[i], front, `${name} decoder prefix ${i}`),
         );
         prefixes += tree.length;
-        const left = classicRelations(observation),
+        const left = learningRelations(observation),
           right = await client.request({ op: 'classic-relations', observation });
         assert.equal(right.entities, left.entities, `${name}: compact entities`);
         assert.deepEqual(right.affiliations, left.affiliations, name);

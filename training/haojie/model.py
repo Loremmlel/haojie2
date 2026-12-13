@@ -11,7 +11,7 @@ from torch.nn import functional as F
 from .local_policy import LocalPolicy, board_coordinates
 from .native import (
     STATE_WIDTH, ACTION_FEATURES, ACTION_IDS, ROLE_COUNT, KIND_COUNT,
-    check_state_indices, kind_attributes, POLICY_WIDTH,
+    check_state_indices, kind_attributes, POLICY_WIDTH, RELATION_WIDTH,
 )
 
 
@@ -80,8 +80,13 @@ def masked_mean(values, mask):
 
 
 class EntityWDLNetwork(nn.Module):
-    architecture_key = "architecture_v92"
-    format = "entity-wdl-v9.2"
+    architecture_key = "architecture_v93"
+    format = "entity-wdl-v9.3"
+    additions = {
+        "local_policy.modes": (2, 16),
+        "local_policy.path_readout": (8,),
+        "local_policy.neutral_readout": (8,),
+    }
 
     def __init__(self, config=None, *, dtype=torch.bfloat16):
         super().__init__()
@@ -96,7 +101,7 @@ class EntityWDLNetwork(nn.Module):
         self.attributes = nn.Linear(16, d, bias=False)
         self.records = nn.Sequential(nn.Linear(d, d), nn.GELU(), nn.Linear(d, d))
         self.relations = nn.Sequential(
-            nn.Linear(8, 32),
+            nn.Linear(RELATION_WIDTH, 32),
             nn.GELU(),
             nn.Linear(32, self.config.layers * self.config.heads),
         )
@@ -167,6 +172,8 @@ class EntityWDLNetwork(nn.Module):
         state_ids,
         record_ids,
         relations,
+        *,
+        auxiliary=True,
     ):
         kinds = self.kinds.weight + self.attributes(self.kind_table)
         x = self.embed(states, state_ids, kinds)
@@ -187,7 +194,7 @@ class EntityWDLNetwork(nn.Module):
             x = block(x, layer_bias)
         x = self.norm(x)
         pooled = self.value_features(x, states, mask, state_ids)
-        return (x, local), self.value(pooled), self.auxiliary(x[:, 0])
+        return (x, local), self.value(pooled), self.auxiliary(x[:, 0]) if auxiliary else None
 
     def pool_records(self, x, local, record_mask, owners, record_ids):
         # 标准拼批的全空记录轴长度为零。外部填充的 CPU 批次也可直接判空。
@@ -227,7 +234,7 @@ class EntityWDLNetwork(nn.Module):
         return torch.cat((x[:, 0], masked_mean(x, live), masked_mean(x, hands), focused), -1)
 
     def evaluate(self, *inputs):
-        context, logits, _ = self.encode(*inputs)
+        context, logits, _ = self.encode(*inputs, auxiliary=False)
         probabilities = logits.float().softmax(-1)
         return (
             self.policy_context(context, inputs),
@@ -279,7 +286,7 @@ class EntityWDLNetwork(nn.Module):
             valid.sum(-1, keepdim=True).clamp_min(1)
         )
 
-    def decode(self, context, actions, mask, ids, paths, *, spatial=True):
+    def decode(self, context, actions, mask, ids, paths, *, spatial=True, neutral=True):
         all_entities, records = context
         entities = all_entities[..., :POLICY_WIDTH]
         categories = ids[..., :7] + self.category_offsets
@@ -311,7 +318,8 @@ class EntityWDLNetwork(nn.Module):
             z = z + total.reshape_as(z) / (actions[..., 10:11].float() * 256).clamp_min(
                 1
             )
-        residual = self.local_policy(all_entities, actions, ids, categories, spatial)
+        residual = self.local_policy(all_entities, actions, ids, categories, spatial,
+                                     has_paths=bool(paths.shape[0]), has_neutral=neutral)
         return (self.policy(z.relu()).squeeze(-1) + residual).masked_fill(~mask, -torch.inf)
 
     def description(self):
@@ -324,14 +332,39 @@ class EntityWDLNetwork(nn.Module):
             format=self.format,
         )
 
+    @staticmethod
+    def migrate_tensor(name, value):
+        # 同一变换作用于 BF16、FP32 主权重及两组动量。前两列由类别嵌入处理。
+        if name == "state.weight":
+            result = value.clone()
+            result[:, 120 - 2:] = 0
+            return result
+        if name in ("relations.0.weight", "action.weight", "local_policy.action.weight"):
+            old, new = (8, RELATION_WIDTH) if name.startswith("relations.") else (26, ACTION_FEATURES)
+            if value.ndim != 2 or value.shape[1] != old:
+                raise ValueError(f"旧输入投影宽度不匹配 {name}")
+            return F.pad(value, (0, new - old))
+        return value
+
+    @classmethod
+    def legacy_key(cls, weights):
+        return next((k for k in ("architecture_v9", "architecture_v92") if k in weights), None)
+
     @classmethod
     def upgrade_weights(cls, weights, *, frozen=False):
-        if "architecture_v9" not in weights:
+        marker = cls.legacy_key(weights)
+        if marker is None:
             return weights
-        if cls.architecture_key in weights or any(k.startswith("local_policy.") for k in weights):
+        if cls.architecture_key in weights or cls.additions.keys() & weights.keys():
             raise ValueError("v9 归档混入新版策略参数")
-        result = dict(weights)
-        arch = result[cls.architecture_key] = result.pop("architecture_v9")
+        result = {name: cls.migrate_tensor(name, value) for name, value in weights.items()}
+        arch = result[cls.architecture_key] = result.pop(marker)
+        if marker == "architecture_v92":
+            for name, shape in cls.additions.items():
+                result[name] = result["local_policy.spatial"].new_zeros(shape)
+            return result
+        if "architecture_v92" in weights or any(k.startswith("local_policy.") for k in weights):
+            raise ValueError("v9 归档混入新版策略参数")
         # 迁移不推进行动、学习或 CUDA 随机流。只读归档的整条旁路保持为零。
         with torch.random.fork_rng(devices=[]):
             torch.random.default_generator.manual_seed(92017)
@@ -395,7 +428,7 @@ def collate_states(items, device, pinned=False, profile=None, scope="states"):
         states, records = (np.zeros((b, size, STATE_WIDTH), dtype) for size in (n, m))
         entity_ids, record_ids = (np.zeros((b, size, 3), np.int32) for size in (n, m))
         owners = np.zeros((b, m), np.int32)
-        relations = np.zeros((b, n, n, 8), dtype)
+        relations = np.zeros((b, n, n, RELATION_WIDTH), dtype)
         for i, (s, r, o, g, si, ri) in enumerate(items):
             states[i, : len(s)] = _feature_rows(s, dtype)
             records[i, : len(r)] = _feature_rows(r, dtype)

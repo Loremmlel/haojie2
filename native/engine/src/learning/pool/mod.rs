@@ -174,6 +174,7 @@ struct RequestEnvelope {
     step: u64,
     model: i64,
     request: Request,
+    relations: packing::Relations,
     at: Instant,
     replied: bool,
 }
@@ -449,6 +450,7 @@ fn worker(
                         game_id: slot.lane.game["id"].as_u64().unwrap_or(0),
                         step: slot.lane.steps,
                         model: slot.lane.model(),
+                        relations: packing::relations(&request.bundle),
                         request,
                         at: Instant::now(),
                         replied: false,
@@ -891,16 +893,18 @@ mod wave_tests {
 
     fn queued(id: u64, model: i64, at: Instant) -> RequestEnvelope {
         let mut host = crate::learning::ffi::Host::new(17).unwrap();
+        let bundle = host.encode_typed(0).unwrap().1;
         RequestEnvelope {
             id,
             lane: 0,
             game_id: 0,
             step: 0,
             model,
+            relations: packing::relations(&bundle),
             request: Request {
                 context: 0,
                 boundary: false,
-                bundle: host.encode_typed(0).unwrap().1,
+                bundle,
             },
             at,
             replied: false,

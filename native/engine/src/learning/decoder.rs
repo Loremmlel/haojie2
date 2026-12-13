@@ -230,12 +230,31 @@ impl Decoder {
                 Ok(options::inspect(s, actor, &probe, catalog, &mut self.queries)? == "available")
             };
             if c.kind == "deploy" {
-                for at in crate::geometry::all_cells() {
-                    if witness(at)? {
-                        self.completions[p.memo].legal = Some(true);
-                        return Ok(true);
+                // 与 Queries::points 复用同一放置判定。只建一次模板，避免为二号方逐格建几十次。
+                let Ok(card) = crate::preparation::deploy_card(s, c, catalog) else {
+                    self.completions[p.memo].legal = Some(false);
+                    return Ok(false);
+                };
+                let ghost = crate::resolution::template(
+                    s,
+                    &card.kind.key_ref(),
+                    s.active,
+                    crate::model::Point { x: 1., y: 1. },
+                    "preview",
+                    catalog,
+                );
+                for mut at in crate::geometry::all_cells() {
+                    if s.active == 2 {
+                        at.y = 14. - at.y;
+                    }
+                    if crate::geometry::can_deploy(s, &ghost, at, catalog) {
+                        let legal = witness(at)?;
+                        self.completions[p.memo].legal = Some(legal);
+                        return Ok(legal);
                     }
                 }
+                self.completions[p.memo].legal = Some(false);
+                return Ok(false);
             } else if c.kind == "move"
                 && let Some(u) = c.unit_id.as_deref().and_then(|id| s.unit(id))
                 && !u.runner()

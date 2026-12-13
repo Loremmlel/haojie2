@@ -86,7 +86,7 @@ class Trainer:
             weights = self.initial["model"]
             if not isinstance(weights, dict):
                 raise ValueError("训练初始化需要 v9 权重")
-            marker = weights.get(Network.architecture_key, weights.get("architecture_v9"))
+            marker = weights.get(Network.legacy_key(weights) or Network.architecture_key)
             if marker is None:
                 raise ValueError("训练初始化需要 v9 权重")
             arch = ModelConfig(*marker.tolist())

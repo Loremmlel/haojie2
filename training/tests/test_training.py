@@ -7,7 +7,7 @@ from unittest.mock import Mock
 import numpy as np
 import torch
 
-from training.haojie.native import Environment
+from training.haojie.native import ACTION_FEATURES, Environment
 from training.haojie.model import Network
 from training.haojie.runtime.opponents import Opponents
 from training.haojie.runtime.config import Config
@@ -142,7 +142,7 @@ class TrainingTests(unittest.TestCase):
             )
 
     def test_entropy_uses_valid_options_and_excludes_proofs(self):
-        options = (np.zeros((2, 26), np.float32), np.zeros((2, 22), np.int32),
+        options = (np.zeros((2, ACTION_FEATURES), np.float32), np.zeros((2, 22), np.int32),
                    np.zeros((0, 4), np.int32))
         sample = TrainingSample(
             empty_bundle(), [(options, np.array([1., 0.], np.float32), 0.2)],
@@ -232,7 +232,7 @@ class TrainingTests(unittest.TestCase):
             compute = make_compute()
             compute.config = cfg
             compute.initialize_network("cpu")
-            self.assertEqual(compute.model.architecture_v92.tolist(), [48, 2, 3, 4])
+            self.assertEqual(compute.model.architecture_v93.tolist(), [48, 2, 3, 4])
             self.assertEqual(Config().width, 256)
         with tempfile.TemporaryDirectory() as directory:
             for cfg, expected in (

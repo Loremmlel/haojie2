@@ -7,7 +7,7 @@ from unittest.mock import Mock
 import numpy as np
 import torch
 
-from training.haojie.native import ACTION_FEATURES
+from training.haojie.native import ACTION_FEATURES, RELATION_WIDTH
 from training.haojie.model import (
     EntityWDLNetwork,
     Network,
@@ -21,7 +21,7 @@ from training.haojie.runtime.compute import Compute
 from training.haojie.runtime.config import Config
 from training.haojie.runtime.gpu import Local
 from training.haojie.runtime.storage import GameBuffer, Replay, TrainingSample
-from training.tests.helpers import make_compute, tiny_config
+from training.tests.helpers import legacy_inputs, make_compute, tiny_config
 
 
 from training.haojie.native import FrozenHead
@@ -44,15 +44,23 @@ class ModelTests(unittest.TestCase):
             roles[0, 3:10, 0] = 2
             roles[0, 3:10, 1] = 4
             states[0, 3:10, 2] = 1
+            states[0, 6, 2] = 0
             states[0, 3:10, 12:15] = torch.arange(1., 8., device=device)[:, None].log1p() / 8
             with torch.no_grad():
                 net.local_policy.interaction.uniform_(-1, 1)
                 net.local_policy.spatial.uniform_(-1, 1)
+                net.local_policy.modes.uniform_(-1, 1)
+                net.local_policy.path_readout.uniform_(-1, 1)
+                net.local_policy.neutral_readout.uniform_(-1, 1)
             context = net.policy_context(
                 (x, y), (states, roles[..., 0] != 0, None, None, None, roles)
             )
             a = rng.normal(size=(65, ACTION_FEATURES)).astype(np.float32)
             a[:, 10] = 0
+            a[:, 28] = 0
+            a[[1, 64], 28] = 1
+            a[[1, 64], 26:28] = np.array([[2, 7], [9, 13]]) / 13
+            a[3:5, :2] = [[0, 0], [1, 0]]
             a[1, 10], a[64, 10] = 3 / 256, 1 / 256
             ids = rng.integers(-5, 14, (65, 22), dtype=np.int32)
             ids[:, :7] = rng.integers(0, 128, (65, 7))
@@ -82,12 +90,17 @@ class ModelTests(unittest.TestCase):
                 net.local_policy.condition.weight,
                 net.local_policy.kv.weight,
                 net.local_policy.relative.weight,
+                net.local_policy.modes,
+                net.local_policy.path_readout,
+                net.local_policy.neutral_readout,
             ):
                 self.assertGreater(p.grad.abs().sum().item(), 0)
             with torch.no_grad():
                 net.policy.weight.neg_()
                 net.local_policy.interaction.neg_()
                 net.local_policy.spatial.neg_()
+                net.local_policy.path_readout.neg_()
+                net.local_policy.neutral_readout.neg_()
             other = FrozenHead(8, net.policy_weights())
             np.testing.assert_allclose(
                 other.score(*inputs, opts), -ref, atol=3e-5, rtol=1e-5
@@ -114,7 +127,8 @@ class ModelTests(unittest.TestCase):
         states[0, 6, 2] = 0
         xy = board_coordinates(states, roles, torch.arange(9)[None] < 8)
         self.assertEqual(xy[0, :4].tolist(), [[0, 0], [5, 13], [5, 1], [8, 12]])
-        self.assertEqual(xy[0, 4:].count_nonzero(), 0)
+        self.assertEqual(xy[0, 6].tolist(), [8, -12])
+        self.assertEqual(xy[0, [4, 5, 7, 8]].count_nonzero(), 0)
         a = torch.zeros(1, 3, ACTION_FEATURES, dtype=torch.bfloat16)
         a[0, :, 2:6] = torch.tensor([6., 9., 9., 6.]) / 13
         a[0, :, 6:10] = torch.tensor([[1, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]])
@@ -124,11 +138,11 @@ class ModelTests(unittest.TestCase):
         from training.tests.helpers import equal_tree
 
         base = make_compute(width=16)
-        old = {k: v for k, v in base.model.state_dict().items() if not k.startswith("local_policy.")}
-        old["architecture_v9"] = old.pop(Network.architecture_key)
-        masters = {k: v for k, v in base.master.items() if k in old}
+        old = legacy_inputs(base.model.state_dict())
+        masters = {k: torch.nn.Parameter(v.detach().clone()) for k, v in legacy_inputs(base.master).items()}
+        params = {base.master[k]: v for k, v in masters.items()}
         groups = [
-            dict(group, params=[p for p in group["params"] if p in set(masters.values())])
+            dict(group, params=[params[p] for p in group["params"] if p in params])
             for group in base.optimizer.param_groups
         ]
         legacy = torch.optim.AdamW(groups)
@@ -147,11 +161,13 @@ class ModelTests(unittest.TestCase):
         c = make_compute(old)
         with self.assertRaisesRegex(ValueError, "主权重"):
             c.restore_optimizer(saved)
-        c.restore_optimizer(saved, legacy=True)
+        c.restore_optimizer(saved, legacy="architecture_v9")
         for k, p in c.master.items():
             if k in masters:
-                equal_tree(c.optimizer.state[p], legacy.state[masters[k]], exact=True)
-                equal_tree(p, masters[k], exact=True)
+                slots = {n: Network.migrate_tensor(k, v) if n != "step" else v
+                         for n, v in legacy.state[masters[k]].items()}
+                equal_tree(c.optimizer.state[p], slots, exact=True)
+                equal_tree(p, Network.migrate_tensor(k, masters[k]), exact=True)
             else:
                 self.assertNotIn(p, c.optimizer.state)
 
@@ -171,6 +187,8 @@ class ModelTests(unittest.TestCase):
         c.update([row])
         for k in ("interaction", "spatial"):
             self.assertGreater(c.master["local_policy." + k].count_nonzero(), 0)
+        for k in ("path_readout", "neutral_readout"):
+            self.assertNotIn(c.master["local_policy." + k], c.optimizer.state)
         c.update([row])
         for k in ("condition.weight", "action.weight", "kv.weight", "relative.weight"):
             self.assertGreater(c.master["local_policy." + k].grad.count_nonzero(), 0)
@@ -287,7 +305,7 @@ class ModelTests(unittest.TestCase):
 
     def test_slot_roles_mask_counts_dropout(self):
         net = EntityWDLNetwork(tiny_config(32)).eval()
-        self.assertEqual(net.description()["format"], "entity-wdl-v9.2")
+        self.assertEqual(net.description()["format"], "entity-wdl-v9.3")
         self.assertEqual(net.kind_table.shape, (128, 16))
         self.assertEqual(net.kind_table.dtype, torch.bfloat16)
         self.assertNotIn("kind_table", net.state_dict())
@@ -404,7 +422,7 @@ class ModelTests(unittest.TestCase):
             if m:
                 rids[:, ::2, 0] = 4
             rels = torch.randn(
-                b, n, n, 8, device=device, dtype=torch.bfloat16, generator=gen
+                b, n, n, RELATION_WIDTH, device=device, dtype=torch.bfloat16, generator=gen
             )
             return states, mask, records, rmask, owners, sids, rids, rels
 
@@ -486,7 +504,7 @@ class ModelTests(unittest.TestCase):
             sids = torch.zeros(b, n, 3, device=device, dtype=torch.long)
             rids = torch.zeros(b, m, 3, device=device, dtype=torch.long)
             rels = torch.randn(
-                b, n, n, 8, device=device, dtype=torch.bfloat16, generator=gen
+                b, n, n, RELATION_WIDTH, device=device, dtype=torch.bfloat16, generator=gen
             )
             return states, mask, records, rmask, owners, sids, rids, rels
 
@@ -557,7 +575,7 @@ class ModelTests(unittest.TestCase):
             states,
             records,
             owners,
-            np.zeros((6, 6, 8), np.float32),
+            np.zeros((6, 6, RELATION_WIDTH), np.float32),
             ids,
             record_ids,
         )
@@ -644,16 +662,26 @@ class ModelTests(unittest.TestCase):
         self.assertEqual(batch[3][:, 0].tolist(), [2, 2, 10, 10])
 
     def test_native_packing_equals_python(self):
+        from training.tests.probe_defense import public_board
+
         cfg = Config(workers=1, games_per_worker=2)
         net = Network(tiny_config(32)).eval()
         packer = PackedInputs(torch.device("cpu"), 2)
+        gpu = PackedInputs(torch.device("cuda"), 2) if torch.cuda.is_available() else None
         head = FrozenHead(6, net.policy_weights())
+        view = public_board(1, [1], [(1, 9, 2, 3, {"attacked": ["u1"]}), (2, 1, 4, 3, {})])
+        view["siphons"] = [dict(id="s", sourceId="u0", owner=1, fromId="u1", toId="base-1")]
         with NativePool(cfg) as pool:
             states = []
             for i in range(2):
                 with Environment(713 + i) as env:
+                    if i:
+                        snapshot = env.call("snapshot")
+                        snapshot["state"].update(view)
+                        env.call("restore", snapshot=snapshot)
                     states.append(env.encode()[1])
-                pool.assign(i, dict(id=i, seed=713 + i, opponent="self"))
+                pool.assign(i, dict(id=i, seed=713 + i, opponent="self", endgame=bool(i)),
+                            opening=view if i else None)
             seen = set()
             while len(seen) < 2:
                 with pool.take_requests(2, wait_ms=1000, published=6) as batch:
@@ -661,6 +689,15 @@ class ModelTests(unittest.TestCase):
                     seen.update(lanes)
                     self.assertEqual(batch.desc.roots, batch.count)
                     self.assertEqual(batch.desc.graph_b, 4)
+                    self.assertEqual(batch.desc.links, 3 if 1 in lanes else 0)
+                    if gpu is not None:
+                        packed = gpu.pack(batch)
+                        torch.cuda.synchronize()
+                        again = gpu.pack(batch)
+                        self.assertIs(packed[0], again[0])
+                        torch.testing.assert_close(packed[7], again[7], atol=0, rtol=0)
+                        for x, y in zip(packed, packer.pack(batch), strict=True):
+                            torch.testing.assert_close(x.cpu(), y, atol=0, rtol=0)
                     for x, y in zip(
                         packer.pack(batch),
                         collate_states([states[i] for i in lanes], "cpu"),

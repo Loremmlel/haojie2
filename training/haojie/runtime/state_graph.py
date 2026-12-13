@@ -6,6 +6,7 @@ import os
 
 import torch
 from ..profiling import GraphStats
+from ..native import RELATION_WIDTH
 
 
 class _WorkspacePool:
@@ -94,7 +95,7 @@ class StateGraphs:
             ((bb, bm), ids),
             ((bb, bn, 3), ids),
             ((bb, bm, 3), ids),
-            ((bb, bn, bn, 8), bf),
+            ((bb, bn, bn, RELATION_WIDTH), bf),
         )
         inputs = graph = outputs = None
         try:

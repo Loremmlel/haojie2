@@ -1,6 +1,7 @@
 """冻结网络的普通局阻挡回归。仅复盘裁判读取原局种子，搜索只接收公开观察。"""
 
 import argparse
+import copy
 import gzip
 import json
 from collections import defaultdict
@@ -11,6 +12,7 @@ import numpy as np
 import torch
 
 from training.haojie.evaluation import FrozenNetworks, load
+from training.haojie.model import collate_states, collate_options
 from training.haojie.native import Environment
 from training.haojie.native_pool import NativePool
 from training.haojie.runtime.config import Config
@@ -168,10 +170,70 @@ def real_cases(folder):
                             if targets - reachable(sim, r["id"], side, targets):
                                 good.add((x, y))
                         if good:
-                            yield view, c, good, game["replay"], m["step"]
+                            yield view, c, good, game["replay"], m["step"], targets
                 info = env.call("apply", command=c)
                 if info.get("rejected") or any(info[k] != m["after"][k] for k in ("actor", "ply", "winner")):
                     raise ValueError("复盘结果分叉")
+
+
+def blocks_with_other_card(view, targets, candidates):
+    side = view["active"]
+    with Environment(311) as sim:
+        snap = sim.call("snapshot")
+        sim.call("restore", snapshot=dict(snap, state={**snap["state"], **view}))
+        for cmd in candidates:
+            if cmd["type"] != "deploy":
+                continue
+            r = sim.call("sample-command", command=cmd, seed=670903)
+            if not r.get("rejected") and targets - reachable(sim, r["id"], side, targets):
+                return cmd
+    return None
+
+
+def mode_probe(net):
+    """用成对相反标签测试可表达性。只更新私有副本的旁路，测试标签不进入回放。"""
+    branch = copy.deepcopy(net).cpu().eval().requires_grad_(False)
+    states, options, labels, learn = [], [], [], []
+    with Environment(91) as env:
+        snap = env.call("snapshot")
+        for kind in (1, 2, 3, 6, 7, 9, 11, 15):
+            for side in (1, 2):
+                view = public_board(side, [1], [(3 - side, kind, 5, 7, {})], 120)
+                env.call("restore", snapshot=dict(snap, state={**snap["state"], **view}))
+                root, row = env.decode(0)
+                choice = root["next"][int(np.flatnonzero(row[1][:, 7] == 4)[0])]
+                modes, row = env.decode(0, choice)
+                for y in (2, 3, 4):
+                    for rush in (0, 1):
+                        j = int(np.flatnonzero((row[1][:, 0] == 5) & (row[0][:, 0] == rush))[0])
+                        _, (f, ids, path) = env.decode(0, modes["next"][j])
+                        xy = np.rint(f[:, 2:4] * 13).astype(int).tolist()
+                        pair = [xy.index([x, y if side == 1 else 14-y]) for x in (2, 8)]
+                        options.append((f[pair], ids[pair], path))
+                        states.append(env.encode()[1])
+                        labels.append(rush)
+                        learn.append(kind not in (9, 1))
+    ctx = tuple(x.float() for x in branch.evaluate(*collate_states(states, "cpu"))[0])
+    inputs = tuple(x.float() if x.dtype == torch.bfloat16 else x for x in collate_options(options, "cpu"))
+    branch.float().local_policy.requires_grad_(True)
+    train, target = torch.tensor(learn), torch.tensor(labels)
+    def scores():
+        return branch.decode(ctx, *inputs)[:, :2]
+    @torch.no_grad()
+    def held():
+        ok = scores()[~train].argmax(1) == target[~train]
+        return int(ok.reshape(-1, 2).all(1).sum())
+    before = held()
+    opt = torch.optim.Adam(branch.local_policy.parameters(), lr=0.03)
+    for _ in range(120):
+        opt.zero_grad()
+        torch.nn.functional.cross_entropy(scores()[train], target[train]).backward()
+        opt.step()
+    after = held()
+    with torch.no_grad():
+        branch.local_policy.modes.zero_()
+    print("留出普通/冲锋反向排序，迁移、拟合、撤掉模式", before, after, held(), "/ 12", flush=True)
+    assert after >= 11
 
 
 def check(net, folder):
@@ -193,23 +255,27 @@ def check(net, folder):
                       r["command"].get("charge") == (i == 2) for r in group)
         counts.append(correct)
         print(label, correct, "/ 6", flush=True)
-    exact = 0
+    exact = covered = 0
     easy = []
-    for r, (_, original, good, game, step) in zip(rows[42:], cases, strict=True):
+    for r, (view, original, good, game, step, targets) in zip(rows[42:], cases, strict=True):
         hit = any(c["type"] == "deploy" and c.get("cardId") == original["cardId"]
                   and bool(c.get("charge")) == bool(original.get("charge"))
                   and at(c) in good for c in candidates(r))
         exact += hit
+        alternate = None if hit else blocks_with_other_card(view, targets, candidates(r))
+        covered += hit or alternate is not None
+        if not hit:
+            print("同牌未召回", game, step, original, "其他可挡候选", alternate, flush=True)
         if game == "easy-pair1-p1.jsonl.gz" and step in (254, 255):
             easy.append((step, hit, at(r["command"])))
-    print("同牌同模式实战召回", exact, "/", len(cases), "easy-pair1-p1", easy, flush=True)
+    print("实战阻挡", covered, "同牌同模式", exact, "/", len(cases), "easy-pair1-p1", easy, flush=True)
     noisy = trace(net, [v[0] for v in blocks + links], temperature=1., deep=False)
     training = sum(any(at(c) in good for c in candidates(r))
                    for r, (_, good) in zip(noisy[:16], blocks, strict=True))
     print("训练温度局部召回", training, "/ 16，虹吸", saved(noisy[16:]), "/ 8", flush=True)
     assert recall >= 15 and training >= 15 and saved(noisy[16:]) == saved(rows[16:24]) == 8
     if folder:
-        assert len(cases) == 93 and exact >= 70 and len(easy) == 2 and all(v for _, v, _ in easy)
+        assert len(cases) == covered == 93 and exact >= 92 and len(easy) == 2 and all(v for _, v, _ in easy)
 
 
 if __name__ == "__main__":
@@ -219,4 +285,6 @@ if __name__ == "__main__":
     p.add_argument("--device", default="cuda")
     args = p.parse_args()
     torch.set_num_threads(1)
-    check(load(args.weights, args.device), args.round)
+    network = load(args.weights, args.device)
+    mode_probe(network)
+    check(network, args.round)

@@ -14,7 +14,7 @@ import torch
 
 from training.haojie.runtime.config import Config
 from training.haojie.model import Network
-from training.haojie.native import ACTION_FEATURES
+from training.haojie.native import ACTION_FEATURES, RELATION_WIDTH
 from training.haojie.transfer import export_run
 from training.haojie.runtime.storage import GameBuffer, Replay, Weights, atomic_json
 from training.haojie.runtime.trainer import Trainer
@@ -127,7 +127,7 @@ class StorageTests(unittest.TestCase):
         records = np.zeros((200, 128), np.float32)
         records[:, :8] = 1.5
         owners = np.zeros(200, np.int32)
-        relations = np.zeros((64, 64, 8), np.float32)
+        relations = np.zeros((64, 64, RELATION_WIDTH), np.float32)
         relations[:, :, 0] = 0.25
         bundle = (
             states,

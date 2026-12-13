@@ -4,6 +4,7 @@ import numpy as np
 import torch
 
 from training.haojie.model import ModelConfig, Network
+from training.haojie.native import RELATION_WIDTH
 from training.haojie.runtime.compute import Compute
 from training.haojie.runtime.config import Config
 
@@ -12,12 +13,19 @@ def tiny_config(width=16, layers=1, heads=4, expansion=2):
     return ModelConfig(width=width, layers=layers, heads=heads, expansion=expansion)
 
 
+def legacy_inputs(weights, version="architecture_v9"):
+    sizes = {"action.weight": 26, "local_policy.action.weight": 26, "relations.0.weight": 8}
+    return {version if k == Network.architecture_key else k: v[:, :sizes[k]] if k in sizes else v
+            for k, v in weights.items() if k not in Network.additions
+            and not (version == "architecture_v9" and k.startswith("local_policy."))}
+
+
 def empty_bundle(n=3):
     return (
         np.zeros((n, 128), np.float32),
         np.zeros((0, 128), np.float32),
         np.zeros(0, np.int32),
-        np.zeros((n, n, 8), np.float32),
+        np.zeros((n, n, RELATION_WIDTH), np.float32),
         np.zeros((n, 3), np.int32),
         np.zeros((0, 3), np.int32),
     )

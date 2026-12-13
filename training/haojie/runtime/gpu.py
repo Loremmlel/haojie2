@@ -8,6 +8,7 @@ from pathlib import Path
 
 import torch
 
+from ..model import Network
 from .compute import Compute
 from .state_graph import StateGraphs
 from .storage import Weights
@@ -40,7 +41,7 @@ class Executor(Compute):
         self.models = Path(directory) / "models"
         self.initialize_network(config.device, initial["model"])
         if initial["optimizer"] is not None:
-            self.restore_optimizer(initial["optimizer"], legacy="architecture_v9" in initial["model"])
+            self.restore_optimizer(initial["optimizer"], legacy=Network.legacy_key(initial["model"]))
         if initial["torch_rng"] is not None:
             torch.set_rng_state(initial["torch_rng"])
         if self.device.type == "cuda" and initial["cuda_rng"] is not None:

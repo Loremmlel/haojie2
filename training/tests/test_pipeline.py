@@ -797,8 +797,8 @@ class PipelineTests(unittest.TestCase):
 
         cfg = tiny_trainer_config(device="cuda", width=32, inference_batch=4)
         old = Network(tiny_config(32, expansion=4)).state_dict()
-        old = {k: p for k, p in old.items() if not k.startswith("local_policy.")}
-        old["architecture_v9"] = old.pop(Network.architecture_key)
+        from training.tests.helpers import legacy_inputs
+        old = legacy_inputs(old)
         new = Network(tiny_config(32, expansion=4)).state_dict()
         new["local_policy.spatial"].fill_(0.2)
         with tempfile.TemporaryDirectory() as directory:

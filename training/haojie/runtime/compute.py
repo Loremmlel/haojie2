@@ -155,12 +155,16 @@ class Compute(Inference):
         }
 
     @torch.no_grad()
-    def restore_optimizer(self, state, *, legacy=False):
-        expected = [k for k in self.master if not (legacy and k.startswith("local_policy."))]
+    def restore_optimizer(self, state, *, legacy=None):
+        expected = [k for k in self.master
+                    if not (legacy and k in Network.additions)
+                    and not (legacy == "architecture_v9" and k.startswith("local_policy."))]
         if expected != list(state["master"]):
             raise ValueError("FP32 主权重与网络结构不符")
         for name, saved in state["master"].items():
             param = self.master[name]
+            if legacy:
+                saved = Network.migrate_tensor(name, saved)
             if saved.dtype != torch.float32 or saved.shape != param.shape:
                 raise ValueError(f"主权重精度或形状无效 {name}")
             param.copy_(saved)
@@ -172,18 +176,33 @@ class Compute(Inference):
         ]
         if legacy:
             # AdamW 按组而非按名字编号。每组末尾新增的参数都会移动后续组的编号。
-            old = {self.master[name] for name in expected}
+            old = {self.master[name]: name for name in expected}
             mapping = {}
+            names = {}
             for saved, live, current in zip(
                 adamw["param_groups"], self.optimizer.param_groups,
                 self.optimizer.state_dict()["param_groups"], strict=True,
             ):
-                ids = [i for i, p in zip(current["params"], live["params"], strict=True) if p in old]
+                group = [(i, old[p]) for i, p in zip(current["params"], live["params"], strict=True) if p in old]
+                ids = [i for i, _ in group]
+                names.update(group)
                 mapping.update(zip(saved["params"], ids, strict=True))
                 saved["params"] = current["params"]
             if len(mapping) != len(old) or not adamw["state"].keys() <= mapping.keys():
                 raise ValueError("v9 优化器参数编号无效")
-            adamw["state"] = {mapping[k]: v for k, v in adamw["state"].items()}
+            moment = {}
+            for key, slots in adamw["state"].items():
+                i = mapping[key]
+                name = names[i]
+                moment[i] = dict(slots)
+                for field in ("exp_avg", "exp_avg_sq", "max_exp_avg_sq"):
+                    if field not in slots:
+                        continue
+                    v = Network.migrate_tensor(name, slots[field])
+                    if v.shape != self.master[name].shape or v.dtype != torch.float32:
+                        raise ValueError(f"旧 AdamW 动量形状或精度错误 {name}")
+                    moment[i][field] = v
+            adamw["state"] = moment
         self.optimizer.load_state_dict(adamw)
 
     @torch.no_grad()
@@ -287,12 +306,17 @@ class Compute(Inference):
         with self.profile.stage("training.forward_loss", cuda=cuda):
             context, values, predicted_aux = self.model.encode(*tensors)
             groups = {}
+            neutral = set()
             stages = [0, 0, 0]
             for sample, row in enumerate(batch):
                 for options, target, weight in row.decisions:
                     check_option_indices(options[1], len(row.state[0]), len(row.state[1]), options[2])
                     stages[int(options[1][0, 6])] += 1
-                    spatial = bool(options[0][:, 6:10].any())
+                    spatial = bool(options[0][:, 6:10].any() or options[2].size)
+                    if spatial and sample not in neutral:
+                        s, ids = row.state[0], row.state[4]
+                        if ((ids[:, 0] == 2) & (s[:, 2] == 0) & (s[:, 4] == 0) & (s[:, 14] != 0)).any():
+                            neutral.add(sample)
                     # 常见小前缀共用一次前反向。极宽候选仍按二次幂分开，限制补齐开销。
                     size = (max(32, len(options[0])) - 1).bit_length()
                     groups.setdefault((size, spatial), []).append(
@@ -327,7 +351,8 @@ class Compute(Inference):
                     [d[3] for d in decisions], dtype=torch.float32, pin_memory=pinned
                 ).to(self.device, non_blocking=pinned)
                 logits = self.model.decode(
-                    tuple(t.index_select(0, indices) for t in policy_context), *options, spatial=spatial
+                    tuple(t.index_select(0, indices) for t in policy_context), *options,
+                    spatial=spatial, neutral=any(i in neutral for i, *_ in decisions)
                 )
                 logp = F.log_softmax(logits, -1).masked_fill(~options[1], 0)
                 selected_logp = (target * logp).sum(-1)

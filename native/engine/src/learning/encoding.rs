@@ -52,7 +52,7 @@ fn distance_table_matches_all_anchors_and_footprints() {
 }
 
 pub const STATE_WIDTH: usize = 128;
-pub const ACTION_FEATURES: usize = 26;
+pub const ACTION_FEATURES: usize = 32;
 pub const ACTION_IDS: usize = 22;
 const UNIT_EXTRA: &[(usize, &str)] = &[
     (25, "rerollUsedPly"),
@@ -115,6 +115,11 @@ fn scalar(row: &mut [f32; STATE_WIDTH], index: usize, value: Option<f64>) {
         row[12 + index] = (value.signum() * value.abs().ln_1p() / 8.) as f32;
         row[64 + index] = 1.;
     }
+}
+
+// 先在裁判时钟上作差。普通局 200 ply 窗口内相邻整数经 BF16 后仍能区分。
+fn remaining(stamp: f64, clock: f64) -> f32 {
+    ((stamp - clock).clamp(-256., 256.) / 16.) as f32
 }
 
 pub(super) type KindIds = Arc<HashMap<String, i32>>;
@@ -266,6 +271,7 @@ impl Encoder<'_> {
         }
         row[116] = ((effect.from - clock).clamp(-32., 32.) / 32.) as f32;
         row[117] = ((effect.until - clock).clamp(-32., 32.) / 32.) as f32;
+        row[127] = f32::from(effect.kind == "mark");
         self.push(row, "");
     }
     fn unit(&mut self, u: &crate::model::Unit, parent: &str, order: usize, state: &State) {
@@ -343,6 +349,22 @@ impl Encoder<'_> {
         row[117] = f32::from(u.hp >= u.max_hp);
         row[118] = (u.hp / 128.) as f32;
         row[119] = ((state.ply - u.deployed_at).clamp(0., 32.) / 32.) as f32;
+        let logical = state.ply + u.offset;
+        row[120] = f32::from(
+            number(extra("rerollUsedPly")).map_or(u.free_used == logical, |v| v == state.ply),
+        );
+        row[121] = f32::from(u.free_used == if u.kind.is("u14") { state.ply } else { logical });
+        row[122] = f32::from(u.reserve.last_charge == logical);
+        for (col, field, now) in [
+            (123, "hookReadyAt", logical),
+            (124, "hookExpiresAt", logical),
+            (125, "expiresAt", state.ply),
+        ] {
+            if let Some(stamp) = number(extra(field)) {
+                row[col] = remaining(stamp, now);
+            }
+        }
+        row[126] = f32::from(u.deployed_at == state.ply);
         self.push(row, id);
         for (i, e) in u.effects.iter().enumerate() {
             self.effect(
@@ -464,6 +486,7 @@ fn detailed(
             if let Some(t) = card.expires_at.as_ref() {
                 row[116] = ((*t - s.turn(side)).clamp(-1., 128.) / 128.) as f32;
             }
+            row[120] = f32::from(card.summoned_ply == Some(s.ply));
             e.push(row, &card.id);
         }
     }
@@ -491,6 +514,7 @@ fn detailed(
         row[5] = e.reference(h.source_id.as_deref().unwrap_or(""));
         scalar(&mut row, 0, Some(h.line));
         scalar(&mut row, 1, Some(h.due));
+        row[120] = remaining(h.due, s.ply);
         scalar(
             &mut row,
             2,
@@ -511,6 +535,9 @@ fn detailed(
         for (j, n) in [v.x, v.y, v.due].into_iter().enumerate() {
             scalar(&mut row, j, Some(n));
         }
+        let source = s.unit(&v.source_id);
+        row[120] = remaining(v.due, s.ply + source.map_or(0., |u| u.offset));
+        row[121] = f32::from(source.is_none());
         e.push(row, &v.id);
     }
     for side in [viewer, 3 - viewer] {
@@ -518,6 +545,7 @@ fn detailed(
             let mut row = e.row(14., Some(side), "", "", i);
             row[1] = e.kind(&v.kind.key_ref());
             scalar(&mut row, 0, *v.used_ply);
+            row[120] = f32::from(v.used_ply == Some(s.ply));
             e.push(row, "");
         }
     }
@@ -536,7 +564,7 @@ fn detailed(
     Ok((e.rows, e.indices))
 }
 
-pub const RELATION_WIDTH: usize = 8;
+pub const RELATION_WIDTH: usize = 16;
 
 #[cfg(test)]
 mod tests {
@@ -621,7 +649,7 @@ mod tests {
             assert_eq!((rows[i][2], rows[i][11]), (side, owner));
             for (j, &(other, _)) in sides.iter().enumerate() {
                 assert_eq!(
-                    bundle.relations[(i * rows.len() + j) * 8 + 6],
+                    bundle.relations[(i * rows.len() + j) * RELATION_WIDTH + 6],
                     f32::from(side != 0. && side == other)
                 );
             }
@@ -733,6 +761,13 @@ pub(super) fn spatial_features(
     }
     for u in &s.units {
         if u.side() == 0 {
+            let n = crate::geometry::cell_iter(u, u.at())
+                .filter(|&p| covers(p))
+                .count();
+            f[29] += n as f32 / 4.;
+            if blast || storm {
+                f[31] += (20. * n as f64).min(u.hp) as f32 / 80.;
+            }
             continue;
         }
         let n = crate::geometry::cell_iter(u, u.at())
@@ -870,6 +905,37 @@ impl Compact {
         let n = entities.len();
         let (columns, channels) = (n, RELATION_WIDTH);
         let mut relations = vec![0.; n * columns * channels];
+        // 把记录中的引用解析为真实实体下标。缺失的外部来源不指向全局槽。
+        let resolve = |id: f32| identities.get(&(id as usize)).copied();
+        let mut link = |a: Option<usize>, b: Option<usize>, channel: usize, amount: f32| {
+            if let (Some(i), Some(j)) = (a, b) {
+                relations[(i * n + j) * channels + channel] += amount;
+            }
+        };
+        let mut previous = None;
+        let mut owner = None;
+        for (idx, r) in raw.iter().enumerate() {
+            match r[0] as usize {
+                // 反应来源可以与在场单位同 ID。子记录归属紧邻的快照实体。
+                1 | 2 => owner = Some(mapping[idx] as usize),
+                11 => {
+                    link(resolve(r[9]), resolve(r[10]), 8, 1.);
+                    link(resolve(r[5]), resolve(r[9]), 9, 1.);
+                    link(resolve(r[5]), resolve(r[10]), 10, 1.);
+                }
+                8 => link(resolve(r[5]), owner, 11, 1.),
+                5 if r[127] == 1. => link(resolve(r[5]), owner, 12, 1.),
+                7 => link(owner, resolve(r[6]), 13, 1.),
+                13 => {
+                    // 每条反应记录紧邻它的独立来源快照。位 0 指目标，位 1 指队列下一项。
+                    let snapshot = Some(mapping[idx + 1] as usize);
+                    link(snapshot, resolve(r[6]), 15, 1.);
+                    link(previous, snapshot, 15, 2.);
+                    previous = snapshot;
+                }
+                _ => {}
+            }
+        }
         let mut known = std::collections::HashSet::new();
         let duplicate = public
             .units
@@ -912,6 +978,8 @@ impl Compact {
                     &mut relations[(i * columns + j) * channels..(i * columns + j + 1) * channels];
                 let side = raw[entities[i]][2];
                 row[6] = u8::from(side != 0. && side == raw[entities[j]][2]) as f32;
+                let group = raw[entities[i]][7];
+                row[14] = f32::from(i != j && group > 0. && group == raw[entities[j]][7]);
                 if let (Some(from), Some(to)) = (&targets[i], &targets[j]) {
                     row[0] = ((to.at.x - from.at.x) / 9.) as f32;
                     row[1] = ((to.at.y - from.at.y) / 13.) as f32;
@@ -1077,6 +1145,29 @@ impl Compact {
                 f[10] = path.len() as f32 / 256.;
                 for (step, p) in path.iter().enumerate() {
                     paths.extend([j as i32, p.x as i32, p.y as i32, step as i32]);
+                }
+                if let Some(at) = path.last() {
+                    f[26] = at.x as f32 / 13.;
+                    f[27] = at.y as f32 / 13.;
+                    f[28] = 1.;
+                    // 延伸到同一枚大体型的第二格不会再次命中。
+                    for u in &s.units {
+                        if u.side() == view.viewer || !crate::geometry::covers(u, *at) {
+                            continue;
+                        }
+                        if u.side() == 0 {
+                            f[29] += 0.25;
+                        }
+                        if !path[..path.len() - 1]
+                            .iter()
+                            .any(|&p| crate::geometry::covers(u, p))
+                        {
+                            f[30] += 1.;
+                        }
+                    }
+                    if *at == crate::geometry::base_point(3 - view.viewer) {
+                        f[30] += 1.;
+                    }
                 }
             }
             let source = c.unit_id.as_deref().or(c.card_id.as_deref());
