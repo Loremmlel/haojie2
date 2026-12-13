@@ -1,6 +1,6 @@
 # 普通局纯自对弈训练
 
-v9.1.1 搜索沿用 v9 模型和保存格式。Rust 推进普通局与公开信息搜索。默认网络宽 256、6 层、8 个注意力头，共 5,137,433 个参数。GPU 每次状态推理输出 WDL 和 32 维实体与记录投影，Rust 使用同版本冻结策略头展开完整命令。新建可用 `--width 384 --layers 6 --heads 8` 切换架构，续训须与保存配置相符。
+v9.1.2 搜索沿用 v9 模型和保存格式。Rust 推进普通局与公开信息搜索。默认网络宽 256、6 层、8 个注意力头，共 5,137,433 个参数。GPU 每次状态推理输出 WDL 和 32 维实体与记录投影，Rust 使用同版本冻结策略头展开完整命令。新建可用 `--width 384 --layers 6 --heads 8` 切换架构，续训须与保存配置相符。
 
 ## 安装
 
@@ -22,7 +22,7 @@ Linux 对应使用 `training/.venv/bin/python`。规则库默认为 `artifacts/n
 
 ## 运行与恢复
 
-在仓库根目录运行。新建时选择空目录，续训时使用同一目录。升级 v9.1.1 前保存停止训练并退出旧服务，按上文重建原生库。重开控制台选中原 v9 或 v9.1 训练，点击“继续训练”，控制台自动移除 `STOP`。下列三行分别用于新建、命令行续训和启动控制台，按需选一行。
+在仓库根目录运行。新建时选择空目录，续训时使用同一目录。升级 v9.1.2 前保存停止训练并退出旧服务，按上文重建原生库。重开控制台选中原 v9、v9.1 或 v9.1.1 训练，点击“继续训练”，控制台自动移除 `STOP`。下列三行分别用于新建、命令行续训和启动控制台，按需选一行。
 
 ```powershell
 training/.venv/Scripts/python.exe -B -m training.haojie run --directory artifacts/selfplay-v9
@@ -30,11 +30,11 @@ training/.venv/Scripts/python.exe -B -m training.haojie run --directory artifact
 training/.venv/Scripts/python.exe -B -m training.haojie web --port 8765
 ```
 
-首次从 v9 或 v9.1 续训时保留模型、FP32 主权重、完整 AdamW 状态、步数、冻结版本、在途局面、随机流和三档预算签。旧搜索树的访问统计自动失效，当前根按新算法重算。内存回放照常重新积累。下次正常保存会写入 `search_version=v9.1.1`。从已有训练接着学用 `--resume`，`--init-weights` 用于另开只继承网络参数的新训练。
+首次从 v9、v9.1 或 v9.1.1 续训时保留模型、FP32 主权重、完整 AdamW 状态、步数、冻结版本、在途局面、随机流和三档预算签。旧搜索树的访问统计自动失效，当前根按新算法重算。内存回放照常重新积累。下次正常保存会写入 `search_version=v9.1.2`。从已有训练接着学用 `--resume`，`--init-weights` 用于另开只继承网络参数的新训练。
 
 控制台监听本机 8765 端口。学习率、温度、冻结推理模型上限、策略搜索总比例、初始及成熟深搜比例、成熟局数、关键局面倍率、深搜算力目标和保底概率均可在线应用。新训练的上限默认 16，显存紧张时可用 `--inference-model-limit 6` 调低，已有检查点沿用保存的设置。线程数、批量、搜索预算等变更会保存并重启，在途棋局继续，内存回放重新采集。Ctrl+C 或运行目录中的 `STOP` 会请求正常保存。命令行续训前移除本次创建的 `STOP`。
 
-默认使用 8 线程 × 8 局，推理上限 64，学习批量 32，每局每 8 条命令交付样本，样本复用 2，每 128 次更新尝试发布。正式阶段默认 75% 快搜（4 模拟、1 步），其余 25% 分为局部搜索（16 模拟、4 步）和深搜（16 模拟、2 ply、96 步熔断）。深搜基础概率从 1/64 随完整开局自然终局数增加，512 局目标为 8%，关键局面乘 3，最高不超过策略搜索总比例。默认按最近 1024 个正式根的实际推理形状估算深搜工作量，目标份额 55%（`--deep-cost-limit 0.55`），普通根保底 1/128（`--deep-floor 0.0078125`）。算力紧张时将一部分未来的深搜名额交给局部搜索。只在正式阶段全深搜可设 `--slow-search-fraction 1 --deep-fraction 1 --deep-final-fraction 1 --deep-cost-limit 1`。标准开局在历史池可用时按 20% 比例尝试历史对战，默认关闭后台自动历史评测。普通局默认上限 200 ply、20,000 条命令，截断结果保留未知。
+默认使用 8 线程 × 8 局，推理上限 64，学习批量 32，每局每 8 条命令交付样本，样本复用 2，每 128 次更新尝试发布。正式阶段默认 75% 快搜（4 模拟、1 步），其余 25% 分为局部搜索（16 模拟、4 步）和深搜（基础 16 模拟、2 ply、96 步熔断，决赛分歧时双方各追加 4 次）。深搜基础概率从 1/64 随完整开局自然终局数增加，512 局目标为 8%，关键局面乘 3，最高不超过策略搜索总比例。默认按最近 1024 个正式根的实际推理形状估算深搜工作量，目标份额 55%（`--deep-cost-limit 0.55`），普通根保底 1/128（`--deep-floor 0.0078125`）。算力紧张时将一部分未来的深搜名额交给局部搜索。只在正式阶段全深搜可设 `--slow-search-fraction 1 --deep-fraction 1 --deep-final-fraction 1 --deep-cost-limit 1`。标准开局在历史池可用时按 20% 比例尝试历史对战，默认关闭后台自动历史评测。普通局默认上限 200 ply、20,000 条命令，截断结果保留未知。
 
 随机权重启动使用至多 24 局、4 模拟、单步浅展。默认最多 25% 并行槽位预留给人工低血量课程，等首批自产中盘后补入。`--course-fraction 0` 关闭。课程与截断均不计毕业。默认要求 `--warmup-games 32` 盘自然终局且学习过 `--warmup-positions 512` 个不同真值位置。毕业时清零积压信用、发布归档，原浅展局继续至结束。`--warmup 0` 关闭冷启动。毕业后从自然终局前 2–16 ply 的公开状态独立分叉，默认 `--endgame-fraction 0.2`，设为 0 关闭。
 
@@ -53,6 +53,26 @@ training/.venv/Scripts/python.exe -B -m training.haojie evaluate --checkpoint ar
 ```
 
 ## 验证与基准
+
+用 `training/.venv/Scripts/python.exe -B -m training.tests.probe_search --directory artifacts/selfplay-v9` 在 CUDA 上读取指定目录的保存点及前四轮手工评测，检查冲锋空过原谱和 18 个公开反例。目录应替换为实际训练目录。探针只读取数据，不启动学习。
+
+需要分开测试规则模拟流与内部 Gumbel 竞赛流时，用单独的探针库。下列命令用 PowerShell 的临时目录构建，不替换正式 DLL。完整探针在同一局面上比较局部与深搜、16 与 64 模拟，并输出共同候选的 Q 差变化和翻向率。
+
+```powershell
+$probe = New-Item -ItemType Directory -Path (Join-Path ([IO.Path]::GetTempPath()) ('haojie-search-' + [guid]::NewGuid()))
+$previous = $env:HAOJIE_ENGINE
+try {
+    cargo build --locked --release --lib --features search-probe --manifest-path native/engine/Cargo.toml --target-dir $probe.FullName
+    if ($LASTEXITCODE) { throw '诊断库构建失败' }
+    $env:HAOJIE_ENGINE = Join-Path $probe.FullName 'release/haojie_native.dll'
+    training/.venv/Scripts/python.exe -B -m training.tests.probe_search --directory artifacts/selfplay-v9 --noise
+} finally {
+    $env:HAOJIE_ENGINE = $previous
+    Remove-Item -LiteralPath $probe.FullName -Recurse
+}
+```
+
+工程回归与流水线基准使用正式库。
 
 ```powershell
 npm run native:test
