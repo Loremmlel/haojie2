@@ -124,7 +124,7 @@ struct Position {
     repetition: OnceCell<u128>,
     encoding: Option<encoding::Compact>,
     bundle: Option<Arc<Bundle>>,
-    decoder: Option<super::decoder::Decoder>,
+    decoder: super::decoder::Decoder,
     children: BTreeMap<String, u64>,
 }
 impl Position {
@@ -139,7 +139,7 @@ impl Position {
             repetition: OnceCell::new(),
             encoding: None,
             bundle: None,
-            decoder: None,
+            decoder: Default::default(),
             children: BTreeMap::new(),
         })
     }
@@ -150,7 +150,13 @@ impl Position {
         kinds: &encoding::KindIds,
     ) -> Result<&encoding::Compact, String> {
         if self.encoding.is_none() {
-            let (encoding, bundle) = encoding::Compact::with_kinds(&self.public, catalog, kinds)?;
+            // 预检、解码和几何编码只复用当前不可变公开视图的查询，随视图一起换根。
+            let (encoding, bundle) = encoding::Compact::with_kinds(
+                &self.public,
+                catalog,
+                kinds,
+                &mut self.decoder.queries,
+            )?;
             self.encoding = Some(encoding);
             self.bundle = Some(Arc::new(bundle));
         }
@@ -252,34 +258,34 @@ impl Host {
         let _scope = timing::scope(Phase::Decoder);
         let p = self.positions.get_mut(&0).unwrap();
         let s = p.public.position();
-        if p.decoder.is_none() {
-            p.decoder = Some(super::decoder::Decoder::new(s, &self.catalog)?);
-        }
-        p.decoder.as_mut().unwrap().tactics(s, &self.catalog)
+        p.decoder.tactics(s, &self.catalog)
     }
-    pub(super) fn immediate_win(&mut self, id: u64) -> Result<Option<Vec<(usize, usize)>>, String> {
+    pub(super) fn known_choice(&mut self, id: u64) -> Result<bool, String> {
+        let _scope = timing::scope(Phase::Decoder);
+        let p = self.positions.get_mut(&id).ok_or("缺少边界局面")?;
+        p.decoder.known_choice(p.public.position(), &self.catalog)
+    }
+    pub(super) fn immediate_win(
+        &mut self,
+        id: u64,
+        want_labels: bool,
+    ) -> Result<Option<Vec<(usize, usize)>>, String> {
         let p = self.positions.get_mut(&id).ok_or("缺少内部局面")?;
         let s = p.public.position();
-        let Some(command) = super::decoder::immediate_win(s, &self.catalog) else {
+        let Some(command) = super::decoder::immediate_win(s, &self.catalog, &mut p.decoder.queries)
+        else {
             return Ok(None);
         };
-        if p.decoder.is_none() {
-            p.decoder = Some(super::decoder::Decoder::new(s, &self.catalog)?);
+        if !want_labels {
+            return Ok(Some(vec![]));
         }
-        p.decoder
-            .as_mut()
-            .unwrap()
-            .trace(s, &self.catalog, &command)
-            .map(Some)
+        p.decoder.trace(s, &self.catalog, &command).map(Some)
     }
     pub(super) fn rush_attack(&mut self, id: u64, c: &Command) -> Result<Vec<usize>, String> {
         let _scope = timing::scope(Phase::Decoder);
         let p = self.positions.get_mut(&id).ok_or("缺少冲锋后继")?;
         let s = p.public.position();
-        if p.decoder.is_none() {
-            p.decoder = Some(super::decoder::Decoder::new(s, &self.catalog)?);
-        }
-        p.decoder.as_mut().unwrap().rush_attack(s, &self.catalog, c)
+        p.decoder.rush_attack(s, &self.catalog, c)
     }
 
     pub(super) fn deployment_paths(
@@ -295,8 +301,6 @@ impl Host {
             return Ok(vec![]);
         }
         p.decoder
-            .as_mut()
-            .ok_or("部署来源尚未展开")?
             .deployment_paths(s, &self.catalog, source, c, spread)
     }
     pub(super) fn release_scratch(&mut self, id: u64, complete: bool) {
@@ -309,25 +313,14 @@ impl Host {
         if complete {
             p.encoding = None;
         }
-        if let Some(d) = &mut p.decoder {
-            d.release_queries();
-        }
+        p.decoder.release_queries();
     }
     fn decode_front(&mut self, id: u64, prefix: usize, search: bool) -> Result<Front, String> {
         let _scope = timing::scope(Phase::HostDecode);
         let p = self.positions.get_mut(&id).ok_or("unknown position")?;
         let view = &p.public;
         let front = timing::measure(Phase::Decoder, || {
-            if p.decoder.is_none() {
-                p.decoder = Some(super::decoder::Decoder::new(
-                    view.position(),
-                    &self.catalog,
-                )?);
-            }
-            p.decoder
-                .as_mut()
-                .unwrap()
-                .front(view.position(), &self.catalog, prefix)
+            p.decoder.front(view.position(), &self.catalog, prefix)
         })?;
         if front.command.is_some() || (search && front.children.len() == 1) {
             return Ok(Front {

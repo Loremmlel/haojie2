@@ -248,13 +248,15 @@ def check(net, folder):
     def saved(group):
         return sum(at(r["command"]) == p for r, (_, p) in zip(group, links, strict=True))
     print("挡路召回", recall, "/ 16，虹吸深搜", saved(rows[16:24]), "/ 8", flush=True)
-    counts = []
-    for i, label in enumerate(("停手", "普通", "冲锋")):
-        group = rows[24 + i*6:30 + i*6]
-        correct = sum(r["command"]["type"] == "end" if i == 0 else
-                      r["command"].get("charge") == (i == 2) for r in group)
-        counts.append(correct)
-        print(label, correct, "/ 6", flush=True)
+    for tier, group in (("深搜", rows[24:42]), ("局部", trace(net, controls(), deep=False))):
+        for i, label in enumerate(("停手", "普通", "冲锋")):
+            subset = group[i*6:i*6+6]
+            def matches(c):
+                return c["type"] == "end" if i == 0 else c.get("charge") == (i == 2)
+            admitted = sum(any(matches(c) for c in candidates(r)) for r in subset)
+            correct = sum(matches(r["command"]) for r in subset)
+            print(tier, label, "入围", admitted, "选中", correct, "/ 6", flush=True)
+            assert admitted == 6
     exact = covered = 0
     easy = []
     for r, (view, original, good, game, step, targets) in zip(rows[42:], cases, strict=True):

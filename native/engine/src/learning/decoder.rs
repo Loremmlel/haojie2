@@ -65,22 +65,27 @@ pub struct Choices {
     pub focus: &'static str,
 }
 
+#[derive(Default)]
 pub struct Decoder {
     actions: Vec<Action>,
     steps: Vec<Vec<Step>>,
     nodes: Vec<Node>,
-    queries: Queries,
+    pub(super) queries: Queries,
     completions: Vec<Completion>,
     revival_points: std::collections::HashMap<(usize, String), Vec<crate::model::Point>>,
 }
 
 impl Decoder {
     pub fn new(s: &State, catalog: &Catalog) -> Result<Self, String> {
+        let mut decoder = Self::default();
+        decoder.prepare(s, catalog)?;
+        Ok(decoder)
+    }
+    fn prepare(&mut self, s: &State, catalog: &Catalog) -> Result<(), String> {
         if s.mode.is_some() {
             return Err("decoder supports classic only".into());
         }
-        let mut queries = Queries::default();
-        let actions = options::actions(s, crate::runtime::viewer(s), catalog, &mut queries)?;
+        let actions = options::actions(s, crate::runtime::viewer(s), catalog, &mut self.queries)?;
         let steps = actions
             .iter()
             .map(|a| {
@@ -102,18 +107,78 @@ impl Decoder {
                 result
             })
             .collect();
-        Ok(Self {
-            revival_points: Default::default(),
-            completions: (0..actions.len()).map(|_| Completion::default()).collect(),
-            actions,
-            steps,
-            queries,
-            nodes: vec![Node {
-                command: Command::new(""),
-                stage: Stage::Root,
-                children: None,
-            }],
-        })
+        self.completions = (0..actions.len()).map(|_| Completion::default()).collect();
+        self.actions = actions;
+        self.steps = steps;
+        self.nodes.push(Node {
+            command: Command::new(""),
+            stage: Stage::Root,
+            children: None,
+        });
+        Ok(())
+    }
+    // 边界只需证明至少有两个合法完整命令。未取得见证仍回到惰性解码，不据此判为强制步。
+    pub(super) fn known_choice(&mut self, s: &State, catalog: &Catalog) -> Result<bool, String> {
+        let actor = s.active;
+        if !s.pending.is_empty() || crate::runtime::viewer(s) != actor {
+            return Ok(false);
+        }
+        let q = &mut self.queries;
+        if s.phase == "summon" {
+            let mut c = Command::new("summon");
+            for ultimate in [false, true] {
+                c.ultimate = Some(ultimate);
+                if options::inspect(s, actor, &c, catalog, q)? == "invalid" {
+                    return Ok(false);
+                }
+            }
+            return Ok(true);
+        }
+        if s.phase != "play" || s.summon_slots == -1. {
+            return Ok(false);
+        }
+        for card in s.hands[actor].iter() {
+            let d = catalog.by_kind(&card.kind);
+            if d.spell.is_some() || d.weapon.is_some() || d.aura {
+                continue;
+            }
+            let mut c = Command::new("deploy");
+            c.card_id = Some(card.id.as_str().into());
+            c.charge = Some(false);
+            if let Some(points) = options::points(s, actor, &c, catalog, q)?
+                && points.len() >= 2
+            {
+                return Ok(true);
+            }
+        }
+        for u in s.pieces().filter(|u| u.owner == actor && !u.runner()) {
+            let stats = q.attributes(s, u, catalog);
+            if stats.movement <= 0. || (u.mode == "none" && stats.operations_left <= 0.) {
+                continue;
+            }
+            let Some(mut action) = options::unit_actions(s, u, catalog, &stats)
+                .into_iter()
+                .find(|a| a.command.kind == "move")
+            else {
+                continue;
+            };
+            if !options::allowed(s, actor, &mut action, catalog, q)? {
+                continue;
+            }
+            let mut c = action.command;
+            let mut found = false;
+            for p in crate::geometry::neighbors(u.at()) {
+                c.x = Some(p.x);
+                c.y = Some(p.y);
+                if options::inspect(s, actor, &c, catalog, q)? == "available" {
+                    if found {
+                        return Ok(true);
+                    }
+                    found = true;
+                }
+            }
+        }
+        Ok(false)
     }
     fn child_parameter(
         &self,
@@ -311,6 +376,9 @@ impl Decoder {
         catalog: &Catalog,
         prefix: usize,
     ) -> Result<Choices, String> {
+        if self.nodes.is_empty() {
+            self.prepare(s, catalog)?;
+        }
         let node = self.nodes.get(prefix).ok_or("unknown decoder prefix")?;
         let stage = match &node.stage {
             Stage::Root => 0,

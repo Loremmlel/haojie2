@@ -96,7 +96,11 @@ class PipelineTests(unittest.TestCase):
             cols = {x for x, _ in positions}
             self.assertTrue(min(cols) < 5 < max(cols) and 5 in cols)
             if kind == 1:
-                self.assertTrue(all(modes == {False, True} for modes in positions.values()))
+                first, paired, *rest = [e["command"] for e in edges]
+                self.assertEqual(positions[first["x"], first["y"]], {False, True})
+                self.assertNotEqual(first["charge"], paired["charge"])
+                self.assertTrue(all(c["charge"] == first["charge"] for c in rest[:2]))
+                self.assertEqual(len({(c["x"], c["y"]) for c in [first, *rest[:2]]}), 3)
             self.assertGreaterEqual(max(y for x, y in positions) - min(y for x, y in positions), 6)
 
     def test_blocking_admission_and_forced_loss_proofs(self):

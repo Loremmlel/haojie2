@@ -1054,6 +1054,69 @@ fn losing_stop_cannot_reserve_review_or_distort_the_completion() {
     }
     assert!(node.targets(0.).is_empty());
     assert_eq!(node.solved(), Some(-1.));
+    assert!(!node.needs_expansion(2, true));
+    node.agenda.push(node.edges[0].paths[0].clone());
+    assert!(node.needs_expansion(2, true));
+    assert!(!node.needs_expansion(2, false));
     node.edges[1].cached = None;
+    assert!(!node.needs_expansion(2, true));
     assert_eq!(node.solved(), None);
+}
+
+#[test]
+fn dead_prefix_cannot_resurrect_from_roundoff_or_erase_a_rare_survivor() {
+    let env = Line {
+        width: 2,
+        ply_every: 1,
+        cycle: false,
+        start: 0,
+    };
+    let mut node = Node::new(env.info(0).unwrap(), false, &mut testing());
+    node.agenda.clear();
+    let tiny = 1e-15;
+    for (id, prior) in [
+        (0, vec![0.7, 0.3]),
+        (1, vec![0.3, 0.7]),
+        (2, vec![0.1, 0.9]),
+        (3, vec![1. - tiny, tiny]),
+    ] {
+        node.prefixes.insert(
+            id,
+            Prefix {
+                prior,
+                options: Arc::default(),
+            },
+        );
+    }
+    for path in [
+        vec![(0, 0), (1, 0), (2, 0)],
+        vec![(0, 0), (1, 0), (2, 1)],
+        vec![(0, 0), (1, 1)],
+        vec![(0, 1), (3, 0)],
+        vec![(0, 1), (3, 1)],
+    ] {
+        let lost = path.last() != Some(&(3, 1));
+        node.edges.push(Edge {
+            command: Command::new("move"),
+            key: String::new(),
+            stats: Stats::default(),
+            repeats: false,
+            paths: vec![Branch {
+                prefix: 42,
+                path,
+                log_prior: 0.,
+                score: 0.,
+            }],
+            cached: lost.then_some(Child::Terminal {
+                actor: 1,
+                value: -1.,
+            }),
+        });
+    }
+    let labels = node.targets(0.);
+    assert_eq!(labels.len(), 2);
+    for label in labels {
+        assert_eq!(&*label.target, &[0., 1.]);
+        assert!(label.kl.is_finite() && label.tv.is_finite());
+    }
 }

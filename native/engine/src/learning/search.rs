@@ -22,7 +22,14 @@ const ROOT_PRIOR_SCALE: f64 = 0.75;
 const ROOT_Q_SCALE: f64 = 4.0;
 
 pub(crate) trait Environment {
-    fn immediate_win(&mut self, _id: u64) -> Result<Option<Vec<(usize, usize)>>, String> {
+    fn known_choice(&mut self, _id: u64) -> Result<bool, String> {
+        Ok(false)
+    }
+    fn immediate_win(
+        &mut self,
+        _id: u64,
+        _want_labels: bool,
+    ) -> Result<Option<Vec<(usize, usize)>>, String> {
         Ok(None)
     }
     fn rush_attack(&mut self, _id: u64, _c: &Command) -> Result<Vec<usize>, String> {
@@ -55,8 +62,15 @@ pub(crate) trait Environment {
     fn repetition(&self, id: u64) -> Result<u128, String>;
 }
 impl Environment for Host {
-    fn immediate_win(&mut self, id: u64) -> Result<Option<Vec<(usize, usize)>>, String> {
-        self.immediate_win(id)
+    fn known_choice(&mut self, id: u64) -> Result<bool, String> {
+        self.known_choice(id)
+    }
+    fn immediate_win(
+        &mut self,
+        id: u64,
+        want_labels: bool,
+    ) -> Result<Option<Vec<(usize, usize)>>, String> {
+        self.immediate_win(id, want_labels)
     }
     fn rush_attack(&mut self, id: u64, c: &Command) -> Result<Vec<usize>, String> {
         self.rush_attack(id, c)
@@ -228,6 +242,7 @@ struct Node {
     tried_attack: u16,
     stop: Option<decision::StopDecision>,
     checked_win: bool,
+    choice_witness: bool,
     immediate: bool,
 }
 impl Node {
@@ -252,6 +267,7 @@ impl Node {
             tried_attack: 0,
             stop: None,
             checked_win: false,
+            choice_witness: false,
             immediate: false,
         }
     }
@@ -267,6 +283,15 @@ impl Node {
     }
     fn lost(&self, i: usize) -> bool {
         self.edges[i].outcome(self.info.actor) == Some(-1.)
+    }
+    fn needs_expansion(&self, width: usize, allow_escape: bool) -> bool {
+        !self.agenda.is_empty()
+            && (self.edges.len() < width
+                || (allow_escape
+                    && self
+                        .edges
+                        .iter()
+                        .all(|e| e.outcome(self.info.actor) == Some(-1.))))
     }
     // 有必胜着即可证明胜利。必败或和局需要穷尽全部合法前缀。
     fn solved(&self) -> Option<f64> {
@@ -374,10 +399,12 @@ impl Node {
             return vec![];
         }
         let mut masses: IndexMap<usize, Vec<f64>> = IndexMap::new();
+        let mut eliminated = HashMap::<usize, usize>::new();
         let mut log_reach = HashMap::new();
         // 所有合法命令以混合完成值为基线，只回投实测叶相对基线的增量。
         for edge in &self.edges {
-            let gain = match edge.outcome(self.info.actor) {
+            let result = edge.outcome(self.info.actor);
+            let gain = match result {
                 Some(-1.) => -1.,
                 outcome => (ROOT_Q_SCALE
                     * (outcome.unwrap_or_else(|| edge.stats.q(completion)) - completion))
@@ -395,10 +422,19 @@ impl Node {
                     log_mass += prefix.prior[i].max(f64::MIN_POSITIVE).ln();
                 }
                 let mut change = gain;
+                let mut dead = result == Some(-1.);
                 for &(p, i) in path.path.iter().rev() {
                     change *= self.prefixes[&p].prior[i];
                     if let Some(row) = masses.get_mut(&p) {
-                        row[i] += change;
+                        if dead {
+                            // 证败子树按合法子项数精确清零，保留极小但仍合法的先验质量。
+                            row[i] = 0.;
+                            let count = eliminated.entry(p).or_default();
+                            *count += 1;
+                            dead = *count == row.len();
+                        } else {
+                            row[i] += change;
+                        }
                     }
                 }
             }
@@ -684,9 +720,10 @@ impl Search {
                     let end = (!t.end.is_empty()).then_some(&t.end);
                     let paths = [&t.path]
                         .into_iter()
-                        .chain(t.blocks.iter())
+                        .chain(t.blocks.first())
                         .chain(end.filter(|_| width > 2))
                         .chain([&t.area, &t.strike])
+                        .chain(t.blocks.iter().skip(1))
                         .chain(end.filter(|_| width == 2));
                     for path in paths {
                         if !path.is_empty() && !self.proposals.contains(path) {
@@ -713,9 +750,10 @@ impl Search {
             if self.node != 0 && !fuse && !horizon && !self.warmup {
                 if !node.checked_win {
                     node.checked_win = true;
-                    if let Some(path) = host.immediate_win(id)? {
+                    let want_labels = self.policy && self.comparison.is_none();
+                    if let Some(path) = host.immediate_win(id, want_labels)? {
                         node.immediate = true;
-                        if self.policy && self.comparison.is_none() {
+                        if want_labels {
                             let labels = proof_labels(host, id, &path)?;
                             if !labels.is_empty() {
                                 self.comparison = Some((host.encode(id)?, labels));
@@ -731,13 +769,27 @@ impl Search {
                 }
             }
             // 局部深度只计多选决策。预算用尽时仍须沿单选前缀查到下一处选择或终局。
-            let has_choice = node.deferred.is_some() || node.context.is_some();
+            let at_limit = self.decisions >= self.step_limit && !node.info.reaction;
+            if at_limit
+                && !fuse
+                && !horizon
+                && !self.warmup
+                && !node.choice_witness
+                && node.deferred.is_none()
+                && node.context.is_none()
+                && node.edges.is_empty()
+                && node.agenda.first().is_some_and(|a| a.prefix == 0)
+            {
+                node.choice_witness = host.known_choice(id)?;
+            }
+            let has_choice =
+                node.deferred.is_some() || node.context.is_some() || node.choice_witness;
             let boundary = fuse
                 || horizon
                 || if self.warmup {
                     self.path.len() >= self.step_limit
                 } else {
-                    self.decisions >= self.step_limit && !node.info.reaction && has_choice
+                    at_limit && has_choice
                 };
             // 内部先沿唯一前缀走到底。只有出现分支才需要上下文，视野边界始终读取真实估值。
             if (boundary && node.value.is_none())
@@ -777,13 +829,7 @@ impl Search {
             };
             // 已入围的着法全部有败证时，允许优先取出下一个未证明的合法选项。
             // 不追加模拟，也不把尚未搜索的候选当成胜着。
-            let escape = self.node == 0
-                && self.completed >= self.budget
-                && node
-                    .edges
-                    .iter()
-                    .all(|e| e.outcome(node.info.actor) == Some(-1.));
-            if (node.edges.len() < width || escape) && !node.agenda.is_empty() {
+            if node.needs_expansion(width, self.node != 0 || self.completed >= self.budget) {
                 // 沿合法前缀逐层取真实条件概率。走过的路径已从队列移除，自然去重。
                 let preferred = if self.node == 0 {
                     self.proposals
@@ -821,11 +867,10 @@ impl Search {
                             && self.proposals.len() < cap
                             && node.edges.len() + 1 < width
                             && command.kind == "deploy"
-                            && !node.edges.iter().any(|e| same_square(&e.command, &command))
+                            && !node.edges.iter().any(|e| e.command.kind == "deploy")
                             && let Some(&(source, _)) = branch.path.get(1)
                         {
-                            let spread = width >= 4
-                                && !node.edges.iter().any(|e| e.command.kind == "deploy");
+                            let spread = width >= 4;
                             for path in host.deployment_paths(source, &command, spread)? {
                                 if !self.proposals.contains(&path) {
                                     self.proposals.push(path);
@@ -1202,10 +1247,6 @@ impl Search {
         }
         tree
     }
-}
-
-fn same_square(a: &Command, b: &Command) -> bool {
-    a.kind == "deploy" && b.kind == "deploy" && a.card_id == b.card_id && a.x == b.x && a.y == b.y
 }
 
 // 确定性取胜是独立的充分监督。没有选择的前缀不计入损失，不把证明写成访问率或 WDL。

@@ -7,6 +7,98 @@ use crate::model::{Catalog, Command, Point, State, Winner};
 mod tests {
     use super::*;
     #[test]
+    fn deployment_uses_one_mode_pair_and_minimizes_uncovered_area() {
+        let (catalog, mut s) = crate::runtime::play_state(15);
+        s.hands[1].push(serde_json::from_value(serde_json::json!({"id":"a","kind":1})).unwrap());
+        let mut d = Decoder::default();
+        assert!(d.known_choice(&s, &catalog).unwrap());
+        assert!(d.nodes.is_empty());
+        let root = d.front(&s, &catalog, 0).unwrap();
+        let source = root.children[root
+            .commands
+            .iter()
+            .position(|c| c.card_id.as_deref() == Some("a"))
+            .unwrap()];
+        let actions = d.front(&s, &catalog, source).unwrap();
+        for &id in &actions.children {
+            let points = d.front(&s, &catalog, id).unwrap();
+            let first = points
+                .commands
+                .iter()
+                .find(|c| c.x == Some(9.) && c.y == Some(8.))
+                .unwrap();
+            let paths = d
+                .deployment_paths(&s, &catalog, source, first, true)
+                .unwrap();
+            let selected: Vec<_> = paths.iter().map(|p| &d.nodes[p[2]].command).collect();
+            assert_eq!(selected.len(), 3);
+            assert_ne!(selected[0].charge, first.charge);
+            assert_eq!((selected[0].x, selected[0].y), (first.x, first.y));
+            assert!(selected[1..].iter().all(|c| c.charge == first.charge));
+            assert_eq!((selected[1].x, selected[1].y), (Some(5.), Some(2.)));
+            let cost = |c: &Command| {
+                points
+                    .commands
+                    .iter()
+                    .map(|v| {
+                        [first, selected[1], c]
+                            .into_iter()
+                            .map(|p| {
+                                (p.x.unwrap() - v.x.unwrap()).powi(2)
+                                    + (p.y.unwrap() - v.y.unwrap()).powi(2)
+                            })
+                            .fold(f64::INFINITY, f64::min)
+                    })
+                    .sum::<f64>()
+            };
+            assert!(points.commands.iter().all(|p| cost(p) >= cost(selected[2])));
+            assert_ne!((selected[2].x, selected[2].y), (Some(1.), Some(8.)));
+        }
+    }
+
+    #[test]
+    fn decision_witness_never_concludes_from_a_single_legal_command() {
+        let (catalog, mut s) = crate::runtime::play_state(37);
+        let rng = s.rng;
+        assert!(!Decoder::default().known_choice(&s, &catalog).unwrap());
+        crate::runtime::place_unit(&mut s, "1", 1, 4., 6., "unit", &catalog);
+        let mut d = Decoder::default();
+        assert!(d.known_choice(&s, &catalog).unwrap());
+        assert!(d.nodes.is_empty());
+        assert!(d.front(&s, &catalog, 0).unwrap().children.len() >= 2);
+        assert_eq!(*s.rng, *rng);
+    }
+    #[test]
+    fn internal_lethal_has_a_legal_prefix_for_signed_attacks_and_storm() {
+        for kind in ["u21", "sage", "u9", "4"] {
+            let (catalog, mut s) = crate::runtime::play_state(77);
+            s.bases[2] = if kind == "4" { 100. } else { 1. };
+            if kind == "u9" {
+                s.hands[1].push(
+                    serde_json::from_value(serde_json::json!({"id":"storm","kind":"u9"})).unwrap(),
+                );
+            } else {
+                let u = crate::runtime::place_unit(&mut s, kind, 1, 5., 12., "actor", &catalog);
+                if kind == "4" {
+                    u.reserve.charge = 2.;
+                    u.reserve.ready_charge = 2.;
+                    u.reserve.charge_type = crate::model::ChargeMode::parse("attack");
+                }
+            }
+            let rng = s.rng;
+            let c = immediate_win(&s, &catalog, &mut Default::default())
+                .unwrap_or_else(|| panic!("未发现 {kind} 直接胜招"));
+            let mut decoder = Decoder::new(&s, &catalog).unwrap();
+            decoder
+                .trace(&s, &catalog, &c)
+                .unwrap_or_else(|e| panic!("{kind} {e}"));
+            if matches!(kind, "u21" | "sage") {
+                assert_eq!(c.mode.as_deref(), Some("damage"));
+            }
+            assert_eq!(*s.rng, *rng);
+        }
+    }
+    #[test]
     fn counterspell_is_not_a_proof_and_attack_is() {
         let (catalog, mut s) = crate::runtime::play_state(77);
         s.bases[2] = 10.;
@@ -243,23 +335,30 @@ impl<'a> Scan<'a> {
 
 // 内节点只试常见的直接攻城及覆盖基地的法术，绝不枚举完整动作树。
 // 面板与距离只作廉价预筛。空概率带或完整概率分布证明后才可短路。
-pub(crate) fn immediate_win(s: &State, catalog: &Catalog) -> Option<Command> {
+pub(crate) fn immediate_win(
+    s: &State,
+    catalog: &Catalog,
+    queries: &mut crate::inspection::Queries,
+) -> Option<Command> {
     if s.phase != "play" || !s.pending.is_empty() || s.summon_slots == -1. {
         return None;
     }
     let hp = s.bases[3 - s.active];
-    if hp > 80. {
-        return None;
-    }
     let mut scan = Scan::new(s, catalog, s.active);
-    let mut queries = crate::inspection::Queries::default();
     for u in &s.units {
-        if u.side() != s.active || !u.live() || !matches!(u.mode.as_str(), "none" | "attack") {
+        if u.owner != s.active
+            || u.side() != s.active
+            || !u.live()
+            || !matches!(u.mode.as_str(), "none" | "attack")
+            || (!u.silenced && u.has("firelord"))
+        {
             continue;
         }
         let stats = queries.attributes(s, u, catalog);
         if stats.attack < hp
+            || stats.actions <= 0.
             || !crate::combat::attacks_left(&stats)
+            || !crate::combat::cannon_ready(u, catalog)
             || !cell_iter(u, u.at()).any(|p| distance(p, scan.at) <= stats.range)
         {
             continue;
@@ -267,7 +366,10 @@ pub(crate) fn immediate_win(s: &State, catalog: &Catalog) -> Option<Command> {
         let mut c = Command::new("attack");
         c.unit_id = Some(u.id.as_str().into());
         c.target_id = Some(scan.base.as_str().into());
-        scan.consider(&c, &[], &mut queries);
+        if catalog.traits.signed(u) {
+            c.mode = Some("damage".into());
+        }
+        scan.consider(&c, &[], queries);
         if scan.best.win.is_some() {
             return scan.best.win;
         }
@@ -290,7 +392,7 @@ pub(crate) fn immediate_win(s: &State, catalog: &Catalog) -> Option<Command> {
                     c.mode = Some("row".into());
                     c.row = Some(scan.at.y);
                 }
-                scan.consider(&c, &[], &mut queries);
+                scan.consider(&c, &[], queries);
                 if scan.best.win.is_some() {
                     return scan.best.win;
                 }
@@ -486,34 +588,46 @@ impl Decoder {
             return Ok(paths);
         };
         let mut points = vec![(x, y)];
-        if spread && let Some((_, _, front)) = modes.first() {
-            // 中轴取纵向远点，再取与已选落点的最小二维距离最大的合法格。
-            for center in [true, false] {
-                let best = front
-                    .commands
+        if spread && let Some((_, _, front)) = modes.iter().find(|(_, mode, _)| *mode == c.charge) {
+            let legal: Vec<_> = front
+                .commands
+                .iter()
+                .filter_map(|v| Some((v.x?, v.y?)))
+                .collect();
+            let distance =
+                |(a, b): (f64, f64), (i, j): (f64, f64)| ((a - i).powi(2) + (b - j).powi(2)) as i32;
+            // 首先保留中轴纵深。第三点使全部合法格到最近代表点的平方距离之和最小。
+            if let Some(center) = legal
+                .iter()
+                .copied()
+                .filter(|&p| p != (x, y))
+                .min_by_key(|&(col, row)| ((col - 5.).abs() as i32, -((row - y).abs() as i32)))
+            {
+                points.push(center);
+                let nearest: Vec<_> = legal
                     .iter()
-                    .filter_map(|v| Some((v.x?, v.y?)))
-                    .filter(|pt| !points.contains(pt))
-                    .min_by_key(|&(col, row)| {
-                        if center {
-                            ((col - 5.).abs() as i32, -((row - y).abs() as i32))
-                        } else {
-                            let gap = points
-                                .iter()
-                                .map(|(px, py)| ((col - px).powi(2) + (row - py).powi(2)) as i32)
-                                .min()
-                                .unwrap();
-                            (-gap, -((col - x).abs() as i32))
-                        }
-                    });
-                if let Some(pt) = best {
-                    points.push(pt);
+                    .map(|&p| distance(p, (x, y)).min(distance(p, center)))
+                    .collect();
+                if let Some(region) = legal
+                    .iter()
+                    .copied()
+                    .filter(|p| !points.contains(p))
+                    .min_by_key(|&v| {
+                        legal
+                            .iter()
+                            .zip(&nearest)
+                            .map(|(&p, &best)| best.min(distance(p, v)))
+                            .sum::<i32>()
+                    })
+                {
+                    points.push(region);
                 }
             }
         }
         for (col, row) in points {
             for (id, charge, front) in &modes {
-                if col == x && row == y && c.charge == *charge {
+                // 只给首发格补另一模式，其余位置只走首发模式。
+                if (col == x && row == y) == (c.charge == *charge) {
                     continue;
                 }
                 if let Some(i) = front

@@ -820,17 +820,17 @@ impl Compact {
         state: &crate::runtime::PublicPosition,
         catalog: &Catalog,
     ) -> Result<(Self, Bundle), String> {
-        Self::with_kinds(state, catalog, &kind_ids(catalog))
+        Self::with_kinds(state, catalog, &kind_ids(catalog), &mut Default::default())
     }
     pub(super) fn with_kinds(
         state: &crate::runtime::PublicPosition,
         catalog: &Catalog,
         kinds: &KindIds,
+        queries: &mut crate::inspection::Queries,
     ) -> Result<(Self, Bundle), String> {
         let _scope = timing::scope(Phase::StateEncoding);
         let public = state.position();
-        let mut queries = crate::inspection::Queries::default();
-        let (raw, indices) = detailed(state, catalog, kinds, &mut queries)?;
+        let (raw, indices) = detailed(state, catalog, kinds, queries)?;
         let entities: Vec<_> = raw
             .iter()
             .enumerate()
