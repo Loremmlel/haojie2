@@ -17,6 +17,9 @@ from ..profiling import Profile
 from ..native import FrozenHead, check_option_indices
 from ..native_pool import PackedInputs
 
+# 只对普通策略行施加轻量熵正则，根胜招和内部证明均保持原监督。
+POLICY_ENTROPY = 0.002
+
 
 class Inference:
     """一次整批编码，按行回传 WDL、实体和记录投影。调用者管理借用槽。"""
@@ -230,7 +233,7 @@ class Compute(Inference):
             )
             pinned = self.device.type == "cuda"
             # WDL、价值权重、辅助目标与有效位一次上传，CPU 路径复用同一布局。
-            host = torch.empty((len(batch), 11), dtype=torch.float32, pin_memory=pinned)
+            host = torch.empty((len(batch), 12), dtype=torch.float32, pin_memory=pinned)
             host_rows = host.numpy()
             for i, sample in enumerate(batch):
                 host_rows[i, :3] = sample.wdl
@@ -239,6 +242,7 @@ class Compute(Inference):
                 host_rows[i, 8] = sample.aux_valid
                 host_rows[i, 9] = 2 if sample.consistency else 1 if sample.bootstrap else 0
                 host_rows[i, 10] = sample.policy_weight
+                host_rows[i, 11] = not sample.proven
             labels = host.to(self.device, non_blocking=pinned)
             unit_labels = None
             if any(s.unit_targets is not None for s in batch):
@@ -272,6 +276,7 @@ class Compute(Inference):
                 len(batch), dtype=torch.float32, device=self.device
             )
             policy_weights = torch.zeros_like(policy_losses)
+            entropies = torch.zeros_like(policy_losses)
             if groups:
                 policy_context = self.model.policy_context(context)
             for decisions in groups.values():
@@ -301,11 +306,15 @@ class Compute(Inference):
                 policy_losses = policy_losses.index_add(
                     0, indices, -selected_logp * weight
                 )
+                # 无效位已在归一前屏蔽，logp 归零后不参与熵和梯度。
+                entropy = -(logp.exp() * logp).sum(-1)
+                entropies = entropies.index_add(0, indices, entropy * weight)
                 policy_weights.index_add_(0, indices, weight)
             # 档位权重必须乘在步内前缀归一之后，否则会被同一分母抵消。
-            policy_loss = (labels[:, 10] * policy_losses / policy_weights.clamp_min(1e-12)).sum() / (
-                policy_weights > 0
-            ).sum().clamp_min(1)
+            scale = labels[:, 10] / policy_weights.clamp_min(1e-12)
+            count = (policy_weights > 0).sum().clamp_min(1)
+            policy_loss = (scale * policy_losses).sum() / count
+            policy_entropy = (scale * labels[:, 11] * entropies).sum() / count
             # 三种来源共享交叉熵，但各自按有效行数归一，距离折扣只作用于分子。
             # 无监督头不进入反向图，保留 grad=None，避免 AdamW 空转或沿用旧动量。
             has_value = bool((host_rows[:, 3] > 0).any())
@@ -330,7 +339,7 @@ class Compute(Inference):
                 # 先在局面内归一，克隆军团等高密度局面不额外放大整批梯度。
                 per_row = ((survival + hp) * valid).sum(-1) / valid.sum(-1).clamp_min(1)
                 unit_loss = per_row.sum() / valid.any(-1).sum().clamp_min(1)
-            loss = policy_loss + value_loss + 0.2 * aux_loss + 0.1 * unit_loss
+            loss = policy_loss - POLICY_ENTROPY * policy_entropy + value_loss + 0.2 * aux_loss + 0.1 * unit_loss
         if not loss.requires_grad:
             return
         self.profile.collect()
@@ -352,6 +361,7 @@ class Compute(Inference):
                 soft_loss.detach(),
                 consistency_loss.detach(),
                 unit_loss.detach(),
+                policy_entropy.detach(),
             )
         )
         if self.device.type == "cuda":
@@ -360,7 +370,7 @@ class Compute(Inference):
             yield torch.cuda.current_stream(self.device).record_event()
         else:
             host = scalars
-        total, gradient, policy_value, value_value, aux_value, true, soft, consistency, units = host.tolist()
+        total, gradient, policy_value, value_value, aux_value, true, soft, consistency, units, entropy_value = host.tolist()
         if not math.isfinite(total) or not math.isfinite(gradient):
             raise FloatingPointError("非有限损失或梯度")
         with self.profile.stage("training.optimizer", cuda=cuda):
@@ -386,6 +396,7 @@ class Compute(Inference):
             )
             self.stats["loss"] = {
                 "policy": policy_value,
+                "policy_entropy": entropy_value,
                 "value": value_value,
                 "terminal": true,
                 "bootstrap": soft,

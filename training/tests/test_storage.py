@@ -35,6 +35,16 @@ def sample(writer, step=1, winner=None):
 
 
 class StorageTests(unittest.TestCase):
+    def test_proof_flag_survives_replay(self):
+        writer = GameBuffer({"id": 15})
+        options = (np.zeros((2, ACTION_FEATURES), np.float32), np.zeros((2, 22), np.int32),
+                   np.zeros((0, 4), np.int32))
+        writer.sample(empty_bundle(), [(options, np.array([1., 0.], np.float32), 1.)],
+                      1, 1, slow=False, proven=True)
+        writer.transition(dict(ply=1, winner=None, metrics=[0.] * 4))
+        row, = Replay(games=[writer.flush()]).batch(1, np.random.default_rng(1))
+        self.assertTrue(row.proven)
+
     def test_first_future_ply_and_independent_published_weights(self):
         writer = GameBuffer({"id": 9})
         writer.sample(empty_bundle(), [], 2, 1)
@@ -314,12 +324,12 @@ class StorageTests(unittest.TestCase):
             path = Path(tmp) / "checkpoint.pt"
             a = torch.load(path, map_location="cpu", weights_only=False)
             self.assertEqual(a["stats"]["updates"], 2)
-            self.assertEqual(a.pop("search_version"), "v9.1.1")
-            # 无标记的 v9 和带评分修正的 v9.1 都只清除旧树。
+            self.assertEqual(a.pop("search_version"), "v9.1.2")
+            # 旧搜索版本都只清除旧树。
             for lanes in a["workers"].values():
                 for lane in lanes:
                     lane["tree"] = {"old_search": True}
-            for previous in (a, dict(a, search_version="v9.1")):
+            for previous in (a, dict(a, search_version="v9.1"), dict(a, search_version="v9.1.1")):
                 torch.save(previous, path)
                 t = Trainer(tmp, cfg, resume=True)
                 for index, lanes in t.saved_workers.items():
@@ -333,7 +343,7 @@ class StorageTests(unittest.TestCase):
                 self.assertTrue(torch.equal(v, t.initial["optimizer"]["master"][key]))
             t.run()
             b = torch.load(path, map_location="cpu", weights_only=False)
-            self.assertEqual(b["search_version"], "v9.1.1")
+            self.assertEqual(b["search_version"], "v9.1.2")
             equal_tree(Trainer(tmp, cfg, resume=True).saved_workers, b["workers"], exact=True)
             self.assertEqual(b["stats"]["updates"], 4)
             name = "norm.weight"

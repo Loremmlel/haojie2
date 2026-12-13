@@ -65,7 +65,7 @@ class Trainer:
             self.initial = {k: saved[k] for k in self.initial}
             self.saved_workers = saved["workers"]
             previous_search = saved.get("search_version", "v9")
-            if previous_search in ("v9", "v9.1"):
+            if previous_search in ("v9", "v9.1", "v9.1.1"):
                 # 只丢弃旧选招规则下的继承统计。保留正式局面、重复历史与根预算签，从根前随机流重算。
                 for lanes in self.saved_workers.values():
                     for lane in lanes:
@@ -261,7 +261,7 @@ class Trainer:
             extra = self.comparisons.popleft()
             batch.append(TrainingSample(
                 extra["bundle"], extra["decisions"], np.zeros(3, np.float32), 0.,
-                np.zeros(4, np.float32), False, False, False,
+                np.zeros(4, np.float32), False, False, False, proven=True,
             ))
         return batch if any(s.supervised() for s in batch) else []
 

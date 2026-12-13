@@ -12,6 +12,8 @@ crate-type = ["cdylib", "rlib"]
 [features]
 default = ["allocator-mimalloc"]
 allocator-mimalloc = ["dep:mimalloc"]
+# 仅离线噪声探针使用，正式构建不含内部竞赛流切换。
+search-probe = []
 
 [dependencies]
 indexmap = { version = "=2.10.0", features = ["serde"] }

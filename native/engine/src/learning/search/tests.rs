@@ -341,7 +341,7 @@ fn mixed_value_weights_aliases_and_preserves_unvisited_conditional_mass() {
     assert!((mixed + 0.05).abs() < 1e-12);
     let unvisited = &node.edges[2];
     let rank = unvisited.rank(mixed, 0., node.value.unwrap() > 0.);
-    assert!((rank - (prior[3].ln() + 4. * mixed - 100.)).abs() < 1e-12);
+    assert!((rank - (ROOT_PRIOR_SCALE * prior[3].ln() + 4. * mixed - 100.)).abs() < 1e-12);
     let w = [0.5, 0.5, -1., mixed, mixed].map(|q| (4. * q).exp());
     let normalizer: f64 = prior.iter().zip(w).map(|(p, w)| p * w).sum();
     let target = &node.targets(mixed)[0].target;
@@ -509,10 +509,13 @@ fn aliases_rank_by_joint_log_mass_at_zero_temperature_and_never_sort_nan_first()
     let alias = edge(&[(-1000., -1001.), (-1000., -1005.)]);
     assert_eq!(alias.prior(), 0.);
     assert!((alias.log_prior() - (-1000. + std::f64::consts::LN_2)).abs() < 1e-12);
-    assert_eq!(alias.rank(0., 1., false), -1001.);
+    assert_eq!(
+        alias.rank(0., 1., false),
+        -1001. + (ROOT_PRIOR_SCALE - 1.) * alias.log_prior()
+    );
     let ordinary = edge(&[(0.25_f64.ln(), -1.), (0.125_f64.ln(), -2.)]);
     assert!((ordinary.prior() - 0.375).abs() < 1e-12);
-    let expected = 0.75 * 0.375_f64.ln() - 0.25;
+    let expected = (ROOT_PRIOR_SCALE - 0.25) * 0.375_f64.ln() - 0.25;
     assert!((ordinary.rank(0., 0.25, false) - expected).abs() < 1e-12);
     let edges = [
         edge(&[(f64::NEG_INFINITY, f64::NEG_INFINITY)]),
@@ -533,13 +536,16 @@ fn aliases_rank_by_joint_log_mass_at_zero_temperature_and_never_sort_nan_first()
         );
     }
     let unusable_noise = edge(&[(-3., f64::NEG_INFINITY)]);
-    assert_eq!(unusable_noise.rank(0., 0., false), -3.);
+    assert_eq!(unusable_noise.rank(0., 0., false), -3. * ROOT_PRIOR_SCALE);
     assert_eq!(unusable_noise.rank(0., 1., false), f64::NEG_INFINITY);
     assert_eq!(
         edge(&[(-3., f64::NAN)]).rank(0., 1., false),
         f64::NEG_INFINITY
     );
-    assert_eq!(edge(&[(-3., -3.)]).rank(0., f64::MAX, false), -3.);
+    assert_eq!(
+        edge(&[(-3., -3.)]).rank(0., f64::MAX, false),
+        -3. * ROOT_PRIOR_SCALE
+    );
 }
 
 #[test]
@@ -796,9 +802,17 @@ fn stop_compares_raw_group_priors_without_relabeling_moves() {
     n.stop = Some(n.stop_decision(0, 1, 0.));
     let d = n.stop.as_ref().unwrap();
     assert_eq!(d.winner, 0);
-    let prior_odds = (0.92_f64 / 0.08).ln();
+    let prior_odds = ROOT_PRIOR_SCALE * (0.92_f64 / 0.08).ln();
     assert!((d.log_odds - prior_odds).abs() < 1e-12);
     assert!(n.targets(0.).is_empty());
+    assert!(n.review_conflict([0, 1], Some(0)).is_none());
+    n.edges[1].stats.total = 0.4;
+    assert!(n.review_conflict([0, 1], Some(0)).is_some());
+    assert!(n.review_conflict([1, 0], Some(0)).is_some());
+    // 分组后继续胜出，单看攻击一条边的先验仍更偏好停手。
+    n.edges[1].stats.total = 2.;
+    assert!(n.review_conflict([0, 1], Some(0)).is_none());
+    assert!(n.review_conflict([0, 1], None).is_some());
 
     // 合并未展开的 5% 后，0.65 的 Q 优势足以使继续组晋级。
     // 标签仍逐完整命令按真实先验和 Q 计算，不能把组内胜者的 Q 送给未展开命令。
@@ -828,7 +842,7 @@ fn stop_compares_raw_group_priors_without_relabeling_moves() {
     n.edges[1].paths[0].log_prior = 3e-21_f64.ln();
     n.agenda[0].log_prior = 5e-21_f64.ln();
     n.edges[1].stats.total = 0.;
-    assert!((n.stop_decision(0, 1, 0.).log_odds + 8e-21_f64.ln()).abs() < 1e-12);
+    assert!((n.stop_decision(0, 1, 0.).log_odds + ROOT_PRIOR_SCALE * 8e-21_f64.ln()).abs() < 1e-12);
 }
 
 #[test]
@@ -883,6 +897,35 @@ fn paired_charge_uses_the_same_prior_and_q_as_plain_deployment() {
         let t = n.targets(0.)[0].target[1];
         assert!((t as f64 - charge / (0.48 + charge)).abs() < 1e-6);
     }
+    // 与动作类别无关，两名决赛者相互调换后复核条件不变。
+    n.edges[1].stats.total = -0.01;
+    let mut r = n.review_conflict([0, 1], None).unwrap();
+    assert!(n.review_conflict([1, 0], None).is_some());
+    n.edges[1].repeats = true;
+    n.value = Some(0.5);
+    assert!(n.review_conflict([0, 1], None).is_none());
+    n.edges[1].cached = Some(Child::Terminal {
+        actor: 1,
+        value: 1.,
+    });
+    n.edges[1].repeats = false;
+    assert!(n.review_conflict([0, 1], None).is_none());
+    let mut rng = testing();
+    let mut distinct = std::collections::HashSet::new();
+    for pair in 0..4 {
+        assert_eq!(r.next(pair * 2), Some(0));
+        let x = r.seed(&mut rng);
+        r.observe(TransitionOrigin::Deterministic);
+        assert_eq!(x, r.seed(&mut rng));
+        r.observe(TransitionOrigin::Stochastic);
+        let y = r.seed(&mut rng);
+        assert!(distinct.insert(x) && distinct.insert(y));
+        assert_eq!(r.next(pair * 2 + 1), Some(1));
+        assert_eq!(x, r.seed(&mut rng));
+        r.observe(TransitionOrigin::Stochastic);
+        assert_eq!(y, r.seed(&mut rng));
+    }
+    assert_eq!(r.next(8), None);
 }
 
 #[test]
@@ -918,7 +961,10 @@ fn spell_points_keep_their_full_prior_gap_at_zero_temperature() {
         });
     }
     for temp in [0., 1.] {
-        assert!((n.root_rank(1, 0., temp, false) - (0.3_f64.ln() + 0.24)).abs() < 1e-12);
+        assert!(
+            (n.root_rank(1, 0., temp, false) - (ROOT_PRIOR_SCALE * 0.3_f64.ln() + 0.24)).abs()
+                < 1e-12
+        );
         assert!(n.root_rank(1, 0., temp, false) < n.root_rank(0, 0., temp, false));
     }
     n.edges[1].stats.total = 0.2;
@@ -934,7 +980,7 @@ fn stop_reserves_search_budget_without_overriding_the_final_rank() {
     }
     assert!(visits[0] > 1);
     assert!(visits.iter().all(|n| *n > 0));
-    assert_eq!(plan.challenger(0), Some(7));
+    assert_eq!(plan.finalists(), Some([0, 7]));
     assert!(plan.next(Some(0), |i| i as f64).is_none());
     assert_eq!(plan.winner(), 7);
 }

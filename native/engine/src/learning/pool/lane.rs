@@ -247,6 +247,16 @@ impl Lane {
                 .with_warmup(warmup_game)
                 .with_policy(slow && !evaluation),
             );
+            #[cfg(feature = "search-probe")]
+            if self.config.audit
+                && !evaluation
+                && self.game["opponent"] == "self"
+                && self.game["endgame"] == true
+                && !self.game["inner_rng"].is_null()
+            {
+                self.search.as_mut().unwrap().inner_rng =
+                    Some(Random::from_value(&self.game["inner_rng"])?);
+            }
         }
         match self.search.as_mut().unwrap().advance(
             &mut self.host,

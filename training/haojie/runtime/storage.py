@@ -94,6 +94,7 @@ class TrainingSample:
     unit_targets: np.ndarray | None = None
     policy_weight: float = 1.
     course: bool = False
+    proven: bool = False
 
     def supervised(self):
         return (
@@ -152,7 +153,7 @@ class GameBuffer:
                 units[row] = keys.setdefault(uid, len(keys) + 1)
         self.samples.append((bundle, decisions, actor, ply, self.metadata["steps"],
                              version, slow, bool(decisions) if decision is None else decision,
-                             units, policy_weight))
+                             units, policy_weight, proven))
 
     def transition(self, info):
         if "unit_hp" in info:
@@ -170,7 +171,8 @@ class GameBuffer:
 
     def flush(self):
         if self.samples:
-            bundles, decisions, actors, plies, steps, versions, slow, choices, units, policy_weights = zip(*self.samples)
+            (bundles, decisions, actors, plies, steps, versions, slow, choices,
+             units, policy_weights, proven) = zip(*self.samples)
             states, records, owners, relations, entity_ids, record_ids = zip(*bundles)
 
             def offsets(arrays):
@@ -196,6 +198,7 @@ class GameBuffer:
                 state_ids=np.concatenate(entity_ids),
                 units=np.concatenate(units),
                 policy_weights=np.asarray(policy_weights, np.float32),
+                proven=np.asarray(proven, dtype=bool),
                 record_ids=np.concatenate(record_ids),
                 state_offsets=offsets(states),
                 record_offsets=offsets(records),
@@ -380,7 +383,7 @@ class Replay:
             course_draws += int(course)
             chunk, i = picked or self._position(game, rng)
 
-            def segment(key, offsets, index=i):
+            def segment(key, offsets, index=i, chunk=chunk):
                 return chunk[key][chunk[offsets][index] : chunk[offsets][index + 1]]
 
             n = int(chunk["state_offsets"][i + 1] - chunk["state_offsets"][i])
@@ -480,6 +483,7 @@ class Replay:
                 unit_targets,
                 float(chunk["policy_weights"][i]),
                 course,
+                bool(chunk["proven"][i]),
             )
             if sample.supervised():
                 source = "course" if course else (

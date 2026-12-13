@@ -17,7 +17,8 @@ use std::{
 pub(crate) use tree::Tree;
 use tree::{Halving, Stats};
 
-// 排名与策略改进必须使用同一个尺度。
+// 仅在完整根命令或分组排名时弱化一次先验。候选竞赛、内部 PUCT 与策略回投保留原概率。
+const ROOT_PRIOR_SCALE: f64 = 0.75;
 const ROOT_Q_SCALE: f64 = 4.0;
 
 pub(crate) trait Environment {
@@ -174,14 +175,14 @@ impl Edge {
     fn rank(&self, completion: f64, temperature: f64, winning: bool) -> f64 {
         let logp = self.log_prior();
         let prior_score = if temperature <= 0. {
-            logp
+            ROOT_PRIOR_SCALE * logp
         } else {
             // 竞赛队列首先弹出的别名得分最高。
             let first = self.paths[0].score;
             if !logp.is_finite() || !first.is_finite() || !temperature.is_finite() {
                 return f64::NEG_INFINITY;
             }
-            (temperature - 1.).mul_add(first - logp, first)
+            temperature.mul_add(first - logp, ROOT_PRIOR_SCALE * logp)
         };
         let rank =
             prior_score + ROOT_Q_SCALE * self.stats.q(completion) - self.repeat_penalty(winning);
@@ -436,6 +437,8 @@ impl RootScenarios {
 }
 
 pub struct Search {
+    #[cfg(feature = "search-probe")]
+    pub(super) inner_rng: Option<Random>,
     warmup: bool,
     tactics: super::decoder::Tactics,
     proposals: Vec<Vec<usize>>,
@@ -455,6 +458,7 @@ pub struct Search {
     encodes: usize,
     cost: f64,
     plan: Option<Halving>,
+    review: Option<decision::Review>,
     scenarios: RootScenarios,
     root_bundle: Option<Arc<Bundle>>,
     root_wdl: Option<[f32; 3]>,
@@ -473,6 +477,8 @@ pub struct Search {
 impl Search {
     pub fn new(budget: usize, depth: usize, temperature: f64, audit: bool) -> Self {
         Self {
+            #[cfg(feature = "search-probe")]
+            inner_rng: None,
             warmup: false,
             tactics: Default::default(),
             proposals: vec![],
@@ -492,6 +498,7 @@ impl Search {
             encodes: 0,
             cost: 0.,
             plan: None,
+            review: None,
             scenarios: RootScenarios::default(),
             root_bundle: None,
             root_wdl: None,
@@ -578,7 +585,7 @@ impl Search {
                 self.root_wdl = Some(answer.values[1..4].try_into().unwrap());
                 self.tactics = host.tactics()?;
                 let t = &self.tactics;
-                // 先保证证明路径。其余名额只改变准入顺序，绝不改写原策略或增加模拟。
+                // 先保证证明路径。其余名额只改变准入顺序，复核独立于准入。
                 let width = Halving::candidates(self.budget);
                 if t.win.is_some() || width == 1 {
                     self.proposals.push(t.path.clone());
@@ -739,6 +746,14 @@ impl Search {
                     if logits.len() != front.next.len() {
                         return Err("策略长度与前缀不符".into());
                     }
+                    #[cfg(feature = "search-probe")]
+                    let (noise, rng) = if self.node != 0
+                        && let Some(inner) = &mut self.inner_rng
+                    {
+                        (true, inner)
+                    } else {
+                        (noise, &mut *rng)
+                    };
                     node.branch(
                         branch,
                         front.next,
@@ -774,10 +789,25 @@ impl Search {
                 let stop = (!self.tactics.end.is_empty())
                     .then(|| node.edges.iter().position(|e| e.command.kind == "end"))
                     .flatten();
-                if let Some(end) = stop
-                    && let Some(play) = plan.challenger(end)
-                {
-                    node.stop = Some(node.stop_decision(end, play, self.temperature));
+                if let Some(pair) = plan.finalists() {
+                    // 正常筛选已用完原预算。仅完整深搜的两名决赛者有分歧时追加一次复核。
+                    if self.completed == self.budget
+                        && self.step_limit == DEFAULT_STEP_LIMIT
+                        && self.budget >= 16
+                        && !self.warmup
+                    {
+                        self.review = node.review_conflict(pair, stop);
+                    }
+                    if let Some(review) = &mut self.review
+                        && let Some(i) = review.next(self.completed - self.budget)
+                    {
+                        self.descend(host, rng, history, i)?;
+                        continue;
+                    }
+                    if let Some(end) = stop {
+                        let play = if end == pair[0] { pair[1] } else { pair[0] };
+                        node.stop = Some(node.stop_decision(end, play, self.temperature));
+                    }
                 }
                 match plan.next(stop, |i| {
                     node.root_rank(i, completion, self.temperature, winning)
@@ -843,13 +873,20 @@ impl Search {
             }
             Some(Child::Node(n)) => (self.nodes[n].info.clone(), TransitionOrigin::Retained),
             None => {
-                let seed = rng.simulation_seed();
-                let seed = if parent == 0 {
-                    self.scenarios.paired(choice, &edge.command, seed)
+                if let Some(review) = &mut self.review {
+                    let sampled =
+                        host.transition(id, &edge.command, &edge.key, review.seed(rng))?;
+                    review.observe(sampled.1);
+                    sampled
                 } else {
-                    seed
-                };
-                host.transition(id, &edge.command, &edge.key, seed)?
+                    let seed = rng.simulation_seed();
+                    let seed = if parent == 0 {
+                        self.scenarios.paired(choice, &edge.command, seed)
+                    } else {
+                        seed
+                    };
+                    host.transition(id, &edge.command, &edge.key, seed)?
+                }
             }
         };
         if parent == 0 {
@@ -909,11 +946,22 @@ impl Search {
         } else {
             let n = self.nodes.len();
             self.graph.insert(next.key.clone(), n);
-            self.nodes.push(Node::new(next, self.temperature > 0., rng));
+            let noise = self.temperature > 0.;
+            #[cfg(feature = "search-probe")]
+            let (noise, rng) = if let Some(inner) = &mut self.inner_rng {
+                (true, inner)
+            } else {
+                (noise, &mut *rng)
+            };
+            self.nodes.push(Node::new(next, noise, rng));
             n
         };
         // 在现有模拟预算内试走即时攻击。只引导第一条延伸，不向正式环境提交后续计划。
-        if parent == 0 && self.step_limit > 1 && self.nodes[child].edges.is_empty() {
+        if parent == 0
+            && self.review.is_none()
+            && self.step_limit > 1
+            && self.nodes[child].edges.is_empty()
+        {
             let command = &self.nodes[parent].edges[choice].command;
             if command.kind == "deploy" && command.charge == Some(true) {
                 let path = host.rush_attack(self.nodes[child].info.id, command)?;
@@ -955,6 +1003,7 @@ impl Search {
                     "end":d.stop,"continue":d.play,"log_odds":d.log_odds,"winner":d.winner
                 })),
                 "charge_trials":root.tried_attack,
+                "review":self.review.as_ref().map(|r| r.audit(root)),
                 "boundaries": self.boundaries, "cutoffs": self.cutoffs, "cycles": self.cycles,
                 "inherited": self.inherited, "inherited_edges": self.inherited_edges,
                 "edges": root.edges.iter().map(|e| serde_json::json!({

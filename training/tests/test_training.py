@@ -14,7 +14,7 @@ from training.haojie.runtime.config import Config
 from training.haojie.runtime.storage import TrainingSample
 from training.haojie.runtime.trainer import Trainer
 from training.haojie.runtime.gpu import Executor
-from training.tests.helpers import empty_bundle, make_compute, tiny_config
+from training.tests.helpers import empty_bundle, make_compute, tiny_config, tiny_trainer_config
 
 
 class TrainingTests(unittest.TestCase):
@@ -140,6 +140,29 @@ class TrainingTests(unittest.TestCase):
             self.assertAlmostEqual(
                 sparse["gradient_norm"] * 4, unit["gradient_norm"], places=4
             )
+
+    def test_entropy_uses_valid_options_and_excludes_proofs(self):
+        options = (np.zeros((2, 26), np.float32), np.zeros((2, 22), np.int32),
+                   np.zeros((0, 4), np.int32))
+        sample = TrainingSample(
+            empty_bundle(), [(options, np.array([1., 0.], np.float32), 0.2)],
+            np.zeros(3, np.float32), 0., np.zeros(4, np.float32), False, False, False,
+        )
+        # 两个相同选项和六个填充槽，普通行的熵应为 ln(2)，独热标签本身不等于证明。
+        learner = make_compute()
+        for proof, weight in ((False, 1.), (True, 1.), (False, 0.5)):
+            learner.update([replace(sample, proven=proof, policy_weight=weight)])
+            loss = learner.stats["loss"]
+            self.assertAlmostEqual(loss["policy"], weight * np.log(2), places=6)
+            self.assertAlmostEqual(loss["policy_entropy"], 0 if proof else weight * np.log(2), places=6)
+
+        with tempfile.TemporaryDirectory() as directory:
+            trainer = Trainer(directory, tiny_trainer_config(batch=8))
+            trainer.replay = Mock()
+            trainer.replay.games = [object()]
+            trainer.replay.batch.return_value = [sample] * 8
+            trainer.comparisons.append(dict(bundle=sample.state, decisions=sample.decisions))
+            self.assertTrue(trainer.training_batch()[-1].proven)
 
     def test_unsupervised_heads_do_not_advance_adam(self):
         c = make_compute()

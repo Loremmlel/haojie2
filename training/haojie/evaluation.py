@@ -425,6 +425,7 @@ def _review_move(record):
         }
         move["search"]["stop"] = audit["stop"]
         move["search"]["charge_trials"] = audit["charge_trials"]
+        move["search"]["review"] = audit["review"]
     return move
 
 

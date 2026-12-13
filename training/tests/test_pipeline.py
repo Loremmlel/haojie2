@@ -159,7 +159,50 @@ class PipelineTests(unittest.TestCase):
                 self.assertIsNotNone(stop)
                 end = audit["edges"][stop["end"]]
                 self.assertGreater(end["visits"], 0)
-                self.assertAlmostEqual(end["prior"], 1 / (1 + np.exp(-stop["log_odds"])), places=6)
+                self.assertAlmostEqual(0.75 * np.log(end["prior"] / (1 - end["prior"])),
+                                       stop["log_odds"], places=6)
+                self.assertIsNone(audit["review"])
+
+    def test_control_positions_distinguish_survival_cost_and_forced_win(self):
+        from training.tests.probe_search import controls
+
+        for i, view in enumerate(controls()):
+            with Environment(321 + i) as env:
+                snap = env.call("snapshot")
+                snap["state"].update(view)
+                env.call("restore", snapshot=snap)
+
+                def leaves(prefix=0):
+                    node, _ = env.decode(0, prefix)
+                    if node["leaf"]:
+                        return [node["command"]]
+                    return [c for child in node["next"] for c in leaves(child)]
+
+                choices = leaves()
+                if i < 6:
+                    self.assertEqual(sorted(c["type"] for c in choices), ["end", "move", "move"])
+                    for c in choices:
+                        step = env.call("sample-command", command=c, seed=125)
+                        if c["type"] == "move":
+                            step = env.call("sample-command", id=step["id"], command=dict(type="end"), seed=126)
+                        units = env.call("observe", id=step["id"])["units"]
+                        self.assertEqual(any(u["hp"] > 0 for u in units), c["type"] == "end")
+                    continue
+                self.assertEqual(len(choices), 2)
+                self.assertEqual({c["charge"] for c in choices}, {True, False})
+                paid = next(c for c in choices if c["charge"])
+                self.assertIn(dict(paid, charge=False), choices)
+                env.call("apply", command=paid)
+                if i < 12:
+                    self.assertEqual(leaves(), [dict(type="end")])
+                    continue
+                opening = env.call("observe")
+            with NativePool(dict(vars(self.config), temperature=0), audit=True) as pool:
+                pool.assign(0, dict(self.game, endgame=True), opening=opening)
+                r = command(pool, bias=-40)
+            self.assertTrue(r["sample"]["proven"])
+            self.assertEqual(r["info"]["winner"], opening["active"])
+            self.assertEqual(r["audit"]["visits"], 0)
 
     def test_zero_temperature_bomb_win_and_original_prior(self):
         with Environment(713) as env:

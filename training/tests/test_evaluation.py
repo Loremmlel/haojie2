@@ -65,7 +65,7 @@ class EvaluationTests(unittest.TestCase):
         self.assertEqual(len({r["replay"] for r in results}), len(results))
         self.assertFalse(list(job.glob("*.tmp")))
         for result in results:
-            self.assertEqual(result["search_version"], "v9.1.1")
+            self.assertEqual(result["search_version"], "v9.1.2")
             self.assertNotIn("commands", result)
             self.assertEqual(result["truncation"], "command_limit")
             with gzip.open(job / result["replay"], "rt", encoding="utf-8") as stream:
@@ -78,6 +78,7 @@ class EvaluationTests(unittest.TestCase):
                     self.assertEqual("search" in move, info["actor"] == result["learner"])
                     if "search" in move:
                         self.assertIn("stop", move["search"])
+                        self.assertIn("review", move["search"])
                         self.assertIsInstance(move["search"]["charge_trials"], int)
                         candidates = move["search"]["edges"]
                         self.assertIn(move["command"], [e["command"] for e in candidates])
@@ -418,7 +419,7 @@ class EvaluationTests(unittest.TestCase):
                 manifests = [c.args[1] for c in shared.launch.call_args_list]
                 self.assertNotEqual(manifests[0]["seed"], manifests[1]["seed"])
                 self.assertEqual([m["simulations"] for m in manifests], [16,16])
-                self.assertTrue(all(m["search_version"] == "v9.1.1" for m in manifests))
+                self.assertTrue(all(m["search_version"] == "v9.1.2" for m in manifests))
             finally:
                 schedule.close()
 
