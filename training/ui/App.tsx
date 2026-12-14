@@ -65,6 +65,10 @@ const memory: Series[] = [
   { key: 'vram', label: '显存', color: 'var(--ember)' },
   { key: 'replay', label: '回放', color: 'var(--gold)' },
 ];
+const memoryWithCommit: Series[] = [
+  ...memory,
+  { key: 'private', label: '私有提交', color: 'var(--ink)' },
+];
 const freshName = () =>
   `训练-${new Date().toLocaleString('sv-SE').replace(/[-: ]/g, '').slice(0, 14)}`;
 
@@ -266,6 +270,12 @@ export default function App() {
   const activePoints = points.filter((p) => p.t >= (points.at(-1)?.t || Date.now() / 1000) - range);
   const recent = points.at(-1);
   const stat = state?.stats || {};
+  const commitFree =
+    typeof recent?.commit_free === 'number'
+      ? recent.commit_free
+      : stat.memory?.commit_free != null
+        ? stat.memory.commit_free / 1024 ** 3
+        : null;
   const compute = stat.compute;
   const shares: number[] = compute?.shares ?? [];
   const hasCosts = shares.some((f) => f > 0);
@@ -570,10 +580,16 @@ export default function App() {
             />
             <Chart
               title="内存与显存"
-              subtitle="RAM / 显存 / 回放"
+              subtitle={
+                commitFree != null
+                  ? `系统可提交余量 ${number(commitFree, 2)} GiB`
+                  : 'RAM / 显存 / 回放'
+              }
               unit="GiB"
               points={activePoints}
-              series={memory}
+              series={
+                recent?.private != null || stat.memory?.private != null ? memoryWithCommit : memory
+              }
               seconds={smoothing}
               raw={raw}
               {...bindCursor('memory')}

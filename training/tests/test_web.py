@@ -79,6 +79,28 @@ class WebTests(unittest.TestCase):
             finally:
                 control.close()
 
+    def test_guard_keeps_first_error_and_blocks_restart(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(Controller, "_sample_loop"):
+            control = Controller(folder)
+            process = Mock()
+            process.wait.return_value = 15
+            process.stdout = io.StringIO("\n".join(map(json.dumps, [
+                dict(status="failed", error="原生线程响应超时", updates=7),
+                dict(event="memory_guard", error="训练异常后线程收尾超时", memory={"private": 123}),
+            ])))
+            try:
+                control.restart = defaults()
+                control._read(process)
+                self.assertEqual(control.state, "error")
+                self.assertIsNone(control.restart)
+                self.assertIn("原生线程响应超时", control.message)
+                self.assertIn("收尾超时", control.message)
+                self.assertIn("failed-memory.json", control.message)
+                self.assertEqual(control.stats["updates"], 7)
+                self.assertEqual(control.stats["memory"]["private"], 123)
+            finally:
+                control.close()
+
     def test_hot_update_uses_child_input_while_resize_requests_save(self):
         with tempfile.TemporaryDirectory() as folder, patch.object(
             Controller, "_sample_loop"

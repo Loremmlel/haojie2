@@ -16,6 +16,7 @@ import psutil
 from .settings import defaults, validate
 from ..runtime.evaluation import read_evaluation
 from ..runtime.config import HOT_FIELDS
+from ..runtime.memory_guard import sample
 
 
 class Controller:
@@ -24,6 +25,7 @@ class Controller:
         self.root.mkdir(parents=True, exist_ok=True)
         self.lock = threading.RLock()
         self.process = None
+        self.trainer_pid = None
         self.reader = None
         self.name = None
         self.config = defaults()
@@ -221,6 +223,7 @@ class Controller:
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         self.process, self.name, self.config = process, name, config
+        self.trainer_pid = None
         self.state, self.message = "starting", "正在加载训练环境和模型…"
         self.logs.append(
             datetime.now().strftime("%H:%M:%S ")
@@ -248,6 +251,7 @@ class Controller:
             now = time.time()
             with self.lock:
                 if data.get("event") == "started":
+                    self.trainer_pid = data.get("pid")
                     self.config = data["config"]
                     if "curriculum" in data:
                         self.stats["curriculum"] = data["curriculum"]
@@ -256,6 +260,13 @@ class Controller:
                         self.logs.append(
                             datetime.now().strftime("%H:%M:%S ") + self.message
                         )
+                if data.get("event") == "memory_guard":
+                    self.message = data["error"] + "，已终止训练。详情见 failed-memory.json。"
+                    if self.last_status and self.stats.get("error"):
+                        self.message = self.stats["error"] + "。 " + self.message
+                    self.stats.update(status="failed", memory=data["memory"], error=self.message)
+                    self.logs.append(self.message)
+                    continue
                 if data.get("event") == "configured":
                     self.config = data["config"]
                     self.state, self.message = (
@@ -315,6 +326,7 @@ class Controller:
         while not self.closing.wait(5):
             with self.lock:
                 process = self.process
+                trainer_pid = self.trainer_pid
                 if process is None or process.poll() is not None:
                     continue
             resources = {}
@@ -333,7 +345,14 @@ class Controller:
                 resources["ram"] = (
                     sum(p.memory_info().rss for p in self.processes.values()) / 1024**3
                 )
-            except psutil.Error:
+                # 即使协调线程已卡在原生调用，仍对实际训练进程独立采样，跳过 venv 启动器。
+                if trainer_pid in live:
+                    memory = sample(live[trainer_pid])
+                    if memory["private"] is not None:
+                        resources["private"] = memory["private"] / 1024**3
+                    if memory["commit_free"] is not None:
+                        resources["commit_free"] = memory["commit_free"] / 1024**3
+            except (OSError, psutil.Error):
                 pass
             try:
                 result = subprocess.run(

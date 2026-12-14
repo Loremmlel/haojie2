@@ -138,6 +138,10 @@ try {
   assert.equal(final.config.deep_cost_limit, 0.48);
   assert.equal(final.config.deep_floor, 0.01);
   assert.ok(final.stats.compute.encodes_per_command >= 1);
+  if (process.platform === 'win32') {
+    assert.ok(final.stats.memory.private > 0 && final.stats.memory.commit_free > 0);
+    assert.ok(final.history.some((p) => p.private > 0 && p.commit_free > 0));
+  }
   assert.match(await page.getByLabel('搜索算力与产出').innerText(), /完整深搜/);
   assert.deepEqual(errors, []);
   assert.deepEqual(external, []);

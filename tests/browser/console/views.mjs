@@ -40,6 +40,7 @@ const history = Array.from({ length: 120 }, (_, i) => ({
   cpu: 48 + Math.sin(i * 0.2) * 10,
   gpu: 65 + Math.sin(i * 0.15) * 18,
   ram: 2.3 + i * 0.003,
+  private: 4.1 + i * 0.005,
   vram: 2.6 + Math.sin(i * 0.05) * 0.1,
   replay: i * 0.002,
 }));
@@ -52,6 +53,7 @@ let state = {
   config: schema.defaults,
   stats: {
     updates: 1840,
+    memory: { private: 4.7 * 1024 ** 3, commit_free: 16.25 * 1024 ** 3 },
     compute: {
       encodes_per_command: 14.51,
       shares: [0.12, 0.4, 0.48],
@@ -245,6 +247,8 @@ try {
     /冷启动 · 4 模拟 \/ 1 步 · 3\/8 终局 · 20\/64 真值位置/,
   );
   assert.match(await page.getByLabel('核心运行指标').innerText(), /开局 100 · 分叉 28 · 截断 16/);
+  assert.match(await page.locator('.chart-panel').last().innerText(), /系统可提交余量 16\.25 GiB/);
+  assert.equal(await page.getByRole('button', { name: /私有提交/ }).count(), 1);
   const curriculumBox = await page.getByLabel('训练阶段').boundingBox();
   assert.ok(curriculumBox && curriculumBox.height <= 24, '桌面冷启动阶段提示应保持单行');
   state.stats.curriculum = {
