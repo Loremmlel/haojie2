@@ -1,5 +1,6 @@
 //! 单进程内固定归属线程池；工作线程之间只移动请求、结果与控制值。
 mod ffi;
+pub(crate) mod interrupt;
 mod lane;
 mod packing;
 
@@ -259,11 +260,19 @@ struct Shared {
     queue_nanoseconds: AtomicU64,
     active_lanes: AtomicUsize,
     tids: Vec<AtomicU64>,
+    workers: Vec<Arc<interrupt::Worker>>,
 }
 impl Shared {
+    fn cancel(&self) {
+        for worker in &self.workers {
+            worker.cancel();
+        }
+    }
+
     fn fail(&self, error: String) {
         // 线程退出、回复失败和释放失败都可能接踵而至，诊断始终保留首错。
         let _ = self.error.set(error);
+        self.cancel();
         self.queues
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -275,9 +284,6 @@ impl Shared {
         self.changed.notify_all();
         self.record_ready.notify_all();
     }
-    fn failed(&self) -> bool {
-        self.error.get().is_some()
-    }
 }
 
 type Answer = mpsc::Sender<Result<Value, String>>;
@@ -288,6 +294,8 @@ enum Control {
     Pause,
     Resume,
     Inspect(bool, Answer),
+    #[cfg(test)]
+    Busy(mpsc::Sender<()>),
     Stop,
 }
 struct Slot {
@@ -324,6 +332,8 @@ fn worker(
     config: Arc<Config>,
 ) {
     timing::initialize(config.profile);
+    let progress = &shared.workers[index];
+    progress.bind();
     shared.tids[index].store(thread_id(), Ordering::Release);
     let result = catch_unwind(AssertUnwindSafe(|| -> Result<(), String> {
         let mut slots: Vec<Option<Slot>> = (0..config.games_per_worker).map(|_| None).collect();
@@ -346,6 +356,19 @@ fn worker(
                 let _control = timing::scope(Phase::WorkerControl);
                 match control {
                     Control::Stop => return Ok(()),
+                    #[cfg(test)]
+                    Control::Busy(ready) => {
+                        let (catalog, state) = crate::runtime::play_state(123);
+                        let mut decoder = crate::learning::decoder::Decoder::new(&state, &catalog)?;
+                        progress.begin(0, 123, 35);
+                        interrupt::path("caster", 15);
+                        ready.send(()).unwrap();
+                        let deadline = Instant::now() + Duration::from_secs(2);
+                        while Instant::now() < deadline {
+                            decoder.front(&state, &catalog, 0)?;
+                            thread::yield_now();
+                        }
+                    }
                     Control::Pause => paused = true,
                     Control::Resume => paused = false,
                     Control::Assign(local, value, answer) => {
@@ -428,8 +451,8 @@ fn worker(
                     }
                 }
             }
-            if shared.failed() {
-                paused = true;
+            if interrupt::check().is_err() {
+                return Ok(());
             }
             if paused {
                 continue;
@@ -440,6 +463,11 @@ fn worker(
             let _active = timing::scope(Phase::WorkerActive);
             let slot = slots[local].as_mut().ok_or("就绪lane不存在")?;
             let lane = index * config.games_per_worker + local;
+            progress.begin(
+                lane,
+                slot.lane.game["id"].as_u64().unwrap_or(0),
+                slot.lane.steps,
+            );
             match slot.lane.advance()? {
                 Advanced::Request(request) => {
                     let id = shared.sequence.fetch_add(1, Ordering::Relaxed);
@@ -516,6 +544,7 @@ impl Pool {
             queue_nanoseconds: AtomicU64::new(0),
             active_lanes: AtomicUsize::new(0),
             tids: (0..config.workers).map(|_| AtomicU64::new(0)).collect(),
+            workers: (0..config.workers).map(|_| Arc::default()).collect(),
         });
         let mut threads = vec![];
         let mut senders = vec![];
@@ -556,6 +585,25 @@ impl Pool {
         Ok((worker, lane % self.config.games_per_worker))
     }
 
+    fn receive(
+        &self,
+        index: usize,
+        receiver: mpsc::Receiver<Result<Value, String>>,
+        timeout: Duration,
+        label: &str,
+    ) -> Result<Value, String> {
+        receiver.recv_timeout(timeout).map_err(|reason| {
+            let worker = &self.shared.workers[index];
+            let message = match reason {
+                mpsc::RecvTimeoutError::Timeout => label,
+                mpsc::RecvTimeoutError::Disconnected => "原生线程已经退出",
+            };
+            self.shared
+                .fail(format!("{message} worker={index} {}", worker.describe()));
+            self.shared.error.get().unwrap().clone()
+        })?
+    }
+
     fn inspect(&self, snapshot: bool) -> Result<Vec<Value>, String> {
         let mut receivers = vec![];
         for sender in &self.senders {
@@ -567,15 +615,18 @@ impl Pool {
         }
         receivers
             .into_iter()
-            .map(|r| {
-                r.recv_timeout(Duration::from_secs(30))
-                    .map_err(|_| "原生线程响应超时".to_owned())?
-            })
+            .enumerate()
+            .map(|(i, r)| self.receive(i, r, Duration::from_secs(30), "原生线程响应超时"))
             .collect()
     }
 
     fn control(&self, value: Value) -> Result<Value, String> {
         match value["op"].as_str().ok_or("缺少池操作")? {
+            "cancel" => {
+                self.shared.cancel();
+                self.wake();
+                Ok(json!(true))
+            }
             "assign" => {
                 let (worker, local) =
                     self.destination(value["lane"].as_u64().ok_or("缺少lane")? as usize)?;
@@ -583,9 +634,7 @@ impl Pool {
                 self.senders[worker]
                     .send(Control::Assign(local, value, answer))
                     .map_err(|_| "原生线程已经退出")?;
-                receiver
-                    .recv_timeout(Duration::from_secs(30))
-                    .map_err(|_| "分配对局超时".to_owned())?
+                self.receive(worker, receiver, Duration::from_secs(30), "分配对局超时")
             }
             "pause" | "resume" => {
                 let pause = value["op"] == "pause";
@@ -877,6 +926,7 @@ impl Pool {
 
 impl Drop for Pool {
     fn drop(&mut self) {
+        self.shared.cancel();
         for sender in &self.senders {
             let _ = sender.send(Control::Stop);
         }
@@ -890,6 +940,30 @@ impl Drop for Pool {
 #[cfg(test)]
 mod wave_tests {
     use super::*;
+
+    #[test]
+    fn timeout_and_close_interrupt_busy_workers_without_waiting_for_stop() {
+        for timeout in [true, false] {
+            let pool = Pool::new(json!({"workers":1})).unwrap();
+            let (tx, rx) = mpsc::channel();
+            pool.senders[0].send(Control::Busy(tx)).unwrap();
+            rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            let start = Instant::now();
+            if timeout {
+                let (tx, rx) = mpsc::channel();
+                pool.senders[0].send(Control::Inspect(false, tx)).unwrap();
+                let err = pool
+                    .receive(0, rx, Duration::from_millis(10), "原生线程响应超时")
+                    .unwrap_err();
+                assert!(err.contains("worker=0 lane=0 game=123 step=35"), "{err}");
+                assert!(err.contains("attack-path unit=caster depth=15"), "{err}");
+                pool.shared.fail("后续错误".into());
+                assert_eq!(pool.shared.error.get(), Some(&err));
+            }
+            drop(pool);
+            assert!(start.elapsed() < Duration::from_secs(1));
+        }
+    }
 
     fn queued(id: u64, model: i64, at: Instant) -> RequestEnvelope {
         let mut host = crate::learning::ffi::Host::new(17).unwrap();

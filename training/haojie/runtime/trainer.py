@@ -13,6 +13,7 @@ import torch
 from ..native import Environment
 from ..model import Network, ModelConfig
 from .opponents import Opponents
+from .memory_guard import sample
 from .config import CHECKPOINT_FORMAT, SEARCH_VERSION, Config
 from .storage import CheckpointPickle, Replay, TrainingSample, atomic_json, replace_saved_file
 from .value_monitor import ValueMonitor
@@ -47,6 +48,7 @@ class Trainer:
         self.next_game = self.published = 0
         self.credit = 0.0
         self.stop_requested = False
+        self.memory_guard = None
         self.warmup_active = bool(
             config.warmup and config.sample_reuse and initial_weights is None
         )
@@ -382,6 +384,8 @@ class Trainer:
         return run(self)
 
     def status(self, status, start, initial, **extra):
+        if status == "running" and self.memory_guard and not self.memory_guard.monitor.is_alive():
+            raise RuntimeError("训练内存保护意外退出")
         elapsed = time.perf_counter() - start
 
         def delta(name):
@@ -404,6 +408,7 @@ class Trainer:
                 policy_quality=delta("policy_quality_sum") / improvements,
             ),
             status=status,
+            memory=sample(),
             elapsed_seconds=elapsed,
             commands_per_second=(self.stats["commands"] - initial["commands"])
             / max(elapsed, 0.001),

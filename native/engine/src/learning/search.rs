@@ -745,6 +745,7 @@ impl Search {
             && past.root == self.nodes[0].key
             && past.budget == self.budget_key();
         loop {
+            super::pool::interrupt::check()?;
             let root_ply = self.nodes[0].info.ply;
             let node = &mut self.nodes[self.node];
             let id = node.info.id;

@@ -42,6 +42,8 @@ training/.venv/Scripts/python.exe -B -m training.haojie web --port 8765
 
 ## 保存与评测
 
+控制台和 `run` 共用[内存保护与异常退出](../docs/ai/TRAINING-RUNTIME.md)。32 GiB Windows 主机上，训练进程私有提交达到 24 GiB、系统可提交余量降到 4 GiB 或异常收尾超过 10 秒时，守护进程终止训练，详情见训练目录下的 `failed-memory.json`。恢复时选原目录继续，进度以最近完整的 `checkpoint.pt` 为准。
+
 `checkpoint.pt` 使用 `haojie-selfplay-training-v9`，保存 BF16 网络、FP32 主权重、AdamW 动量、随机状态、公开残局池、人工课程池、三档预算签、算力窗口、在途棋局及可继承子树。回放留在内存并按步无损压缩，容量默认 256 局和 2048 MiB。状态文件 `status.json` 的 `replay_sources` 分别记录真终局、截断局、在途局与人工课程贡献的棋局数、不同位置数、抽样次数与累计价值权重。`--seconds`、`--updates`、`--games` 可限制本次运行。
 
 `models/` 存放已归档权重。续训、`--init-weights`、独立评测和权重平均只接受 v9。独立对手可选 easy、medium、hard、extreme 或冻结权重。自动轮次默认沿用 16 模拟，独立 `evaluate` 默认 64 模拟，比较时应统一预算。限时与截断均保留未知。

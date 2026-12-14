@@ -892,6 +892,7 @@ class PipelineTests(unittest.TestCase):
         detail = "CUDA error: an illegal memory access was encountered"
         with tempfile.TemporaryDirectory() as directory:
             trainer = Trainer(directory, tiny_trainer_config(seconds=5))
+            trainer.memory_guard = SimpleNamespace(failed=threading.Event(), monitor=Mock())
             with patch.object(Executor, "infer", side_effect=RuntimeError(detail)):
                 with self.assertRaisesRegex(RuntimeError, "illegal memory access"):
                     trainer.run()
@@ -899,8 +900,10 @@ class PipelineTests(unittest.TestCase):
             status = json.loads((root / "status.json").read_text(encoding="utf-8"))
             report = json.loads((root / "failed-native.json").read_text(encoding="utf-8"))
             self.assertEqual(status["error"], detail)
+            self.assertTrue(trainer.memory_guard.failed.is_set())
             self.assertIn(detail, report["traceback"])
             self.assertEqual(report["gpu"]["batches"][0]["count"], 1)
+            self.assertGreater(report["memory"]["rss"], 0)
             self.assertFalse((root / "checkpoint.pt").exists())
 
     def test_collection_continues_during_checkpoint_write_and_stop_saves_latest(self):

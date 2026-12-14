@@ -277,6 +277,7 @@ impl Decoder {
         p: Parameter,
         c: &Command,
     ) -> Result<bool, String> {
+        super::pool::interrupt::check()?;
         if let Some(legal) = self.completions[p.memo].legal {
             return Ok(legal);
         }
@@ -383,6 +384,7 @@ impl Decoder {
         catalog: &Catalog,
         prefix: usize,
     ) -> Result<Choices, String> {
+        super::pool::interrupt::check()?;
         if self.nodes.is_empty() {
             self.prepare(s, catalog)?;
         }

@@ -61,6 +61,17 @@ def main():
     web.add_argument("--port", type=int, default=8765)
     args = parser.parse_args()
     if args.command == "run":
+        from .runtime.memory_guard import MemoryGuard
+
+        # Web 与命令行共用本入口。先建立保护，再反序列化检查点和加载 CUDA。
+        with MemoryGuard(args.directory) as guard:
+            execute(parser, args, guard)
+    else:
+        execute(parser, args)
+
+
+def execute(parser, args, guard=None):
+    if args.command == "run":
         from .runtime.trainer import Trainer
 
         if args.resume:
@@ -91,6 +102,7 @@ def main():
                     parser.error(f"--{name} 与导入权重不匹配")
                 setattr(config, name, size)
         trainer = Trainer(args.directory, config, args.resume, initial_weights=initial)
+        trainer.memory_guard = guard
         if args.control_stdin:
             import sys
 

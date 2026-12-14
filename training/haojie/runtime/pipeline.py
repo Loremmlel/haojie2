@@ -2,6 +2,7 @@
 
 import copy
 import json
+import os
 import signal
 import threading
 import time
@@ -16,6 +17,7 @@ from ..profiling import Profile, TraceWindow
 from .gpu import Executor, Local, InferenceWaves
 from .evaluation import EvaluationSchedule, HistoryEvaluationSchedule, SharedRounds
 from .storage import GameBuffer, atomic_json
+from .memory_guard import sample
 from .config import HOT_FIELDS, SEARCH_FIELDS, SEARCH_VERSION
 from .trainer import DEFAULT_STEP_LIMIT
 
@@ -357,6 +359,7 @@ class Coordinator:
                 json.dumps(
                     {
                         "event": "started",
+                        "pid": os.getpid(),
                         "directory": str(trainer.directory),
                         "config": asdict(config),
                         "runtime": "native-thread-pool",
@@ -428,7 +431,14 @@ class Coordinator:
             trainer.status("saved", self.started, self.initial)
         except BaseException as error:
             self.error = self.local.error or error
+            if trainer.memory_guard:
+                trainer.memory_guard.failed.set()
             trainer.stop_requested = True
+            try:
+                self.pool.control("cancel")
+            except RuntimeError:
+                # 池已报错时仍须保存首个异常。
+                pass
             # 故障时不以缺失原生状态的快照覆盖上一次完整检查点。
             atomic_json(
                 trainer.directory / "failed-native.json",
@@ -436,6 +446,7 @@ class Coordinator:
                     error=repr(self.error),
                     traceback="".join(traceback.format_exception(self.error)),
                     gpu=self.gpu_failure,
+                    memory=sample(),
                     commands=trainer.stats["commands"],
                     updates=trainer.stats["updates"],
                 ),
@@ -511,6 +522,8 @@ def run(trainer):
             trainer.stats["profile_gpu"] = executor.profile.report()
         return trainer.stats
     except BaseException as error:
+        if trainer.memory_guard:
+            trainer.memory_guard.failed.set()
         coordinator.gpu_failure = dict(
             learning=coordinator.local.updating is not None,
             graphs=executor.state_graphs is not None,
