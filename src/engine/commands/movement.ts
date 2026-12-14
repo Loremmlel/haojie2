@@ -12,7 +12,7 @@ import {
   ALL_CELLS,
   attackPath,
   canPlace,
-  createPlacementQuery,
+  type createPlacementQuery,
   cells,
   distance,
   equal,
@@ -92,19 +92,38 @@ export function moveUnit(s: GamePosition, c: Command, ctx: Resolution) {
 export function prepareMove(s: GamePosition, c: Command) {
   const u = { ...actor(s, c.unitId) },
     to = point(c.x, c.y);
-  return checkedDestination(moveDestinations(s, u), to);
+  const move = moveDestinations(s, u);
+  let path: Point[] | undefined;
+  if (move.contains) {
+    ensure(move.contains(to), move.error);
+    if (move.complete) path = [{ x: u.x, y: u.y }, to];
+  } else {
+    const route = movementPath(s, u, to, move.limit, move.straight);
+    ensure(route, move.error);
+    path = route;
+  }
+  return { to, starting: move.starting, charged: move.charged, moves: u.moves, path };
 }
-/** 同一攻击者的公共预算只准备一次；落点仍按原规则逐个验证，冲撞后果继续完整预检。 */
-export function createMoveQuery(s: GamePosition) {
+/** 点域和批量预检共享可达场，无需还原路径；冲撞后果继续完整预检。 */
+export function createMoveQuery(
+  s: GamePosition,
+  placement: () => ReturnType<typeof createPlacementQuery>,
+) {
   const source = memoizePreparation((id: string | undefined) => actor(s, id));
-  let placement: ReturnType<typeof createPlacementQuery> | undefined;
-  const destinations = memoizePreparation((id: string | undefined) =>
-    moveDestinations(s, { ...source(id) }, (placement ??= createPlacementQuery(s))),
-  );
+  const destinations = memoizePreparation((id: string | undefined) => {
+    const u = { ...source(id) };
+    const query = placement();
+    const move = moveDestinations(s, u, query);
+    if (move.contains) return move;
+    const field = query.movementField(u, move.limit, move.straight);
+    return { contains: field.has, error: move.error, complete: true };
+  });
   const inspect = (c: Command) => {
     source(c.unitId);
     const to = point(c.x, c.y);
-    return checkedDestination(destinations(c.unitId), to);
+    const move = destinations(c.unitId);
+    ensure(move.contains(to), move.error);
+    return move.complete;
   };
   return Object.assign(inspect, {
     points(c: Command) {
@@ -114,11 +133,6 @@ export function createMoveQuery(s: GamePosition) {
       );
     },
   });
-}
-function checkedDestination(destination: ReturnType<typeof moveDestinations>, to: Point) {
-  const prepared = destination.at(to);
-  ensure(prepared, destination.error);
-  return prepared;
 }
 function moveDestinations(
   s: GamePosition,
@@ -138,13 +152,12 @@ function moveDestinations(
       );
       u.moves = 5;
     }
-    const contains = (to: Point) => u.moves > 0 && distance(u, to) === 1 && canEnter(s, u, to);
     return {
+      starting,
+      charged,
       error: '每次沿四向移动一格，不能越界或使大体型重叠。',
-      contains,
+      contains: (to: Point) => u.moves > 0 && distance(u, to) === 1 && canEnter(s, u, to),
       complete: false,
-      at: (to: Point) =>
-        contains(to) ? { to, starting, charged, moves: u.moves, path: undefined } : null,
     };
   }
   let limit = getStats(s, u).move;
@@ -159,16 +172,15 @@ function moveDestinations(
       }
       u.moves = Math.floor(limit);
     }
-    const contains = (to: Point) =>
-      u.moves > 0 && distance(u, to) === 1 && (query ? query.canPlace(u, to) : canPlace(s, u, to));
     return {
+      starting,
+      charged,
       error: '2×2每次整体向一个方向移动一小格，四格均须合法且不能重叠。',
-      contains,
+      contains: (to: Point) =>
+        u.moves > 0 &&
+        distance(u, to) === 1 &&
+        (query ? query.canPlace(u, to) : canPlace(s, u, to)),
       complete: true,
-      at: (to: Point) =>
-        contains(to)
-          ? { to, starting, charged, moves: u.moves, path: [{ x: u.x, y: u.y }, to] }
-          : null,
     };
   }
   if (charged !== undefined) {
@@ -178,19 +190,12 @@ function moveDestinations(
     );
     if (limit % 1) limit *= 2;
   }
-  let field: ReturnType<ReturnType<typeof createPlacementQuery>['movementField']> | undefined;
-  const straight = hasTrait(u, 13) && !u.silenced;
-  const preparedField = () => (field ??= query!.movementField(u, limit, straight));
   return {
+    starting,
+    charged,
+    limit,
+    straight: hasTrait(u, 13) && !u.silenced,
     error: '移动距离、路径、占位或独行侠禁区不合法。',
-    // 点域只消费可达性；前驱路径留到实际预检或正式命令需要时再展开。
-    contains: (to: Point) =>
-      query ? preparedField().has(to) : movementPath(s, u, to, limit, straight) !== null,
-    complete: true,
-    at: (to: Point) => {
-      const path = query ? preparedField()(to) : movementPath(s, u, to, limit, straight);
-      return path ? { to, starting, charged, moves: u.moves, path } : null;
-    },
   };
 }
 function resolveMove(

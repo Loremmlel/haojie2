@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Chart, number, type Point, type Series } from './charts';
 import { Evaluation, type EvaluationStatus } from './Evaluation';
 import { ValueMonitor } from './ValueMonitor';
@@ -37,6 +37,7 @@ type Snapshot = {
   history_evaluation?: EvaluationStatus | null;
 };
 
+const historyLimit = 17280;
 const names: Record<string, string> = {
   idle: '待开始',
   starting: '正在启动',
@@ -135,12 +136,12 @@ export default function App() {
       setDrawerOpen(true);
     }
     setState(data);
-    setPoints((old) =>
-      (previous?.session !== data.session || previous?.run !== data.run
-        ? data.history
-        : [...old, ...data.history.filter((p) => p.id > (previous?.sequence || 0))]
-      ).slice(-17280),
-    );
+    if (previous?.session !== data.session || previous?.run !== data.run) {
+      setPoints(data.history.slice(-historyLimit));
+    } else {
+      const added = data.history.filter((p) => p.id > previous.sequence);
+      if (added.length) setPoints((old) => [...old, ...added].slice(-historyLimit));
+    }
     setConnected(true);
     if (!initialized.current) {
       initialized.current = true;
@@ -287,8 +288,11 @@ export default function App() {
     }
   };
 
-  const activePoints = points.filter((p) => p.t >= (points.at(-1)?.t || Date.now() / 1000) - range);
   const recent = points.at(-1);
+  const activePoints = useMemo(() => {
+    const start = (recent?.t ?? 0) - range;
+    return points.filter((p) => p.t >= start);
+  }, [points, recent, range]);
   const stat = state?.stats || {};
   const commitFree =
     typeof recent?.commit_free === 'number'
@@ -301,9 +305,11 @@ export default function App() {
   const hasCosts = shares.some((f) => f > 0);
   const curriculum = !creating && stat.curriculum;
   const allGroups = [...new Set(schema?.fields.map((f) => f.group))];
-  const cursorValue = sharedCursor?.value ?? null;
-  const bindCursor = (chartId: string) => ({
-    cursor: cursorValue,
+  const chartProps = (chartId: string) => ({
+    points: activePoints,
+    seconds: smoothing,
+    raw,
+    cursor: sharedCursor?.value ?? null,
     showTooltip: sharedCursor?.chart === chartId,
     onCursorChange: (value: number | null) =>
       setSharedCursor(value == null ? null : { chart: chartId, value }),
@@ -568,35 +574,21 @@ export default function App() {
             </div>
           </div>
           <div className="charts">
-            <Chart
-              title="学习损失"
-              subtitle="EMA"
-              points={activePoints}
-              series={loss}
-              seconds={smoothing}
-              raw={raw}
-              {...bindCursor('loss')}
-            />
+            <Chart title="学习损失" subtitle="EMA" series={loss} {...chartProps('loss')} />
             <Chart
               title="采集与学习"
               subtitle="决策 / 消费"
               unit="每秒"
-              points={activePoints}
               series={throughput}
-              seconds={smoothing}
-              raw={raw}
-              {...bindCursor('throughput')}
+              {...chartProps('throughput')}
             />
             <Chart
               title="计算资源"
               subtitle="CPU / 整卡 GPU"
               unit="%"
               ceiling={100}
-              points={activePoints}
               series={utilization}
-              seconds={smoothing}
-              raw={raw}
-              {...bindCursor('utilization')}
+              {...chartProps('utilization')}
             />
             <Chart
               title="内存与显存"
@@ -606,13 +598,10 @@ export default function App() {
                   : 'RAM / 显存 / 回放'
               }
               unit="GiB"
-              points={activePoints}
               series={
                 recent?.private != null || stat.memory?.private != null ? memoryWithCommit : memory
               }
-              seconds={smoothing}
-              raw={raw}
-              {...bindCursor('memory')}
+              {...chartProps('memory')}
             />
           </div>
         </main>

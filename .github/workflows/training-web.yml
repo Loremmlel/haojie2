@@ -7,13 +7,16 @@ on:
       - 'training/haojie/web/**'
       - 'training/haojie/runtime/config.py'
       - 'training/haojie/runtime/evaluation.py'
+      - 'training/haojie/runtime/memory_guard.py'
       - 'training/haojie/__main__.py'
       - 'training/requirements.txt'
       - 'training/tests/test_web.py'
+      - 'training/tests/test_recovery.py'
       - 'tests/training/**'
       - 'tests/browser/console/views.mjs'
       - 'tests/browser/support/**'
       - 'scripts/training/**'
+      - 'scripts/bundle-page.mjs'
       - 'src/ui/styles/tokens.css'
       - 'package*.json'
       - 'tsconfig.json'
@@ -47,7 +50,7 @@ jobs:
       - run: npm run check:structure
       - run: npm run check
       - run: npm run test:training-ui
-      - run: python -B -m unittest training.tests.test_web -v
+      - run: python -B -m unittest training.tests.test_web training.tests.test_recovery.RecoveryTests -v
       - run: npm run training:web:check
       - run: npx playwright install --with-deps chromium
       - run: npm run training:web:views

@@ -1,6 +1,6 @@
 # 命令行对局与可复现复盘
 
-批量训练请使用独立的[常驻训练接口与教师对弈工具](ai/TRAINING.md)。本页的交互CLI继续承担人工操作、保存与复盘；训练工具直接共用底层引擎，不逐步保存Session，也不默认生成评分trace。
+交互 CLI 用于人工操作、保存与复盘。批量自对弈、冻结权重与独立评测见[训练入口](../training/README.md)。
 
 网页与CLI的新JSON采用“初始局面＋完整命令历史＋当前局面”，详见[增量存档](session/SAVES.md)。`--replay`同时支持新JSON及原JSONL；`--load`继续兼容旧v2快照。单独新建JSONL记录从当时局面开始，完整既有路线保留在JSON存档中。
 
@@ -66,78 +66,27 @@ npm run play:cli -- --replay artifacts/my-match.jsonl
 
 回放只执行记录中的命令，不重新调用AI；每一步校验前后指纹。不兼容的命令、被篡改的记录、与存档不一致的旧回放均明确报错，不覆盖旧记录。也支持读取仓库中压缩的`.jsonl.gz`实战记录。
 
-`docs/playtests/cli-human-20260907.jsonl.gz`是开发中人工操作P1、与困难AI交手的记录，共214条实际指令（82条人工、132条AI），停在第11个己方回合，基地295/225，未决。压缩版保留命令、事件及校验指纹，省略冗长的候选分值；交互CLI的新记录仍提供候选trace。它用于定位决策问题，期间有代码修正和人工失误，**不计入冻结版本胜率比较**。
+CLI 和页面都会在结束回合前重新决策。trace 的 `stage=end-turn` 只和同表的回合结束分比较。`outcomes` 包含用于比较的结束回合投影，`line` 是实际计划。`endTurnChecks` 和 `endTurnImproved` 记录检查次数与补回收益的次数。
 
-## 与冻结旧版本比较
+## 当前回放与历史复现
 
-本节及后续“生产预算审计”保留历史复现说明；相关基准脚本与 npm 命令已清理，执行前请切换到[固定版本 7fc8e85](https://github.com/Loremmlel/haojie2/tree/7fc8e85)。交互 CLI、保存及回放入口继续维护。
+当前规则的 79 步回放可直接运行。
 
-把可信旧源码中的`src/ai/index.ts`用esbuild打包成Node ESM，显式提供该文件；不要导入不可信的JavaScript。
-
-```bash
-# 从旧工作树构建；366bfe1与02db46e的AI代码相同。
-./node_modules/.bin/esbuild ../old-haojie/src/ai/index.ts --bundle --platform=node --format=esm --outfile=artifacts/baseline.mjs
-npm run bench:ai:compare -- /absolute/path/to/artifacts/baseline.mjs
+```sh
+npm run play:cli -- --replay docs/playtests/current/cli-feedback5-20260923.jsonl
 ```
 
-比较默认是`AI_BUDGET=fixed`、种子7、42、20260907，并交换先后手。可用环境变量`AI_NODES`、`AI_PLIES`、`AI_SEEDS`、`AI_REPORT`调整计算节点、对局上限和报告路径；`AI_LEVELS=hard,hard`指定新旧难度，也可比较两边medium/easy。所有结果记录源码摘要、节点预算、真正胜者、未决状态和实际回放。达到上限一律记未决，不能按基地血量替代规则判胜。
+- 早期人工对局、合成与神龛等录像按各自的规则版本验证。文件和版本对应关系见[历史回放工作流](../.github/workflows/history.yml)，保留原始指纹与未决结果。
+- 旧版 AI 对比与预算审计脚本已退役。复现实验请使用[原版命令和配套源码](https://github.com/Loremmlel/haojie2/blob/7fc8e85/docs/CLI.md)。原始分析见[生产预算审计](https://github.com/Loremmlel/haojie2/blob/d920e181dccb425c0a77d57b473fb98f45163b69/docs/ai/AI-BUDGET-AUDIT-2026-09-08.md)和[回合结束复核](https://github.com/Loremmlel/haojie2/blob/d920e181dccb425c0a77d57b473fb98f45163b69/docs/ai/AI-END-TURN-2026-09-15.md)。
 
-同种子不意味着两种策略每回合永远抽相同牌：不同的暴击、死亡和改判会消耗不同次数的真实随机数。这是原游戏规则，不额外修改它来制造测试优势。
+## 合成
 
-少量固定种子不是Elo，也不能证明与规则作者五五开。比较工具的作用是发现退步、行为异常和明显策略差距，之后再扩大独立种子组与真实人类对局。
-
-## 生产预算审计
-
-```bash
-npm run bench:ai:audit -- artifacts/current-audit.json
-# 只测相同9个保存局面，不跑自对弈
-AI_AUDIT_POSITIONS_ONLY=1 npm run bench:ai:audit -- artifacts/positions.json
-```
-
-可提供一个**可信**冻结ESM作为第二个参数；它必须同时导出原版本的`decide`和`allocateBudget`，工具会拒绝只含planner的bundle，避免给旧代码套新预算而冒充生产对照。例如在已签出旧版本的目录里创建临时入口（不提交）：
-
-```ts
-export { decide } from './src/ai/search';
-export { allocateBudget } from './src/ai/budget';
-```
-
-用esbuild打包后执行`npm run bench:ai:audit -- artifacts/old-audit.json /absolute/path/old-audit.mjs`。先结束其他重负载任务再测墙钟；本工具包含trace的诊断开销，不能代替具体浏览器/设备的性能验收。`selectedDepth`在新旧两边都按实际计划长度记录；旧`depth`与新`depth`定义不同，禁止直接把两列当作相同深度指标。
-
-本轮人工对局见`docs/playtests/cli-manual-budget-20260908.jsonl.gz`，命令与事件可按上述`--replay`验证；它是开发过程中的人工选招记录，不算冻结版本胜率样本。
-
-生产模式新旧对战必须为旧bundle同时导出原版`allocateBudget`（临时入口同上），否则工具会明确拒绝：
-
-```bash
-AI_BUDGET=production AI_SEEDS=7,42 AI_PLIES=24 AI_REPORT=artifacts/production-pairs npm run bench:ai:compare -- /absolute/path/old-audit.mjs
-```
-
-production模式忽略`AI_NODES`，每边各用原版/新版自己的分配器。fixed模式用同节点数与很大安全超时，只适合另列的固定工作量实验。当前比较摘要仍保留nodes字段作为fixed参数，阅读时必须结合budgetMode。本次冻结生产结果及逐局面证据见[历史记录](https://github.com/Loremmlel/haojie2/blob/d920e181dccb425c0a77d57b473fb98f45163b69/docs/ai/AI-BUDGET-AUDIT-2026-09-08.md)。
-
-## 2026-09-15：结束前重新判断
-
-CLI与页面统一拒绝直接复用缓存中的`end`。新的收尾检查及实际失误位置见[历史记录](https://github.com/Loremmlel/haojie2/blob/d920e181dccb425c0a77d57b473fb98f45163b69/docs/ai/AI-END-TURN-2026-09-15.md)。trace的`stage=end-turn`只和同表的回合结束分比较，不与`reply`或中途`static`分横比；对应`outcomes`包含一次仅供比较的结束回合投影，`line`是实际计划。`endTurnChecks/endTurnImproved`记录检查次数和是否补回收益。
-
-冻结2026-09-15修复后或更晚版本作为生产对照时，临时bundle入口应同时导出该版本的缓存策略：
-
-```ts
-export { decide } from './src/ai/search';
-export { allocateBudget } from './src/ai/budget';
-export { cachedDecision } from './src/ai/plan-cache';
-```
-
-`compare.ts`与`audit.ts`对未导出`cachedDecision`的旧bundle保留原先的仅指纹缓存策略，不会把新版复核能力偷偷加到旧AI一侧。未改变历史回放的命令和指纹。
-
-## 2.5合成回放
-
-配方ID：`szf`、`sage`、`formless`、`slayer`、`citadel`、`firelord`、`archmage`。`materialIds`对场上材料配方使用棋子ID，`firelord`使用3张U28手牌ID。完整JSON也可调用`{type:"synthesize",recipeId,materialIds,x,y}`。只能在回合开始合成窗口使用；`legal`返回AI筛选过的合法选择，不代替所有可能的材料组合。
-
-`cli-synthesis-20260917.jsonl`是13条命令的专用合成流程脚本，不是胜率或真人实战样本。9月17日之前的回放仍用各自记录时的规则提交验证，不能直接在2.5引擎上重写指纹。
+棋盘材料配方使用棋子 ID，`firelord` 使用 3 张 U28 手牌 ID。配方有 `szf`、`sage`、`formless`、`slayer`、`citadel`、`firelord`、`archmage`，另有下文的 `laoqian`。只能在回合开始的合成窗口使用。`legal` 只列出 AI 筛选的组合，也可直接输入含 `recipeId` 和 `materialIds` 的 `synthesize` 命令。
 
 ## 3.0 神龛模式
 
 ```sh
-npm run play:cli -- --new --rules shrine --seed 90 --human 1 --difficulty hard
-npm run play:cli -- --replay docs/playtests/cli-shrine-20260918.jsonl
+npm run play:cli -- --new --rules shrine --seed 90 --human 1 --difficulty hard --save artifacts/shrine-match.json
 node --import tsx --test tests/shrine/integration.test.ts
 ```
 
@@ -145,4 +94,4 @@ node --import tsx --test tests/shrine/integration.test.ts
 
 新增快捷命令：`choose-shrine PLAYER KIND [odd|even]`（神龛s1..s16）；`finish-shrine-setup`；`activate-aura CARD`；`extra-summon ultimate|normal`；`choose-summons INDEX1 INDEX2`（从0编号）；`clock TARGET`；`shatter UNIT TARGET`。正负攻击可写 `attack UNIT TARGET heal|damage`；强夺主动能力用JSON的`ability`字段；自选用对应召唤JSON的`chosenKind`。
 
-3名场上U13的光环合成：`synthesize laoqian ID1 ID2 ID3`，不填坐标；其他合成仍需X Y。当前82命令回放包括从真实种子90抽出的候选、双方秘密选择、(7,9)举旗入场、老千K、8个全局回合。后续动作来自固定预算AI，记录是真实规则PRNG结果，不是对作者胜率报告。旧2.5回放固定在ae797bf25cc7f25ad746a43662324c8a3ec4fe46验证，不覆盖旧指纹。
+3 名场上 U13 的光环合成使用 `synthesize laoqian ID1 ID2 ID3`，不填坐标。其他合成仍需 X Y。

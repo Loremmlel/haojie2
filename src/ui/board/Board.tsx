@@ -8,6 +8,7 @@ import {
   allPieces,
   liveLandmark,
   landmarkAt,
+  occupants,
   basePoint,
   cells,
   definition,
@@ -61,6 +62,10 @@ export function Board({
     tone = intentTone(intent);
   const draft = intent.kind === 'select' ? intent.draft : null;
   const acting = draft?.unitId ? allPieces(s).find((u) => u.id === draft.unitId) : undefined;
+  const attack =
+    acting && draft?.type === 'attack'
+      ? { cells: cells(acting), range: getStats(s, acting).range }
+      : null;
   const currentCard = draft?.cardId
     ? s.hands[s.active].find((c) => c.id === draft.cardId)
     : undefined;
@@ -132,13 +137,11 @@ export function Board({
               {Array.from({ length: 9 }, (_, col) => {
                 const p = { x: col + 1, y: row + 1 },
                   t = targetAt(s, p),
-                  stack = s.units.filter((u) => cells(u).some((c) => c.x === p.x && c.y === p.y)),
+                  stack = occupants(s, p),
+                  landmark = landmarkAt(s, p),
                   valid = choices.has(`${p.x},${p.y}`),
                   selected = stack.some((u) => u.id === selectedId) || t?.id === selectedId;
-                const range =
-                  acting &&
-                  draft?.type === 'attack' &&
-                  cells(acting).some((c) => distance(c, p) <= getStats(s, acting).range);
+                const range = attack?.cells.some((c) => distance(c, p) <= attack.range);
                 const inPreview =
                   preview &&
                   p.x >= preview.x &&
@@ -160,8 +163,8 @@ export function Board({
                     aria-label={
                       label +
                       routeLabel +
-                      (landmarkAt(s, p)
-                        ? `，地标${definition(landmarkAt(s, p)!.kind).name}，${liveLandmark(landmarkAt(s, p)) ? '生效中' : '休眠中'}`
+                      (landmark
+                        ? `，地标${definition(landmark.kind).name}，${liveLandmark(landmark) ? '生效中' : '休眠中'}`
                         : '')
                     }
                     aria-selected={selected}

@@ -188,6 +188,30 @@ test('未自选召唤保持费用拒绝与首次随机边界，自选仍由正�
       }
 });
 
+test('移动点域与逐条预检共享占位后仍保留冲撞后果和坐标错误优先级', () => {
+  const s = fixture();
+  const runner = add(s, 'u12p', 1, 2, 5);
+  runner.mode = 'move';
+  runner.moves = 1;
+  add(s, 1, 1, 3, 5);
+  const giant = add(s, 'u4', 1, 4, 5);
+  giant.size = 2;
+  const blocked = add(s, 1, 1, 7, 5);
+  blocked.mode = 'attack';
+  const inspect = createCommandInspector(s);
+  for (const { id: unitId } of s.units) {
+    const move: Command = { type: 'move', unitId };
+    const expected = ALL_CELLS.flatMap((point) => {
+      const inspection = inspectCommand(s, { ...move, ...point });
+      return inspection.status === 'invalid' ? [] : [{ point, inspection }];
+    });
+    assert.deepEqual(inspect.points(move), expected);
+    assert.deepEqual(inspect(move), inspectCommand(s, move));
+    const occupied = { ...move, x: 3, y: 5 };
+    assert.deepEqual(inspect(occupied), inspectCommand(s, occupied));
+  }
+});
+
 test('原生与继承复活的批量预检，和正式入口的资格/落点/错误顺序一致', () => {
   for (const kind of ['u19', 4] as const) {
     const s = fixture(),

@@ -1,5 +1,5 @@
 import { redo, undo } from '../engine/session/history';
-import { restoreRecord } from '../engine/session/recording';
+import { HISTORY_LIMIT, restoreRecord } from '../engine/session/recording';
 import type { Session } from '../engine/session/history';
 import type { Command, GameState } from '../engine/types';
 import { LOCAL_MATCH } from './settings';
@@ -25,7 +25,7 @@ export function rewindMatch(s: Session, forward = false): Session {
       // 旧档的人类锚点可能早于命令起点，不能把原记录附到另一个局面上。
       record: undefined,
       past: [],
-      future: [...s.past, s.present].slice(-60),
+      future: [...s.past, s.present].slice(-HISTORY_LIMIT),
     };
   }
   let next = forward ? redo(s) : undo(s);

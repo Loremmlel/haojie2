@@ -1,6 +1,6 @@
 # 测试范围与维护
 
-按实际依赖选择测试，不因“提交”就运行整仓。多模块改动取各范围的并集，同一检查只执行一次；测试、构建通过后，只有后续修改或失败涉及该范围才重跑。`npm test` 保留为主动全仓审计入口，日常使用下表的目标范围。
+按实际依赖选择测试。多模块改动取各范围的并集，同一检查只执行一次。测试、构建通过后，只有后续修改或失败涉及该范围才重跑。`npm test` 运行游戏和训练图表的 TS 单测，浏览器、Rust 与 Python 有各自的入口。
 
 ## 改动与验收
 
@@ -25,14 +25,14 @@ Python 命令前缀为 `training/.venv/Scripts/python.exe -B -m unittest`，Linu
 training/.venv/Scripts/python.exe -B -m unittest training.tests.test_storage
 ```
 
-训练后端的完整回归共以下 6 个模块（或直接用 `discover` 跑完整个 `training/tests`）；Web 的轻量协议/配置测试也可单独运行：
+训练后端完整回归用自动发现，覆盖 `training/tests` 下所有 `test_*.py` 模块。单改控制服务可使用第二条命令，覆盖协议、配置与恢复调度。
 
 ```powershell
-training/.venv/Scripts/python.exe -B -m unittest training.tests.test_model training.tests.test_training training.tests.test_pipeline training.tests.test_storage training.tests.test_profiling training.tests.test_evaluation
-training/.venv/Scripts/python.exe -B -m unittest training.tests.test_web
+training/.venv/Scripts/python.exe -B -m unittest discover -s training/tests -v
+training/.venv/Scripts/python.exe -B -m unittest training.tests.test_web training.tests.test_recovery.RecoveryTests -v
 ```
 
-需要原生库时可先构建 `cargo build --locked --release --lib --manifest-path native/engine/Cargo.toml --target-dir artifacts/native-target`。这是准备训练依赖，不要求额外运行引擎测试。
+运行完整回归前按[训练说明](../../training/README.md)准备原生库。修改设备探测时运行整个 `test_recovery`，修改进程保护时加 `test_memory_guard`。价值监控、公开特征与长射程路径分别由 `test_value_monitor`、`test_public_features` 和 `test_path_memory` 覆盖。
 
 TS 单文件示例为 `node --import tsx --test tests/session/persistence.test.ts`。游戏全套用 `npm run test:game`，训练图表独立用 `npm run test:training-ui`。格式检查使用仓库的 `config/prettier.json`，Python 可用 Black，Rust 使用 `cargo fmt`。
 
@@ -50,8 +50,8 @@ TS 单文件示例为 `node --import tsx --test tests/session/persistence.test.t
 
 - `ci.yml`：游戏源码/测试/构建及共享规则夹具发生变化时运行游戏检查、结构检查（禁空目录与孤儿 `__pycache__`）和统一浏览器验收；不匹配 Python 训练或训练台文件。当前 79 命令回放、CLI 入口与神龛冒烟分别由 `arena-cli` 与 `shrine/integration` 单测覆盖，CI 不再重复单跑脚本。
 - `native.yml`：原生、TS 规则/AI、差分夹具及其依赖变化时，执行 Windows/Linux 原生单测与统一跨端验证 `npm run native:validate`（含 `--rules`、`--classic`、`--teacher`）；不笼统匹配 training、UI 或全部 tests。
-- `training.yml`：训练后端及原生依赖变化时，双平台构建运行库并自动发现运行 `training/tests/` 下全部测试模块（覆盖模型精度、回放存储、搜索恢复、诊断、独立评测与轻量 Web 控制协议）；不运行引擎测试。
-- `training-web.yml`：训练台、控制服务、配置和样式依赖变化时执行轻量控制、图表与视图检查，无 PyTorch/CUDA/Rust 安装。
+- `training.yml` 在训练后端、独立设备探测（`web/recovery.py`）或原生依赖变化时，双平台构建运行库并自动发现运行 `training/tests/` 下全部测试模块。
+- `training-web.yml` 在训练台、控制服务、配置和样式依赖变化时执行轻量控制、恢复调度、图表与视图检查，只安装 psutil 和前端依赖。共用的 `scripts/bundle-page.mjs` 会触发游戏与训练台两条工作流。
 - `history.yml`：只有手动触发时按记录原版本验证历史回放。
 
 自动运行采用 PR 和 main push，避免同一功能分支同时触发 push/PR 两套。工作流可手动执行；共用依赖改动会触发所有受影响入口。CI 的范围比局部开发回归稍宽，正式规则、原生平台、存档和恢复边界保持保护。

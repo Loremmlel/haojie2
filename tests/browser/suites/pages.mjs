@@ -4,7 +4,7 @@ import { readFile, rm } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { build } from 'esbuild';
+import { bundlePage } from '../../../scripts/bundle-page.mjs';
 import { gameplayScenarios } from '../fixtures/scenarios.ts';
 import { testContext } from '../support/harness.mjs';
 
@@ -13,16 +13,8 @@ export async function run({ browser, record, errors, network, trackPage }) {
   assert.equal(html, await readFile('dist/index.html', 'utf8'));
   assert.ok(existsSync('.nojekyll'));
 
-  const harness = await build({
-    entryPoints: ['tests/browser/fixtures/host.tsx'],
-    bundle: true,
-    write: false,
-    outdir: 'host',
-    format: 'iife',
-    platform: 'browser',
-    define: { 'process.env.NODE_ENV': '"production"' },
-  });
-  const hostHtml = `<html><head><style>${harness.outputFiles.find((f) => f.path.endsWith('.css')).text}</style></head><body><div id="root"></div><script>${harness.outputFiles.find((f) => f.path.endsWith('.js')).text}</script></body></html>`;
+  const { js, css } = await bundlePage('tests/browser/fixtures/host.tsx', { minify: false });
+  const hostHtml = `<html><head><style>${css}</style></head><body><div id="root"></div><script>${js}</script></body></html>`;
 
   let release = 'first';
   const server = createServer((request, response) => {

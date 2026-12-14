@@ -2,6 +2,7 @@ import { build } from 'esbuild';
 import { mkdir, writeFile, readdir, readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { bundlePage } from './bundle-page.mjs';
 
 /** 将 JavaScript 与 CSS 打包为单个 HTML，无 CDN、分包或运行时请求。 */
 export async function buildGame() {
@@ -14,30 +15,10 @@ export async function buildGame() {
     target: ['es2022'],
     minify: true,
   });
-  const result = await build({
-    entryPoints: ['src/main.tsx'],
-    bundle: true,
-    write: false,
-    outdir: 'dist',
-    format: 'iife',
-    platform: 'browser',
-    target: ['es2022'],
-    minify: true,
-    sourcemap: false,
-    legalComments: 'inline',
-    define: {
-      'process.env.NODE_ENV': '"production"',
-      __HAOJIE_AI_WORKER__: JSON.stringify(worker.outputFiles[0].text),
-    },
-    metafile: true,
+  const { js, css } = await bundlePage('src/main.tsx', {
+    define: { __HAOJIE_AI_WORKER__: JSON.stringify(worker.outputFiles[0].text) },
     logLevel: 'warning',
   });
-  const script = result.outputFiles.find((f) => f.path.endsWith('.js'))?.text;
-  const styles = result.outputFiles.find((f) => f.path.endsWith('.css'))?.text ?? '';
-  if (!script || result.outputFiles.some((f) => !/\.(js|css)$/.test(f.path)))
-    throw new Error('Build must contain only one script and inline styles.');
-  if (Object.values(result.metafile.outputs).some((o) => o.imports.some((i) => i.external)))
-    throw new Error('External runtime imports are forbidden.');
   const notices = await Promise.all(
     ['react', 'react-dom', 'scheduler'].map(
       async (name) => `${name}\n${await readFile(`node_modules/${name}/LICENSE`, 'utf8')}`,
@@ -47,12 +28,12 @@ export async function buildGame() {
 <html lang="zh-CN"><head>
 <meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="theme-color" content="#f5f4ef">
-<meta name="description" content="浩劫3.0：经典与神龛模式、16神龛、26种普通召唤、28种终极召唤、117格战场，双人/三档本地AI回合制战棋。离线可玩，支持悔棋与存档。">
+<meta name="description" content="浩劫3.0：经典与神龛模式、16神龛、26种普通召唤、28种终极召唤、117格战场，双人/四档本地AI回合制战棋。离线可玩，支持悔棋与存档。">
 <title>浩劫 3.0 · 经典 / 神龛 · 双人 / AI对战</title>
 <!-- 内联第三方许可声明\n${notices.join('\n\n').replace(/-->/g, '-- >')} -->
-<style>html,body{margin:0;min-height:100%;background:#f5f4ef}#root{min-height:100vh}${styles.replace(/<\/style/gi, '<\\/style')}</style>
+<style>html,body{margin:0;min-height:100%;background:#f5f4ef}#root{min-height:100vh}${css}</style>
 </head><body><div id="root"></div><noscript>浩劫需要启用JavaScript，但不需要联网。</noscript>
-<script>${script.replace(/<\/script/gi, '<\\/script')}</script>
+<script>${js}</script>
 </body></html>`;
   await mkdir('dist', { recursive: true });
   const existing = await readdir('dist');

@@ -14,34 +14,26 @@ import psutil
 
 from .config import SEARCH_VERSION
 
+SCHEDULED_OPPONENTS = ("easy", "medium", "hard")
 
-def _runnable(status):
+
+def _pending_rounds(root):
     # 旧版已开打的镜像对保留原记录，不能反复占住历史评测队首。
-    return status["state"] == "queued" and (
-        not status.get("completed") or status.get("search_version") == SEARCH_VERSION
-    )
+    for path in sorted(root.glob("round-*/round.json")):
+        status = json.loads(path.with_name("status.json").read_text(encoding="utf-8"))
+        if status["state"] == "queued" and (
+            not status.get("completed") or status.get("search_version") == SEARCH_VERSION
+        ):
+            yield path, status
 
 
-def read_evaluation(directory, folder="evaluations"):
-    path = Path(directory) / folder / "status.json"
+def _current_round(root):
     try:
-        status = json.loads(path.read_text(encoding="utf-8"))
+        status = json.loads((root / "status.json").read_text(encoding="utf-8"))
     except FileNotFoundError:
-        status = None
-    if folder == "history-evaluations":
-        queued = []
-        for job in sorted(path.parent.glob("round-*/round.json")):
-            item = json.loads(job.with_name("status.json").read_text(encoding="utf-8"))
-            if _runnable(item):
-                queued.append(item)
-        if status is None and queued:
-            status = queued[0]
-        if status is not None:
-            status["pending"] = len(queued)
-    if status is None:
         return None
     if status["state"] in ("starting", "running"):
-        owner = Path(directory) / folder / status["round"] / "process.json"
+        owner = root / status["round"] / "process.json"
         process = (
             json.loads(owner.read_text(encoding="utf-8")) if owner.exists() else status
         )
@@ -56,6 +48,20 @@ def read_evaluation(directory, folder="evaluations"):
             status.update(
                 state="failed", error="评测进程已退出，查看本轮 process.log。"
             )
+    return status
+
+
+def read_evaluation(directory, folder="evaluations"):
+    root = Path(directory) / folder
+    status = _current_round(root)
+    if folder == "history-evaluations":
+        pending = 0
+        for _, item in _pending_rounds(root):
+            pending += 1
+            if status is None:
+                status = item
+        if status is not None:
+            status["pending"] = pending
     return status
 
 
@@ -80,21 +86,24 @@ def round_results(directory):
     )
 
 
-def launch_round(directory, manifest, following=()):
-    from .storage import atomic_json
-
+def round_status(directory, manifest, state):
     results = round_results(directory)
-    status = {
+    return {
         **manifest,
-        "state": "starting",
+        "state": state,
         "round": directory.name,
         "pid": os.getpid(),
         "process_created": psutil.Process().create_time(),
         "results": results,
         "completed": len(results),
-        "total": manifest["games"]
-        * len(manifest.get("opponents", ["easy", "medium", "hard"])),
+        "total": manifest["games"] * len(manifest.get("opponents", SCHEDULED_OPPONENTS)),
     }
+
+
+def launch_round(directory, manifest, following=()):
+    from .storage import atomic_json
+
+    status = round_status(directory, manifest, "starting")
     atomic_json(directory / "status.json", status)
     atomic_json(directory.parent / "status.json", status)
     # 停机交接的轮次使用同一个子进程，按冻结顺序续跑。
@@ -203,7 +212,7 @@ class EvaluationSchedule:
             if now < self.next_at:
                 return
             previous = read_evaluation(self.directory)
-            other = read_evaluation(self.directory, "history-evaluations")
+            other = _current_round(self.directory / "history-evaluations")
             if other and other["state"] in ("starting", "running"):
                 self.next_at = now + 5
                 return
@@ -326,7 +335,7 @@ class HistoryEvaluationSchedule:
             if time.time() < self.next_at:
                 return
             self.next_at = time.time() + 5
-            previous = read_evaluation(self.directory, "history-evaluations")
+            previous = _current_round(self.root)
             other = read_evaluation(self.directory)
             if other and other["state"] in ("starting", "running"):
                 return
@@ -334,18 +343,14 @@ class HistoryEvaluationSchedule:
                 previous and previous["state"] in ("starting", "running")
             ):
                 return
-            for path in sorted(self.root.glob("round-*/round.json")):
-                status = json.loads(
-                    path.with_name("status.json").read_text(encoding="utf-8")
+            for path, _ in _pending_rounds(self.root):
+                manifest = json.loads(path.read_text(encoding="utf-8"))
+                self.process = (
+                    self.shared.launch(path.parent, manifest)
+                    if self.shared
+                    else launch_round(path.parent, manifest)
                 )
-                if _runnable(status):
-                    manifest = json.loads(path.read_text(encoding="utf-8"))
-                    self.process = (
-                        self.shared.launch(path.parent, manifest)
-                        if self.shared
-                        else launch_round(path.parent, manifest)
-                    )
-                    return
+                return
         except Exception as error:
             self.root.mkdir(exist_ok=True)
             atomic_json(

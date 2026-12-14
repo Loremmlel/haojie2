@@ -2,24 +2,16 @@ import assert from 'node:assert/strict';
 import { rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { build } from 'esbuild';
+import { bundlePage } from '../../../scripts/bundle-page.mjs';
 import { maybeScreenshot, openFile, testContext } from '../support/harness.mjs';
 
 export async function run({ browser, screenshotDir, record, errors, network, trackPage }) {
-  const bundle = await build({
-    entryPoints: ['tests/browser/fixtures/online-host.tsx'],
-    bundle: true,
-    format: 'iife',
-    platform: 'browser',
-    target: 'es2022',
+  const { js, css } = await bundlePage('tests/browser/fixtures/online-host.tsx', {
+    minify: false,
     jsx: 'automatic',
-    write: false,
-    outfile: 'online-host.js',
     define: { 'process.env.NODE_ENV': '"development"' },
   });
-  const js = bundle.outputFiles.find((f) => f.path.endsWith('.js')).text;
-  const css = bundle.outputFiles.find((f) => f.path.endsWith('.css'))?.text ?? '';
-  const html = `<!doctype html><html lang="zh"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Two controlled clients</title><style>body{margin:0}#player-1,#player-2{--haojie-height:950px}${css}</style><div id="root"></div><script>${js.replace(/<\/script/gi, '<\\/script')}</script></html>`;
+  const html = `<!doctype html><html lang="zh"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Two controlled clients</title><style>body{margin:0}#player-1,#player-2{--haojie-height:950px}${css}</style><div id="root"></div><script>${js}</script></html>`;
   const hostFile = join(tmpdir(), `haojie-online-host-${process.pid}.html`);
   await writeFile(hostFile, html);
 

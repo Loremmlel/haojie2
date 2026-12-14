@@ -61,7 +61,7 @@ export function MatchOptions({
               <option value={2}>赤焰方 · 后手</option>
             </select>
           </label>
-          <p>三档使用相同规则与公开信息，不额外加属性，不读取未来抽牌。计算在本机完成。</p>
+          <p>各档使用相同规则与公开信息，不额外加属性，不读取未来抽牌。计算在本机完成。</p>
         </div>
       )}
     </fieldset>

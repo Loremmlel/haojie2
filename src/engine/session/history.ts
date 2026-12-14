@@ -10,7 +10,8 @@ import {
   startRecord,
   restoreRecord,
   parseRecordedSave,
-  parseRuntimeRecord,
+  HISTORY_LIMIT,
+  SAVE_SIZE_LIMIT,
   type CommandRecord,
 } from './recording';
 /** 运行时会话含悔棋缓存；持久化请使用 serializeSession，不能直接序列化缓存。 */
@@ -24,7 +25,6 @@ export interface Session {
   record?: CommandRecord;
   humanAnchorCursor?: number;
 }
-const LIMIT = 60;
 export const createSession = (present: GameState, match?: MatchSettings): Session => ({
   ...(match ? { match: { ...match } } : {}),
   format: 'haojie-session-v2',
@@ -46,7 +46,7 @@ export function dispatch(s: Session, c: Command): Session {
     (s.present.pending[0]?.owner ?? s.present.active) === s.match.human
       ? { humanAnchor: s.present, humanAnchorCursor: record.cursor }
       : {}),
-    past: [...s.past, s.present].slice(-LIMIT),
+    past: [...s.past, s.present].slice(-HISTORY_LIMIT),
     future: [],
     record: {
       ...record,
@@ -63,7 +63,7 @@ export function undo(s: Session): Session {
     ...s,
     present: s.past.at(-1)!,
     past: s.past.slice(0, -1),
-    future: [s.present, ...s.future].slice(0, LIMIT),
+    future: [s.present, ...s.future].slice(0, HISTORY_LIMIT),
     ...(s.record
       ? {
           record: s.record.cursor > 0 ? { ...s.record, cursor: s.record.cursor - 1 } : undefined,
@@ -90,7 +90,7 @@ export function redo(s: Session): Session {
   return {
     ...s,
     present: s.future[0],
-    past: [...s.past, s.present].slice(-LIMIT),
+    past: [...s.past, s.present].slice(-HISTORY_LIMIT),
     future: s.future.slice(1),
     ...(s.record ? { record: undefined, humanAnchorCursor: undefined } : {}),
   };
@@ -606,7 +606,7 @@ export function validState(s: unknown): s is GameState {
  * 格式或任一快照不合法时抛出中文错误；调用方应保留现有会话和原始存档。
  */
 export function parseSession(text: string): Session {
-  if (text.length > 24_000_000) throw new Error('存档超过24MB，请使用本游戏导出的存档。');
+  if (text.length > SAVE_SIZE_LIMIT) throw new Error('存档超过24MB，请使用本游戏导出的存档。');
   let value: unknown;
   try {
     value = JSON.parse(text);
@@ -628,12 +628,12 @@ export function parseSession(text: string): Session {
     (value.match !== undefined && !validMatch(value.match)) ||
     (value.humanAnchor !== undefined && !validState(value.humanAnchor)) ||
     !validState(value.present) ||
-    !list(value.past, LIMIT) ||
-    !list(value.future, LIMIT) ||
+    !list(value.past, HISTORY_LIMIT) ||
+    !list(value.future, HISTORY_LIMIT) ||
     !value.past.every(validState) ||
     !value.future.every(validState)
   )
     throw new Error('存档结构不兼容或数据损坏，当前棋局未被替换。');
-  if (value.record !== undefined) return parseRuntimeRecord(value as Session);
+  if (value.record !== undefined) return parseRecordedSave(value as Session);
   return normalizeHornStorage(value as Session);
 }

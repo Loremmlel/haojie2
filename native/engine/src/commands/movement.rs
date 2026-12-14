@@ -14,6 +14,7 @@ pub struct MoveSource {
     pub starting: bool,
     pub charge: Option<Kind>,
     pub moves: f64,
+    runner: bool,
     limit: f64,
     field: std::cell::OnceCell<crate::geometry::MovementField>,
 }
@@ -279,7 +280,8 @@ pub fn move_source(s: &State, u: Unit, catalog: &Catalog) -> Result<MoveSource, 
         move_charge_available(r) && r.charge_type.as_str() == "move"
     });
     let mut moves = if starting { 0.0 } else { u.moves };
-    if u.runner() {
+    let runner = u.runner();
+    if runner {
         if starting {
             ensure(ready, "需要在回合开始已有1层移动蓄力。")?;
             moves = 5.0;
@@ -305,11 +307,49 @@ pub fn move_source(s: &State, u: Unit, catalog: &Catalog) -> Result<MoveSource, 
         starting,
         charge,
         moves,
+        runner,
         limit,
         field: Default::default(),
     })
 }
-/// 对应 TS moveDestinations.contains；点域只验证可达性，实际执行仍按原入口展开路径。
+/// 单格冲撞者可穿过占位，大体型始终校验整块占位。
+pub(super) fn can_enter(s: &State, u: &Unit, p: Point, catalog: &Catalog) -> bool {
+    if u.size > 1.0 {
+        can_place(s, u, p, catalog)
+    } else {
+        crate::geometry::inside(p)
+    }
+}
+
+const INVALID_MOVE: &str = "移动距离、路径、占位或独行侠禁区不合法。";
+
+/// 冲撞和大体型都逐格移动。冲撞不走普通占位索引，后续仍须模拟碰撞与离场。
+fn check_step(
+    s: &State,
+    source: &MoveSource,
+    to: Point,
+    catalog: &Catalog,
+    query: Option<&crate::geometry::PlacementQuery>,
+) -> Result<(), Failure> {
+    let u = &source.unit;
+    let step = source.moves > 0.0 && distance(u.at(), to) == 1.0;
+    if source.runner {
+        ensure(
+            step && can_enter(s, u, to, catalog),
+            "每次沿四向移动一格，不能越界或使大体型重叠。",
+        )
+    } else {
+        ensure(
+            step && query.map_or_else(
+                || can_place(s, u, to, catalog),
+                |q| q.can_place(s, u, to, catalog),
+            ),
+            "2×2每次整体向一个方向移动一小格，四格均须合法且不能重叠。",
+        )
+    }
+}
+
+/// 对应 TS moveDestinations.contains；点域和批量预检只验证可达性，正式移动才展开路径。
 /// 返回是否可直接判为 available；冲撞保留后续完整规则模拟。
 pub fn move_contains(
     s: &State,
@@ -319,106 +359,39 @@ pub fn move_contains(
     query: &crate::geometry::PlacementQuery,
 ) -> Result<bool, Failure> {
     let u = &source.unit;
-    if u.runner() {
-        ensure(
-            source.moves > 0.0
-                && distance(u.at(), to) == 1.0
-                && if u.size > 1.0 {
-                    can_place(s, u, to, catalog)
-                } else {
-                    crate::geometry::inside(to)
-                },
-            "每次沿四向移动一格，不能越界或使大体型重叠。",
-        )?;
-        return Ok(false);
+    if source.runner || u.size > 1.0 {
+        check_step(s, source, to, catalog, Some(query))?;
+        return Ok(!source.runner);
     }
-    if u.size > 1.0 {
-        ensure(
-            source.moves > 0.0 && distance(u.at(), to) == 1.0 && query.can_place(s, u, to, catalog),
-            "2×2每次整体向一个方向移动一小格，四格均须合法且不能重叠。",
-        )?;
-    } else {
-        ensure(
-            source
-                .field
-                .get_or_init(|| {
-                    crate::geometry::MovementField::new(
-                        u,
-                        source.limit,
-                        u.has("13") && !u.silenced,
-                        |at| query.can_place(s, u, at, catalog),
-                    )
-                })
-                .has(to),
-            "移动距离、路径、占位或独行侠禁区不合法。",
-        )?;
-    }
-    Ok(true)
-}
-pub fn move_destination(
-    s: &State,
-    source: &MoveSource,
-    to: Point,
-    catalog: &Catalog,
-    query: Option<&crate::geometry::PlacementQuery>,
-) -> Result<Option<Vec<Point>>, Failure> {
-    let u = &source.unit;
-    let place = |p| {
-        query.map_or_else(
-            || can_place(s, u, p, catalog),
-            |q| q.can_place(s, u, p, catalog),
-        )
-    };
-    if u.runner() {
-        ensure(
-            source.moves > 0.0
-                && distance(u.at(), to) == 1.0
-                && if u.size > 1.0 {
-                    can_place(s, u, to, catalog)
-                } else {
-                    crate::geometry::inside(to)
-                },
-            "每次沿四向移动一格，不能越界或使大体型重叠。",
-        )?;
-        return Ok(None);
-    }
-    let path = if u.size > 1.0 {
-        ensure(
-            source.moves > 0.0 && distance(u.at(), to) == 1.0 && place(to),
-            "2×2每次整体向一个方向移动一小格，四格均须合法且不能重叠。",
-        )?;
-        vec![u.at(), to]
-    } else {
-        (if query.is_some() {
-            source
-                .field
-                .get_or_init(|| {
-                    crate::geometry::MovementField::new(
-                        u,
-                        source.limit,
-                        u.has("13") && !u.silenced,
-                        place,
-                    )
-                })
-                .path(to)
-        } else {
-            crate::geometry::movement_with_place(
-                u,
-                to,
-                source.limit,
-                u.has("13") && !u.silenced,
-                place,
-            )
+    let field = source.field.get_or_init(|| {
+        crate::geometry::MovementField::new(u, source.limit, u.has("13") && !u.silenced, |at| {
+            query.can_place(s, u, at, catalog)
         })
-        .ok_or(Failure::Invalid("移动距离、路径、占位或独行侠禁区不合法。"))?
-    };
-    Ok(Some(path))
+    });
+    ensure(field.has(to), INVALID_MOVE)?;
+    Ok(true)
 }
 pub fn prepare_move(s: &State, c: &Command, catalog: &Catalog) -> Result<Prepared, Failure> {
     let u = actor(s, c, catalog)?.fork();
     let to = crate::shrines::point(c)?;
     let source = move_source(s, u, catalog)?;
-    let path = move_destination(s, &source, to, catalog, None)?;
+    let u = &source.unit;
+    let path = if source.runner || u.size > 1.0 {
+        check_step(s, &source, to, catalog, None)?;
+        (!source.runner).then(|| vec![u.at(), to])
+    } else {
+        Some(
+            crate::geometry::movement_path(
+                s,
+                u,
+                to,
+                source.limit,
+                u.has("13") && !u.silenced,
+                catalog,
+            )
+            .ok_or(Failure::Invalid(INVALID_MOVE))?,
+        )
+    };
     Ok(Prepared { source, to, path })
 }
 pub fn finish(u: &mut Unit) {

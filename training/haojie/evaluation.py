@@ -3,14 +3,12 @@
 import gzip
 import json
 import math
-import os
 from pathlib import Path
 import time
 from collections import Counter, deque
 from functools import partial
 
 import numpy as np
-import psutil
 import torch
 
 from .model import Network, device_for_bf16
@@ -18,6 +16,7 @@ from .native_pool import NativePool
 from .profiling import Profile
 from .runtime.compute import Inference
 from .runtime.config import CHECKPOINT_FORMAT, SEARCH_VERSION, Config
+from .runtime.evaluation import SCHEDULED_OPPONENTS, round_status
 from .runtime.storage import atomic_json, replace_saved_file
 
 def checkpoint_weights(saved, *, frozen=False):
@@ -99,7 +98,7 @@ def average_recent_weights(directory, output, count=4):
     return versions
 
 
-def paired_games(seed, games=4, difficulties=("easy", "medium", "hard")):
+def paired_games(seed, games=4, difficulties=SCHEDULED_OPPONENTS):
     if games <= 0 or games % 2:
         raise ValueError("评测局数须为正偶数，保证配对换边")
     rng = np.random.default_rng(seed)
@@ -112,7 +111,7 @@ def paired_games(seed, games=4, difficulties=("easy", "medium", "hard")):
                 )
 
 
-def paired_summary(results, opponents=("easy", "medium", "hard")):
+def paired_summary(results, opponents=SCHEDULED_OPPONENTS):
     summary = {}
     for difficulty in opponents:
         rows = [r for r in results if r["difficulty"] == difficulty]
@@ -431,25 +430,12 @@ def _review_move(record):
 
 
 def evaluate_round(directory, shared=None):
-    from .runtime.evaluation import round_results
-
     directory = Path(directory)
     manifest = json.loads((directory / "round.json").read_text(encoding="utf-8"))
     history = manifest.get("kind") == "history"
-    opponents = manifest["opponents"] if history else ("easy", "medium", "hard")
-    status = dict(
-        **manifest,
-        state="running",
-        round=directory.name,
-        pid=os.getpid(),
-        process_created=psutil.Process().create_time(),
-        completed=0,
-        total=manifest["games"] * len(opponents),
-        results=[],
-    )
+    opponents = manifest["opponents"] if history else SCHEDULED_OPPONENTS
+    status = round_status(directory, manifest, "running")
     ledger = directory / "results.jsonl"
-    status["results"] = round_results(directory)
-    status["completed"] = len(status["results"])
     if any(r.get("search_version") != SEARCH_VERSION for r in status["results"]):
         if status["completed"] == status["total"]:
             return True
@@ -626,7 +612,7 @@ def evaluate(args):
     torch.set_num_threads(1)
     device = device_for_bf16(args.device)
     model = load(args.checkpoint, device)
-    scripted = args.opponent in ("easy", "medium", "hard", "extreme")
+    scripted = args.opponent in (*SCHEDULED_OPPONENTS, "extreme")
     other = None if scripted else load(args.opponent, device)
     path = Path(args.output)
     path.parent.mkdir(parents=True, exist_ok=True)

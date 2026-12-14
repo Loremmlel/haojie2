@@ -106,18 +106,20 @@ function projectedAttacker(
 }
 function inspectionQueries(s: GamePosition, attributes: typeof getStats = getStats) {
   let deterministicAttack: boolean | undefined;
+  let index: ReturnType<typeof createPlacementQuery> | undefined;
+  const placement = () => (index ??= createPlacementQuery(s));
   return {
     attacks: createAttackQuery(s),
     deterministicAttack: () => (deterministicAttack ??= deterministicAttackPosition(s)),
     hutSpawns: new Map<Reaction, Point[]>(),
-    move: createMoveQuery(s),
+    move: createMoveQuery(s, placement),
     skill: createSkillInspectionQuery(s),
     charge: createChargeInspectionQuery(s),
     deployment: memoizePreparation((cardId: string | undefined) => {
       const card = deployCard(s, cardId);
       return template(card.kind, s.active, s.turns[s.active], { x: 1, y: 1 });
     }),
-    placement: memoizePreparation(() => createPlacementQuery(s)),
+    placement,
     attacker: memoizePreparation((id: string | undefined) => projectedAttacker(s, id, attributes)),
     transit: memoizePreparation(() => transitUnit(s)),
     fork: createPositionFork(s),
@@ -215,7 +217,7 @@ function prepareInspection(s: GamePosition, c: Command, queries?: InspectionQuer
       prepareDeploy(s, c);
       return true;
     case 'move':
-      return (queries ? queries.move(c) : prepareMove(s, c)).path !== undefined;
+      return queries ? queries.move(c) : prepareMove(s, c).path !== undefined;
     case 'clock':
       prepareClockRestore(s, c);
       break;
@@ -555,7 +557,7 @@ export function createCommandInspector(s: GamePosition, attributes: typeof getSt
                   ? queries.move.points(c)
                   : (() => {
                       const ghost = queries.deployment(c.cardId);
-                      const placement = queries.placement(undefined);
+                      const placement = queries.placement();
                       return ALL_CELLS.filter((to) => placement.canPlace(ghost, to, true)).map(
                         (point) => ({ point, complete: true }),
                       );

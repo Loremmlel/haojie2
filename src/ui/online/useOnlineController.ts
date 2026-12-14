@@ -131,8 +131,7 @@ export function useOnlineController(props: HaojieOnlineGameProps) {
     commandBlock,
     notify: presentation.setNotice,
     ownsReaction: !blocked && state.pending[0]?.owner === viewer,
-    canChooseHand: !blocked && state.active === viewer,
-    canChooseCustomSummon: !blocked && state.active === viewer,
+    canChooseCards: !blocked && state.active === viewer,
     revision: update.revision,
   });
   return {
@@ -150,7 +149,6 @@ export function useOnlineController(props: HaojieOnlineGameProps) {
       connection: props.connection,
       submitting,
       blocked,
-      revision: update.revision,
     },
   };
 }

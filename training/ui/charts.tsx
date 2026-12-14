@@ -7,7 +7,7 @@ export type Point = {
   [key: string]: number | boolean | null | undefined;
 };
 export type Series = { key: string; label: string; color: string };
-export type Sample = { t: number; raw: number; value: number } | null;
+type Sample = { t: number; raw: number; value: number } | null;
 
 /** 按真实时间间隔平滑；缺测和运行边界不连接。 */
 export function smooth(points: Point[], key: string, seconds: number): Sample[] {
@@ -69,7 +69,11 @@ const clock = (t: number, seconds = false) =>
     ...(seconds ? { second: '2-digit' as const } : {}),
   });
 
-function nearestSample(samples: Sample[], target: number) {
+function readSample(samples: Sample[], target: number | null) {
+  if (target == null) {
+    for (let i = samples.length - 1; i >= 0; i--) if (samples[i]) return samples[i];
+    return;
+  }
   let best: Exclude<Sample, null> | undefined;
   for (const p of samples) {
     if (!p) continue;
@@ -87,9 +91,9 @@ export function Chart({
   raw,
   unit = '',
   ceiling,
-  cursor: controlledCursor,
-  onCursorChange,
-  showTooltip = true,
+  cursor,
+  onCursorChange: setCursor,
+  showTooltip,
 }: {
   title: string;
   subtitle?: string;
@@ -99,20 +103,13 @@ export function Chart({
   raw: boolean;
   unit?: string;
   ceiling?: number;
-  cursor?: number | null;
-  onCursorChange?: (cursor: number | null) => void;
-  showTooltip?: boolean;
+  cursor: number | null;
+  onCursorChange: (cursor: number | null) => void;
+  showTooltip: boolean;
 }) {
   const container = useRef<HTMLDivElement>(null);
   const [size, setSize] = useState({ width: 520, height: 175 });
-  const [localCursor, setLocalCursor] = useState<number | null>(null);
   const [hidden, setHidden] = useState<string[]>([]);
-  const cursor = onCursorChange ? (controlledCursor ?? null) : localCursor;
-  const setCursor = (next: number | null | ((prev: number | null) => number | null)) => {
-    const resolved = typeof next === 'function' ? next(cursor) : next;
-    if (onCursorChange) onCursorChange(resolved);
-    else setLocalCursor(resolved);
-  };
 
   useEffect(() => {
     const observer = new ResizeObserver(([entry]) => {
@@ -133,14 +130,22 @@ export function Chart({
     () => series.map((s) => ({ ...s, samples: smooth(points, s.key, seconds) })),
     [points, series, seconds],
   );
-  const visible = data.filter((s) => !hidden.includes(s.key));
-  const values = visible.flatMap((s) =>
-    s.samples.flatMap((p) => (p ? [p.value, ...(raw ? [p.raw] : [])] : [])),
-  );
-  const magnitude = Math.max(...values, 0);
-  const target = (magnitude || 1) * 1.1;
-  const step = 10 ** Math.floor(Math.log10(target)) / 2;
-  const max = ceiling || (magnitude ? Math.ceil(target / step) * step : 1);
+  const { visible, hasValues, max } = useMemo(() => {
+    const visible = data.filter((s) => !hidden.includes(s.key));
+    // 24 小时的四组原始线和趋势线最多有 138240 个值，不能一起展开成函数参数。
+    let peak = 0;
+    let hasValues = false;
+    for (const { samples } of visible) {
+      for (const p of samples) {
+        if (!p) continue;
+        hasValues = true;
+        peak = Math.max(peak, p.value, raw ? p.raw : 0);
+      }
+    }
+    const target = (peak || 1) * 1.1;
+    const step = 10 ** Math.floor(Math.log10(target)) / 2;
+    return { visible, hasValues, max: ceiling || (peak ? Math.ceil(target / step) * step : 1) };
+  }, [data, hidden, raw, ceiling]);
   const start = points[0]?.t || 0;
   const end = Math.max(points.at(-1)?.t || 0, start + 1);
   const { width, height } = size;
@@ -164,6 +169,7 @@ export function Chart({
       .map((g) => (original ? `M${g.map((p) => p.join(',')).join('L')}` : curve(g)));
   };
   const activeTime = cursor == null ? null : start + cursor * (end - start);
+  const readings = new Map(data.map((s) => [s.key, readSample(s.samples, activeTime)]));
 
   return (
     <section className="chart-panel" aria-label={title}>
@@ -173,15 +179,12 @@ export function Chart({
           {subtitle && <span className="chart-sub">{subtitle}</span>}
         </div>
         <span className="unit">
-          {activeTime != null && values.length > 0 ? clock(activeTime, true) : unit}
+          {activeTime != null && hasValues ? clock(activeTime, true) : unit}
         </span>
       </div>
       <div className="legend">
         {data.map((s) => {
-          const read =
-            activeTime != null
-              ? nearestSample(s.samples, activeTime)?.value
-              : s.samples.filter((p) => p !== null).at(-1)?.value;
+          const read = readings.get(s.key)?.value;
           return (
             <button
               key={s.key}
@@ -217,9 +220,8 @@ export function Chart({
           }
           if (['ArrowLeft', 'ArrowRight'].includes(e.key)) {
             e.preventDefault();
-            setCursor((v) =>
-              Math.max(0, Math.min(1, (v ?? 1) + (e.key === 'ArrowLeft' ? -0.025 : 0.025))),
-            );
+            const step = e.key === 'ArrowLeft' ? -0.025 : 0.025;
+            setCursor(Math.max(0, Math.min(1, (cursor ?? 1) + step)));
           }
         }}
       >
@@ -269,20 +271,20 @@ export function Chart({
             />
           )}
         </svg>
-        {!values.length && (
+        {!hasValues && (
           <div className="chart-empty">
             {points.length ? '该阶段尚无有效观测' : '开始训练后，曲线将在这里生长'}
             <small>仅展示真实采样</small>
           </div>
         )}
-        {showTooltip && activeTime != null && values.length > 0 && (
+        {showTooltip && activeTime != null && hasValues && (
           <div
             className="chart-tooltip"
             style={{ left: Math.max(8, Math.min(width - 190, x(activeTime) + 12)) }}
           >
             <strong>{clock(activeTime, true)} · 原始 / 趋势</strong>
             {visible.map((s) => {
-              const nearest = nearestSample(s.samples, activeTime);
+              const nearest = readings.get(s.key);
               return (
                 <div key={s.key}>
                   {s.label}

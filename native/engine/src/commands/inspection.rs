@@ -162,7 +162,7 @@ impl Queries {
                     .or_insert_with(|| movement::move_source(s, u.fork(), catalog))
                     .as_ref()
                     .map_err(Clone::clone)?;
-                if movement::move_destination(s, source, to, catalog, Some(query))?.is_some() {
+                if movement::move_contains(s, source, to, catalog, query)? {
                     return Ok(());
                 }
             }

@@ -4,7 +4,7 @@ import copy
 import json
 import time
 from collections import defaultdict, deque
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 
 import numpy as np
@@ -26,14 +26,20 @@ ENDGAME_CAPACITY = 128
 
 
 class Trainer:
-    def __init__(self, directory, config, resume=False, *, initial_weights=None):
+    def __init__(self, directory, config: Config | dict, resume=False, *, initial_weights=None):
         self.directory = Path(directory).resolve()
+        path = self.directory / "checkpoint.pt"
+        if resume:
+            saved = torch.load(path, map_location="cpu", weights_only=False)
+            saved_config = Config.from_checkpoint(saved)
+        # 命令行只传覆盖项，配置与训练状态取自同一次读取的保存点。
+        if isinstance(config, dict):
+            config = replace(saved_config if resume else Config.fresh(), **config)
         self.config = config
         config.validate()
         self.directory.mkdir(parents=True, exist_ok=True)
         self.models = self.directory / "models"
         self.models.mkdir(exist_ok=True)
-        path = self.directory / "checkpoint.pt"
         self.rng = np.random.default_rng(config.seed)
         self.saved_workers = {}
         self.stats = defaultdict(int, commands=0, updates=0, completed=0, truncated=0)
@@ -61,8 +67,6 @@ class Trainer:
             "cuda_rng": None,
         }
         if resume:
-            saved = torch.load(path, map_location="cpu", weights_only=False)
-            saved_config = Config.from_checkpoint(saved)
             if any(getattr(config, k) != getattr(saved_config, k) for k in ("width", "layers", "heads")):
                 raise ValueError("续训架构必须与检查点一致")
             self.initial = {k: saved[k] for k in self.initial}

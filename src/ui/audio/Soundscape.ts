@@ -5,8 +5,8 @@ import type { GameEvent } from '../../engine';
  */
 export class Soundscape {
   private context: AudioContext | null = null;
-  play(events: GameEvent[], enabled: boolean): void {
-    if (!enabled || typeof window === 'undefined' || !window.AudioContext) return;
+  play(events: GameEvent[]): void {
+    if (typeof window === 'undefined' || !window.AudioContext) return;
     try {
       this.context ??= new AudioContext();
       void this.context.resume().catch(() => {});

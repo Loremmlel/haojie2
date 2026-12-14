@@ -16,7 +16,7 @@ import {
 import type { Intent } from './selection';
 import { advanceIntent, canChoose, commandFor, startIntent } from './selection';
 
-export interface InteractionSource {
+interface InteractionSource {
   state: GamePosition;
   current: () => GamePosition;
   /** 本地适配器同步返回提交后的局面；受控适配器在宿主更新前返回 null。 */
@@ -24,8 +24,7 @@ export interface InteractionSource {
   commandBlock: (c: Command) => string | null;
   notify: (message: string) => void;
   ownsReaction: boolean;
-  canChooseHand: boolean;
-  canChooseCustomSummon: boolean;
+  canChooseCards: boolean;
   beforeSelection?: () => void;
   /** 仅受控更新使未完成选点失效；本地连招保留原语义。 */
   revision?: number;
@@ -72,7 +71,7 @@ export function useGameInteraction(source: InteractionSource) {
     cancel();
     setChoiceCommand(null);
   }
-  function executeRun(c: Command) {
+  function run(c: Command, choiceConfirmed = false) {
     const api = latest.current;
     const blocked = api.commandBlock(c);
     if (blocked) {
@@ -81,6 +80,16 @@ export function useGameInteraction(source: InteractionSource) {
     }
     try {
       const before = api.current();
+      // 自选对话框确认后仍须按当前局面校验权限，包括选择保留随机时。
+      if (
+        !choiceConfirmed &&
+        api.canChooseCards &&
+        commandSummonPool(before, c) &&
+        canChooseSummon(before)
+      ) {
+        setChoiceCommand(c);
+        return;
+      }
       const next = api.submit(c);
       api.notify('');
       setCardId(null);
@@ -100,20 +109,6 @@ export function useGameInteraction(source: InteractionSource) {
       api.notify(e instanceof Error ? e.message : '操作失败，当前局面没有改变。');
     }
   }
-  function run(c: Command) {
-    const api = latest.current;
-    const blocked = api.commandBlock(c);
-    if (blocked) {
-      api.notify(blocked);
-      return;
-    }
-    const state = api.current();
-    if (api.canChooseCustomSummon && commandSummonPool(state, c) && canChooseSummon(state)) {
-      setChoiceCommand(c);
-      return;
-    }
-    executeRun(c);
-  }
   function chooseAction(a: ActionSpec) {
     const api = latest.current;
     if (api.commandBlock(a.command)) return;
@@ -131,7 +126,7 @@ export function useGameInteraction(source: InteractionSource) {
   function chooseCard(id: string) {
     const api = latest.current,
       state = api.current();
-    if (state.pending.length || !api.canChooseHand) return;
+    if (state.pending.length || !api.canChooseCards) return;
     const c = state.hands[state.active].find((v) => v.id === id);
     if (!c) return;
     setCardId(id);
@@ -195,7 +190,7 @@ export function useGameInteraction(source: InteractionSource) {
     cancelChoice: () => setChoiceCommand(null),
     confirmChoice: (c: Command) => {
       setChoiceCommand(null);
-      executeRun(c);
+      run(c, true);
     },
   };
 }

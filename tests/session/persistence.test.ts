@@ -189,6 +189,21 @@ test('旧版、损坏数值/图字段及增量记录篡改均被原子拒绝', (
   assert.throws(() => parseSession(JSON.stringify(malformed)));
 });
 
+test('运行时游标保留重做分支并校验后续命令，导出档始终核对完整路线', () => {
+  const start = createSession(createGame(7));
+  const first = dispatch(start, { type: 'summon' });
+  const end = dispatch(dispatch(first, { type: 'summon' }), { type: 'begin' });
+  const back = undo(undo(end));
+  const restored = parseSession(JSON.stringify(back));
+  assert.deepEqual(restored.present, first.present);
+  assert.deepEqual(redo(redo(restored)).present, end.present);
+
+  const forged = { ...sessionSave(end), cursor: 1, present: first.present };
+  assert.throws(() => parseSession(JSON.stringify(forged)), /当前局面不一致/);
+  back.record!.commands[2] = { type: 'move', x: -1 };
+  assert.throws(() => parseSession(JSON.stringify(back)), /命令参数/);
+});
+
 test('完整79步路线跨越60步缓存，紧凑存档重放、续玩和CLI共用结果', () => {
   const session = currentReplay();
   const text = serializeSession(session);

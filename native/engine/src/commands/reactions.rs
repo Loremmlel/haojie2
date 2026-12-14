@@ -1,22 +1,13 @@
 use crate::combat::{Options, perform};
 use crate::damage::{Source, alive, damage, kill, protected};
-use crate::geometry::{
-    Target, attack_path, can_place, distance, empty_for, inside, neighbors, targets,
-};
+use crate::geometry::{Target, attack_path, can_place, distance, empty_for, neighbors, targets};
 use crate::model::{Catalog, Command, Failure, Point, State, Unit, ensure};
-use crate::movement::{consume, finish, sync};
+use crate::movement::{can_enter, consume, finish, sync};
 use crate::resolution::{Resolution, add_unit, normalize_guards, template, terminal};
 use crate::shrines::point;
 use crate::stats::stats;
 use serde_json::json;
 
-fn can_enter(s: &State, u: &Unit, p: Point, catalog: &Catalog) -> bool {
-    if u.size > 1.0 {
-        can_place(s, u, p, catalog)
-    } else {
-        inside(p)
-    }
-}
 fn reachable_exit(s: &State, u: &Unit, steps: f64, catalog: &Catalog) -> bool {
     let mut queue = vec![(u.at(), 0)];
     let mut seen = vec![u.at()];

@@ -36,7 +36,7 @@ export function useGamePresentation(initialNotice = '') {
     playback.play(batch);
     if (sound) {
       audio.current ??= new Soundscape();
-      audio.current.play(batch, true);
+      audio.current.play(batch);
     }
   }
   return { notice, setNotice, events, effects: playback.batches, sound, setSound, clear, play };

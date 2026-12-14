@@ -2,6 +2,7 @@ import type { RefObject } from 'react';
 import { useRef } from 'react';
 import type { Session } from '../../engine';
 import { parseSession, serializeSession } from '../../engine';
+import { SAVE_SIZE_LIMIT } from '../../engine/session/recording';
 import { Icon } from '../shared/visuals';
 
 export function SaveTools({
@@ -18,7 +19,7 @@ export function SaveTools({
     try {
       const current = live.current;
       const blob = new Blob([serializeSession(current)], { type: 'application/json' });
-      if (blob.size > 24_000_000) throw new Error('存档超过24MB。');
+      if (blob.size > SAVE_SIZE_LIMIT) throw new Error('存档超过24MB。');
       const url = URL.createObjectURL(blob);
       const anchor = document.createElement('a');
       anchor.href = url;
@@ -33,7 +34,7 @@ export function SaveTools({
     const f = input.files?.[0];
     try {
       if (!f) return;
-      if (f.size > 24_000_000) throw new Error('存档超过24MB。');
+      if (f.size > SAVE_SIZE_LIMIT) throw new Error('存档超过24MB。');
       onImport(parseSession(await f.text()));
     } catch (e) {
       onError(e instanceof Error ? e.message : '载入失败。');

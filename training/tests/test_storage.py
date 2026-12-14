@@ -35,6 +35,25 @@ def sample(writer, step=1, winner=None):
 
 
 class StorageTests(unittest.TestCase):
+    def test_cli_resume_loads_once_and_only_overrides_current_options(self):
+        from training.haojie.__main__ import main
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = tiny_trainer_config(batch=5, seconds=60, games=3, updates=2)
+            original = Trainer(tmp, cfg, initial_weights=Network(tiny_config()).state_dict())
+            original.write_checkpoint(original.checkpoint_snapshot({}, original.initial))
+            argv = ["haojie", "run", "--directory", tmp, "--resume", "--games", "4"]
+            with (
+                patch("sys.argv", argv),
+                patch("training.haojie.runtime.memory_guard.MemoryGuard"),
+                patch("torch.load", wraps=torch.load) as load,
+                patch.object(Trainer, "run", autospec=True) as run,
+            ):
+                main()
+            load.assert_called_once()
+            restored = run.call_args.args[0].config
+            self.assertEqual(restored, tiny_trainer_config(batch=5, games=4))
+
     def test_proof_flag_survives_replay(self):
         writer = GameBuffer({"id": 15})
         options = (np.zeros((2, ACTION_FEATURES), np.float32), np.zeros((2, 22), np.int32),

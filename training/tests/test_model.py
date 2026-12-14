@@ -7,15 +7,13 @@ from unittest.mock import Mock
 import numpy as np
 import torch
 
-from training.haojie.native import ACTION_FEATURES, RELATION_WIDTH
+from training.haojie.native import ACTION_FEATURES, RELATION_WIDTH, Environment, FrozenHead
 from training.haojie.model import (
-    EntityWDLNetwork,
     Network,
     collate_states,
     collate_options,
     expectation,
 )
-from training.haojie.native import Environment
 from training.haojie.native_pool import NativePool, PackedInputs
 from training.haojie.runtime.compute import Compute
 from training.haojie.runtime.config import Config
@@ -24,7 +22,21 @@ from training.haojie.runtime.storage import GameBuffer, Replay, TrainingSample
 from training.tests.helpers import legacy_inputs, make_compute, tiny_config
 
 
-from training.haojie.native import FrozenHead
+def graph_inputs(gen, b, n, m, *, mark_records=False):
+    device = gen.device
+    states = torch.randn(b, n, 128, device=device, dtype=torch.bfloat16, generator=gen)
+    mask = torch.ones(b, n, device=device, dtype=torch.bool)
+    records = torch.randn(b, m, 128, device=device, dtype=torch.bfloat16, generator=gen)
+    rmask = torch.ones(b, m, device=device, dtype=torch.bool)
+    owners = torch.zeros(b, m, device=device, dtype=torch.long)
+    sids = torch.zeros(b, n, 3, device=device, dtype=torch.long)
+    rids = torch.zeros(b, m, 3, device=device, dtype=torch.long)
+    if mark_records and m:
+        rids[:, ::2, 0] = 4
+    rels = torch.randn(
+        b, n, n, RELATION_WIDTH, device=device, dtype=torch.bfloat16, generator=gen
+    )
+    return states, mask, records, rmask, owners, sids, rids, rels
 
 
 class ModelTests(unittest.TestCase):
@@ -304,7 +316,7 @@ class ModelTests(unittest.TestCase):
         self.assertTrue(all(p.dtype == torch.bfloat16 for p in frozen.parameters()))
 
     def test_slot_roles_mask_counts_dropout(self):
-        net = EntityWDLNetwork(tiny_config(32)).eval()
+        net = Network(tiny_config(32)).eval()
         self.assertEqual(net.description()["format"], "entity-wdl-v9.3")
         self.assertEqual(net.kind_table.shape, (128, 16))
         self.assertEqual(net.kind_table.dtype, torch.bfloat16)
@@ -400,42 +412,23 @@ class ModelTests(unittest.TestCase):
 
     def test_state_graphs_match_eager_across_padded_buckets_and_publish(self):
         if not torch.cuda.is_available():
-            return
+            self.skipTest("需要 CUDA 环境验证 CUDA Graph 分桶与发布")
         from training.haojie.runtime.state_graph import StateGraphs
         device = torch.device("cuda")
         model = Network(tiny_config(32)).to(device).eval()
         graphs = StateGraphs(model, max_graphs=2)
         gen = torch.Generator(device=device).manual_seed(77)
 
-        def make_inputs(b, n, m):
-            states = torch.randn(
-                b, n, 128, device=device, dtype=torch.bfloat16, generator=gen
-            )
-            mask = torch.ones(b, n, device=device, dtype=torch.bool)
-            records = torch.randn(
-                b, m, 128, device=device, dtype=torch.bfloat16, generator=gen
-            )
-            rmask = torch.ones(b, m, device=device, dtype=torch.bool)
-            owners = torch.zeros(b, m, device=device, dtype=torch.long)
-            sids = torch.zeros(b, n, 3, device=device, dtype=torch.long)
-            rids = torch.zeros(b, m, 3, device=device, dtype=torch.long)
-            if m:
-                rids[:, ::2, 0] = 4
-            rels = torch.randn(
-                b, n, n, RELATION_WIDTH, device=device, dtype=torch.bfloat16, generator=gen
-            )
-            return states, mask, records, rmask, owners, sids, rids, rels
-
         with torch.inference_mode():
             # 先跑大尺寸写满桶内全部位置，再跑同桶更小尺寸，验证 padding 零污染。
-            for b, n, m, roots in (
-                (16, 32, 32, 12),
-                (11, 24, 24, 7),
-                (6, 16, 0, 6),
-                (4, 16, 0, 0),
-                (16, 48, 64, 8),
+            for b, n, m in (
+                (16, 32, 32),
+                (11, 24, 24),
+                (6, 16, 0),
+                (4, 16, 0),
+                (16, 48, 64),
             ):
-                tensors = make_inputs(b, n, m)
+                tensors = graph_inputs(gen, b, n, m, mark_records=True)
                 ref_ctx, ref_v, ref_aux = model.evaluate(*tensors)
                 bucket = (
                     (16, 32, 32)
@@ -452,7 +445,7 @@ class ModelTests(unittest.TestCase):
                 torch.testing.assert_close(got_ctx[0], ref_ctx[0], atol=1e-2, rtol=1e-2)
                 torch.testing.assert_close(got_ctx[1], ref_ctx[1], atol=1e-2, rtol=1e-2)
             self.assertEqual(len(graphs.buckets), 2)
-            evicted = make_inputs(16, 32, 32)
+            evicted = graph_inputs(gen, 16, 32, 32, mark_records=True)
             self.assertIsNone(graphs.evaluate(evicted, (16, 32, 32)))
             self.assertIsNotNone(graphs.evaluate(evicted, (16, 32, 32)))
             self.assertEqual(graphs.stats.counts["recapture"], 1)
@@ -491,31 +484,14 @@ class ModelTests(unittest.TestCase):
                 if block["state"] != "inactive"
             ]
 
-        def make_inputs(b, n, m):
-            states = torch.randn(
-                b, n, 128, device=device, dtype=torch.bfloat16, generator=gen
-            )
-            mask = torch.ones(b, n, device=device, dtype=torch.bool)
-            records = torch.randn(
-                b, m, 128, device=device, dtype=torch.bfloat16, generator=gen
-            )
-            rmask = torch.ones(b, m, device=device, dtype=torch.bool)
-            owners = torch.zeros(b, m, device=device, dtype=torch.long)
-            sids = torch.zeros(b, n, 3, device=device, dtype=torch.long)
-            rids = torch.zeros(b, m, 3, device=device, dtype=torch.long)
-            rels = torch.randn(
-                b, n, n, RELATION_WIDTH, device=device, dtype=torch.bfloat16, generator=gen
-            )
-            return states, mask, records, rmask, owners, sids, rids, rels
-
         initial_ws = active_workspace_blocks()
         self.assertTrue(initial_ws)
         with torch.inference_mode():
             # 填满 2 个桶后再捕获新桶触发 LRU 淘汰与 empty_cache，验证存活旧图仍共用原工作区且回放正确。
-            t1 = make_inputs(12, 64, 384)
-            t2 = make_inputs(12, 96, 512)
-            t3 = make_inputs(12, 64, 512)
-            t4 = make_inputs(12, 80, 384)
+            t1 = graph_inputs(gen, 12, 64, 384)
+            t2 = graph_inputs(gen, 12, 96, 512)
+            t3 = graph_inputs(gen, 12, 64, 512)
+            t4 = graph_inputs(gen, 12, 80, 384)
             for tensors in (t1, t2, t3):
                 self.assertIsNone(
                     graphs.evaluate(

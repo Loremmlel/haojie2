@@ -5,10 +5,12 @@ import { pieceById } from '../runtime/position';
 import { allegiance, getStats, passive, piercing, hasWeapon } from './state';
 import type { AttackDirection, GamePosition, Player, Point, Target, Unit } from '../types';
 export const WIDTH = 9;
-export const ALL_CELLS: Point[] = Array.from({ length: 117 }, (_, i) => ({
-  x: (i % 9) + 1,
-  y: Math.floor(i / 9) + 1,
-}));
+const index = (p: Point) => (p.y - 1) * WIDTH + p.x - 1;
+const gridPoint = (cell: number): Point => ({
+  x: (cell % WIDTH) + 1,
+  y: Math.floor(cell / WIDTH) + 1,
+});
+export const ALL_CELLS: Point[] = Array.from({ length: 117 }, (_, i) => gridPoint(i));
 export const other = (p: Player): Player => (p === 1 ? 2 : 1);
 export const basePoint = (p: Player): Point => ({ x: 5, y: p === 1 ? 1 : 13 });
 export const inside = (p: Point) =>
@@ -106,7 +108,7 @@ export function createPlacementQuery(s: GamePosition) {
     rows: {},
   };
   for (const v of s.units) {
-    for (const p of cells(v)) if (inside(p)) context.occupants[(p.y - 1) * 9 + p.x - 1].push(v);
+    for (const p of cells(v)) if (inside(p)) context.occupants[index(p)].push(v);
     const owner = allegiance(s, v);
     if (owner) {
       context.friends[owner].push(v);
@@ -140,8 +142,7 @@ function placement(
   ignore: string[],
   context?: PlacementContext,
 ): boolean {
-  const occupied = (p: Point) =>
-    context ? context.occupants[(p.y - 1) * 9 + p.x - 1] : occupants(s, p);
+  const occupied = (p: Point) => (context ? context.occupants[index(p)] : occupants(s, p));
   const footprint = cells({ kind: u.kind, size: u.size, x: at.x, y: at.y });
   if (footprint.some((p) => !inside(p) || equal(p, basePoint(1)) || equal(p, basePoint(2))))
     return false;
@@ -218,6 +219,23 @@ export const neighbors = (p: Point): Point[] =>
     { x: p.x - 1, y: p.y },
   ].filter(inside);
 
+/** 对应 Rust neighbor_cell，按下、上、右、左返回格号，越界返回 -1。 */
+function neighborCell(cell: number, dir: number): number {
+  if (dir === 0) return cell < 12 * WIDTH ? cell + WIDTH : -1;
+  if (dir === 1) return cell >= WIDTH ? cell - WIDTH : -1;
+  if (dir === 2) return cell % WIDTH < WIDTH - 1 ? cell + 1 : -1;
+  return cell % WIDTH ? cell - 1 : -1;
+}
+function gridPath(parent: Int16Array, cell: number, end?: number): Point[] {
+  const points = end === undefined ? [] : [gridPoint(end)];
+  for (;;) {
+    points.push(gridPoint(cell));
+    if (parent[cell] === cell) break;
+    cell = parent[cell];
+  }
+  return points.reverse();
+}
+
 /**
  * 同一来源的所有落点共用一棵广搜树；格号、前驱和距离是紧凑数值缓冲。
  * 保留旧的下/上/右/左入队顺序及分数距离上界，只在取出可行路径时分配坐标。
@@ -227,11 +245,7 @@ function movementField(u: Unit, limit: number, straight: boolean, place: (p: Poi
   const parent = new Int16Array(117).fill(-1);
   const depth = new Int16Array(117);
   const queue = new Int16Array(117);
-  const source = (u.y - 1) * WIDTH + u.x - 1;
-  const pointAt = (cell: number): Point => ({
-    x: (cell % WIDTH) + 1,
-    y: Math.floor(cell / WIDTH) + 1,
-  });
+  const source = index(u);
   if (inside(u)) {
     parent[source] = source;
     queue[0] = source;
@@ -239,11 +253,11 @@ function movementField(u: Unit, limit: number, straight: boolean, place: (p: Poi
     for (let head = 0; head < tail; head++) {
       const cell = queue[head];
       if (straight ? depth[cell] >= 3 : depth[cell] >= limit) continue;
-      const at = pointAt(cell);
-      for (const p of neighbors(at)) {
-        if (straight && p.x !== u.x && p.y !== u.y) continue;
-        const next = (p.y - 1) * WIDTH + p.x - 1;
-        if (parent[next] !== -1 || !place(p)) continue;
+      for (let dir = 0; dir < 4; dir++) {
+        const next = neighborCell(cell, dir);
+        if (next < 0 || parent[next] !== -1) continue;
+        const p = gridPoint(next);
+        if ((straight && p.x !== u.x && p.y !== u.y) || !place(p)) continue;
         parent[next] = cell;
         depth[next] = depth[cell] + 1;
         queue[tail++] = next;
@@ -252,21 +266,10 @@ function movementField(u: Unit, limit: number, straight: boolean, place: (p: Poi
   }
   const has = (to: Point): boolean => {
     if (!inside(to) || equal(u, to)) return false;
-    const cell = (to.y - 1) * WIDTH + to.x - 1;
+    const cell = index(to);
     return parent[cell] !== -1 && (!straight || depth[cell] === 3);
   };
-  const path = (to: Point): Point[] | null => {
-    if (!has(to)) return null;
-    let cell = (to.y - 1) * WIDTH + to.x - 1;
-    const path: Point[] = [];
-    while (cell !== source) {
-      path.push(pointAt(cell));
-      cell = parent[cell];
-    }
-    path.push({ x: u.x, y: u.y });
-    path.reverse();
-    return path;
-  };
+  const path = (to: Point) => (has(to) ? gridPath(parent, index(to)) : null);
   return Object.assign(path, { has });
 }
 export function movementPath(
@@ -443,7 +446,6 @@ type AttackBlockers = { blocked?: Uint8Array };
  * 敌方占位可作终点但不入队，敌方基地仍封锁；保留多格起点、原格和分数上界。
  */
 export function createPointAttackQuery(s: GamePosition, u: Unit, limit: number) {
-  const index = (p: Point) => (p.y - 1) * WIDTH + p.x - 1;
   const blocked = new Uint8Array(117),
     reached = new Uint8Array(117),
     depth = new Int16Array(117).fill(-1),
@@ -465,15 +467,8 @@ export function createPointAttackQuery(s: GamePosition, u: Unit, limit: number) 
       n = depth[cell];
     if (n >= limit) continue;
     for (let dir = 0; dir < 4; dir++) {
-      if (
-        (dir === 0 && cell >= 108) ||
-        (dir === 1 && cell < 9) ||
-        (dir === 2 && cell % 9 === 8) ||
-        (dir === 3 && cell % 9 === 0)
-      )
-        continue;
-      const next = cell + (dir === 0 ? 9 : dir === 1 ? -9 : dir === 2 ? 1 : -1);
-      if (next === enemyBase) continue;
+      const next = neighborCell(cell, dir);
+      if (next < 0 || next === enemyBase) continue;
       reached[next] = 1;
       if (blocked[next] || depth[next] !== -1) continue;
       depth[next] = n + 1;
@@ -503,11 +498,6 @@ function attackSearch(
     )
   )
     return result;
-  const index = (p: Point) => (p.y - 1) * WIDTH + p.x - 1;
-  const point = (cell: number): Point => ({
-    x: (cell % WIDTH) + 1,
-    y: Math.floor(cell / WIDTH) + 1,
-  });
   const ends = new Uint8Array(117);
   let blocked: Uint8Array;
   for (const p of endCells) if (inside(p)) ends[index(p)] = 1;
@@ -541,46 +531,30 @@ function attackSearch(
     parent[cell] = cell;
     queue[tail++] = cell;
   }
-  const path = (cell: number, end?: number) => {
-    const points: Point[] = end === undefined ? [] : [point(end)];
-    for (;;) {
-      points.push(point(cell));
-      if (parent[cell] === cell) break;
-      cell = parent[cell];
-    }
-    return points.reverse();
-  };
   for (let head = 0; head < tail; head++) {
     const cell = queue[head],
       n = depth[cell];
     if (!allRoutes && ends[cell]) {
-      result.best = path(cell);
+      result.best = gridPath(parent, cell);
       return result;
     }
     if (n >= limit || (!allRoutes && n >= fallbackDepth)) continue;
     for (let dir = 0; dir < 4; dir++) {
-      if (
-        (dir === 0 && cell >= 108) ||
-        (dir === 1 && cell < 9) ||
-        (dir === 2 && cell % 9 === 8) ||
-        (dir === 3 && cell % 9 === 0)
-      )
-        continue;
-      const next = cell + (dir === 0 ? 9 : dir === 1 ? -9 : dir === 2 ? 1 : -1);
-      if (blocked[next]) continue;
+      const next = neighborCell(cell, dir);
+      if (next < 0 || blocked[next]) continue;
       if (ends[next]) {
         if (allRoutes) {
           if (!(directions & (1 << dir))) {
             directions |= 1 << dir;
             result.routes.push({
               direction: dir === 0 ? 'down' : dir === 1 ? 'up' : dir === 2 ? 'right' : 'left',
-              path: path(cell, next),
+              path: gridPath(parent, cell, next),
             });
             if (directions === 15) return result;
           }
         } else {
           if (result.best === null) {
-            result.best = path(cell, next);
+            result.best = gridPath(parent, cell, next);
             fallbackDepth = n + 1;
           }
           if (
@@ -589,7 +563,7 @@ function attackSearch(
             t.unit.silenced ||
             (t.owner === 1 ? dir === 1 : dir === 0)
           ) {
-            result.best = path(cell, next);
+            result.best = gridPath(parent, cell, next);
             return result;
           }
         }

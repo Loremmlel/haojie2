@@ -2,29 +2,14 @@ import assert from 'node:assert/strict';
 import { rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { build } from 'esbuild';
+import { buildPreview } from '../../../scripts/vfx/build-preview.mjs';
 import { gameplayScenarios } from '../fixtures/scenarios.ts';
 import { maybeScreenshot, openFile, testContext } from '../support/harness.mjs';
 
 export async function run({ browser, screenshotDir, record, errors, network, trackPage }) {
   // 在内存中打包特效工坊，仅写入临时目录并在结束时清理。
-  const previewBuild = await build({
-    entryPoints: ['scripts/vfx/preview.tsx'],
-    bundle: true,
-    write: false,
-    outdir: 'vfx',
-    format: 'iife',
-    platform: 'browser',
-    minify: true,
-    define: { 'process.env.NODE_ENV': '"production"' },
-  });
-  const css = previewBuild.outputFiles.find((f) => f.path.endsWith('.css')).text;
-  const js = previewBuild.outputFiles.find((f) => f.path.endsWith('.js')).text;
   const previewFile = join(tmpdir(), `haojie-vfx-preview-${process.pid}.html`);
-  await writeFile(
-    previewFile,
-    `<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>浩劫 · 特效工坊</title><style>body{margin:0}${css}</style><div id="root"></div><script>${js.replace(/<\/script/gi, '<\\/script')}</script></html>`,
-  );
+  await writeFile(previewFile, await buildPreview());
 
   const archerScenario = gameplayScenarios().archer;
   const context = await testContext(

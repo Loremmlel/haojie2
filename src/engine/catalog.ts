@@ -20,6 +20,9 @@ export const COMBAT_RULES = {
   goldSpellChance: 1 / 5,
   littleGoldImmunity: 1 / 2,
 } as const;
+// 普通和终极池的法术、武器没有独立的棋盘属性。神龛装备使用各自的属性。
+const NO_UNIT_STATS = { attack: 0, health: 0, range: 0, actions: 0, move: 0 };
+
 /** 规则属性与界面图鉴的唯一来源；分数属性保留精确数值。 */
 export const CATALOG: Definition[] = [
   {
@@ -145,11 +148,7 @@ export const CATALOG: Definition[] = [
     name: '爆弹',
     glyph: '爆',
     role: '法术',
-    attack: 0,
-    health: 0,
-    range: 0,
-    actions: 0,
-    move: 0,
+    ...NO_UNIT_STATS,
     description:
       '选择一个完整2×2区域，对其中所有目标造成20伤害，包括双方随从与基地。每个大体型随从只受伤一次。',
     spell: 4,
@@ -272,11 +271,7 @@ export const CATALOG: Definition[] = [
     keywordReferences: { 免疫所有伤害: 'immune' },
     glyph: '御',
     role: '法术',
-    attack: 0,
-    health: 0,
-    range: 0,
-    actions: 0,
-    move: 0,
+    ...NO_UNIT_STATS,
     description:
       '抽取金身时只有1/5概率获得金身，否则变为小金耶。使一个友方直到其下回合开始免疫所有伤害与所有敌方技能、法术，包括死吧！和策反。己方献祭等非伤害效果不受阻止。',
     spell: 100,
@@ -302,11 +297,7 @@ export const CATALOG: Definition[] = [
     keywordReferences: { 金身: 'immune' },
     glyph: '灭',
     role: '法术',
-    attack: 0,
-    health: 0,
-    range: 0,
-    actions: 0,
-    move: 0,
+    ...NO_UNIT_STATS,
     description:
       '施放当回合无效；使一友方在下个实际己方回合命中的首个敌方随从立即死亡，绕过所有名刀保护。不能处决基地；金身可免疫。冲锋号令不能提前生效，效果在该己方回合结束后失效。',
     spell: 7,
@@ -362,11 +353,7 @@ export const CATALOG: Definition[] = [
     keywordReferences: { 金身: 'immune', 策反: 'convert' },
     glyph: '易',
     role: '法术',
-    attack: 0,
-    health: 0,
-    range: 0,
-    actions: 0,
-    move: 0,
+    ...NO_UNIT_STATS,
     description:
       '施放当回合无效；使一友方在下个实际己方回合首次以攻击本身对敌方随从造成正伤害时，将存活目标变为友方。零伤害或被免伤不触发、不消耗策反；投石标记爆炸不计作攻击本身的伤害。金身免疫；不能对友方大肉比施放此法术，但敌方大肉比可以被策反。基地不能被策反。新友方本回合疲劳，下一个己方回合即可行动（独行侠也不额外多休息）。冲锋号令不能提前生效；未触发的策反在该己方回合结束后失效。',
     spell: 3,
@@ -406,11 +393,7 @@ export const CATALOG: Definition[] = [
     name: '重铸',
     glyph: '铸',
     role: '法术',
-    attack: 0,
-    health: 0,
-    range: 0,
-    actions: 0,
-    move: 0,
+    ...NO_UNIT_STATS,
     description:
       '立即额外召唤一次；或消灭两个当前生命不少于各自一半生命上限的友方随从，额外召唤两次。新随从仍必须当回合部署。',
     spell: 7,
@@ -518,11 +501,7 @@ export const CATALOG: Definition[] = [
     name: '寒冰法杖',
     glyph: '冰',
     role: '武器',
-    attack: 0,
-    health: 0,
-    range: 0,
-    actions: 0,
-    move: 0,
+    ...NO_UNIT_STATS,
     description:
       '法师专用，装备后射程+1。攻击命中敌方随从后冰冻两回合：不能行动，每回合结束扣5血；仍属原阵营，友方攻击可穿过，常驻光环和被动依然生效，万法真君的反制除外。法师名单：路障小法师、大法师、改判小法师、灵魂法师、溟界小法师、击退法师、万法真君、法力之泉。',
     weapon: 15,
@@ -579,11 +558,7 @@ export const CATALOG: Definition[] = [
     name: '烈焰风暴',
     glyph: '焰',
     role: '终极法术',
-    attack: 0,
-    health: 0,
-    range: 0,
-    actions: 0,
-    move: 0,
+    ...NO_UNIT_STATS,
     description:
       '选择任一完整横排或竖排，立即对敌方及中立的每个覆盖格造成20伤害，友方不受伤；下个己方回合开始对同一行/列再造成20伤害，按当时占位重新判定。',
     spell: 6,
@@ -607,11 +582,7 @@ export const CATALOG: Definition[] = [
     name: '弑君',
     glyph: '弑',
     role: '武器',
-    attack: 0,
-    health: 0,
-    range: 0,
-    actions: 0,
-    move: 0,
+    ...NO_UNIT_STATS,
     description:
       '装备者+5攻击、+25生命上限（不立即治疗）。每个己方回合第一次攻击造成的实际伤害获得100%吸血。',
     weapon: 8,
@@ -697,11 +668,7 @@ export const CATALOG: Definition[] = [
     keywordReferences: { 额外执行一次攻击操作: 'extra-attack' },
     glyph: '靴',
     role: '武器',
-    attack: 0,
-    health: 0,
-    range: 0,
-    actions: 0,
-    move: 0,
+    ...NO_UNIT_STATS,
     description:
       '装备者完成移动后，可额外执行一次攻击操作，攻击次数仍按自身第四属性。一次移动操作只触发一次。',
     weapon: 8,
@@ -712,11 +679,7 @@ export const CATALOG: Definition[] = [
     name: '冲锋号令',
     glyph: '号',
     role: '终极法术',
-    attack: 0,
-    health: 0,
-    range: 0,
-    actions: 0,
-    move: 0,
+    ...NO_UNIT_STATS,
     description:
       '使一友方随从独立于战场提前进入自己的下回合：刷新操作，推进其独立效果时钟、部署疲劳与已存蓄力。不提前触发死吧！或策反，也不刷新改判或虹吸次数；这些使用实际回合计时。储存限制8个己方回合，包含抽到的回合。',
     spell: 8,
@@ -848,11 +811,7 @@ export const CATALOG: Definition[] = [
     keywordReferences: { 攻击力始终等于它当前的生命值: 'inner-fire' },
     glyph: '心',
     role: '终极法术',
-    attack: 0,
-    health: 0,
-    range: 0,
-    actions: 0,
-    move: 0,
+    ...NO_UNIT_STATS,
     description:
       '使任一随从的攻击力始终等于它当前的生命值，随生命变化实时更新。可指定敌方；负面法术免疫仍可拦截。',
     spell: 6,
@@ -878,11 +837,7 @@ export const CATALOG: Definition[] = [
     name: '炎魔之心',
     glyph: '炎',
     role: '武器',
-    attack: 0,
-    health: 0,
-    range: 0,
-    actions: 0,
-    move: 0,
+    ...NO_UNIT_STATS,
     description:
       '非法师可装备，+5当前与最大生命，免疫冰冻。保留原有攻击路径和攻击/治疗模式；伤害攻击可逐格自选一条不超过射程的四向路径（可转弯），对路径上的每个敌方单位攻击一次并附加灼烧。不自动延长至满射程，敌方基地不可穿过。具有冲锋的随从部署当回合不可装备。3张未装备的炎魔之心可合成炎魔之王。',
     weapon: 10,
@@ -901,9 +856,6 @@ export const CATALOG: Definition[] = [
     description:
       '3张未装备炎魔之心在己方回合开始合成。不能主动攻击；沉默移除此限制，之后可正常攻击。每个己方回合结束，对以自身为中心13×13内当前生命最高的敌方造成80技能伤害，不受路径阻挡；命中格的敌方叠放者均受击，上下左右四格只对敌方溅射10，大体型按各覆盖格分别受伤。半速移动需蓄力。',
   },
-];
-// 合成结果不进入任何随机召唤池。
-CATALOG.push(
   {
     id: 'sage',
     tier: 'derived',
@@ -975,7 +927,7 @@ CATALOG.push(
     description:
       '3名法术反制小法师合成。法师单位。敌方释放法术时有2/3概率反制，法术消耗但无效；成功时自身生命上限和当前生命各+15。多个反制来源按入场顺序独立尝试，首个成功后停止，只有成功来源成长。沉默或冰冻时不反制。',
   },
-);
+];
 // 神龛身份独立于普通和终极随机召唤池。
 export const SHRINE_POOL: Kind[] = Array.from({ length: 16 }, (_, i) => `s${i + 1}` as Kind);
 export const FLAG_CELLS: Point[] = [

@@ -6,6 +6,10 @@ import type { Command, GameState } from '../types';
 import type { MatchSettings } from '../../match/settings';
 import { createSession, validState, type Session } from './history';
 
+export const HISTORY_LIMIT = 60;
+export const SAVE_SIZE_LIMIT = 24_000_000;
+const COMMAND_LIMIT = 100_000;
+
 export interface CommandRecord {
   ruleset: string;
   origin: 'opening' | 'position';
@@ -65,8 +69,7 @@ export function restoreRecord(record: CommandRecord, match?: MatchSettings): Ses
       humanAnchor = present;
       humanAnchorCursor = i;
     }
-    past.push(present);
-    if (past.length > 60) past.shift();
+    if (record.cursor - i <= HISTORY_LIMIT) past.push(present);
     present = applyCommand(present, record.commands[i]);
   }
   return {
@@ -98,9 +101,9 @@ export function sessionSave(session: Session): RecordedSave {
 
 export function serializeSession(session: Session): string {
   const save = sessionSave(session);
-  ensure(save.commands.length <= 100_000, '命令记录超过10万步，无法导出为当前存档格式。');
+  ensure(save.commands.length <= COMMAND_LIMIT, '命令记录超过10万步，无法导出为当前存档格式。');
   const text = JSON.stringify(save);
-  ensure(text.length <= 24_000_000, '存档超过24MB，无法导出为当前存档格式。');
+  ensure(text.length <= SAVE_SIZE_LIMIT, '存档超过24MB，无法导出为当前存档格式。');
   return text;
 }
 
@@ -108,61 +111,32 @@ export function serializeSession(session: Session): string {
  * 不可信存档在替换会话之前完成结构、命令、规则版本及完整终态校验。
  * 旧规则记录不能静默套用新规则；恢复续玩缓存与校验使用同一次顺序重放。
  */
-export function parseRecordedSave(value: RecordedSave): Session {
-  ensure(value.ruleset === RULESET_ID, '存档规则版本与当前游戏不匹配，请使用对应版本打开。');
-  ensure(value.origin === 'opening' || value.origin === 'position', '存档记录起点无效。');
-  ensure(validState(value.initial) && validState(value.present), '存档局面损坏。');
+export function parseRecordedSave(value: RecordedSave | Session): Session {
+  const record = value.format === 'haojie-record-v1' ? value : value.record;
+  ensure(record, '存档命令游标损坏。');
+  const { ruleset, origin, initial, commands } = record;
+  ensure(ruleset === RULESET_ID, '存档规则版本与当前游戏不匹配，请使用对应版本打开。');
+  ensure(origin === 'opening' || origin === 'position', '存档记录起点无效。');
+  ensure(validState(initial) && validState(value.present), '存档局面损坏。');
+  ensure(Array.isArray(commands) && commands.length <= COMMAND_LIMIT, '存档命令记录无效或过长。');
+  // 只有运行时会话有重做分支。导出文件必须重放到底，不能接受额外的游标字段。
+  const cursor = value.format === 'haojie-record-v1' ? commands.length : value.record!.cursor;
   ensure(
-    Array.isArray(value.commands) && value.commands.length <= 100_000,
-    '存档命令记录无效或过长。',
+    Number.isSafeInteger(cursor) && cursor >= 0 && cursor <= commands.length,
+    '存档命令游标损坏。',
   );
-  const commands = value.commands.map(parseCommand);
-  if (value.origin === 'opening')
+  if (origin === 'opening')
     ensure(
-      stateText(value.initial) === stateText(createGame(value.initial.seed, value.initial.mode)),
+      stateText(initial) === stateText(createGame(initial.seed, initial.mode)),
       '存档开局与种子不一致。',
     );
   const session = restoreRecord(
-    {
-      ruleset: value.ruleset,
-      origin: value.origin,
-      initial: value.initial,
-      commands,
-      cursor: commands.length,
-    },
+    { ruleset, origin, initial, commands: commands.map(parseCommand), cursor },
     value.match,
   );
   ensure(
     stateText(session.present) === stateText(value.present),
     '存档命令记录与当前局面不一致，文件可能损坏。',
   );
-  return session;
-}
-
-/** 兼容内部会话JSON；缓存不可替代命令验证，重做只留在运行时。 */
-export function parseRuntimeRecord(value: Session): Session {
-  const record = value.record!;
-  ensure(
-    record &&
-      Number.isSafeInteger(record.cursor) &&
-      Array.isArray(record.commands) &&
-      record.cursor >= 0 &&
-      record.cursor <= record.commands.length &&
-      record.commands.length <= 100_000,
-    '存档命令游标损坏。',
-  );
-  const commands = record.commands.map(parseCommand);
-  const session = parseRecordedSave({
-    format: 'haojie-record-v1',
-    ruleset: record.ruleset,
-    origin: record.origin,
-    initial: record.initial,
-    commands: commands.slice(0, record.cursor),
-    present: value.present,
-    match: value.match,
-  });
-  session.record = { ...session.record!, commands, cursor: record.cursor };
-  if (record.cursor < commands.length)
-    session.future = [applyCommand(session.present, commands[record.cursor])];
   return session;
 }

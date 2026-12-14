@@ -23,6 +23,8 @@ def main():
             "--" + field.name.replace("_", "-"),
             type=field.type,
         )
+    # 这些上限只约束本次运行，续训默认不继承上一次的停止条件。
+    run.set_defaults(seconds=0, games=0, updates=0)
     evaluate = commands.add_parser("evaluate")
     evaluate.add_argument("--checkpoint", required=True)
     evaluate.add_argument(
@@ -74,34 +76,21 @@ def execute(parser, args, guard=None):
     if args.command == "run":
         from .runtime.trainer import Trainer
 
-        if args.resume:
-            import torch
-
-            saved = torch.load(
-                Path(args.directory) / "checkpoint.pt",
-                map_location="cpu",
-                weights_only=False,
-            )
-            config = Config.from_checkpoint(saved)
-            config.seconds = config.games = config.updates = 0
-            del saved
-        else:
-            config = Config.fresh()
-        for field in fields(Config):
-            value = getattr(args, field.name)
-            if value is not None:
-                setattr(config, field.name, value)
+        overrides = {
+            field.name: value
+            for field in fields(Config)
+            if (value := getattr(args, field.name)) is not None
+        }
         initial = None
         if args.init_weights:
             from .evaluation import read_weights
+            from .model import Network
 
             initial = read_weights(args.init_weights)
-            from .model import Network
             for name, size in zip(("width", "layers", "heads"), initial[Network.architecture_key].tolist()):
-                if getattr(args, name) not in (None, size):
+                if overrides.setdefault(name, size) != size:
                     parser.error(f"--{name} 与导入权重不匹配")
-                setattr(config, name, size)
-        trainer = Trainer(args.directory, config, args.resume, initial_weights=initial)
+        trainer = Trainer(args.directory, overrides, args.resume, initial_weights=initial)
         trainer.memory_guard = guard
         if args.control_stdin:
             import sys

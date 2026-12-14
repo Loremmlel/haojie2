@@ -21,6 +21,7 @@ export function useGameController(props: HaojieGameProps) {
   const [modal, setModal] = useState<GameModal>(null);
   const [referenceOpen, setReferenceOpen] = useState(false);
   const cancelComputer = useRef<() => void>(() => {});
+  const computerTurn = ownsComputerDecision(session);
   const interaction = useGameInteraction({
     state: session.present,
     current: () => live.current.present,
@@ -32,9 +33,8 @@ export function useGameController(props: HaojieGameProps) {
           ? '当前由AI决策。'
           : '当前操作不属于你；可查看棋盘或悔棋。',
     notify: setNotice,
-    ownsReaction: !ownsComputerDecision(session),
-    canChooseHand: !ownsComputerDecision(session),
-    canChooseCustomSummon: !ownsComputerDecision(session),
+    ownsReaction: !computerTurn,
+    canChooseCards: !computerTurn,
     beforeSelection: () => {
       if (ownsComputerDecision(live.current)) cancelComputer.current();
     },
@@ -51,7 +51,7 @@ export function useGameController(props: HaojieGameProps) {
       referenceOpen ||
       interaction.choiceCommand ||
       (interaction.intent.kind === 'select' &&
-        ownsComputerDecision(session) &&
+        computerTurn &&
         humanCommandAllowed(session, interaction.intent.draft))
         ? 'new'
         : modal,

@@ -1200,15 +1200,7 @@ pub fn movement_path(
     straight: bool,
     catalog: &Catalog,
 ) -> Option<Vec<Point>> {
-    movement_with_place(u, to, limit, straight, |p| can_place(s, u, p, catalog))
-}
-pub fn movement_with_place(
-    u: &Unit,
-    to: Point,
-    limit: f64,
-    straight: bool,
-    place: impl Fn(Point) -> bool,
-) -> Option<Vec<Point>> {
+    let place = |p| can_place(s, u, p, catalog);
     if !inside(to) || u.at() == to || !place(to) {
         return None;
     }
