@@ -23,8 +23,6 @@ def main():
             "--" + field.name.replace("_", "-"),
             type=field.type,
         )
-    # 这些上限只约束本次运行，续训默认不继承上一次的停止条件。
-    run.set_defaults(seconds=0, games=0, updates=0)
     evaluate = commands.add_parser("evaluate")
     evaluate.add_argument("--checkpoint", required=True)
     evaluate.add_argument(

@@ -1,8 +1,7 @@
 import type { RefObject } from 'react';
 import { useRef } from 'react';
 import type { Session } from '../../engine';
-import { parseSession, serializeSession } from '../../engine';
-import { SAVE_SIZE_LIMIT } from '../../engine/session/recording';
+import { SAVE_SIZE_LIMIT, parseSession, serializeSession } from '../../engine';
 import { Icon } from '../shared/visuals';
 
 export function SaveTools({

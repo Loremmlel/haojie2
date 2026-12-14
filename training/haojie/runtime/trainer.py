@@ -32,9 +32,10 @@ class Trainer:
         if resume:
             saved = torch.load(path, map_location="cpu", weights_only=False)
             saved_config = Config.from_checkpoint(saved)
-        # 命令行只传覆盖项，配置与训练状态取自同一次读取的保存点。
+        # 覆盖字典与训练状态取自同一次读取的保存点；续训默认不继承上次的停止上限。
         if isinstance(config, dict):
-            config = replace(saved_config if resume else Config.fresh(), **config)
+            overrides = {"seconds": 0, "games": 0, "updates": 0, **config} if resume else config
+            config = replace(saved_config if resume else Config.fresh(), **overrides)
         self.config = config
         config.validate()
         self.directory.mkdir(parents=True, exist_ok=True)

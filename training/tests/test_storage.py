@@ -52,7 +52,9 @@ class StorageTests(unittest.TestCase):
                 main()
             load.assert_called_once()
             restored = run.call_args.args[0].config
-            self.assertEqual(restored, tiny_trainer_config(batch=5, games=4))
+            expected = tiny_trainer_config(batch=5, games=4)
+            self.assertEqual(restored, expected)
+            self.assertEqual(Trainer(tmp, {"games": 4}, resume=True).config, expected)
 
     def test_proof_flag_survives_replay(self):
         writer = GameBuffer({"id": 15})

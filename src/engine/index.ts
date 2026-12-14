@@ -13,7 +13,7 @@ export {
 export { createGame, createDemoGame, applyCommand, commandError, isLegal } from './commands/game';
 export { createSession, dispatch, undo, redo, parseSession, validState } from './session/history';
 export type { Session } from './session/history';
-export { serializeSession, sessionSave } from './session/recording';
+export { SAVE_SIZE_LIMIT, serializeSession, sessionSave } from './session/recording';
 export type { RecordedSave } from './session/recording';
 export {
   getStats,
