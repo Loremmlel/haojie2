@@ -7,7 +7,9 @@ import sys
 import tempfile
 import unittest
 
-from training.haojie.runtime.memory_guard import commit_free
+from training.haojie.runtime.memory_guard import (
+    FINISHING, SAVING, TRAINING, Heartbeat, Progress, commit_free, cuda_fault,
+)
 
 
 def run_child(directory, body):
@@ -41,6 +43,47 @@ class MemoryGuardTests(unittest.TestCase):
             "    time.sleep(4)\n", "超限")
         memory = report["memory"]
         self.assertGreaterEqual(memory["private"] or memory["rss"], report["limit"])
+
+    def test_real_stalled_inference_is_interrupted(self):
+        report = self.check_exit(
+            "from training.haojie.runtime.memory_guard import TRAINING\n"
+            "with MemoryGuard(root, timeout=.4) as guard:\n"
+            "    p = guard.progress\n"
+            "    p.phase, p.cuda, p.inference, p.waves = TRAINING, 1, 1, 7\n"
+            "    time.sleep(4)\n", "CUDA 任务长时间无进展")
+        self.assertEqual(report["failure_kind"], "cuda_stall")
+        self.assertEqual(report["progress"]["waves"], 7)
+
+    def test_only_work_resets_heartbeat_and_only_device_stalls_can_resume(self):
+        heartbeat = Heartbeat(180)
+        p = Progress(phase=TRAINING, cuda=1)
+        self.assertIsNone(heartbeat.check(p, 0))
+        for i, name in enumerate(("waves", "commands", "updates", "evaluations"), 1):
+            setattr(p, name, 1)
+            self.assertIsNone(heartbeat.check(p, 170 * i))
+        p.inference = 1
+        self.assertIsNone(heartbeat.check(p, 859))
+        self.assertEqual(heartbeat.check(p, 860), "cuda_stall")
+        p.cuda = 0
+        self.assertEqual(heartbeat.check(p, 860), "stall")
+        p.cuda, p.inference = 1, 0
+        self.assertEqual(heartbeat.check(p, 860), "stall")
+        p.evaluating = 1
+        self.assertIsNone(heartbeat.check(p, 861))
+        p.evaluating, p.phase = 0, SAVING
+        self.assertIsNone(heartbeat.check(p, 870))
+        self.assertIsNone(heartbeat.check(p, 1100))
+        p.phase, p.transfer = FINISHING, 1
+        self.assertIsNone(heartbeat.check(p, 1200))
+        self.assertEqual(heartbeat.check(p, 1800), "stall")
+
+    def test_only_known_device_errors_are_recoverable(self):
+        for message in ("the launch timed out and was terminated", "an illegal memory access was encountered",
+                        "unspecified launch failure", "context is destroyed"):
+            self.assertTrue(cuda_fault(RuntimeError("CUDA error: " + message)))
+        for message in ("原生线程响应超时", "CUDA out of memory", "CUDA error: device-side assert triggered",
+                        "invalid checkpoint", "CUDA error: invalid argument"):
+            self.assertFalse(cuda_fault(RuntimeError(message)))
 
     @unittest.skipUnless(sys.platform == "win32", "Windows 作业及提交量")
     def test_system_reserve_and_hard_limit(self):

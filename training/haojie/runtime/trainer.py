@@ -14,7 +14,7 @@ from ..native import Environment
 from ..model import Network, ModelConfig
 from .opponents import Opponents
 from .memory_guard import sample
-from .config import CHECKPOINT_FORMAT, SEARCH_VERSION, Config
+from .config import CHECKPOINT_FORMAT, DEFAULT_SAVE_SECONDS, SEARCH_VERSION, Config
 from .storage import CheckpointPickle, Replay, TrainingSample, atomic_json, replace_saved_file
 from .value_monitor import ValueMonitor
 
@@ -350,6 +350,7 @@ class Trainer:
             **copy.deepcopy(
                 dict(
                     format=CHECKPOINT_FORMAT,
+                    default_save_seconds=DEFAULT_SAVE_SECONDS,
                     search_version=SEARCH_VERSION,
                     config=asdict(self.config),
                     warmup_active=self.warmup_active,
@@ -408,6 +409,7 @@ class Trainer:
                 policy_quality=delta("policy_quality_sum") / improvements,
             ),
             status=status,
+            default_save_seconds=DEFAULT_SAVE_SECONDS,
             memory=sample(),
             elapsed_seconds=elapsed,
             commands_per_second=(self.stats["commands"] - initial["commands"])

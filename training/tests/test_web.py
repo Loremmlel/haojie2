@@ -10,13 +10,30 @@ import unittest
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
-from training.haojie.runtime.config import Config, HOT_FIELDS
+from training.haojie.runtime.config import CHECKPOINT_FORMAT, Config, HOT_FIELDS
 from training.haojie.web.controller import Controller
 from training.haojie.web.server import server
 from training.haojie.web.settings import defaults, schema, validate
 
 
 class WebTests(unittest.TestCase):
+    def test_save_interval_migrates_for_both_resume_entries(self):
+        self.assertEqual(defaults()["save_seconds"], 600)
+        with tempfile.TemporaryDirectory() as folder, patch.object(Controller, "_sample_loop"):
+            control = Controller(folder)
+            self.addCleanup(control.close)
+            path = control.directory("old")
+            path.mkdir()
+            for interval, previous, expected in [(3600, None, 600), (0, None, 0),
+                                                 (1200, None, 1200), (3600, 600, 3600)]:
+                saved = dict(format=CHECKPOINT_FORMAT, config={**defaults(), "save_seconds": interval})
+                if previous:
+                    saved["default_save_seconds"] = previous
+                self.assertEqual(Config.from_checkpoint(saved).save_seconds, expected)
+                (path / "status.json").write_text(json.dumps(saved), encoding="utf-8")
+                control.control("select", name="old", revision=control.revision, session=control.session)
+                self.assertEqual(control.config["save_seconds"], expected)
+
     def test_v9_fields_and_invalid_controls(self):
         self.assertEqual({f["key"] for f in schema() if f["hot"]}, HOT_FIELDS)
         self.assertEqual(

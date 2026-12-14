@@ -15,7 +15,7 @@ import psutil
 
 from .settings import defaults, validate
 from ..runtime.evaluation import read_evaluation
-from ..runtime.config import HOT_FIELDS
+from ..runtime.config import HOT_FIELDS, resume_settings
 from ..runtime.memory_guard import sample
 
 
@@ -136,7 +136,7 @@ class Controller:
                     raise ValueError("请先保存并停止当前训练")
                 path = self.directory(name)
                 status = json.loads((path / "status.json").read_text(encoding="utf-8"))
-                self.config = validate({}, status["config"])
+                self.config = validate({}, resume_settings(status))
                 self.name, self.stats = name, status
                 self.history.clear()
                 self.logs.clear()

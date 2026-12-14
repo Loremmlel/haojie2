@@ -17,7 +17,7 @@ from ..profiling import Profile, TraceWindow
 from .gpu import Executor, Local, InferenceWaves
 from .evaluation import EvaluationSchedule, HistoryEvaluationSchedule, SharedRounds
 from .storage import GameBuffer, atomic_json
-from .memory_guard import sample
+from .memory_guard import FINISHING, LOADING, SAVING, TRAINING, cuda_fault, sample
 from .config import HOT_FIELDS, SEARCH_FIELDS, SEARCH_VERSION
 from .trainer import DEFAULT_STEP_LIMIT
 
@@ -49,7 +49,8 @@ class Coordinator:
         self.gpu_failure = None
         self.thread_id = None
         self.profile = Profile()
-        self.local = Local(pool)
+        self.local = Local(pool, getattr(trainer.memory_guard, "progress", None))
+        self.progress = self.local.progress
         self.checkpoint_writer = ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="haojie-checkpoint"
         )
@@ -214,6 +215,7 @@ class Coordinator:
             info = record["info"]
             writer.transition(info)
             trainer.stats["commands"] += 1
+            self.progress.commands = trainer.stats["commands"]
             done = record["done"]
             if done and info["winner"] is None:
                 writer.metadata["status"] = "truncated"
@@ -355,11 +357,14 @@ class Coordinator:
                 self.fill(lane)
             # 缓冲已转交在途局；恢复点不再额外延长旧回放的内存生命周期。
             trainer.saved_workers = None
+            self.progress.phase = TRAINING
             print(
                 json.dumps(
                     {
                         "event": "started",
                         "pid": os.getpid(),
+                        "updates": self.initial["updates"],
+                        "completed": self.initial["completed"],
                         "directory": str(trainer.directory),
                         "config": asdict(config),
                         "runtime": "native-thread-pool",
@@ -401,10 +406,12 @@ class Coordinator:
                     and now - last_save >= config.save_seconds
                 )
                 if stopped or periodic:
+                    self.progress.phase = FINISHING if stopped else SAVING
                     with self.profile.stage("coordinator.checkpoint"):
                         self.save(background=not stopped)
                     if stopped:
                         break
+                    self.progress.phase = TRAINING
                     last_save = time.perf_counter()
                 self.evaluation.tick(self.local)
                 for lane in self.lane_order[: trainer.active_limit]:
@@ -431,7 +438,10 @@ class Coordinator:
             trainer.status("saved", self.started, self.initial)
         except BaseException as error:
             self.error = self.local.error or error
+            recoverable = self.progress.cuda and self.progress.phase != FINISHING and cuda_fault(self.error)
+            kind = "cuda" if recoverable else "fatal"
             if trainer.memory_guard:
+                self.progress.cuda_error = bool(recoverable)
                 trainer.memory_guard.failed.set()
             trainer.stop_requested = True
             try:
@@ -444,6 +454,7 @@ class Coordinator:
                 trainer.directory / "failed-native.json",
                 dict(
                     error=repr(self.error),
+                    failure_kind=kind,
                     traceback="".join(traceback.format_exception(self.error)),
                     gpu=self.gpu_failure,
                     memory=sample(),
@@ -451,7 +462,7 @@ class Coordinator:
                     updates=trainer.stats["updates"],
                 ),
             )
-            trainer.status("failed", self.started, self.initial, error=str(self.error))
+            trainer.status("failed", self.started, self.initial, error=str(self.error), failure_kind=kind)
         finally:
             try:
                 self.evaluate_archives()
@@ -484,7 +495,21 @@ def run(trainer):
             if lane["root_version"] is not None and lane["root_version"] >= 0
         },
     )
-    executor = Executor(trainer.directory, trainer.config, initial)
+    progress = getattr(trainer.memory_guard, "progress", None)
+    if progress is not None:
+        progress.cuda = trainer.config.device == "cuda"
+        progress.commands = trainer.stats["commands"]
+        progress.updates = trainer.stats["updates"]
+        progress.phase = LOADING
+        progress.transfer = 1
+    try:
+        executor = Executor(trainer.directory, trainer.config, initial)
+    except RuntimeError as error:
+        if progress is not None and progress.cuda and cuda_fault(error):
+            print(json.dumps(dict(event="device_failure", failure_kind="cuda", error=str(error))), flush=True)
+        raise
+    if progress is not None:
+        progress.transfer = 0
     trainer.description = executor.model.description()
     trainer.stats["parameters"] = trainer.description["parameters"]
     del trainer.initial, initial
@@ -502,7 +527,7 @@ def run(trainer):
         signal.SIGINT, lambda *_: setattr(trainer, "stop_requested", True)
     )
     coordinator = Coordinator(trainer, pool, started)
-    waves = InferenceWaves(executor, pool)
+    waves = InferenceWaves(executor, pool, coordinator.progress)
     coordinator.gpu_thread_id = threading.get_native_id()
     trainer.remote = coordinator.local
     thread = threading.Thread(target=coordinator.run, name="haojie-io")
@@ -523,6 +548,8 @@ def run(trainer):
         return trainer.stats
     except BaseException as error:
         if trainer.memory_guard:
+            if coordinator.progress.cuda and cuda_fault(error):
+                coordinator.progress.cuda_error = 1
             trainer.memory_guard.failed.set()
         coordinator.gpu_failure = dict(
             learning=coordinator.local.updating is not None,

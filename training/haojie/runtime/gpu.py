@@ -10,6 +10,7 @@ import torch
 
 from ..model import Network
 from .compute import Compute
+from .memory_guard import Progress, cuda_fault
 from .state_graph import StateGraphs
 from .storage import Weights
 
@@ -171,8 +172,9 @@ class Executor(Compute):
 class InferenceWaves:
     """两个借用槽共享同一推理流。D2H 完成后原槽才能复用。"""
 
-    def __init__(self, executor, pool):
+    def __init__(self, executor, pool, progress=None):
         self.executor, self.pool = executor, pool
+        self.progress = progress if progress is not None else Progress()
         self.pending = {}
         self.submitting = None
 
@@ -199,6 +201,8 @@ class InferenceWaves:
             with self.executor.profile.stage("inference.reply"):
                 complete()
         del self.pending[slot]
+        self.progress.waves += 1
+        self.progress.inference = bool(self.pending)
 
     def drain(self):
         for slot in list(self.pending):
@@ -229,6 +233,7 @@ class InferenceWaves:
             ex.bind(batch)
             if self.pending:
                 ex.stats["overlapped_waves"] += 1
+            self.progress.inference = 1
             event, complete = ex.infer(batch, asynchronous=True)
             self.pending[slot] = event, complete, batch
             self.submitting = None
@@ -237,8 +242,9 @@ class InferenceWaves:
 class Local:
     """协调线程只提交直接数组引用，GPU 主线程在批次边界执行。"""
 
-    def __init__(self, pool):
+    def __init__(self, pool, progress=None):
         self.pool = pool
+        self.progress = progress if progress is not None else Progress()
         self.commands = Queue(maxsize=4)
         self.pending = None
         self.completed = deque()
@@ -300,6 +306,8 @@ class Local:
                     ready = next(steps, None)
                 if ready is None:
                     self.updating = None
+                    self.progress.updates += 1
+                    self.progress.learning = 0
                     future.set_result({"stats": executor.report(), "samples": size})
                     self.pool.wake_records()
                 else:
@@ -314,6 +322,8 @@ class Local:
         except Empty:
             return
         try:
+            self.progress.evaluating = op in ("round_infer", "round_models")
+            self.progress.transfer = op in ("publish", "snapshot", "bootstrap")
             # 发布创建独立的冻结副本，评测持有独立的模型与上下文，均不影响已提交的推理波。
             if waves is not None and op not in (
                 "learn",
@@ -326,6 +336,7 @@ class Local:
             ):
                 waves.drain()
             if op == "learn":
+                self.progress.learning = 1
                 if executor.device.type == "cuda":
                     if self.learn_stream is None:
                         self.learn_stream = torch.cuda.Stream(device=executor.device)
@@ -381,7 +392,10 @@ class Local:
                 ) is not None:
                     with batch:
                         executor.bind(batch)
+                        self.progress.inference = 1
                         executor.infer(batch)
+                        self.progress.inference = 0
+                        self.progress.waves += 1
                 result = None
             elif op == "snapshot":
                 result = executor.snapshot()
@@ -420,7 +434,11 @@ class Local:
                 raise ValueError(f"未知 GPU 控制: {op}")
             future.set_result(result)
             if op == "learn":
+                self.progress.updates += 1
+                self.progress.learning = 0
                 self.pool.wake_records()
+            elif op == "round_infer":
+                self.progress.evaluations += 1
         except BaseException as error:
             future.set_exception(error)
             # 评测取权重失败由调度器报告，不终止训练执行循环。
@@ -428,5 +446,7 @@ class Local:
                 "evaluation",
                 "round_models",
                 "round_infer",
-            ) or not isinstance(error, Exception):
+            ) or not isinstance(error, Exception) or cuda_fault(error):
                 raise
+        finally:
+            self.progress.evaluating = self.progress.transfer = 0

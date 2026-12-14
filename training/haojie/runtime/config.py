@@ -24,6 +24,17 @@ def cpu_limit():
 
 
 CHECKPOINT_FORMAT = "haojie-selfplay-training-v9"
+DEFAULT_SAVE_SECONDS = 600
+
+
+def resume_settings(saved):
+    # 仅迁移旧默认值。新版显式选择一小时或关闭自动保存都应原样保留。
+    settings = dict(saved["config"])
+    if settings.get("save_seconds") == saved.get("default_save_seconds", 3600):
+        settings["save_seconds"] = DEFAULT_SAVE_SECONDS
+    return settings
+
+
 SEARCH_VERSION = "v9.3"
 SEARCH_FIELDS = frozenset({
     "slow_search_fraction", "deep_fraction", "deep_final_fraction",
@@ -78,7 +89,7 @@ class Config:
     seconds: float = 0
     games: int = 0
     updates: int = 0
-    save_seconds: float = 3600
+    save_seconds: float = DEFAULT_SAVE_SECONDS
     evaluation_seconds: float = 14400
     history_evaluation_games: int = 0
     temperature: float = 1
@@ -92,7 +103,7 @@ class Config:
     def from_checkpoint(cls, saved):
         if saved.get("format") != CHECKPOINT_FORMAT:
             raise ValueError("仅支持 v9 检查点")
-        return cls(**saved["config"])
+        return cls(**resume_settings(saved))
 
     def validate(self):
         for field in fields(self):

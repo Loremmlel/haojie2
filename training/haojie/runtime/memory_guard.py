@@ -1,4 +1,4 @@
-"""独立于训练 GIL 和原生线程池的内存、异常收尾保护。"""
+"""独立于训练 GIL 和原生线程池的内存、进度及异常收尾保护。"""
 
 import ctypes as C
 import json
@@ -12,6 +12,51 @@ import psutil
 
 
 GIB = 1 << 30
+LOADING, TRAINING, SAVING, FINISHING = range(1, 5)
+
+
+def cuda_fault(error):
+    # 仅接受 CUDA 明确报告的设备/上下文故障，避免误重试显存不足、越界断言或规则错误。
+    if not isinstance(error, RuntimeError):
+        return False
+    text = str(error).lower()
+    return "cuda" in text and any(token in text for token in (
+        "the launch timed out", "unspecified launch failure", "an illegal memory access",
+        "device has been lost", "device is lost", "driver shutting down",
+        "context is destroyed", "context has been destroyed", "cuda error: unknown error",
+        "cuda_error_launch_timeout", "cuda_error_launch_failed", "cuda_error_context_is_destroyed",
+    ))
+
+
+class Progress(C.Structure):
+    # 单写者、定长共享内存。守护端只读，训练崩溃时也不用获取训练进程持有的锁。
+    _fields_ = [(key, C.c_uint64) for key in (
+        "phase", "cuda", "commands", "updates", "waves", "evaluations",
+        "inference", "learning", "evaluating", "transfer", "cuda_error",
+    )]
+
+    def counts(self):
+        return self.phase, self.commands, self.updates, self.waves, self.evaluations
+
+
+class Heartbeat:
+    def __init__(self, timeout):
+        self.timeout = timeout
+        self.last = None
+
+    def check(self, progress, now):
+        counts = progress.counts()
+        if counts != self.last or not progress.phase:
+            self.last, self.changed = counts, now
+            return None
+        # 只有实际完成的工作刷新时钟。加载、保存和评测单批允许额外等待，但仍有上限。
+        slow = progress.phase != TRAINING or progress.evaluating
+        if now - self.changed < (600 if slow else self.timeout):
+            return None
+        pending = progress.inference or progress.learning or progress.evaluating or progress.transfer
+        if progress.cuda and pending and progress.phase != FINISHING:
+            return "cuda_stall"
+        return "stall"
 
 
 def commit_free():
@@ -89,14 +134,16 @@ def reason(memory, limit, reserve):
     return None
 
 
-def _watch(directory, connection, failed, limit, reserve, grace):
+def _watch(directory, connection, failed, limit, reserve, grace, progress, timeout):
     # 父进程由 multiprocessing 绑定，外部参数和目录里的旧故障记录均不能指定终止对象。
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     parent = multiprocessing.parent_process()
     target = psutil.Process(parent.pid)
     deadline = None
     ready = False
+    heartbeat = Heartbeat(timeout)
     while parent.is_alive():
+        kind = "memory"
         try:
             memory = sample(target)
         except psutil.NoSuchProcess:
@@ -105,13 +152,20 @@ def _watch(directory, connection, failed, limit, reserve, grace):
             memory, error = {}, f"内存监控失效 {exc}"
         else:
             error = reason(memory, limit, reserve)
+        now = time.monotonic()
         if failed.is_set():
             if deadline is None:
-                deadline = time.monotonic() + grace
-            if time.monotonic() >= deadline and not error:
+                deadline = now + grace
+            if now >= deadline and not error:
+                kind = "cuda" if progress.cuda_error and progress.phase != FINISHING else "cleanup"
                 error = "训练异常后线程收尾超时"
+        elif not error:
+            kind = heartbeat.check(progress, now)
+            if kind:
+                error = "CUDA 任务长时间无进展" if kind == "cuda_stall" else "训练长时间无进展"
         if error:
             report = dict(error=error, pid=parent.pid, time=time.time(), memory=memory,
+                          failure_kind=kind, progress={k: getattr(progress, k) for k, _ in progress._fields_},
                           limit=limit, reserve=reserve, grace=grace)
             try:
                 path = directory / "failed-memory.json"
@@ -131,21 +185,24 @@ def _watch(directory, connection, failed, limit, reserve, grace):
 
 
 class MemoryGuard:
-    def __init__(self, directory, *, limit=None, reserve=None, grace=10):
+    def __init__(self, directory, *, limit=None, reserve=None, grace=10, timeout=180):
         self.directory = Path(directory)
         ram = round(psutil.virtual_memory().total / GIB) * GIB
         self.limit = limit if limit is not None else ram * 3 // 4
         self.reserve = reserve if reserve is not None else min(4 * GIB, ram // 8)
         self.grace = grace
+        self.timeout = timeout
 
     def __enter__(self):
         self.directory.mkdir(parents=True, exist_ok=True)
         ctx = multiprocessing.get_context("spawn")
         self.failed = ctx.Event()
+        self.progress = ctx.RawValue(Progress)
         self.connection, child = ctx.Pipe()
         self.monitor = ctx.Process(
             name="haojie-memory", target=_watch, daemon=True,
-            args=(self.directory, child, self.failed, self.limit, self.reserve, self.grace),
+            args=(self.directory, child, self.failed, self.limit, self.reserve, self.grace,
+                  self.progress, self.timeout),
         )
         self.monitor.start()
         child.close()
