@@ -22,6 +22,7 @@ GPU_KEYS = (
     "soft_value_samples",
     "weighted_value_samples",
     "consistency_samples",
+    "mixed_samples",
     "source_labels",
     "action_labels",
     "parameter_labels",

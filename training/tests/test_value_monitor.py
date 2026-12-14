@@ -6,7 +6,7 @@ import tempfile
 import unittest
 
 from training.haojie.runtime.storage import GameBuffer
-from training.haojie.runtime.value_monitor import ValueMonitor
+from training.haojie.runtime.value_monitor import ValueMonitor, record_teacher
 
 
 class ValueMonitorTests(unittest.TestCase):
@@ -68,6 +68,25 @@ class ValueMonitorTests(unittest.TestCase):
         self.assertIsNone(r["deep"]["before"])
         self.assertEqual(r["deep"]["roots"], 0)
         self.assertEqual(r["live"]["roots"], 1)
+
+    def test_teachers_use_draw_time_values_and_equal_game_weight(self):
+        self.observe(1, 3, .8, 0.)
+        record_teacher(self.meta, 1, .8, .4)
+        record_teacher(self.meta, 2, -.8, -.4)
+        self.observe(2, 3, 0., -1.)
+        self.finish(2)
+        self.meta = GameBuffer(dict(id=8, opponent="self")).metadata
+        self.observe(1, 1, 0.)
+        record_teacher(self.meta, 1, 0., 0.)
+        self.finish("draw")
+        self.meta = GameBuffer(dict(id=9, opponent="self")).metadata
+        self.observe(1, 1, 0.)
+        record_teacher(self.meta, 1, 1., 1.)
+        self.finish(None)
+        data = ValueMonitor(self.path, self.monitor.snapshot()).report()["teacher"]
+        self.assertEqual((data["games"], data["draws"]), (2, 3))
+        self.assertAlmostEqual(data["before"], .81 / 2)
+        self.assertAlmostEqual(data["after"], .49 / 2)
 
     def test_partial_game_survives_resume_and_is_weighted_once(self):
         self.meta["steps"] = 27

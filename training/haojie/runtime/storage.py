@@ -14,6 +14,7 @@ from dataclasses import dataclass
 import numpy as np
 import torch
 from ..native import ACTION_FEATURES, RELATION_WIDTH
+from .value_monitor import record_teacher
 
 
 def _array_storage(array):
@@ -95,6 +96,7 @@ class TrainingSample:
     policy_weight: float = 1.
     course: bool = False
     proven: bool = False
+    mixed: bool = False
 
     def supervised(self):
         return (
@@ -136,10 +138,15 @@ class GameBuffer:
             raise ValueError("轨迹格式不兼容，请新建训练目录")
 
     def sample(self, bundle, decisions, actor, ply, *, version=0, slow=True, decision=None,
-               wdl=None, unit_ids=(), proven=False, policy_weight=1.):
-        # 只取该回合首次公开学习根的冻结预测，不请求额外推理或读取对手私有状态。
+               wdl=None, unit_ids=(), proven=False, policy_weight=1., deep_q=None):
+        # 首根 WDL 保留原视角。深搜逐根等权归到一号方，兼容回合内换人响应。
         if wdl is not None:
             self.metadata["predictions"].setdefault(int(ply), (actor, wdl))
+            if (deep_q is not None and slow and not self.game.get("warmup")
+                    and not self.game.get("course")):
+                returns = self.metadata.setdefault("deep_predictions", {})
+                total, count = returns.get(int(ply), (0., 0))
+                returns[int(ply)] = (total + (deep_q if actor == 1 else -deep_q), count + 1)
         if not slow:
             if decisions and not proven:
                 raise ValueError("短展不允许写入策略标签")
@@ -328,7 +335,7 @@ class Replay:
             index -= count
         raise RuntimeError("回放位置越界")
 
-    def batch(self, size, rng, *, balance=False, course_fraction=0.):
+    def batch(self, size, rng, *, balance=False, course_fraction=0., deep_value_mix=0.5):
         result = []
         course_draws = 0
         # 有库存时优先取最多两条真终局，另留四分之一批给不同的慢搜策略位置。
@@ -428,6 +435,7 @@ class Replay:
             target = np.array([0.0, 1.0, 0.0], np.float32)
             weight = 0.0
             consistency = False
+            mixed = False
             if terminal:
                 target = np.eye(3, dtype=np.float32)[
                     1 if winner == "draw" else (0 if actor == winner else 2)
@@ -452,6 +460,19 @@ class Replay:
             ):
                 viewer, wdl = prediction
                 target = np.asarray(wdl if actor == viewer else wdl[::-1], np.float32)
+                # 仅使用抽样时已收到的 t+2 同回合深搜。Q 已经由搜索校准，不再做二次降温。
+                if deep_value_mix and (entry := meta.get("deep_predictions", {}).get(ply + 2)):
+                    q_sum, roots = entry
+                    q = (q_sum if actor == 1 else -q_sum) / roots
+                    # Q 只有胜负差，不能推断和棋概率。保持原和棋质量，将 Q 投影到可行区间。
+                    draw = float(target[1])
+                    room = 1. - draw
+                    baseline = float(target[0]) - float(target[2])
+                    v = baseline + deep_value_mix * (max(-room, min(room, q)) - baseline)
+                    v = max(-room, min(room, v))
+                    target = np.array([(room + v) / 2, draw, (room - v) / 2], np.float32)
+                    mixed = True
+                    record_teacher(meta, actor, baseline, v)
                 weight = self.consistency_weight
                 consistency = True
             timeline = meta["timeline"]
@@ -487,6 +508,7 @@ class Replay:
                 float(chunk["policy_weights"][i]),
                 course,
                 bool(chunk["proven"][i]),
+                mixed,
             )
             if sample.supervised():
                 source = "course" if course else (

@@ -35,6 +35,61 @@ def sample(writer, step=1, winner=None):
 
 
 class StorageTests(unittest.TestCase):
+    def test_deep_teacher_uses_only_available_same_ply_returns_and_keeps_draw(self):
+        writer = GameBuffer(dict(id=3, opponent="self"))
+        writer.sample(empty_bundle(), [], 2, 5)
+        writer.transition(dict(ply=5, winner=None, metrics=[0.] * 4))
+        replay = Replay(games=[writer.flush()])
+        rng = np.random.default_rng(14)
+
+        def draw(mix=.5):
+            return replay.batch(1, rng, deep_value_mix=mix)[0]
+
+        # 后续根还在打包，旧位置已经可以抽到。只有 t+2 的真实学习根能参与。
+        writer.sample(empty_bundle(), [], 2, 6, wdl=[1., 0., 0.], deep_q=-1.)
+        self.assertFalse(draw().consistency)
+        writer.sample(empty_bundle(), [], 1, 7, wdl=[.75, .2, .05], slow=False)
+        fallback = draw()
+        self.assertFalse(fallback.mixed)
+        np.testing.assert_allclose(fallback.wdl, [.05, .2, .75])
+        writer.sample(empty_bundle(), [], 2, 7, wdl=[1., 0., 0.], deep_q=1.)
+        np.testing.assert_allclose(draw(1).wdl, [.8, .2, 0.])
+        writer.sample(empty_bundle(), [], 1, 7, wdl=[1., 0., 0.], deep_q=-.2)
+        mixed = draw()
+        self.assertTrue(mixed.mixed and mixed.consistency)
+        self.assertEqual(mixed.value_weight, .05)
+        np.testing.assert_allclose(mixed.wdl, [.375, .2, .425])
+        np.testing.assert_array_equal(draw(0).wdl, fallback.wdl)
+        writer.metadata.update(status="truncated", soft_target=dict(
+            actor=1, ply=8, wdl=[1., 0., 0.], weight=.25))
+        truncated = draw()
+        self.assertTrue(truncated.bootstrap and not truncated.mixed)
+        np.testing.assert_array_equal(truncated.wdl, [0, 0, 1])
+        writer.metadata.update(status="terminal", winner=2)
+        result = draw()
+        self.assertTrue(result.terminal and not result.mixed)
+        np.testing.assert_array_equal(result.wdl, [1, 0, 0])
+
+    def test_deep_teacher_excludes_course_warmup_and_fast_inputs(self):
+        for flags in (dict(course=True), dict(warmup=True), {}):
+            writer = GameBuffer(dict(id=1, **flags))
+            writer.sample(empty_bundle(), [], 1, 2, slow=bool(flags), wdl=[1., 0., 0.], deep_q=1.)
+            self.assertNotIn("deep_predictions", writer.metadata)
+        for invalid in (-.1, 1.01, float("nan")):
+            with self.assertRaises(ValueError):
+                Config(deep_value_mix=invalid).validate()
+        for invalid in (.9, 2.1, float("nan")):
+            with self.assertRaises(ValueError):
+                Config(value_temperature=invalid).validate()
+
+    def test_negative_return_does_not_change_policy_slot_population(self):
+        writer = GameBuffer(dict(id=4, opponent="self"))
+        replay = Replay(games=[sample(writer)])
+        writer.sample(empty_bundle(), [], 1, 3, wdl=[.4, 0., .6], deep_q=-.5)
+        rows = replay.batch(8, np.random.default_rng(2), balance=True)
+        self.assertEqual(len(rows), 8)
+        self.assertTrue(all(row.mixed and row.decisions for row in rows))
+
     def test_two_terminal_slots_prefer_distinct_games_without_waiting(self):
         for remaining in (1, 128):
             rows = [sample(GameBuffer(dict(id=i)), winner=i) for i in (1, 2)]

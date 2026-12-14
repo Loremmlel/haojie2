@@ -106,7 +106,8 @@ class Trainer:
                 raise ValueError("检查点权重与配置架构不一致")
             config.width, config.layers, config.heads = arch.width, arch.layers, arch.heads
             config.validate()
-        self.value_monitor = ValueMonitor(self.directory, saved.get("value_monitor") if resume else None)
+        self.value_monitor = ValueMonitor(self.directory, saved.get("value_monitor") if resume else None,
+                                          value_temperature=config.value_temperature)
         self.replay = Replay(
             config.replay_games,
             max_bytes=config.replay_mib * 1024**2,
@@ -271,7 +272,7 @@ class Trainer:
         ):
             return []
         batch = self.replay.batch(self.config.batch, self.rng, balance=not self.warmup_active,
-                                  course_fraction=self.course_fraction)
+                                  course_fraction=self.course_fraction, deep_value_mix=cfg.deep_value_mix)
         # 内部确定胜招只补入策略行，不替换已抽到的终局，不获取信用或毕业计数。
         for _ in range(min(len(self.comparisons), len(batch) // 8)):
             extra = self.comparisons.popleft()
@@ -416,6 +417,8 @@ class Trainer:
                 policy_kl=delta("policy_kl_sum") / improvements,
                 policy_tv=delta("policy_tv_sum") / improvements,
                 policy_quality=delta("policy_quality_sum") / improvements,
+                mixed_samples=delta("mixed_samples"),
+                consistency_samples=delta("consistency_samples"),
             ),
             status=status,
             default_save_seconds=DEFAULT_SAVE_SECONDS,

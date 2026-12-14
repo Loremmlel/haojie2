@@ -441,6 +441,7 @@ class Compute(Inference):
             for k, count in zip(("source_labels", "action_labels", "parameter_labels"), stages):
                 self.stats[k] = self.stats.get(k, 0) + count
             self.stats["consistency_samples"] = self.stats.get("consistency_samples", 0) + sum(b.consistency for b in batch)
+            self.stats["mixed_samples"] = self.stats.get("mixed_samples", 0) + sum(b.mixed for b in batch)
             self.stats["value_samples"] += sum(b.terminal and not b.course for b in batch)
             self.stats["course_value_samples"] += sum(b.terminal and b.course for b in batch)
             self.stats["soft_value_samples"] += sum(b.bootstrap for b in batch)

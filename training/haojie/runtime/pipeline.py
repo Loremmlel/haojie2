@@ -211,6 +211,8 @@ class Coordinator:
                     decision=sample["decision"], wdl=sample["wdl"],
                     unit_ids=sample["unit_ids"], proven=sample["proven"],
                     policy_weight=sample["policy_weight"],
+                    deep_q=(sample["root_return_sum"] / sample["simulations"]
+                            if record["deep"] and sample.get("simulations", 0) > 0 else None),
                 )
             info = record["info"]
             writer.transition(info)

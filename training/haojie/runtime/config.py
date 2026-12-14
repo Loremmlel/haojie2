@@ -40,7 +40,7 @@ SEARCH_FIELDS = frozenset({
     "slow_search_fraction", "deep_fraction", "deep_final_fraction",
     "deep_ramp_games", "critical_multiplier", "deep_cost_limit", "deep_floor",
 })
-HOT_FIELDS = SEARCH_FIELDS | {"learning_rate", "temperature", "inference_model_limit"}
+HOT_FIELDS = SEARCH_FIELDS | {"learning_rate", "temperature", "deep_value_mix", "inference_model_limit"}
 
 
 @dataclass
@@ -81,6 +81,7 @@ class Config:
     max_ply: int = 200
     bootstrap_weight: float = 0.25
     consistency_weight: float = 0.05
+    deep_value_mix: float = 0.5
     history_fraction: float = 0.2
     learning_rate: float = 0.0003
     lr_decay: int = 1
@@ -126,6 +127,8 @@ class Config:
             raise ValueError("warmup 和 lr_decay 使用 1 开启或 0 关闭")
         if self.consistency_weight > 0.2:
             raise ValueError("一致性系数须在 0 到 0.2 内")
+        if self.deep_value_mix > 1:
+            raise ValueError("深搜回传混合比例须在 0 到 1 内")
         if not 1 <= self.value_temperature <= 2:
             raise ValueError("叶估值温度须在 1 到 2 内")
         if max(self.slow_search_fraction, self.endgame_fraction) > 1:
