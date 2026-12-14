@@ -7,6 +7,7 @@ use crate::{
 use serde_json::{Value, json};
 use std::rc::Rc;
 mod blocking;
+mod path;
 mod tactics;
 pub(super) use tactics::{Tactics, immediate_win};
 
@@ -332,7 +333,13 @@ impl Decoder {
                 }
             }
         }
-        let legal = if p.offset == self.steps[p.action].len() {
+        let legal = if self.steps[p.action]
+            .get(p.offset)
+            .is_some_and(|step| step.kind == "path")
+        {
+            // 炎魔之心的存在性探测不把试走的整棵路径树存入 completions。
+            path::completable(s, c, catalog, &mut self.queries)?
+        } else if p.offset == self.steps[p.action].len() {
             let status =
                 options::inspect(s, crate::runtime::viewer(s), c, catalog, &mut self.queries)?;
             if status == "uncertain" && c.kind == "move" {
