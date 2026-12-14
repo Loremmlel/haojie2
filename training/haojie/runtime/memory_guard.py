@@ -43,9 +43,16 @@ class Heartbeat:
     def __init__(self, timeout):
         self.timeout = timeout
         self.last = None
+        self.learning = None
 
     def check(self, progress, now):
         counts = progress.counts()
+        # 学习流的事件可能一直未就绪，而独立推理流仍有回包。只计已提交的同一批次。
+        learning = progress.updates if progress.learning and progress.phase == TRAINING else None
+        if learning != self.learning:
+            self.learning, self.submitted = learning, now
+        elif learning is not None and now - self.submitted >= self.timeout:
+            return "cuda_stall" if progress.cuda else "stall"
         if counts != self.last or not progress.phase:
             self.last, self.changed = counts, now
             return None

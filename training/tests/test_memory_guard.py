@@ -85,6 +85,17 @@ class MemoryGuardTests(unittest.TestCase):
                         "invalid checkpoint", "CUDA error: invalid argument"):
             self.assertFalse(cuda_fault(RuntimeError(message)))
 
+    def test_unfinished_update_is_not_masked_by_ongoing_inference(self):
+        heartbeat = Heartbeat(180)
+        p = Progress(phase=TRAINING, cuda=1, learning=1)
+        self.assertIsNone(heartbeat.check(p, 0))
+        p.updates += 1
+        self.assertIsNone(heartbeat.check(p, 150))
+        for t in (200, 275, 329):
+            p.waves += 1
+            self.assertIsNone(heartbeat.check(p, t))
+        self.assertEqual(heartbeat.check(p, 330), "cuda_stall")
+
     @unittest.skipUnless(sys.platform == "win32", "Windows 作业及提交量")
     def test_system_reserve_and_hard_limit(self):
         self.assertGreater(commit_free(), 0)

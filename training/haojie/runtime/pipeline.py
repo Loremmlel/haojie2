@@ -406,6 +406,9 @@ class Coordinator:
                     and now - last_save >= config.save_seconds
                 )
                 if stopped or periodic:
+                    # GPU 可能在本轮检查之后置位 stop_requested，不能将此异常标成正常收尾。
+                    if self.local.error is not None:
+                        raise self.local.error
                     self.progress.phase = FINISHING if stopped else SAVING
                     with self.profile.stage("coordinator.checkpoint"):
                         self.save(background=not stopped)

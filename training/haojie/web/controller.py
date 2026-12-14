@@ -14,6 +14,7 @@ import time
 import psutil
 
 from .settings import defaults, validate
+from . import recovery
 from ..runtime.evaluation import read_evaluation
 from ..runtime.config import HOT_FIELDS, resume_settings
 from ..runtime.memory_guard import sample
@@ -37,6 +38,7 @@ class Controller:
         self.revision = self.sequence = 0
         self.session = str(time.time_ns())
         self.restart = None
+        self.recovery_cancel = None
         self.closing = threading.Event()
         self.last_status = self.rate_base = None
         self.rates = {}
@@ -84,7 +86,7 @@ class Controller:
 
     def snapshot(self, since=0):
         with self.lock:
-            alive = self.process is not None and self.process.poll() is None
+            alive = self.recovery_cancel is not None or self.process is not None
             if not alive and self.name and not self.directory(self.name).exists():
                 self.name = None
                 self.state = "idle"
@@ -128,7 +130,15 @@ class Controller:
         with self.lock:
             if (revision, session) != (self.revision, self.session):
                 raise ValueError("运行状态已在其他页面改变，请刷新状态后重试")
-            alive = self.process is not None and self.process.poll() is None
+            if self.recovery_cancel is not None:
+                if action != "stop":
+                    raise ValueError("请等待自动恢复完成或取消恢复")
+                self.recovery_cancel.set()
+                self.state, self.message = "stopping", "正在取消自动恢复。"
+                self.revision += 1
+                return self.snapshot()
+            # 子进程退出到读线程处理完退出码之间，停止请求仍须阻止自动恢复。
+            alive = self.process is not None
             if self.state in ("starting", "stopping", "restarting", "updating"):
                 raise ValueError("正在处理上一操作，请等待完成")
             if action == "select":
@@ -192,9 +202,10 @@ class Controller:
             self.revision += 1
             return self.snapshot()
 
-    def _launch(self, name, config, resume):
+    def _launch(self, name, config, resume, *, automatic=False):
         path = self.directory(name)
-        (path / "STOP").unlink(missing_ok=True)
+        if not automatic:
+            (path / "STOP").unlink(missing_ok=True)
         command = [
             sys.executable,
             "-u",
@@ -239,6 +250,8 @@ class Controller:
         self.reader.start()
 
     def _read(self, process):
+        failure = initial = None
+        started = time.monotonic()
         for line in process.stdout:
             try:
                 data = json.loads(line)
@@ -250,8 +263,12 @@ class Controller:
                 continue
             now = time.time()
             with self.lock:
+                if self.process is not None and self.process is not process:
+                    continue
                 if data.get("event") == "started":
                     self.trainer_pid = data.get("pid")
+                    initial = dict(updates=data.get("updates", 0), completed=data.get("completed", 0))
+                    started = time.monotonic()
                     self.config = data["config"]
                     if "curriculum" in data:
                         self.stats["curriculum"] = data["curriculum"]
@@ -261,10 +278,17 @@ class Controller:
                             datetime.now().strftime("%H:%M:%S ") + self.message
                         )
                 if data.get("event") == "memory_guard":
+                    failure = data.get("failure_kind")
                     self.message = data["error"] + "，已终止训练。详情见 failed-memory.json。"
                     if self.last_status and self.stats.get("error"):
                         self.message = self.stats["error"] + "。 " + self.message
                     self.stats.update(status="failed", memory=data["memory"], error=self.message)
+                    self.logs.append(self.message)
+                    continue
+                if data.get("event") == "device_failure":
+                    failure = data.get("failure_kind")
+                    self.message = data["error"]
+                    self.stats.update(status="failed", error=self.message)
                     self.logs.append(self.message)
                     continue
                 if data.get("event") == "configured":
@@ -292,29 +316,91 @@ class Controller:
                     self.rate_base = (now, data)
                     self.last_status, self.stats = now, data
                     if data["status"] == "failed":
+                        failure = data.get("failure_kind")
                         self.message = data.get("error", "训练异常退出")
                         self.logs.append(self.message)
         code = process.wait()
         process.stdout.close()
         process.stdin.close()
         with self.lock:
+            if self.process is not None and self.process is not process:
+                return
+            self.process = None
             self._point({})
             config, self.restart = self.restart, None
+            self.revision += 1
             if code == 0 and config and not self.closing.is_set():
                 self._launch(self.name, config, True)
-            else:
-                self.state = "saved" if code == 0 else "error"
-                self.message = (
-                    "已保存，可继续训练。"
-                    if code == 0
-                    else f"训练退出（代码 {code}）。"
-                    + (
-                        self.stats.get("error")
-                        or (self.logs[-1] if self.logs else "查看运行记录定位原因。")
-                    )
-                )
-                self.logs.append(datetime.now().strftime("%H:%M:%S ") + self.message)
-            self.revision += 1
+                return
+            stopping = self.state in ("stopping", "restarting") or self.closing.is_set()
+            self.state = "saved" if code == 0 else "error"
+            detail = self.stats.get("error") or (self.logs[-1] if self.logs else "查看运行记录定位原因。")
+            self._notice("已保存，可继续训练。" if code == 0 else f"训练退出（代码 {code}）。{detail}")
+            # 只接受本次子进程发出的分类。旧文件、退出码、堆栈文字都不授权重启。
+            if (not code or stopping or config or failure not in ("cuda", "cuda_stall")
+                    or self.config["device"] != "cuda"):
+                return
+            path = self.directory(self.name)
+            if (path / "STOP").exists():
+                return
+            if not (path / "checkpoint.pt").is_file():
+                self._notice("缺少完整检查点，自动恢复已停止。")
+                return
+            cancel = self.recovery_cancel = threading.Event()
+            self.state = "recovering"
+        self._recover(path, cancel, initial, started, detail)
+
+    def _notice(self, message):
+        self.message = message
+        self.logs.append(datetime.now().strftime("%H:%M:%S ") + message)
+
+    def _recover(self, path, cancel, initial, started, detail):
+        # 复用已回收训练进程的读线程。冷却及独立探测时不持控制锁，页面可随时取消。
+        try:
+            attempts = recovery.recent_restarts(path)
+            recovery.record(path, "fault", detail)
+            if attempts >= recovery.MAX_RESTARTS:
+                raise RuntimeError("最近一小时已自动重启两次")
+            if self.config["seconds"] and time.monotonic() - started + recovery.COOLDOWN >= self.config["seconds"]:
+                raise RuntimeError("剩余训练时限不足以等待设备恢复")
+            with self.lock:
+                self._notice(f"检测到 CUDA 故障，{recovery.COOLDOWN} 秒后检查设备与保存点。")
+            deadline = time.monotonic() + recovery.COOLDOWN
+            while not recovery.cancelled(path, cancel):
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    break
+                cancel.wait(min(left, .25))
+            report = None
+            if not recovery.cancelled(path, cancel):
+                with self.lock:
+                    self._notice("正在独立进程中检查保存点和 CUDA 计算。")
+                report = recovery.probe(path, self.config, cancel)
+            with self.lock:
+                if not report or self.closing.is_set() or recovery.cancelled(path, cancel):
+                    self.state = "saved"
+                    self._notice("自动恢复已取消，保留最近的完整检查点。")
+                    recovery.record(path, "cancel", self.message)
+                else:
+                    config = recovery.remaining(self.config, initial, report, time.monotonic() - started)
+                    message = (f"CUDA 探测通过，从第 {report['updates']:,} 步自动续训"
+                               f"（本小时第 {attempts + 1} 次）。")
+                    # 在拉起前记账，启动失败、刷新页面或重开控制台均不会重置额度。
+                    recovery.record(path, "restart", message)
+                    self._notice(message)
+                    self._launch(self.name, config, True, automatic=True)
+                self.recovery_cancel = None
+                self.revision += 1
+        except Exception as error:
+            with self.lock:
+                self.recovery_cancel = None
+                self.revision += 1
+                self.state = "error"
+                self._notice(f"自动恢复已停止。{error}")
+                try:
+                    recovery.record(path, "blocked", self.message)
+                except OSError:
+                    pass
 
     def _point(self, values):
         self.sequence += 1
@@ -397,6 +483,8 @@ class Controller:
         self.closing.set()
         with self.lock:
             self.restart = None
+            if self.recovery_cancel:
+                self.recovery_cancel.set()
             process = self.process
             if process and process.poll() is None:
                 (self.directory(self.name) / "STOP").touch()

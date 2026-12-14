@@ -287,6 +287,7 @@ class ProfilingTests(unittest.TestCase):
             },
             initial={},
             saved_workers={},
+            memory_guard=None,
             config=object(),
             published=9,
             pool=SimpleNamespace(entries=[]),
