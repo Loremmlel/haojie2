@@ -44,6 +44,7 @@ const names: Record<string, string> = {
   stopping: '保存中',
   updating: '应用参数中',
   restarting: '应用参数中',
+  recovering: '自动恢复中',
   saved: '已保存',
   error: '运行异常',
 };
@@ -117,6 +118,16 @@ export default function App() {
     if (latest.current?.session === data.session && data.revision < latest.current.revision) return;
     const previous = latest.current;
     latest.current = data;
+    if (previous?.state === 'recovering' && data.running && data.state !== 'recovering') {
+      // 自动续训只带回剩余额度，保留用户在抽屉里尚未提交的改动。
+      setDraft((old) => {
+        const next = { ...old };
+        for (const key of ['seconds', 'games', 'updates']) {
+          if (old[key] === previous.config[key]) next[key] = data.config[key];
+        }
+        return next;
+      });
+    }
     if (previous?.run && !data.run) {
       setCreating(true);
       setDraft(schema?.defaults || data.config);
@@ -141,11 +152,19 @@ export default function App() {
         draft?: Config;
         creating?: boolean;
         name?: string;
+        saveDefault?: number;
       } = {};
       try {
         saved = JSON.parse(sessionStorage.getItem('haojie-training-v9-draft') || '{}');
       } catch {
         /* 损坏草稿不影响服务端训练。 */
+      }
+      if (
+        saved.draft?.save_seconds === 3600 &&
+        data.config.save_seconds === 600 &&
+        !saved.saveDefault
+      ) {
+        delete saved.draft.save_seconds;
       }
       setDraft(
         saved.run === (data.run || '') && saved.draft
@@ -189,7 +208,7 @@ export default function App() {
       try {
         sessionStorage.setItem(
           'haojie-training-v9-draft',
-          JSON.stringify({ run: state?.run || '', draft, creating, name }),
+          JSON.stringify({ run: state?.run || '', draft, creating, name, saveDefault: 600 }),
         );
       } catch {
         /* 页面存储不可用时仍可操作服务。 */
@@ -209,6 +228,7 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [drawerOpen, state?.running]);
 
+  const recovering = state?.state === 'recovering';
   const pending =
     busy || ['starting', 'stopping', 'restarting', 'updating'].includes(state?.state || '');
   const baseline = creating ? schema?.defaults : state?.config;
@@ -406,7 +426,7 @@ export default function App() {
               disabled={!connected || pending}
               onClick={() => void act('stop')}
             >
-              <span aria-hidden="true">Ⅱ</span> 保存并停止
+              <span aria-hidden="true">Ⅱ</span> {recovering ? '取消自动恢复' : '保存并停止'}
             </button>
           ) : (
             <button
@@ -707,6 +727,7 @@ export default function App() {
             noValidate
             onSubmit={(e) => {
               e.preventDefault();
+              if (recovering) return;
               void act(state?.running ? 'apply' : creating ? 'start' : 'resume');
             }}
           >
@@ -761,7 +782,7 @@ export default function App() {
                 <button
                   className="button primary"
                   type="submit"
-                  disabled={!connected || pending || !changed}
+                  disabled={!connected || pending || recovering || !changed}
                 >
                   {applyLabel}
                 </button>

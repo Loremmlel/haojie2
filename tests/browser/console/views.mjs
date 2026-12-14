@@ -216,6 +216,11 @@ try {
     if (url.pathname === '/api/schema') return route.fulfill({ json: schema });
     if (url.pathname === '/api/control') {
       const body = route.request().postDataJSON();
+      if (state.state === 'recovering') {
+        assert.equal(body.action, 'stop');
+        state = { ...state, state: 'saved', running: false, revision: state.revision + 1 };
+        return route.fulfill({ json: { ...state, history } });
+      }
       assert.equal(body.action, 'apply');
       state = { ...state, state: 'restarting', revision: 1 };
       await route.fulfill({ json: { ...state, history } });
@@ -413,6 +418,9 @@ try {
       fullPage: true,
     });
   }
+  state = { ...state, state: 'recovering', running: true, revision: state.revision + 1 };
+  await page.getByRole('button', { name: '取消自动恢复' }).click();
+  await page.getByRole('button', { name: '继续训练' }).waitFor();
   state = {
     ...state,
     session: 'restarted-service',
