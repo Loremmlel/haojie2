@@ -35,6 +35,18 @@ def sample(writer, step=1, winner=None):
 
 
 class StorageTests(unittest.TestCase):
+    def test_two_terminal_slots_prefer_distinct_games_without_waiting(self):
+        for remaining in (1, 128):
+            rows = [sample(GameBuffer(dict(id=i)), winner=i) for i in (1, 2)]
+            for g in rows:
+                g["metadata"]["terminal_draws"] = 128 - remaining
+            replay = Replay(games=rows)
+            batch = replay.batch(8, np.random.default_rng(1), balance=True)
+            self.assertEqual({int(s.wdl.argmax()) for s in batch[:2]}, {0, 2})
+            self.assertEqual(len(batch), 2 if remaining == 1 else 8)
+        single = Replay(games=[sample(GameBuffer(dict(id=3)), winner=1)])
+        self.assertEqual(len(single.batch(8, np.random.default_rng(1), balance=True)), 8)
+
     def test_cli_resume_loads_once_and_only_overrides_current_options(self):
         from training.haojie.__main__ import main
 

@@ -347,6 +347,7 @@ class Replay:
                             policy.append((g, c))
                             counts.append(total)
         selected = set()
+        first_terminal = None
         while self.games and len(result) < size:
             choice = int(rng.integers(len(self.games)))
             picked = None
@@ -354,7 +355,11 @@ class Replay:
                 available = [j for j, g in enumerate(self.games) if g["metadata"]["winner"] is not None
                              and not g["metadata"]["game"].get("course")]
                 if available:
+                    # 第一盘可能在上一次抽取后耗尽并出队，按对象跳过，不能复用旧下标。
+                    if len(available) > 1 and first_terminal is not None:
+                        available = [j for j in available if self.games[j] is not first_terminal]
                     choice = int(rng.choice(available))
+                    first_terminal = self.games[choice]
             elif len(result) < terminal_slots + size // 4 and policy:
                 for _ in range(8):
                     rank = int(rng.integers(total))
