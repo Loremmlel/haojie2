@@ -398,7 +398,7 @@ export default function App() {
         </div>
         <div className="stage-track" aria-label="训练方式">
           <span>
-            纯自对弈 · {(!creating && stat.search_version) || 'v9.3'} ·{' '}
+            纯自对弈 · {(!creating && stat.search_version) || 'v9.4'} ·{' '}
             {!creating && stat.parameters
               ? `${(stat.parameters / 1e6).toFixed(2)}M`
               : `${draft.width}×${draft.layers}×${draft.heads}`}{' '}
@@ -651,7 +651,7 @@ export default function App() {
               </div>
             </section>
           )}
-          {stat.value_monitor && <ValueMonitor data={stat.value_monitor} />}
+          {stat.value_monitor && <ValueMonitor data={stat.value_monitor} compute={compute} />}
           <Evaluation
             status={state?.evaluation}
             interval={Number(

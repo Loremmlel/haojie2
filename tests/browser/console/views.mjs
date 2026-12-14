@@ -55,6 +55,8 @@ let state = {
     updates: 1840,
     memory: { private: 4.7 * 1024 ** 3, commit_free: 16.25 * 1024 ** 3 },
     compute: {
+      mixed_samples: 24,
+      consistency_samples: 80,
       encodes_per_command: 14.51,
       shares: [0.12, 0.4, 0.48],
       deep_per_minute: 58,
@@ -96,6 +98,8 @@ let state = {
       live: { roots: 126, v: 0.02, q: -0.015, gap: 0.043 },
       deep: { games: 2, roots: 56, before: 0.1234, after: 0.0832 },
       first: { games: 0, roots: 0, before: null, after: null },
+      teacher: { games: 2, draws: 18, before: 0.1681, after: 0.1172 },
+      value_temperature: 1.5,
       recent: [
         {
           game: 381,
@@ -274,6 +278,9 @@ try {
   const monitor = page.getByRole('region', { name: '价值校准', exact: true });
   assert.match(await monitor.innerText(), /2\.5%/);
   assert.match(await monitor.innerText(), /-0\.015/);
+  assert.match(await monitor.innerText(), /叶估值温度 1\.5/);
+  assert.match(await monitor.innerText(), /t\+2 混合 24 \/ 80/);
+  assert.match(await monitor.innerText(), /0\.1681 → 0\.1172/);
   assert.match(await monitor.getByRole('row', { name: /全部深搜/ }).innerText(), /0\.0832/);
   assert.match(await monitor.getByRole('row', { name: /回合首根/ }).innerText(), /—/);
   const games = monitor.locator('summary');

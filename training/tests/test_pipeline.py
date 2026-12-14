@@ -156,11 +156,14 @@ class PipelineTests(unittest.TestCase):
                         self.assertEqual(float(target.max()), 1.)
 
     def test_easy_pair1_p1_deployment_changes_last_attack_legality(self):
-        from training.tests.probe_defense import easy_case
+        from training.tests.probe_defense import easy_case, public_board
 
         with Environment(177) as env:
             snap = env.call("snapshot")
             snap["state"].update(easy_case())
+            # 原谱还有一条攻击线。单独验证挡住原第二发之后，对方能否另选攻击者。
+            other = public_board(1, [], [(2, 12, 3, 5, {})])["units"][0]
+            snap["state"]["units"].append(dict(other, id="u303"))
             for x, y in ((9, 8), (5, 2), (5, 3)):
                 env.call("restore", snapshot=snap)
                 for c in (
@@ -179,6 +182,8 @@ class PipelineTests(unittest.TestCase):
                 else:
                     self.assertTrue(final["rejected"])
                     self.assertEqual(env.call("observe")["bases"]["1"], 5)
+                    alternate = env.call("apply", command=dict(type="attack", unitId="u303", targetId="base-1"))
+                    self.assertEqual(alternate["winner"], 2)
 
     def test_last_slot_keeps_the_original_deployment_choice(self):
         with Environment(713) as env:

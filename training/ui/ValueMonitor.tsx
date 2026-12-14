@@ -21,15 +21,23 @@ type Monitor = {
   live: { roots: number; v: number | null; q: number | null; gap: number | null };
   deep: Pair;
   first: Pair;
+  teacher?: Omit<Pair, 'roots'> & { draws: number };
+  value_temperature?: number;
   error: string | null;
 };
 
-const percent = (p: number | null) => (p == null ? '—' : `${number(100 * p, 1)}%`);
+const percent = (p: number | null) =>
+  p == null ? '—' : `${number(100 * p, p > 0 && p < 0.001 ? 3 : 1)}%`;
 const source = { full: '开局', endgame: '分叉', history: '历史' };
 const result = { 1: '一号胜', 2: '二号胜', draw: '和棋' };
 
-export function ValueMonitor({ data }: { data: Monitor }) {
-  const { live, recent } = data;
+type Props = {
+  data: Monitor;
+  compute?: { mixed_samples: number; consistency_samples: number };
+};
+
+export function ValueMonitor({ data, compute }: Props) {
+  const { live, recent, teacher } = data;
   const worst = recent.reduce<Game | undefined>(
     (a, b) => (!a || b.brier > a.brier ? b : a),
     undefined,
@@ -97,7 +105,10 @@ export function ValueMonitor({ data }: { data: Monitor }) {
       )}
       <div className="evaluation-heading value-deep">
         <h2>深搜回传</h2>
-        <span className="eval-meta">近 {number(live.roots, 0)} 根 · 决策方视角</span>
+        <span className="eval-meta">
+          近 {number(live.roots, 0)} 根 · 决策方视角
+          {data.value_temperature != null && <> · 叶估值温度 {number(data.value_temperature, 1)}</>}
+        </span>
       </div>
       {live.roots ? (
         <div
@@ -146,6 +157,24 @@ export function ValueMonitor({ data }: { data: Monitor }) {
               ))}
             </tbody>
           </table>
+        </div>
+      )}
+      {teacher && compute && (
+        <div
+          className="eval-foot"
+          title="本次启动后实际混入深搜回传的样本占一致性样本的比例。误差只比较近 64 盘自然终局中相同抽样行的首根目标与实际混合目标，每局等权。"
+        >
+          t+2 混合 {number(compute.mixed_samples, 0)} / {number(compute.consistency_samples, 0)}
+          {compute.consistency_samples > 0 && (
+            <>（{percent(compute.mixed_samples / compute.consistency_samples)}）</>
+          )}
+          {teacher.games > 0 && (
+            <>
+              {' '}
+              · {teacher.games} 局 {number(teacher.draws, 0)} 次抽样 · Brier{' '}
+              {number(teacher.before, 4)} → {number(teacher.after, 4)}
+            </>
+          )}
         </div>
       )}
       {data.error && <p className="eval-error">逐局监控记录写入失败，{data.error}</p>}
