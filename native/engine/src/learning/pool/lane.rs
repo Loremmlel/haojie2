@@ -244,6 +244,11 @@ impl Lane {
                     self.config.audit,
                 )
                 .with_step_limit(step_limit)
+                .with_value_temperature(if warmup_game {
+                    1.
+                } else {
+                    self.config.value_temperature
+                })
                 .with_warmup(warmup_game)
                 .with_policy(slow && !evaluation),
             );
@@ -456,7 +461,8 @@ mod tests {
         let ply = lane.info.ply;
         let mut parent = 0;
         let mut key = format!("{:032x}", lane.info.key.short);
-        let mut tree = json!({"root": key, "version": 17, "nodes": {}, "budget":[16,2,96,true]});
+        let budget = json!([16, 2, 96, true, 1.5_f64.to_bits()]);
+        let mut tree = json!({"root": key, "version": 17, "nodes": {}, "budget":budget});
         let [begin, end, skip] = ["begin", "end", "skip-synthesis"].map(Command::new);
         let [
             (play_key, _, _),
@@ -488,7 +494,7 @@ mod tests {
         assert_eq!(lane.info.ply, ply + 1.);
         assert_eq!(
             serde_json::to_value(&lane.tree).unwrap(),
-            json!({"root": next_key, "version": 17, "nodes": {}, "budget":[16,2,96,true]})
+            json!({"root": next_key, "version": 17, "nodes": {}, "budget":budget})
         );
         assert!(Arc::ptr_eq(
             &next_encoding,

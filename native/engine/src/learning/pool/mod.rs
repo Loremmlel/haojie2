@@ -116,6 +116,7 @@ struct Config {
     fast_simulations: usize,
     fast_step_limit: usize,
     temperature: Temperature,
+    value_temperature: f64,
     max_commands: u64,
     audit: bool,
     profile: bool,
@@ -144,6 +145,7 @@ impl Config {
             temperature: Temperature(AtomicU64::new(
                 v["temperature"].as_f64().unwrap_or(1.).to_bits(),
             )),
+            value_temperature: v["value_temperature"].as_f64().unwrap_or(1.5),
             max_commands: v["max_commands"].as_u64().unwrap_or(20000),
             audit: v["audit"].as_bool().unwrap_or(false),
             profile: std::env::var("HAOJIE_PROFILE").is_ok_and(|v| v == "1"),
@@ -157,6 +159,7 @@ impl Config {
             || result.step_limit.load(Ordering::Relaxed) == 0
             || result.max_commands == 0
             || result.temperature.load() < 0.
+            || !(1.0..=2.0).contains(&result.value_temperature)
         {
             return Err("原生池配置无效".into());
         }
@@ -704,7 +707,7 @@ impl Pool {
                 }
                 let groups = self.inspect(false)?;
                 Ok(
-                    json!({"error":error,"search_version":"v9.3","search_probe":cfg!(feature = "search-probe"),"ready":groups.iter().all(|g|g["ready"]==true),
+                    json!({"error":error,"search_version":"v9.4","search_probe":cfg!(feature = "search-probe"),"ready":groups.iter().all(|g|g["ready"]==true),
                     "active":groups.iter().map(|g|g["active"].as_u64().unwrap()).sum::<u64>(),
                     "pending_requests":groups.iter().map(|g|g["pending_requests"].as_u64().unwrap()).sum::<u64>(),
                     "pending_records":groups.iter().map(|g|g["pending_records"].as_u64().unwrap()).sum::<u64>(),

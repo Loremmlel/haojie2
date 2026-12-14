@@ -35,7 +35,7 @@ def resume_settings(saved):
     return settings
 
 
-SEARCH_VERSION = "v9.3"
+SEARCH_VERSION = "v9.4"
 SEARCH_FIELDS = frozenset({
     "slow_search_fraction", "deep_fraction", "deep_final_fraction",
     "deep_ramp_games", "critical_multiplier", "deep_cost_limit", "deep_floor",
@@ -93,6 +93,7 @@ class Config:
     evaluation_seconds: float = 14400
     history_evaluation_games: int = 0
     temperature: float = 1
+    value_temperature: float = 1.5
 
     @classmethod
     def fresh(cls):
@@ -125,6 +126,8 @@ class Config:
             raise ValueError("warmup 和 lr_decay 使用 1 开启或 0 关闭")
         if self.consistency_weight > 0.2:
             raise ValueError("一致性系数须在 0 到 0.2 内")
+        if not 1 <= self.value_temperature <= 2:
+            raise ValueError("叶估值温度须在 1 到 2 内")
         if max(self.slow_search_fraction, self.endgame_fraction) > 1:
             raise ValueError("策略搜索和残局比例须在 0 到 1 内")
         if self.course_fraction > 0.5:

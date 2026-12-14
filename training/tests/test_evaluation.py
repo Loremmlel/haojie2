@@ -49,10 +49,11 @@ class EvaluationTests(unittest.TestCase):
             load_model.return_value.state_dict.return_value = {}
             args = Mock(
                 checkpoint="unused", opponent="extreme", games=2, seed=7,
-                device="cpu", seconds=0, simulations=64, depth=2, max_commands=100,
+                device="cpu", seconds=0, simulations=64, depth=2, max_commands=100, value_temperature=1.2,
                 output=str(Path(directory) / "extreme.jsonl"),
             )
             evaluate(args)
+            self.assertEqual(play.call_args.kwargs["value_temperature"], 1.2)
             load_model.assert_called_once_with(args.checkpoint, torch.device("cpu"))
             games = [call.args[3] for call in play.call_args_list]
             self.assertEqual([g["learner"] for g in games], [1, 2])
@@ -65,7 +66,7 @@ class EvaluationTests(unittest.TestCase):
         self.assertEqual(len({r["replay"] for r in results}), len(results))
         self.assertFalse(list(job.glob("*.tmp")))
         for result in results:
-            self.assertEqual(result["search_version"], "v9.3")
+            self.assertEqual(result["search_version"], "v9.4")
             self.assertNotIn("commands", result)
             self.assertEqual(result["truncation"], "command_limit")
             with gzip.open(job / result["replay"], "rt", encoding="utf-8") as stream:
@@ -109,7 +110,7 @@ class EvaluationTests(unittest.TestCase):
             job.mkdir(parents=True)
             atomic_json(job / "round.json", dict(
                 version=17, started_at=time.time(), seed=71, games=2,
-                simulations=2, depth=2, max_commands=5, device="cpu",
+                simulations=2, depth=2, max_commands=5, device="cpu", value_temperature=1.25,
             ))
             shared = SharedRounds(local)
             try:
@@ -120,6 +121,7 @@ class EvaluationTests(unittest.TestCase):
                     self.assertFalse(evaluate_round(job, shared))
                 first = read_evaluation(directory)["results"]
                 self.assertEqual(len(first), 1)
+                self.assertEqual(first[0]["value_temperature"], 1.25)
                 self.check_replays(job, first)
                 self.assertTrue(evaluate_round(job, shared))
                 results = read_evaluation(directory)["results"]
@@ -419,7 +421,7 @@ class EvaluationTests(unittest.TestCase):
                 manifests = [c.args[1] for c in shared.launch.call_args_list]
                 self.assertNotEqual(manifests[0]["seed"], manifests[1]["seed"])
                 self.assertEqual([m["simulations"] for m in manifests], [16,16])
-                self.assertTrue(all(m["search_version"] == "v9.3" for m in manifests))
+                self.assertTrue(all(m["search_version"] == "v9.4" for m in manifests))
             finally:
                 schedule.close()
 

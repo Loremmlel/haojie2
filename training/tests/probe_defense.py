@@ -88,8 +88,9 @@ def at(c):
     return c.get("x"), c.get("y")
 
 
-def trace(net, views, *, temperature=0., deep=True):
+def trace(net, views, *, temperature=0., deep=True, value_temperature=Config.value_temperature):
     cfg = Config(workers=4, games_per_worker=8, temperature=temperature, simulations=16,
+                 value_temperature=value_temperature,
                  slow_search_fraction=1, deep_fraction=float(deep), critical_multiplier=1,
                  max_commands=1, warmup=0, device=str(next(net.parameters()).device))
     runner = FrozenNetworks(cfg, [net])

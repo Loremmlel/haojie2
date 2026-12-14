@@ -113,6 +113,40 @@ fn drive(
 }
 
 #[test]
+fn leaf_temperature_preserves_the_center_and_calibrates_each_boundary_once() {
+    for t in [1., 1.5, 2.] {
+        let mut previous = -1.;
+        for i in -100..=100 {
+            let v = i as f64 / 100.;
+            let value = leaf_value(v, t);
+            assert!(value.is_finite() && value >= previous && value.abs() <= 1.);
+            assert_eq!(value, -leaf_value(-v, t));
+            if v.abs() <= 0.2 || v.abs() == 1. || t == 1. {
+                assert_eq!(v, value);
+            } else {
+                assert!(value.abs() < v.abs());
+            }
+            previous = value;
+        }
+    }
+    let mut env = Line {
+        width: 2,
+        ply_every: 1,
+        cycle: false,
+        start: 0,
+    };
+    let (result, _) = drive(
+        &mut Search::new(8, 2, 0., true).with_value_temperature(1.5),
+        &mut env,
+        &Tree::default(),
+        &Repetitions::default(),
+    );
+    assert_eq!(result.audit["root_value"], 0.75);
+    assert_eq!(result.audit["boundaries"], 8);
+    assert!((result.root_return_sum - 8. * leaf_value(0.75, 1.5)).abs() < 1e-12);
+}
+
+#[test]
 fn temperature_controls_prefix_races_at_the_root_and_internal_nodes() {
     let mut env = Line {
         width: 4,
@@ -697,6 +731,7 @@ fn reroot_retains_q_only_for_matching_deterministic_child_and_version() {
         Search::new(4, 2, 1., true),
         Search::new(8, 2, 1., true).with_step_limit(2),
         Search::new(8, 2, 1., true).with_policy(false),
+        Search::new(8, 2, 1., true).with_value_temperature(1.5),
     ] {
         let (result, _) = drive(&mut other, &mut env, &past, &history);
         assert_eq!(result.audit["inherited"], 0);

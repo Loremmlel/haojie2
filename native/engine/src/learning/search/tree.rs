@@ -20,7 +20,7 @@ impl Stats {
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub(crate) struct Tree {
-    pub budget: (usize, usize, usize, bool),
+    pub budget: (usize, usize, usize, bool, u64),
     pub root: String,
     pub version: i64,
     pub(super) nodes: BTreeMap<String, BTreeMap<String, Stats>>,

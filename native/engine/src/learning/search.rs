@@ -21,6 +21,17 @@ use tree::{Halving, Stats};
 const ROOT_PRIOR_SCALE: f64 = 0.75;
 const ROOT_Q_SCALE: f64 = 4.0;
 
+// 只校准网络边界。均势区保留原有 Q 尺度，两侧分别在剩余区间内做对称温度变换。
+fn leaf_value(value: f64, temperature: f64) -> f64 {
+    const CENTER: f64 = 0.2;
+    let magnitude = value.abs();
+    if temperature == 1. || magnitude <= CENTER || magnitude >= 1. {
+        return value;
+    }
+    let tail = (magnitude - CENTER) / (1. - CENTER);
+    (CENTER + (1. - CENTER) * (tail.atanh() / temperature).tanh()).copysign(value)
+}
+
 pub(crate) trait Environment {
     fn known_choice(&mut self, _id: u64) -> Result<bool, String> {
         Ok(false)
@@ -559,6 +570,7 @@ pub struct Search {
     ply_depth: usize,
     step_limit: usize,
     temperature: f64,
+    value_temperature: f64,
     nodes: Vec<Node>,
     graph: HashMap<std::rc::Rc<StateKey>, usize>,
     node: usize,
@@ -601,6 +613,7 @@ impl Search {
             ply_depth: depth.max(2),
             step_limit: DEFAULT_STEP_LIMIT,
             temperature,
+            value_temperature: 1.,
             nodes: vec![],
             graph: HashMap::new(),
             node: 0,
@@ -641,8 +654,18 @@ impl Search {
         self.policy = policy;
         self
     }
-    fn budget_key(&self) -> (usize, usize, usize, bool) {
-        (self.budget, self.ply_depth, self.step_limit, self.policy)
+    pub fn with_value_temperature(mut self, value: f64) -> Self {
+        self.value_temperature = value;
+        self
+    }
+    fn budget_key(&self) -> (usize, usize, usize, bool, u64) {
+        (
+            self.budget,
+            self.ply_depth,
+            self.step_limit,
+            self.policy,
+            self.value_temperature.to_bits(),
+        )
     }
     fn backup(&mut self, mut actor: usize, mut value: f64) {
         self.max_depth = self.max_depth.max(self.path.len());
@@ -814,7 +837,7 @@ impl Search {
             }
             if boundary {
                 let actor = node.info.actor;
-                let value = node.value.unwrap();
+                let value = leaf_value(node.value.unwrap(), self.value_temperature);
                 host.release_scratch(id, node.agenda.is_empty());
                 if fuse || !horizon {
                     self.cutoffs += 1;

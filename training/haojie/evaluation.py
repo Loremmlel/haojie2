@@ -196,6 +196,7 @@ def play_game(
     progress=None,
     depth=2,
     on_move=None,
+    value_temperature=Config.value_temperature,
 ):
     model.eval()
     if other is not None:
@@ -208,6 +209,7 @@ def play_game(
         simulations=simulations,
         depth=depth,
         temperature=0,
+        value_temperature=value_temperature,
         max_commands=max_commands,
         device=str(device),
         evaluation_seconds=0,
@@ -270,6 +272,7 @@ def play_frozen_pairs(
     parallel_games=16,
     shared=None,
     on_move=None,
+    value_temperature=Config.value_temperature,
 ):
     """并行推进固定镜像局。同一公开局面的两边共用预算，截止时逐局保留棋谱与未知结果。"""
     if (
@@ -287,6 +290,7 @@ def play_frozen_pairs(
         simulations=simulations,
         depth=depth,
         temperature=0,
+        value_temperature=value_temperature,
         max_commands=max_commands,
     )
 
@@ -435,12 +439,15 @@ def evaluate_round(directory, shared=None):
     history = manifest.get("kind") == "history"
     opponents = manifest["opponents"] if history else SCHEDULED_OPPONENTS
     status = round_status(directory, manifest, "running")
+    temperature = manifest.get("value_temperature", Config.value_temperature)
     ledger = directory / "results.jsonl"
-    if any(r.get("search_version") != SEARCH_VERSION for r in status["results"]):
+    if any(r.get("search_version") != SEARCH_VERSION or r.get("value_temperature") != temperature
+           for r in status["results"]):
         if status["completed"] == status["total"]:
             return True
         raise ValueError("不能向旧搜索轮次补写新算法的对局，请另开一轮")
     status["search_version"] = SEARCH_VERSION
+    status["value_temperature"] = temperature
 
     def game_key(row):
         return row["difficulty"], row["pair"], row["learner"]
@@ -473,6 +480,7 @@ def evaluate_round(directory, shared=None):
         record = {k: v for k, v in row.items() if k not in ("left", "right")}
         record.update(
             result, version=manifest["version"], simulations=manifest["simulations"],
+            value_temperature=temperature,
             search_version=SEARCH_VERSION,
         )
         record.pop("commands", None)
@@ -547,6 +555,7 @@ def evaluate_round(directory, shared=None):
                         float("inf"),
                         progress=progress_batch,
                         shared=shared,
+                        value_temperature=temperature,
                         on_move=None if history else log_move,
                     ):
                         write_result(output, row, result)
@@ -587,6 +596,7 @@ def evaluate_round(directory, shared=None):
                         manifest["max_commands"],
                         progress,
                         depth=manifest.get("depth", 2),
+                        value_temperature=temperature,
                         on_move=None if history else partial(log_move, row),
                     )
                 except Exception as error:
@@ -609,6 +619,8 @@ def evaluate_round(directory, shared=None):
 def evaluate(args):
     if args.games <= 0 or args.games % 2:
         raise ValueError("评测局数须为正偶数，保证配对换边")
+    if not 1 <= args.value_temperature <= 2:
+        raise ValueError("叶估值温度须在 1 到 2 内")
     torch.set_num_threads(1)
     device = device_for_bf16(args.device)
     model = load(args.checkpoint, device)
@@ -642,6 +654,7 @@ def evaluate(args):
             args.depth,
             args.max_commands,
             seconds or float("inf"),
+            value_temperature=args.value_temperature,
         )
     else:
         matches = (
@@ -655,6 +668,7 @@ def evaluate(args):
                     args.simulations,
                     args.max_commands,
                     depth=args.depth,
+                    value_temperature=args.value_temperature,
                 ),
             )
             for number, row in enumerate(rows)
@@ -667,6 +681,7 @@ def evaluate(args):
                 **result,
                 "simulations": args.simulations,
                 "depth": args.depth,
+                "value_temperature": args.value_temperature,
                 "checkpoint": str(frozen),
                 "source_checkpoint": args.checkpoint,
                 "opponent": args.opponent if scripted else str(frozen_other),
