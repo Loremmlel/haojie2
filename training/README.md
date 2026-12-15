@@ -1,6 +1,6 @@
 # 普通局纯自对弈训练
 
-v9.4.3 沿用 v9.4 搜索和 `entity-wdl-v9.3` 的 256×6×8 主干，共 5,164,898 个参数。GPU 每次状态推理输出 WDL、66 列实体表示和 32 列记录表示。Rust 使用同版本冻结策略头展开完整命令，在搜索边界校准网络估值。训练复用已有深搜回传改进多步在途目标，真终局优先跨局抽样。新建可用 `--width 384 --layers 6 --heads 8` 切换架构，续训沿用保存的主干配置。
+v9.5 搜索沿用 `entity-wdl-v9.3` 的 256×6×8 主干，共 5,164,898 个参数。GPU 每次状态推理输出 WDL、66 列实体表示和 32 列记录表示。Rust 使用同版本冻结策略头展开完整命令，在搜索边界校准网络估值。训练复用已有深搜回传改进多步在途目标，真终局优先跨局抽样。新建可用 `--width 384 --layers 6 --heads 8` 切换架构，续训沿用保存的主干配置。
 
 ## 安装
 
@@ -22,7 +22,7 @@ Linux 对应使用 `training/.venv/bin/python`。规则库默认为 `artifacts/n
 
 ## 运行与恢复
 
-升级至 v9.4.3 时保存并停止训练，退出旧控制台服务，按上文重建原生库，再启动新版服务。控制台选中原训练，点击“继续训练”，会自动移除 `STOP`。以下命令在仓库根目录运行，新建用空目录，续训使用原目录。
+升级至 v9.5 时保存并停止旧版训练，退出旧控制台服务，按上文重建原生库，再启动新版服务。命令行和控制台启动的训练进程会独占运行目录。控制台手动继续时在取得锁后移除 `STOP`。进程退出自动释放锁，保留的 `.training.lock` 文件无需手动清理。以下命令在仓库根目录运行，新建用空目录，续训使用原目录。
 
 ```powershell
 training/.venv/Scripts/python.exe -B -m training.haojie run --directory artifacts/selfplay-v9
@@ -30,7 +30,7 @@ training/.venv/Scripts/python.exe -B -m training.haojie run --directory artifact
 training/.venv/Scripts/python.exe -B -m training.haojie web --port 8765
 ```
 
-`--resume` 保留原有有效 FP32 主权重、AdamW 步数和动量、冻结版本、在途局面、随机流与预算签。跨搜索版本或修改叶估值温度时重新累计树统计、回传和价值监控，原始诊断日志保留。同版同温恢复保留这些数据，内存回放照常重新积累。首次正常保存写入 `training_version=v9.4.3` 和 `search_version=v9.4`。`--init-weights` 用于只继承网络参数的新训练。
+`--resume` 保留原有有效 FP32 主权重、AdamW 步数和动量、冻结版本、在途局面、随机流与预算签。跨搜索版本或修改叶估值温度时重新累计树统计、回传和价值监控，原始诊断日志保留。同版同温恢复保留这些数据，内存回放照常重新积累。首次正常保存写入 `training_version=v9.5` 和 `search_version=v9.5`。已开始的根保留原深度，新根采用调整后的深度。`--init-weights` 用于只继承网络参数的新训练。
 
 训练自动按版本和实体数合批，在同轮筛选时预取已确定的下一席，大批冻结推理复用主图桶。原有 8 线程 × 8 局配置可直接继续。在训练台“推理与评测”查看最近窗口的平均批量、冻结小批占比和同轮预取次数。调整并发时比较样本和策略位置吞吐，同时留意进程私有内存。见[本机对照](../docs/ai/STATUS.md)。
 
@@ -49,6 +49,8 @@ training/.venv/Scripts/python.exe -B -m training.haojie web --port 8765
 训练期间手工 AI 和历史模型评测共用 `--evaluation-share 0.15` 的设备执行线程时间预算，可在线改为 0.01–1。设为 1 取消限速，`--evaluation-seconds 0` 关闭定时手工评测。每次开训或恢复重新计时，默认 4 小时后冻结首轮。停止训练会一并停止两类后台评测，保留已结束对局，续训不补跑。手动运行的独立评测不限速。
 
 ## 保存与评测
+
+用 `export-run` 导出的交接包按同一保存点生成 `run/status.json` 和历史模型清单，解压后可在控制台选择该训练。旧包缺少状态文件时先用命令行 `--resume` 运行并正常保存。`average-weights` 仅选取保存点对手池列出的历史模型，忽略其他分支留在磁盘上的归档。
 
 默认每 600 秒写入一次检查点。旧训练目录原默认的 3600 秒在继续时自动迁移。通过训练台启动的 CUDA 训练支持[无人值守恢复](../docs/ai/TRAINING-WEB.md)。明确的 CUDA 故障或设备任务卡死后，控制服务等待 60 秒，在独立进程中检查保存点和 GPU，通过后自动续训。每个目录一小时内最多两次，可在控制台取消。关闭浏览器不影响恢复，须保持控制服务运行。单独调用 `run` 只负责保护退出。
 
@@ -95,7 +97,7 @@ training/.venv/Scripts/python.exe -B -m unittest discover -s training/tests -v
 training/.venv/Scripts/python.exe -B -m training.tests.bench_pipeline --checkpoint artifacts/selfplay-v9/checkpoint.pt --output artifacts/selfplay-v9-benchmark --tasks 128 --commands 8 --trials 1
 ```
 
-基准冻结反馈可供同一代网络、相同起点和预算重复比较。算法、存储与指标分别见[训练设计](../docs/ai/TRAINING.md)、[运行时](../docs/ai/TRAINING-RUNTIME.md)和[控制台](../docs/ai/TRAINING-WEB.md)。
+基准冻结反馈可供同一代网络、相同起点和预算重复比较。按起点、命令步号、上下文和该上下文的请求次序匹配，支持同轮跨批逆序返回。基准固定学习源，不将运行中即时产生的内部比较追加到学习批次。算法、存储与指标分别见[训练设计](../docs/ai/TRAINING.md)、[运行时](../docs/ai/TRAINING-RUNTIME.md)和[控制台](../docs/ai/TRAINING-WEB.md)。
 
 中盘基准从检查点选择 16 个至少走到第 4 ply 的在途局面。各组固定来源回放、起点、搜索种子与学习量。有早于当前版本的历史归档时，每 16 个起点中有 4 个含历史对手。准备阶段可用 `--commands` 和 `--simulations` 缩小来源回放，默认 8 条命令与 4 模拟。以下 PowerShell 命令比较两组并发。跨版本复现时，两边使用相同的基准驱动、夹具和反馈，各自加载配套的训练源码与原生库。4 次模拟使用独立的冻结反馈。
 
