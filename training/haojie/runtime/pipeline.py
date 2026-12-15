@@ -415,7 +415,6 @@ class Coordinator:
                 self.apply_controls()
                 self.finish_checkpoint()
                 self.complete_learning()
-                self.evaluate_archives()
                 now = time.perf_counter()
                 stopped = (
                     trainer.stop_requested
@@ -442,12 +441,15 @@ class Coordinator:
                     if self.local.error is not None:
                         raise self.local.error
                     self.progress.phase = FINISHING if stopped else SAVING
+                    if stopped:
+                        self.rounds.stopping.set()
                     with self.profile.stage("coordinator.checkpoint"):
                         self.save(background=not stopped)
                     if stopped:
                         break
                     self.progress.phase = TRAINING
                     last_save = time.perf_counter()
+                self.evaluate_archives()
                 self.evaluation.tick(self.local)
                 for lane in self.lane_order[: trainer.active_limit]:
                     if lane not in self.active:
@@ -500,7 +502,7 @@ class Coordinator:
             trainer.status("failed", self.started, self.initial, error=str(self.error), failure_kind=kind)
         finally:
             try:
-                self.evaluate_archives()
+                self.rounds.stopping.set()
                 self.history_evaluation.close()
                 self.evaluation.close()
                 self.rounds.close()

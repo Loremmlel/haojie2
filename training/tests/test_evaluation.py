@@ -17,6 +17,7 @@ from training.haojie.evaluation import (
     average_recent_weights,
     evaluate,
     load,
+    native_game,
     read_weights,
     evaluate_round,
     paired_games,
@@ -100,7 +101,7 @@ class EvaluationTests(unittest.TestCase):
             tempfile.TemporaryDirectory() as directory,
             patch("training.haojie.evaluation.load") as load_model,
             patch("training.haojie.evaluation.device_for_bf16", return_value=torch.device("cpu")),
-            patch("training.haojie.evaluation.play_game", return_value={"winner": None}) as play,
+            patch("training.haojie.evaluation.play_frozen_pairs", return_value=[]) as play,
             patch("builtins.print"),
         ):
             load_model.return_value.state_dict.return_value = {}
@@ -112,11 +113,11 @@ class EvaluationTests(unittest.TestCase):
             evaluate(args)
             self.assertEqual(play.call_args.kwargs["value_temperature"], 1.2)
             load_model.assert_called_once_with(args.checkpoint, torch.device("cpu"))
-            games = [call.args[3] for call in play.call_args_list]
+            games = play.call_args.args[1]
             self.assertEqual([g["learner"] for g in games], [1, 2])
             self.assertEqual(games[0]["seed"], games[1]["seed"])
             for game in games:
-                self.assertEqual(game["opponent"], "teacher")
+                self.assertIsNone(game["right"])
                 self.assertEqual(game["difficulty"], "extreme")
 
     def check_replays(self, job, results):
@@ -151,7 +152,7 @@ class EvaluationTests(unittest.TestCase):
                         self.assertAlmostEqual(after[k], scale * value)
                 self.assertEqual((info["ply"], info["winner"]), (result["ply"], result["winner"]))
 
-    def test_shared_teacher_round_replays_survive_handoff(self):
+    def test_shared_teacher_round_keeps_complete_replays_after_stop(self):
         torch.set_num_threads(1)
         net = Network(tiny_config(16)).eval()
         local = Mock()
@@ -180,6 +181,8 @@ class EvaluationTests(unittest.TestCase):
                 self.assertEqual(len(first), 1)
                 self.assertEqual(first[0]["value_temperature"], 1.25)
                 self.check_replays(job, first)
+                self.assertEqual(read_evaluation(directory)["state"], "stopped")
+                # 仅手动指定目录时才允许继续冻结局。
                 self.assertTrue(evaluate_round(job, shared))
                 results = read_evaluation(directory)["results"]
                 self.assertEqual(len(results), 6)
@@ -203,17 +206,16 @@ class EvaluationTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "旧搜索"):
                 evaluate_round(old)
             self.assertEqual(ledger.read_text(encoding="utf-8"), original)
-            self.assertEqual(read_evaluation(directory, "history-evaluations")["pending"], 1)
+            self.assertIsNone(read_evaluation(directory, "history-evaluations"))
             shared = Mock()
-            shared.launch.return_value.poll.return_value = None
             schedule = HistoryEvaluationSchedule(directory, Config(), shared)
             try:
                 schedule.tick()
-                shared.launch.assert_called_once_with(new, manifest)
+                shared.launch.assert_not_called()
             finally:
                 schedule.close()
 
-    def test_shared_round_hands_off_unfinished_pairs_and_resumes(self):
+    def test_shared_round_stop_does_not_spawn_or_resume(self):
         torch.set_num_threads(1)
         net = Network(tiny_config(32)).eval()
         calls = []
@@ -253,23 +255,20 @@ class EvaluationTests(unittest.TestCase):
             with patch(
                 "training.haojie.evaluation.play_frozen_pairs",
                 side_effect=interrupt_after_one,
-            ), patch("training.haojie.runtime.evaluation.launch_round") as handoff:
-                self.assertFalse(rounds.launch(job, manifest).future.result(timeout=30))
+            ), patch("subprocess.Popen") as spawn:
+                self.assertFalse(rounds.launch(job).result(timeout=30))
                 rounds.close()
-                handoff.assert_called_once_with(job, manifest, following=[])
-            self.assertEqual(
-                read_evaluation(directory, "history-evaluations")["completed"], 1
-            )
-            resumed = SharedRounds(local)
-            try:
-                self.assertTrue(resumed.launch(job, manifest).future.result(timeout=30))
-            finally:
-                resumed.close()
+                spawn.assert_not_called()
             status = read_evaluation(directory, "history-evaluations")
-            self.assertEqual((status["state"], status["completed"]), ("completed", 2))
-            self.assertEqual({r["learner"] for r in status["results"]}, {1, 2})
-            self.assertFalse(any("replay" in r for r in status["results"]))
+            self.assertEqual((status["state"], status["completed"]), ("stopped", 1))
+            self.assertEqual(status["summary"]["1"]["pairs"], 0)
             self.assertIn("round_infer", calls)
+            self.assertFalse(any("replay" in r for r in status["results"]))
+            next_run = Mock()
+            schedule = HistoryEvaluationSchedule(directory, Config(), next_run)
+            schedule.tick()
+            schedule.close()
+            next_run.launch.assert_not_called()
 
     def test_v9_average_counts_and_single_bf16_rounding(self):
         self.check_average()
@@ -370,7 +369,7 @@ class EvaluationTests(unittest.TestCase):
             (15, 30, 1, "incomplete"),
         )
 
-    def test_history_queue_freezes_baseline_and_previous_and_resumes(self):
+    def test_history_queue_freezes_baseline_and_previous_for_this_run_only(self):
         with tempfile.TemporaryDirectory() as directory:
             models = Path(directory) / "models"
             models.mkdir()
@@ -379,7 +378,8 @@ class EvaluationTests(unittest.TestCase):
             config = Config(
                 device="cpu", depth=7, simulations=3, history_evaluation_games=32
             )
-            schedule = HistoryEvaluationSchedule(directory, config)
+            shared = Mock()
+            schedule = HistoryEvaluationSchedule(directory, config, shared)
             entries = [{"version": v} for v in (0, 16, 32, 48)]
             with patch(
                 "training.haojie.runtime.evaluation.time.time_ns",
@@ -390,41 +390,22 @@ class EvaluationTests(unittest.TestCase):
                 schedule.enqueue(entries)
                 for queued in schedule.preparing:
                     queued.result()
-            process = Mock(pid=os.getpid())
-            process.poll.return_value = None
-            with patch(
-                "training.haojie.runtime.evaluation.subprocess.Popen",
-                return_value=process,
-            ) as launch:
-                schedule.close()
-                launch.assert_called_once()
-                current = read_evaluation(directory, "history-evaluations")
-                self.assertEqual(
-                    (current["version"], current["opponents"], current["pending"]),
-                    (32, [16], 1),
-                )
-                self.assertEqual((current["simulations"], current["depth"]), (3, 7))
-                # 训练源文件随后改变或被清理，冻结的队列仍可独立复现。
-                for p in models.iterdir():
-                    p.unlink()
-                resumed = HistoryEvaluationSchedule(directory, config)
-                resumed.tick()
-                launch.assert_called_once()
-                current["state"] = "completed"
-                atomic_json(
-                    Path(directory) / "history-evaluations" / "status.json", current
-                )
-                resumed.close()
-                self.assertEqual(launch.call_count, 2)
-                current = read_evaluation(directory, "history-evaluations")
-                self.assertEqual(
-                    (current["version"], current["opponents"]), (48, [16, 32])
-                )
-                job = Path(directory) / "history-evaluations" / current["round"]
-                self.assertEqual((job / "model.pt").read_bytes(), b"48")
-                self.assertEqual((job / "opponent-16.pt").read_bytes(), b"16")
-                self.assertEqual((job / "opponent-32.pt").read_bytes(), b"32")
-                process.wait.assert_not_called()
+            schedule.close()
+            self.assertEqual(shared.launch.call_count, 2)
+            current = read_evaluation(directory, "history-evaluations")
+            self.assertEqual((current["version"], current["opponents"], current["pending"]), (32, [16], 2))
+            self.assertEqual((current["simulations"], current["depth"]), (3, 7))
+            for path in models.iterdir():
+                path.unlink()
+            job = shared.launch.call_args.args[0]
+            manifest = json.loads((job / "round.json").read_text("utf-8"))
+            self.assertEqual((manifest["version"], manifest["opponents"]), (48, [16, 32]))
+            self.assertEqual((job / "model.pt").read_bytes(), b"48")
+            self.assertEqual((job / "opponent-16.pt").read_bytes(), b"16")
+            resumed = HistoryEvaluationSchedule(directory, config, shared)
+            resumed.tick()
+            resumed.close()
+            self.assertEqual(shared.launch.call_count, 2)
 
     def test_history_native_round_uses_both_networks_same_mcts_and_depth(self):
         from training.haojie.native_pool import NativePool
@@ -471,11 +452,13 @@ class EvaluationTests(unittest.TestCase):
     def test_scheduled_rounds_rotate_seeds_and_record_budget(self):
         with tempfile.TemporaryDirectory() as directory:
             shared = Mock()
+            shared.stopping.is_set.return_value = False
             schedule = EvaluationSchedule(directory, Config(simulations=16), shared)
             try:
                 for _ in range(2):
                     schedule.start(dict(version=5, model={}))
-                manifests = [c.args[1] for c in shared.launch.call_args_list]
+                manifests = [json.loads((c.args[0] / "round.json").read_text("utf-8"))
+                             for c in shared.launch.call_args_list]
                 self.assertNotEqual(manifests[0]["seed"], manifests[1]["seed"])
                 self.assertEqual([m["simulations"] for m in manifests], [16,16])
                 self.assertTrue(all(m["search_version"] == "v9.4" for m in manifests))
@@ -508,7 +491,9 @@ class EvaluationTests(unittest.TestCase):
 
     def test_async_snapshot_no_overlap_and_failure_isolation(self):
         with tempfile.TemporaryDirectory() as directory:
-            schedule = EvaluationSchedule(directory, Config(evaluation_seconds=1))
+            shared = Mock()
+            shared.stopping.is_set.return_value = False
+            schedule = EvaluationSchedule(directory, Config(evaluation_seconds=1), shared)
             local = Mock()
             pending = Future()
             local.submit.return_value = pending
@@ -519,14 +504,34 @@ class EvaluationTests(unittest.TestCase):
             pending.set_exception(RuntimeError("snapshot failed"))
             schedule.tick(local)
             self.assertEqual(read_evaluation(directory)["error"], "snapshot failed")
-            process = Mock()
-            process.poll.return_value = None
-            schedule.process = process
+            schedule.running = Future()
             schedule.next_at = 0
             schedule.tick(local)
             local.submit.assert_called_once()
             schedule.close()
-            process.wait.assert_not_called()
+
+    def test_restart_waits_a_full_interval_and_preserves_seed_sequence(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "evaluations"
+            root.mkdir()
+            atomic_json(root / "status.json", dict(
+                state="stopped", round_index=13, started_at=time.time() - 86400,
+                completed=2, total=12,
+            ))
+            shared, local = Mock(), Mock()
+            shared.stopping.is_set.return_value = False
+            with patch("time.monotonic", return_value=100.) as clock:
+                schedule = EvaluationSchedule(directory, Config(evaluation_seconds=14400), shared)
+                self.addCleanup(schedule.close)
+                self.assertEqual(schedule.round_index, 13)
+                schedule.tick(local)
+                clock.return_value = 14499.99
+                schedule.tick(local)
+                local.submit.assert_not_called()
+                clock.return_value = 14500.
+                schedule.tick(local)
+                local.submit.assert_called_once_with("evaluation")
+                shared.launch.assert_not_called()
 
     def test_resume_respects_live_evaluator_and_detects_dead_startup(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -541,8 +546,11 @@ class EvaluationTests(unittest.TestCase):
                 process_created=psutil.Process().create_time(),
             )
             atomic_json(root / "status.json", status)
-            schedule = EvaluationSchedule(directory, Config(evaluation_seconds=1))
+            shared = Mock()
+            shared.stopping.is_set.return_value = False
+            schedule = EvaluationSchedule(directory, Config(evaluation_seconds=1), shared)
             local = Mock()
+            schedule.next_at = 0
             schedule.tick(local)
             local.submit.assert_not_called()
             atomic_json(
@@ -610,18 +618,25 @@ class EvaluationTests(unittest.TestCase):
                     device="cpu",
                 ),
             )
-            outcomes = [RuntimeError("native error")] + [dict(winner=1, steps=10)] * 11
-            with patch("training.haojie.evaluation.load"), patch(
-                "training.haojie.evaluation.play_game", side_effect=outcomes
-            ):
+            def bad_difficulty(row, number, scripted):
+                # 让真实 Rust 工作者在单局手工方行动时返回错误，其余局继续。
+                game = native_game(row, number, scripted)
+                if number == 1:
+                    game["difficulty"] = "invalid"
+                return game
+
+            torch.save(Network(tiny_config(16)).state_dict(), job / "model.pt")
+            with patch("training.haojie.evaluation.native_game", side_effect=bad_difficulty):
                 evaluate_round(job)
             status = read_evaluation(directory)
             self.assertEqual(status["completed"], 12)
             self.assertEqual(
                 status["summary"]["easy"],
-                dict(pairs=1, wins=1, losses=1, draws=0, unknown=0, errors=1),
+                dict(pairs=0, wins=0, losses=0, draws=0, unknown=3, errors=1),
             )
-            self.assertEqual(status["summary"]["hard"]["pairs"], 2)
+            self.assertEqual(status["summary"]["hard"]["unknown"], 4)
+            self.assertEqual(sum("error" in r for r in status["results"]), 1)
+            self.assertFalse(list(job.glob("*.tmp")))
 
 
 if __name__ == "__main__":

@@ -6,7 +6,6 @@ import math
 from pathlib import Path
 import time
 from collections import Counter, deque
-from functools import partial
 
 import numpy as np
 import torch
@@ -18,6 +17,7 @@ from .runtime.compute import Inference
 from .runtime.config import CHECKPOINT_FORMAT, SEARCH_VERSION, Config
 from .runtime.evaluation import SCHEDULED_OPPONENTS, round_status
 from .runtime.storage import atomic_json, replace_saved_file
+
 
 def checkpoint_weights(saved, *, frozen=False):
     fmt = saved.get("format")
@@ -186,66 +186,6 @@ def native_game(row, number, scripted=True):
     return game
 
 
-def play_game(
-    model,
-    other,
-    device,
-    game,
-    simulations,
-    max_commands,
-    progress=None,
-    depth=2,
-    on_move=None,
-    value_temperature=Config.value_temperature,
-):
-    model.eval()
-    if other is not None:
-        other.eval()
-    started = time.perf_counter()
-    last_progress = started
-    config = Config(
-        workers=1,
-        games_per_worker=1,
-        simulations=simulations,
-        depth=depth,
-        temperature=0,
-        value_temperature=value_temperature,
-        max_commands=max_commands,
-        device=str(device),
-        evaluation_seconds=0,
-    )
-
-    with NativePool(config, audit=on_move is not None) as pool:
-        pool.assign(
-            0,
-            game,
-            rng=np.random.default_rng(game["seed"] ^ 0x98AA).bit_generator.state,
-        )
-        runner = FrozenNetworks(config, [model] if other is None else [model, other])
-        while True:
-            batch = pool.take_requests(1, wait_ms=10)
-            if batch is not None:
-                with batch:
-                    runner.infer(batch)
-            records = pool.take_records()
-            if on_move is not None:
-                for record in records:
-                    on_move(record)
-            ended = next((r for r in records if r["done"]), None)
-            pool.ack_records([r["lane"] for r in records])
-            if ended is not None:
-                return dict(
-                    winner=ended["info"]["winner"],
-                    steps=ended["steps"],
-                    ply=ended["info"]["ply"],
-                    truncation=ended["truncation"],
-                    seconds=time.perf_counter() - started,
-                )
-            if progress and records and time.perf_counter() - last_progress >= 10:
-                progress(records[-1]["steps"])
-                last_progress = time.perf_counter()
-
-
 class FrozenNetworks(Inference):
     def __init__(self, config, models, shared=False):
         self.config = config
@@ -336,6 +276,12 @@ def play_frozen_pairs(
             for record in records:
                 lane = record["lane"]
                 row, moves, _ = active[lane]
+                if "error" in record:
+                    ended.append((lane, row, dict(
+                        winner=None, error=record["error"], steps=record["steps"],
+                        seconds=time.monotonic() - start,
+                    )))
+                    continue
                 if on_move is not None:
                     on_move(row, record)
                 moves.append(record["command"])
@@ -485,12 +431,14 @@ def evaluate_round(directory, shared=None):
         )
         record.pop("commands", None)
         key = game_key(row)
-        if key in logs and not result.get("error"):
-            path, temp, stream = logs[key]
+        if key in logs:
+            path, temp, stream = logs.pop(key)
             stream.close()
-            replace_saved_file(temp, path)
-            del logs[key]
-            record["replay"] = path.name
+            if result.get("error"):
+                temp.unlink(missing_ok=True)
+            else:
+                replace_saved_file(temp, path)
+                record["replay"] = path.name
         output.write(json.dumps(record) + "\n")
         output.flush()
         status["results"].append(record)
@@ -498,119 +446,55 @@ def evaluate_round(directory, shared=None):
         report()
 
     try:
+        if shared is not None and shared.stopping.is_set():
+            status.update(state="stopped", current=None, finished_at=time.time())
+            report()
+            return False
         atomic_json(
             directory / "process.json",
             {k: status[k] for k in ("pid", "process_created")},
         )
         report()
-        if shared is None:
-            torch.set_num_threads(1)
-        device = (
-            torch.device(manifest["device"])
-            if shared is not None
-            else device_for_bf16(manifest["device"])
-        )
-        if shared is not None or device.type == "cuda":
-            rows = [
-                r
-                for r in paired_games(
-                    manifest["seed"], manifest["games"], tuple(map(str, opponents))
-                )
-                if game_key(r) not in finished
-            ]
-            if rows and (shared is None or shared.wait_for_budget()):
-                paths = [(manifest["version"], directory / "model.pt")]
-                if history:
-                    paths += [(v, directory / f"opponent-{v}.pt") for v in opponents]
-                models = (
-                    shared.local.call("round_models", paths=paths, rounds=shared)
-                    if shared is not None
-                    else [load(path, device) for _, path in paths]
-                )
-                fixtures = [
-                    dict(
-                        r,
-                        left=0,
-                        right=(
-                            list(map(str, opponents)).index(r["difficulty"]) + 1
-                            if history
-                            else None
-                        ),
-                    )
-                    for r in rows
-                ]
+        index = {str(v): i + 1 for i, v in enumerate(opponents)}
+        rows = [
+            dict(r, left=0, right=index[r["difficulty"]] if history else None)
+            for r in paired_games(manifest["seed"], manifest["games"], tuple(map(str, opponents)))
+            if game_key(r) not in finished
+        ]
+        if rows and (shared is None or shared.wait_for_budget()):
+            paths = [(manifest["version"], directory / "model.pt")]
+            if history:
+                paths += [(v, directory / f"opponent-{v}.pt") for v in opponents]
+            if shared is None:
+                torch.set_num_threads(1)
+                device = device_for_bf16(manifest["device"])
+                models = [load(path, device) for _, path in paths]
+            else:
+                device = torch.device(manifest["device"])
+                models = shared.local.call("round_models", paths=paths, rounds=shared)
 
-                def progress_batch(progress):
-                    status["current"] = progress["current"]
-                    report()
-
-                with ledger.open("a", encoding="utf-8") as output:
-                    for row, result in play_frozen_pairs(
-                        models,
-                        fixtures,
-                        device,
-                        manifest["simulations"],
-                        manifest.get("depth", 2),
-                        manifest["max_commands"],
-                        float("inf"),
-                        progress=progress_batch,
-                        shared=shared,
-                        value_temperature=temperature,
-                        on_move=None if history else log_move,
-                    ):
-                        write_result(output, row, result)
-            complete = status["completed"] == status["total"]
-            status.update(state="completed" if complete else "queued", current=None)
-            if complete:
-                status["finished_at"] = time.time()
-            report()
-            return complete
-        model = load(directory / "model.pt", device)
-        other = None
-        previous_opponent = None
-        with ledger.open("a", encoding="utf-8") as output:
-            for number, row in enumerate(
-                paired_games(
-                    manifest["seed"], manifest["games"], tuple(map(str, opponents))
-                )
-            ):
-                if game_key(row) in finished:
-                    continue
-                if history and previous_opponent != row["difficulty"]:
-                    other = load(directory / f"opponent-{row['difficulty']}.pt", device)
-                    previous_opponent = row["difficulty"]
-                status["current"] = {**row, "steps": 0}
+            def progress_batch(progress):
+                status["current"] = progress["current"]
                 report()
 
-                def progress(steps):
-                    status["current"]["steps"] = steps
-                    report()
-
-                try:
-                    result = play_game(
-                        model,
-                        other,
-                        device,
-                        native_game(row, number, scripted=not history),
-                        manifest["simulations"],
-                        manifest["max_commands"],
-                        progress,
-                        depth=manifest.get("depth", 2),
-                        value_temperature=temperature,
-                        on_move=None if history else partial(log_move, row),
-                    )
-                except Exception as error:
-                    result = {"winner": None, "error": str(error)}
-                write_result(output, row, result)
-        status.update(state="completed", current=None, finished_at=time.time())
+            with ledger.open("a", encoding="utf-8") as output:
+                for row, result in play_frozen_pairs(
+                    models, rows, device, manifest["simulations"], manifest.get("depth", 2),
+                    manifest["max_commands"], float("inf"), progress=progress_batch, shared=shared,
+                    value_temperature=temperature, on_move=None if history else log_move,
+                ):
+                    write_result(output, row, result)
+        complete = status["completed"] == status["total"]
+        status.update(state="completed" if complete else "stopped", current=None,
+                      finished_at=time.time())
         report()
-        return True
+        return complete
     except Exception as error:
         status.update(state="failed", error=str(error), finished_at=time.time())
         report()
         raise
     finally:
-        # 停训交接会从头重开未完成局，不能把两次执行拼成一份棋谱。
+        # 停训只保留已结束对局，未完成的局不进入账本和镜像对统计。
         for _, temp, stream in logs.values():
             stream.close()
             temp.unlink(missing_ok=True)
@@ -644,35 +528,12 @@ def evaluate(args):
     results = []
     rows = list(paired_games(args.seed, args.games, (args.opponent,)))
     seconds = getattr(args, "seconds", 0)
-    if seconds or device.type == "cuda":
-        fixtures = [dict(**row, left=0, right=None if scripted else 1) for row in rows]
-        matches = play_frozen_pairs(
-            [model] if scripted else [model, other],
-            fixtures,
-            device,
-            args.simulations,
-            args.depth,
-            args.max_commands,
-            seconds or float("inf"),
-            value_temperature=args.value_temperature,
-        )
-    else:
-        matches = (
-            (
-                row,
-                play_game(
-                    model,
-                    other,
-                    device,
-                    native_game(row, number, scripted),
-                    args.simulations,
-                    args.max_commands,
-                    depth=args.depth,
-                    value_temperature=args.value_temperature,
-                ),
-            )
-            for number, row in enumerate(rows)
-        )
+    fixtures = [dict(**row, left=0, right=None if scripted else 1) for row in rows]
+    matches = play_frozen_pairs(
+        [model] if scripted else [model, other], fixtures, device, args.simulations,
+        args.depth, args.max_commands, seconds or float("inf"),
+        value_temperature=args.value_temperature,
+    )
     with path.open("x", encoding="utf-8") as output:
         for row, result in matches:
             results.append(dict(row, winner=result.get("winner"), error=result.get("error")))

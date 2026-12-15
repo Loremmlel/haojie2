@@ -471,7 +471,19 @@ fn worker(
                 slot.lane.game["id"].as_u64().unwrap_or(0),
                 slot.lane.steps,
             );
-            match slot.lane.advance()? {
+            // 冻结评测的单局规则错误只使该镜像对无效。训练、线程崩溃、
+            // 设备和通信异常仍由原来的故障路径处理。
+            let advanced = match slot.lane.advance() {
+                Err(error) if slot.lane.game["evaluation"] == true => {
+                    slot.lane.done = true;
+                    Advanced::Record(Record {
+                        metadata: json!({"done":true,"error":error,"steps":slot.lane.steps}),
+                        arrays: Vec::new(),
+                    })
+                }
+                result => result?,
+            };
+            match advanced {
                 Advanced::Request(request) => {
                     let id = shared.sequence.fetch_add(1, Ordering::Relaxed);
                     slot.waiting = Some(id);
