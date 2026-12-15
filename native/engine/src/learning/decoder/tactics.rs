@@ -137,6 +137,64 @@ mod tests {
     }
 
     #[test]
+    fn clear_corner_scan_keeps_all_routes_in_the_legal_decoder() {
+        use crate::runtime::{place_unit, play_state};
+        for owner in [1, 2] {
+            let (catalog, mut s) = play_state(37);
+            s.active = owner;
+            let base = base_point(3 - owner);
+            let y = 14. - base.y;
+            let u = place_unit(&mut s, "formless", owner, 9., y, "hook", &catalog);
+            u.equipment.push(crate::model::Kind::Text("u28".into()));
+            u.reserve.ready_charge = 1.;
+            u.reserve.charge = 1.;
+            u.reserve.charge_type = crate::model::ChargeMode::parse("attack");
+            let mut d = Decoder::default();
+            let t = d.tactics(&s, &catalog).unwrap();
+            assert!(t.damage > 0. && t.win.is_none());
+            let mut paths = d.nodes.iter().filter_map(|n| {
+                let p = n.command.path.as_ref()?;
+                (matches!(n.stage, Stage::Leaf) && p.last() == Some(&base)).then_some(p)
+            });
+            let first = paths.next().unwrap();
+            assert_eq!(first[1].x, 9.);
+            assert!(paths.next().is_none());
+            // 先横走再纵走的另一条合法路径仍可按原前缀展开。
+            let mut c = Command::new("attack");
+            c.unit_id = Some("hook".into());
+            c.mode = Some("damage".into());
+            c.path = Some(
+                (5..=9)
+                    .rev()
+                    .map(|x| Point { x: x as f64, y })
+                    .chain((1..=12).map(|i| Point {
+                        x: 5.,
+                        y: y + (base.y - y).signum() * f64::from(i),
+                    }))
+                    .collect(),
+            );
+            assert!(d.trace(&s, &catalog, &c).is_ok());
+
+            // 只要最短路矩形内有中立占位，就保留逐路检查。
+            let step = (base.y - y).signum();
+            let u = s.unit_mut("hook").unwrap();
+            u.x = 6.;
+            u.y = base.y - step * 3.;
+            place_unit(&mut s, "grave", owner, 6., base.y - step, "grave", &catalog);
+            let mut d = Decoder::default();
+            d.tactics(&s, &catalog).unwrap();
+            let checked = d.nodes.iter().filter(|n| {
+                matches!(n.stage, Stage::Leaf)
+                    && n.command
+                        .path
+                        .as_ref()
+                        .is_some_and(|p| p.last() == Some(&base))
+            });
+            assert_eq!(checked.count(), 4);
+        }
+    }
+
+    #[test]
     fn clear_and_face_are_separate_legal_blast_proposals() {
         let (catalog, mut s) = crate::runtime::play_state(37);
         s.hands[1].push(serde_json::from_value(serde_json::json!({"id":"bomb","kind":8})).unwrap());
@@ -186,6 +244,7 @@ struct Scan<'a> {
     base: String,
     at: Point,
     detour: Option<Vec<Point>>,
+    only_base: bool,
     strike_score: (bool, bool, bool),
     area_score: (f32, f32, f32),
     best: Tactics,
@@ -200,6 +259,7 @@ impl<'a> Scan<'a> {
             base: format!("base-{}", 3 - actor),
             at: base_point(3 - actor),
             detour: None,
+            only_base: false,
             strike_score: (false, false, false),
             area_score: (0., 0., 0.),
             best: Tactics::default(),
@@ -303,9 +363,10 @@ impl<'a> Scan<'a> {
                         .detour
                         .as_ref()
                         .is_some_and(|route| route.starts_with(path))
-                        || path
-                            .windows(2)
-                            .all(|p| distance(p[1], self.at) < distance(p[0], self.at));
+                        || (!self.only_base
+                            && path
+                                .windows(2)
+                                .all(|p| distance(p[1], self.at) < distance(p[0], self.at)));
                 }
                 direct || c.target_id.is_none() || source.is_some_and(|u| u.piercing())
             }
@@ -516,6 +577,7 @@ impl Decoder {
                 }
             });
             if possible {
+                scan.only_base = false;
                 scan.detour = self.nodes[p]
                     .command
                     .unit_id
@@ -525,7 +587,20 @@ impl Decoder {
                     .and_then(|u| {
                         let t = crate::geometry::find_target(s, &scan.base)?;
                         let range = self.queries.attributes(s, u, catalog).range;
-                        crate::geometry::attack_path(s, u, &t, range, None, false)
+                        let route = crate::geometry::attack_path(s, u, &t, range, None, false)?;
+                        // 单格来源的所有最短路都在起点与基地的矩形内。若不会穿过敌方或
+                        // 中立占位，则只会命中同一基地，来向无关。沿用原邻格顺序的首条
+                        // 见证，仍由裁判结算；只缩减战术扫描，不裁剪策略可展开的合法路径。
+                        let length = distance(u.at(), scan.at);
+                        scan.only_base = u.size == 1.
+                            && route.len() as f64 == length + 1.
+                            && !s.pieces().any(|v| {
+                                v.side() != u.owner
+                                    && cell_iter(v, v.at()).any(|p| {
+                                        distance(u.at(), p) + distance(p, scan.at) == length
+                                    })
+                            });
+                        Some(route)
                     });
                 self.scan_tactics(&mut scan, &mut vec![p])?;
                 if scan.best.win.is_some() {

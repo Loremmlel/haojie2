@@ -128,6 +128,7 @@ impl Environment for Host {
         self.repetition_key(id)
     }
 }
+#[derive(Clone)]
 pub struct Request {
     pub context: u64,
     pub bundle: Arc<Bundle>,
@@ -580,6 +581,7 @@ pub struct Search {
     seen: HashSet<u128>,
     pending: Option<bool>,
     prepared: Option<(usize, Info, TransitionOrigin)>,
+    prefetched: Option<(Request, Option<Front>)>,
     encodes: usize,
     cost: f64,
     plan: Option<Halving>,
@@ -625,6 +627,7 @@ impl Search {
             seen: HashSet::new(),
             pending: None,
             prepared: None,
+            prefetched: None,
             encodes: 0,
             cost: 0.,
             plan: None,
@@ -783,6 +786,15 @@ impl Search {
             let id = node.info.id;
             let fuse = self.path.len() >= DEFAULT_STEP_LIMIT;
             let horizon = node.info.ply >= root_ply + self.ply_depth as f64;
+            // 先前模拟仍要按原顺序回传；只在真正到达下一席的新节点时接管预取结果。
+            // 非视野边界已排除立即胜招，且已取得多选见证或首层的完整候选。
+            let mut prefetched = None;
+            if let Some((request, first)) = self.prefetched.take_if(|(r, _)| r.context == id) {
+                node.checked_win = !horizon;
+                node.choice_witness = !horizon && request.boundary;
+                node.deferred = first;
+                prefetched = Some(request.bundle);
+            }
             if self.node != 0 && !fuse && !horizon && !self.warmup {
                 if !node.checked_win {
                     node.checked_win = true;
@@ -833,7 +845,10 @@ impl Search {
                     && node.context.is_none()
                     && (self.node == 0 || node.deferred.is_some()))
             {
-                let bundle = host.encode(id)?;
+                let bundle = match prefetched {
+                    Some(bundle) => bundle,
+                    None => host.encode(id)?,
+                };
                 if self.node == 0 && self.learning {
                     self.root_bundle = Some(bundle.clone());
                 }
@@ -1121,24 +1136,30 @@ impl Search {
         let horizon = next.ply >= root.info.ply + self.ply_depth as f64;
         // 根已排除强制反应，且本轮至少有两条候选，因此这次转移消耗一个决策步。
         let boundary = horizon || (self.step_limit == 1 && !next.reaction);
+        let mut first = None;
         if !horizon {
             if next.reaction || host.immediate_win(next.id, false)?.is_some() {
                 return Ok(None);
             }
-            let choice = if boundary {
-                host.known_choice(next.id)?
+            if boundary {
+                if !host.known_choice(next.id)? {
+                    return Ok(None);
+                }
             } else {
-                host.decode(next.id, 0)?.next.len() > 1
-            };
-            if !choice {
-                return Ok(None);
+                let front = host.decode(next.id, 0)?;
+                if front.next.len() <= 1 {
+                    return Ok(None);
+                }
+                first = Some(front);
             }
         }
-        Ok(Some(Request {
+        let request = Request {
             context: next.id,
             bundle: host.encode(next.id)?,
             boundary,
-        }))
+        };
+        self.prefetched = Some((request.clone(), first));
+        Ok(Some(request))
     }
 
     fn descend(

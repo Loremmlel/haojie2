@@ -761,6 +761,29 @@ class PipelineTests(unittest.TestCase):
             resumed.assign(0, lane["game"], lane)
             equal_tree(finish(resumed), expected, exact=True)
 
+    def test_prefetched_non_boundary_reuses_first_decoded_options(self):
+        from training.tests.probe_defense import public_board
+
+        view = public_board(1, [1, 14], [
+            (side, 14, x, y, {}) for side, y in [(1, 4), (2, 10)] for x in (2, 4, 6, 8)
+        ], hp=260)
+        results, calls = [], []
+        for training in (False, True):
+            cfg = dict(vars(self.config), simulations=16, deep_fraction=0., max_commands=1,
+                       local_step_limit=4, training_batches=training)
+            with patch.dict("os.environ", HAOJIE_PROFILE="1"), NativePool(cfg, audit=True) as pool:
+                pool.assign(0, dict(self.game, endgame=True), opening=view)
+                record = command(pool)
+                # 混合批的实际执行尺寸可能不同，搜索根与标签必须逐项一致。
+                record.pop("cost")
+                results.append(record)
+                status = pool.status()
+                self.assertEqual(status["paired_requests"] > 0, training)
+                phases = status["profile"]["workers"][0]["phases"]
+                calls.append([phases[name]["calls"] for name in ("host_encode", "option_encoding")])
+        equal_tree(*results, exact=True)
+        self.assertEqual(*calls)
+
     def test_reaction_root_keeps_next_full_context_in_fast_search(self):
         from training.tests.probe_defense import public_board
 

@@ -661,10 +661,16 @@ impl Pool {
                 Ok(json!({"ok":true}))
             }
             "snapshot" => {
-                let groups = self.inspect(true)?;
-                Ok(
-                    json!({"lanes":groups.into_iter().flat_map(|v| v.as_array().unwrap().clone()).collect::<Vec<_>>()}),
-                )
+                let mut lanes = vec![];
+                for group in self.inspect(true)? {
+                    let Value::Array(rows) = group else {
+                        return Err("工作线程返回的对局快照格式错误".into());
+                    };
+                    lanes.extend(rows);
+                }
+                let mut snapshot = json!({});
+                snapshot["lanes"] = Value::Array(lanes);
+                Ok(snapshot)
             }
             "schedule" => {
                 let schedule = Schedule::read(&value["value"])?;
