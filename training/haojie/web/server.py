@@ -8,6 +8,7 @@ import signal
 import socket
 from urllib.parse import urlsplit, parse_qs
 
+from ..runtime.config import TRAINING_VERSION
 from .controller import Controller
 from .settings import defaults, schema
 
@@ -63,6 +64,7 @@ def server(controller, port):
                         200,
                         dict(
                             defaults=defaults(),
+                            training_version=TRAINING_VERSION,
                             fields=schema(),
                         ),
                     )

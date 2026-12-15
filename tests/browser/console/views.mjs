@@ -22,7 +22,7 @@ const schema = JSON.parse(
     [
       '-B',
       '-c',
-      'import json; from training.haojie.web.settings import defaults,schema; print(json.dumps(dict(defaults=defaults(),fields=schema())))',
+      'import json; from training.haojie.runtime.config import TRAINING_VERSION; from training.haojie.web.settings import defaults,schema; print(json.dumps(dict(defaults=defaults(),fields=schema(),training_version=TRAINING_VERSION)))',
     ],
     { encoding: 'utf8', windowsHide: true },
   ),
@@ -74,6 +74,8 @@ let state = {
     memory: { private: 4.7 * 1024 ** 3, commit_free: 16.25 * 1024 ** 3 },
     compute: {
       mixed_samples: 24,
+      t4_samples: 60,
+      t6_samples: 32,
       consistency_samples: 80,
       encodes_per_command: 14.51,
       shares: [0.12, 0.4, 0.48],
@@ -117,6 +119,7 @@ let state = {
       deep: { games: 2, roots: 56, before: 0.1234, after: 0.0832 },
       first: { games: 0, roots: 0, before: null, after: null },
       teacher: { games: 2, draws: 18, before: 0.1681, after: 0.1172 },
+      multistep: { games: 2, draws: 35, before: 0.1758, after: 0.1394 },
       value_temperature: 1.5,
       recent: [
         {
@@ -301,7 +304,11 @@ try {
   assert.match(await monitor.innerText(), /2\.5%/);
   assert.match(await monitor.innerText(), /-0\.015/);
   assert.match(await monitor.innerText(), /叶估值温度 1\.5/);
-  assert.match(await monitor.innerText(), /t\+2 混合 24 \/ 80/);
+  assert.match(await page.locator('.stage-track').innerText(), /v9\.4\.1/);
+  assert.match(await monitor.innerText(), /深搜混合 24 \/ 80/);
+  assert.match(await monitor.innerText(), /t\+4 覆盖 75%/);
+  assert.match(await monitor.innerText(), /t\+6 覆盖 40%/);
+  assert.match(await monitor.innerText(), /延长回传 · 2 局 35 次抽样 · Brier 0\.1758 → 0\.1394/);
   assert.match(await monitor.innerText(), /0\.1681 → 0\.1172/);
   assert.match(await monitor.getByRole('row', { name: /全部深搜/ }).innerText(), /0\.0832/);
   assert.match(await monitor.getByRole('row', { name: /回合首根/ }).innerText(), /—/);

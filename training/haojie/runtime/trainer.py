@@ -420,6 +420,8 @@ class Trainer:
                 policy_tv=delta("policy_tv_sum") / improvements,
                 policy_quality=delta("policy_quality_sum") / improvements,
                 mixed_samples=delta("mixed_samples"),
+                t4_samples=delta("t4_samples"),
+                t6_samples=delta("t6_samples"),
                 consistency_samples=delta("consistency_samples"),
             ),
             status=status,

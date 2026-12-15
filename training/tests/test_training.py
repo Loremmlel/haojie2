@@ -141,6 +141,15 @@ class TrainingTests(unittest.TestCase):
             sample.value_weight = 0.25
             self.assertIs(trainer.training_batch()[0], sample)
 
+    def test_consumed_horizons_are_counted_per_sample_independently_of_q(self):
+        c = make_compute(Network(tiny_config(32)).state_dict())
+        row = TrainingSample(empty_bundle(), [], np.array([.2, .6, .2], np.float32),
+                             .05, np.zeros(4), False, False, False, consistency=True)
+        c.update([replace(row, horizons=(2,)), replace(row, horizons=(2, 4, 6)),
+                  replace(row, horizons=(2, 6), mixed=True)])
+        self.assertEqual([c.stats[k] for k in ("consistency_samples", "mixed_samples",
+                                               "t4_samples", "t6_samples")], [3, 1, 1, 2])
+
     def test_weighted_losses_ignore_padding_and_zero_weight_rows(self):
         with Environment(713) as env:
             _, state = env.encode()

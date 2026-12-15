@@ -1,6 +1,7 @@
 import { number } from './charts';
 
 type Pair = { games: number; roots: number; before: number | null; after: number | null };
+type TargetPair = Omit<Pair, 'roots'> & { draws: number };
 type Game = {
   game: number;
   kind: 'full' | 'endgame' | 'history';
@@ -21,7 +22,8 @@ type Monitor = {
   live: { roots: number; v: number | null; q: number | null; gap: number | null };
   deep: Pair;
   first: Pair;
-  teacher?: Omit<Pair, 'roots'> & { draws: number };
+  teacher?: TargetPair;
+  multistep?: TargetPair;
   value_temperature?: number;
   error: string | null;
 };
@@ -33,11 +35,16 @@ const result = { 1: '一号胜', 2: '二号胜', draw: '和棋' };
 
 type Props = {
   data: Monitor;
-  compute?: { mixed_samples: number; consistency_samples: number };
+  compute?: {
+    mixed_samples: number;
+    consistency_samples: number;
+    t4_samples?: number;
+    t6_samples?: number;
+  };
 };
 
 export function ValueMonitor({ data, compute }: Props) {
-  const { live, recent, teacher } = data;
+  const { live, recent, teacher, multistep } = data;
   const worst = recent.reduce<Game | undefined>(
     (a, b) => (!a || b.brier > a.brier ? b : a),
     undefined,
@@ -159,23 +166,45 @@ export function ValueMonitor({ data, compute }: Props) {
           </table>
         </div>
       )}
-      {teacher && compute && (
-        <div
-          className="eval-foot"
-          title="本次启动后实际混入深搜回传的样本占一致性样本的比例。误差只比较近 64 盘自然终局中相同抽样行的首根目标与实际混合目标，每局等权。"
-        >
-          t+2 混合 {number(compute.mixed_samples, 0)} / {number(compute.consistency_samples, 0)}
-          {compute.consistency_samples > 0 && (
-            <>（{percent(compute.mixed_samples / compute.consistency_samples)}）</>
+      {compute && teacher && (
+        <>
+          <div
+            className="eval-foot"
+            title="本次启动以来实际训练的一致性样本。每个时点单独计覆盖，同一行有多个深搜回传只计一次混合。"
+          >
+            深搜混合 {number(compute.mixed_samples, 0)} / {number(compute.consistency_samples, 0)}
+            {compute.consistency_samples > 0 && (
+              <>
+                （{percent(compute.mixed_samples / compute.consistency_samples)}）
+                {compute.t4_samples != null && compute.t6_samples != null && (
+                  <>
+                    {' '}
+                    · t+4 覆盖 {percent(compute.t4_samples / compute.consistency_samples)} · t+6
+                    覆盖 {percent(compute.t6_samples / compute.consistency_samples)}
+                  </>
+                )}
+              </>
+            )}
+          </div>
+          {[teacher, multistep].map(
+            (pair, i) =>
+              pair &&
+              pair.games > 0 && (
+                <div
+                  key={i}
+                  className="eval-foot"
+                  title={
+                    i === 0
+                      ? '同一组未来时点，比较混入深搜 Q 前后。只统计实际混入的样本，近 64 局自然终局逐局等权。'
+                      : '保持抽样时的深搜比例，比较只用 t+2 和加入 t+4 或 t+6 后的目标。近 64 局自然终局逐局等权。'
+                  }
+                >
+                  {i === 0 ? '混入深搜' : '延长回传'} · {pair.games} 局 {number(pair.draws, 0)}{' '}
+                  次抽样 · Brier {number(pair.before, 4)} → {number(pair.after, 4)}
+                </div>
+              ),
           )}
-          {teacher.games > 0 && (
-            <>
-              {' '}
-              · {teacher.games} 局 {number(teacher.draws, 0)} 次抽样 · Brier{' '}
-              {number(teacher.before, 4)} → {number(teacher.after, 4)}
-            </>
-          )}
-        </div>
+        </>
       )}
       {data.error && <p className="eval-error">逐局监控记录写入失败，{data.error}</p>}
     </section>

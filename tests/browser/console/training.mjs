@@ -69,6 +69,9 @@ try {
   await page.getByRole('button', { name: '开始训练' }).click();
   await wait(async () => (await state()).stats.updates >= 2, '真实 GPU 学习');
   const before = await state();
+  assert.equal(before.config.deep_value_mix, 0.75);
+  assert.equal(before.stats.training_version, 'v9.4.1');
+  assert.equal(before.stats.search_version, 'v9.4');
   await page.reload();
   await wait(
     async () => await page.getByRole('button', { name: '保存并停止' }).isEnabled(),
@@ -81,6 +84,7 @@ try {
   await page.locator('#deep_floor').fill('0.01');
   await page.locator('#slow_search_fraction').fill('0.35');
   await page.locator('#evaluation_share').fill('0.12');
+  await page.locator('#deep_value_mix').fill('0.5');
   await page.getByRole('button', { name: '在线热应用' }).click();
   await wait(async () => {
     const s = await state();
@@ -91,6 +95,7 @@ try {
       s.config.deep_floor === 0.01 &&
       s.config.slow_search_fraction === 0.35 &&
       s.config.evaluation_share === 0.12 &&
+      s.config.deep_value_mix === 0.5 &&
       s.run === before.run
     );
   }, '搜索比例在线生效');
@@ -140,6 +145,7 @@ try {
   assert.equal(final.config.deep_cost_limit, 0.48);
   assert.equal(final.config.deep_floor, 0.01);
   assert.equal(final.config.evaluation_share, 0.12);
+  assert.equal(final.config.deep_value_mix, 0.5);
   assert.equal(final.stats.device_load.eval_limit, 0.12);
   assert.ok(final.stats.model_cache.builds > 0);
   assert.ok(final.history.some((p) => p.active_versions > 0 && p.cache_requests > 0));
