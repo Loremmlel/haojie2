@@ -8,7 +8,8 @@ import tempfile
 import unittest
 
 from training.haojie.runtime.memory_guard import (
-    FINISHING, SAVING, TRAINING, Heartbeat, Progress, commit_free, cuda_fault,
+    FINISHING, LOADING, SAVING, TRAINING, Heartbeat, Progress, commit_free, cuda_fault,
+    training_writer,
 )
 
 
@@ -23,6 +24,38 @@ def run_child(directory, body):
 
 
 class MemoryGuardTests(unittest.TestCase):
+    def test_only_writer_can_clear_stop_and_exit_releases_lock(self):
+        with tempfile.TemporaryDirectory() as directory:
+            stop = Path(directory) / "STOP"
+            stop.touch()
+            child = (
+                "from training.haojie.runtime.memory_guard import training_writer\n"
+                "with training_writer(root, clear_stop=True):\n    os._exit(0)\n"
+            )
+            with training_writer(directory):
+                result = run_child(directory, child)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(b"RuntimeError", result.stderr)
+                self.assertTrue(stop.exists())
+                with training_writer(Path(directory) / "independent"):
+                    pass
+            result = run_child(directory, child)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse(stop.exists())
+            with training_writer(directory):
+                pass
+
+    def test_loading_has_a_deadline_before_device_initialization(self):
+        heartbeat = Heartbeat(180)
+        progress = Progress(phase=LOADING)
+        self.assertIsNone(heartbeat.check(progress, 0))
+        self.assertEqual(heartbeat.check(progress, 600), "stall")
+        with tempfile.TemporaryDirectory() as directory:
+            result = run_child(directory,
+                "with MemoryGuard(root) as guard:\n    print(guard.progress.phase)\n")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(int(result.stdout), LOADING)
+
     def check_exit(self, body, message):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

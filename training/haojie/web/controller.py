@@ -204,8 +204,6 @@ class Controller:
 
     def _launch(self, name, config, resume, *, automatic=False):
         path = self.directory(name)
-        if not automatic:
-            (path / "STOP").unlink(missing_ok=True)
         command = [
             sys.executable,
             "-u",
@@ -217,6 +215,9 @@ class Controller:
             str(path),
             "--control-stdin",
         ]
+        if not automatic:
+            # 由训练进程取得目录独占权后清理旧请求，避免取消其他进程的停训。
+            command.append("--clear-stop")
         if resume:
             command.append("--resume")
         for key, value in config.items():

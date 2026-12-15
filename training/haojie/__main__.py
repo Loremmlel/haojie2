@@ -13,6 +13,7 @@ def main():
     run = commands.add_parser("run")
     run.add_argument("--directory", required=True)
     run.add_argument("--control-stdin", action="store_true", help=argparse.SUPPRESS)
+    run.add_argument("--clear-stop", action="store_true", help=argparse.SUPPRESS)
     start = run.add_mutually_exclusive_group()
     start.add_argument("--resume", action="store_true")
     start.add_argument(
@@ -59,10 +60,13 @@ def main():
     web.add_argument("--port", type=int, default=8765)
     args = parser.parse_args()
     if args.command == "run":
-        from .runtime.memory_guard import MemoryGuard
+        from .runtime.memory_guard import MemoryGuard, training_writer
 
         # Web 与命令行共用本入口。先建立保护，再反序列化检查点和加载 CUDA。
-        with MemoryGuard(args.directory) as guard:
+        with (
+            training_writer(args.directory, clear_stop=args.clear_stop),
+            MemoryGuard(args.directory) as guard,
+        ):
             execute(parser, args, guard)
     else:
         execute(parser, args)

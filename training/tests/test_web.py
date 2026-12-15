@@ -17,6 +17,22 @@ from training.haojie.web.settings import defaults, schema, validate
 
 
 class WebTests(unittest.TestCase):
+    def test_only_manual_launch_requests_stop_cleanup_in_training_process(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(Controller, "_sample_loop"):
+            control = Controller(folder)
+            self.addCleanup(control.close)
+            path = control.directory("run")
+            path.mkdir()
+            stop = path / "STOP"
+            stop.touch()
+            with patch("subprocess.Popen") as launch, patch.object(Controller, "_read"):
+                for automatic in (False, True):
+                    control._launch("run", defaults(), True, automatic=automatic)
+                    control.reader.join()
+                    self.assertEqual("--clear-stop" in launch.call_args.args[0], not automatic)
+                    self.assertTrue(stop.exists())
+            control.process = None
+
     def test_training_version_migrates_old_mix_only_once(self):
         self.assertEqual(defaults()["deep_value_mix"], .75)
         with tempfile.TemporaryDirectory() as folder, patch.object(Controller, "_sample_loop"):

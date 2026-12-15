@@ -248,12 +248,12 @@ class Coordinator:
             self.advance_curriculum()
 
     def read_controls(self):
+        # 输入线程可能阻塞在 stdin 直到池销毁后，只投递消息，不触碰原生句柄。
         for line in self.trainer.control_input:
             try:
                 self.hot.put(json.loads(line))
             except ValueError:
                 continue
-            self.pool.wake()
 
     def apply_controls(self):
         try:

@@ -3,6 +3,7 @@
 import ctypes as C
 import json
 import multiprocessing
+from contextlib import contextmanager
 from pathlib import Path
 import signal
 import sys
@@ -13,6 +14,29 @@ import psutil
 
 GIB = 1 << 30
 LOADING, TRAINING, SAVING, FINISHING = range(1, 5)
+
+
+@contextmanager
+def training_writer(directory, *, clear_stop=False):
+    """进程退出时操作系统释放锁。保留锁文件，避免两个写者锁住不同的文件。"""
+    root = Path(directory)
+    root.mkdir(parents=True, exist_ok=True)
+    with (root / ".training.lock").open("a+b") as lock:
+        try:
+            if sys.platform == "win32":
+                import msvcrt
+
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except (PermissionError, BlockingIOError) as error:
+            raise RuntimeError(f"训练目录已被其他进程占用：{root}") from error
+        if clear_stop:
+            (root / "STOP").unlink(missing_ok=True)
+        yield
 
 
 def cuda_fault(error):
@@ -205,6 +229,8 @@ class MemoryGuard:
         ctx = multiprocessing.get_context("spawn")
         self.failed = ctx.Event()
         self.progress = ctx.RawValue(Progress)
+        # 包括导入 PyTorch 和读取保存点。真正进入设备初始化后才允许归因于 CUDA。
+        self.progress.phase = LOADING
         self.connection, child = ctx.Pipe()
         self.monitor = ctx.Process(
             name="haojie-memory", target=_watch, daemon=True,
