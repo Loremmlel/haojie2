@@ -579,6 +579,7 @@ pub struct Search {
     decisions: usize,
     seen: HashSet<u128>,
     pending: Option<bool>,
+    prepared: Option<(usize, Info, TransitionOrigin)>,
     encodes: usize,
     cost: f64,
     plan: Option<Halving>,
@@ -623,6 +624,7 @@ impl Search {
             decisions: 0,
             seen: HashSet::new(),
             pending: None,
+            prepared: None,
             encodes: 0,
             cost: 0.,
             plan: None,
@@ -1075,6 +1077,70 @@ impl Search {
         }
     }
 
+    fn root_transition(
+        &mut self,
+        host: &mut impl Environment,
+        rng: &mut Random,
+        choice: usize,
+    ) -> Result<(Info, TransitionOrigin), String> {
+        let root = &self.nodes[0];
+        let edge = &root.edges[choice];
+        let seed = self
+            .scenarios
+            .paired(choice, &edge.command, rng.simulation_seed());
+        host.transition(root.info.id, &edge.command, &edge.key, seed)
+    }
+
+    /// 当前请求只取边界价值，归根前不会再抽随机数。同轮下一席无需本次 Q
+    /// 就能确定，故可提前做一次根转移。排序、证明、访问统计仍按串行顺序执行。
+    pub(super) fn prefetch(
+        &mut self,
+        host: &mut impl Environment,
+        rng: &mut Random,
+    ) -> Result<Option<Request>, String> {
+        if self.pending != Some(false) || self.warmup || self.review.is_some() {
+            return Ok(None);
+        }
+        let Some(choice) = self.plan.as_ref().and_then(Halving::next_in_round) else {
+            return Ok(None);
+        };
+        let root = &self.nodes[0];
+        if root.info.reaction || root.edges[choice].cached.is_some() {
+            return Ok(None);
+        }
+        // 即便后继没有预取资格也保留已执行的转移，不重复消耗场景或模拟随机流。
+        let (next, origin) = self.root_transition(host, rng, choice)?;
+        self.prepared = Some((choice, next.clone(), origin));
+        let root = &self.nodes[0];
+        if next.winner.is_some()
+            || self.graph.contains_key(&next.key)
+            || host.repetition(next.id)? == host.repetition(root.info.id)?
+        {
+            return Ok(None);
+        }
+        let horizon = next.ply >= root.info.ply + self.ply_depth as f64;
+        // 根已排除强制反应，且本轮至少有两条候选，因此这次转移消耗一个决策步。
+        let boundary = horizon || (self.step_limit == 1 && !next.reaction);
+        if !horizon {
+            if next.reaction || host.immediate_win(next.id, false)?.is_some() {
+                return Ok(None);
+            }
+            let choice = if boundary {
+                host.known_choice(next.id)?
+            } else {
+                host.decode(next.id, 0)?.next.len() > 1
+            };
+            if !choice {
+                return Ok(None);
+            }
+        }
+        Ok(Some(Request {
+            context: next.id,
+            bundle: host.encode(next.id)?,
+            boundary,
+        }))
+    }
+
     fn descend(
         &mut self,
         host: &mut impl Environment,
@@ -1103,14 +1169,14 @@ impl Search {
                         host.transition(id, &edge.command, &edge.key, review.seed(rng))?;
                     review.observe(sampled.1);
                     sampled
+                } else if parent == 0 {
+                    match self.prepared.take() {
+                        Some((expected, next, origin)) if expected == choice => (next, origin),
+                        Some(_) => return Err("同轮预取候选与实际选择不一致".into()),
+                        None => self.root_transition(host, rng, choice)?,
+                    }
                 } else {
-                    let seed = rng.simulation_seed();
-                    let seed = if parent == 0 {
-                        self.scenarios.paired(choice, &edge.command, seed)
-                    } else {
-                        seed
-                    };
-                    host.transition(id, &edge.command, &edge.key, seed)?
+                    host.transition(id, &edge.command, &edge.key, rng.simulation_seed())?
                 }
             }
         };

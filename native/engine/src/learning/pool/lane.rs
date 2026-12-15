@@ -33,7 +33,7 @@ fn policy_arrays(arrays: &mut Vec<Array>, bundle: &Bundle, labels: &[Supervision
 }
 
 pub enum Advanced {
-    Request(Request),
+    Request(Request, Option<Request>),
     Record(Record),
 }
 
@@ -83,7 +83,8 @@ pub struct Lane {
     root_teacher: Option<Value>,
     tree: Tree,
     search: Option<Search>,
-    answer: Option<Reply>,
+    answers: [Option<Reply>; 2],
+    prefetched: Option<(u64, bool)>,
     repetitions: Repetitions,
     config: Arc<Config>,
 }
@@ -142,7 +143,8 @@ impl Lane {
             )
             .map_err(|e| e.to_string())?,
             search: None,
-            answer: None,
+            answers: [None, None],
+            prefetched: None,
             repetitions: serde_json::from_value(
                 restored
                     .get("repetitions")
@@ -167,9 +169,11 @@ impl Lane {
         }
     }
 
-    pub fn reply(&mut self, answer: Reply) {
-        self.root_version = Some(answer.context.head.version);
-        self.answer = Some(answer);
+    pub fn reply(&mut self, index: usize, answer: Reply) {
+        if index == 0 {
+            self.root_version = Some(answer.context.head.version);
+        }
+        self.answers[index] = Some(answer);
     }
 
     pub fn advance(&mut self) -> Result<Advanced, String> {
@@ -268,14 +272,37 @@ impl Lane {
                     Some(Random::from_value(&self.game["inner_rng"])?);
             }
         }
-        match self.search.as_mut().unwrap().advance(
+        let search = self.search.as_mut().unwrap();
+        let mut progress = search.advance(
             &mut self.host,
             &mut self.rng,
-            self.answer.take(),
+            self.answers[0].take(),
             &self.tree,
             &self.repetitions,
-        )? {
-            Progress::Request(request) => Ok(Advanced::Request(request)),
+        )?;
+        if let Some(expected) = self.prefetched.take() {
+            // 同一局两行可以被分入不同批次，返回顺序与消费顺序无关。
+            if !matches!(&progress, Progress::Request(r) if (r.context, r.boundary) == expected) {
+                return Err("预取位置或边界与串行搜索不一致".into());
+            }
+            progress = search.advance(
+                &mut self.host,
+                &mut self.rng,
+                self.answers[1].take(),
+                &self.tree,
+                &self.repetitions,
+            )?;
+        }
+        match progress {
+            Progress::Request(request) => {
+                let second = if self.config.training_batches && !evaluation && request.boundary {
+                    search.prefetch(&mut self.host, &mut self.rng)?
+                } else {
+                    None
+                };
+                self.prefetched = second.as_ref().map(|r| (r.context, r.boundary));
+                Ok(Advanced::Request(request, second))
+            }
             Progress::Done(result) => {
                 let mut result = *result;
                 let sample = result.bundle.take().map(|bundle| {

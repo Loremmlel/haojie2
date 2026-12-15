@@ -298,6 +298,7 @@ class Coordinator:
             course_active=sum(bool(g.get("course")) for g in self.active.values()),
         )
         self.device_load(time.perf_counter())
+        self.trainer.stats["paired_requests"] = status["paired_requests"]
         if "queue_seconds" in status:
             self.trainer.stats["inference_queue_seconds"] = (
                 self.initial.get("inference_queue_seconds", 0.0)
@@ -519,7 +520,8 @@ class Coordinator:
 
 def run(trainer):
     # 诊断只描述本次启动；恢复模型时不沿用上次运行的分段计数。
-    for key in ("profile_gpu", "profile_native", "profile_coordinator", "model_cache", "device_load"):
+    for key in ("profile_gpu", "profile_native", "profile_coordinator", "model_cache", "device_load",
+                "inference_mix", "paired_requests"):
         trainer.stats.pop(key, None)
     started = time.perf_counter()
     initial = trainer.initial

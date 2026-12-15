@@ -278,8 +278,11 @@ class NativePool:
         if not self.handle:
             raise RuntimeError("原生线程池初始化失败")
         try:
-            if self.control("status").get("search_version") != SEARCH_VERSION:
+            status = self.control("status")
+            if status.get("search_version") != SEARCH_VERSION:
                 raise RuntimeError(f"原生搜索版本不匹配，请重建 {SEARCH_VERSION} 原生库")
+            if values.get("training_batches") and not status.get("training_batches"):
+                raise RuntimeError("当前原生库不支持训练合批与同轮预取，请重建原生库")
         except BaseException:
             self.close()
             raise

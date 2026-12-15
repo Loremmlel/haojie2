@@ -233,6 +233,7 @@ struct Shared {
     error: std::sync::OnceLock<String>,
     sequence: AtomicU64,
     requests_taken: AtomicU64,
+    paired_requests: AtomicU64,
     queue_nanoseconds: AtomicU64,
     active_lanes: AtomicUsize,
     tids: Vec<AtomicU64>,
@@ -280,7 +281,7 @@ enum Control {
 }
 struct Slot {
     lane: Lane,
-    waiting: Option<u64>,
+    waiting: [Option<u64>; 2],
     record_pending: usize,
 }
 
@@ -358,7 +359,7 @@ fn worker(
                             Lane::new(&value, config.clone()).map(|lane| {
                                 slots[local] = Some(Slot {
                                     lane,
-                                    waiting: None,
+                                    waiting: [None, None],
                                     record_pending: 0,
                                 });
                                 shared.active_lanes.fetch_add(1, Ordering::Relaxed);
@@ -371,12 +372,16 @@ fn worker(
                     Control::Replies(replies) => {
                         for (local, id, value) in replies {
                             let slot = slots[local].as_mut().ok_or("回应对应的lane已结束")?;
-                            if slot.waiting != Some(id) {
-                                return Err("神经请求回应编号不匹配".into());
+                            let index = slot
+                                .waiting
+                                .iter()
+                                .position(|&v| v == Some(id))
+                                .ok_or("神经请求回应编号不匹配")?;
+                            slot.lane.reply(index, value);
+                            slot.waiting[index] = None;
+                            if slot.waiting == [None, None] {
+                                ready.push_back(local);
                             }
-                            slot.lane.reply(value);
-                            slot.waiting = None;
-                            ready.push_back(local);
                         }
                     }
                     Control::Ack(local) => {
@@ -397,7 +402,7 @@ fn worker(
                         let waiting = slots
                             .iter()
                             .flatten()
-                            .filter(|s| s.waiting.is_some())
+                            .flat_map(|s| s.waiting.iter().flatten())
                             .count();
                         let records: usize = slots.iter().flatten().map(|s| s.record_pending).sum();
                         let value = if snapshot {
@@ -461,28 +466,35 @@ fn worker(
                 result => result?,
             };
             match advanced {
-                Advanced::Request(request) => {
-                    let id = shared.sequence.fetch_add(1, Ordering::Relaxed);
-                    slot.waiting = Some(id);
-                    let message = RequestEnvelope {
-                        id,
-                        lane,
-                        game_id: slot.lane.game["id"].as_u64().unwrap_or(0),
-                        step: slot.lane.steps,
-                        model: slot.lane.model(),
-                        relations: packing::relations(&request.bundle),
-                        request,
-                        at: Instant::now(),
-                        replied: false,
+                Advanced::Request(request, second) => {
+                    let model = slot.lane.model();
+                    let game_id = slot.lane.game["id"].as_u64().unwrap_or(0);
+                    // 稀疏关系打包在队列锁之外，同一根的两行一次交付。
+                    let mut envelope = |index, request: Request| {
+                        let id = shared.sequence.fetch_add(1, Ordering::Relaxed);
+                        slot.waiting[index] = Some(id);
+                        RequestEnvelope {
+                            id,
+                            lane,
+                            game_id,
+                            model,
+                            step: slot.lane.steps,
+                            relations: packing::relations(&request.bundle),
+                            request,
+                            at: Instant::now(),
+                            replied: false,
+                        }
                     };
-                    shared
-                        .queues
-                        .lock()
-                        .unwrap()
-                        .requests
-                        .entry(message.model)
-                        .or_default()
-                        .push_back(message);
+                    let first = envelope(0, request);
+                    let other = second.map(|r| envelope(1, r));
+                    let mut queues = shared.queues.lock().unwrap();
+                    let queue = queues.requests.entry(model).or_default();
+                    queue.push_back(first);
+                    if let Some(row) = other {
+                        queue.push_back(row);
+                        shared.paired_requests.fetch_add(1, Ordering::Relaxed);
+                    }
+                    drop(queues);
                     shared.changed.notify_one();
                 }
                 Advanced::Record(mut record) => {
@@ -538,6 +550,7 @@ impl Pool {
             error: std::sync::OnceLock::new(),
             sequence: AtomicU64::new(1),
             requests_taken: AtomicU64::new(0),
+            paired_requests: AtomicU64::new(0),
             queue_nanoseconds: AtomicU64::new(0),
             active_lanes: AtomicUsize::new(0),
             tids: (0..config.workers).map(|_| AtomicU64::new(0)).collect(),
@@ -706,6 +719,8 @@ impl Pool {
                     "pending_requests":groups.iter().map(|g|g["pending_requests"].as_u64().unwrap()).sum::<u64>(),
                     "pending_records":groups.iter().map(|g|g["pending_records"].as_u64().unwrap()).sum::<u64>(),
                     "requests_taken":self.shared.requests_taken.load(Ordering::Relaxed),
+                    "training_batches":self.config.training_batches,
+                    "paired_requests":self.shared.paired_requests.load(Ordering::Relaxed),
                     "queue_seconds":self.shared.queue_nanoseconds.load(Ordering::Relaxed) as f64 / 1e9,
                     "profile":{"enabled":self.config.profile,"batching":batching,
                         "workers":if self.config.profile {

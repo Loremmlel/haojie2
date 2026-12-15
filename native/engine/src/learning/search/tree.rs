@@ -91,6 +91,11 @@ impl Halving {
             .min(self.remaining);
         self.used = 0;
     }
+    // 只有同轮内的下一席已经确定。跨轮前必须等回传后重新排序。
+    pub(super) fn next_in_round(&self) -> Option<usize> {
+        (self.used < self.quota && self.active.len() > 1)
+            .then(|| self.active[self.used % self.active.len()])
+    }
     pub fn next(&mut self, reserved: Option<usize>, rank: impl Fn(usize) -> f64) -> Option<usize> {
         if self.used == self.quota {
             // 中间轮为停手组保留一个访问名额，其余名额按原分数分配。

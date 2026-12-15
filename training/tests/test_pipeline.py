@@ -664,6 +664,79 @@ class PipelineTests(unittest.TestCase):
             self.assertAlmostEqual(float(p.sum()), 1.0, places=6)
             self.assertTrue((p > 0).all() and weight > 0)
 
+    def test_prefetched_halving_replies_reverse_pause_and_resume_like_serial(self):
+        cfg = dict(vars(self.config), max_commands=4, step_limit=1,
+                   slow_search_fraction=0., deep_fraction=0.)
+
+        def enter(pool):
+            pool.assign(0, self.game)
+            for _ in range(3):
+                command(pool)
+
+        def respond(batch):
+            with batch:
+                feedback(batch, value=.625 if batch.rows[0].context % 2 else -.375)
+
+        def finish(pool):
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                if batch := pool.take_requests(1, wait_ms=5, published=17):
+                    respond(batch)
+                if rows := pool.take_records():
+                    pool.ack_records([0])
+                    self.assertEqual(len(rows), 1)
+                    return rows[0]
+            self.fail("未交付完整的搜索根")
+
+        with NativePool(cfg, audit=True) as serial:
+            enter(serial)
+            expected = finish(serial)
+        with NativePool(dict(cfg, training_batches=True), audit=True) as pool:
+            enter(pool)
+            respond(pool.take_requests(1, wait_ms=1000, published=17))
+            # 取出两条请求后切换发布号，旧根仍使用原来的版本。
+            first = pool.take_requests(1, wait_ms=1000, slot=0, published=18)
+            second = pool.take_requests(1, wait_ms=1000, slot=1, published=19)
+            for batch in (first, second):
+                self.assertIsNotNone(batch)
+                self.assertEqual((batch.desc.version, batch.desc.boundaries), (17, 1))
+            self.assertNotEqual(first.rows[0].context, second.rows[0].context)
+            pool.pause()
+            respond(second)
+            partial = pool.barrier()
+            self.assertFalse(partial["ready"])
+            self.assertEqual(partial["pending_requests"], 1)
+            with self.assertRaisesRegex(RuntimeError, "保存边界"):
+                pool.snapshot()
+            respond(first)
+            self.assertTrue(pool.barrier()["ready"])
+            self.assertEqual(pool.status()["paired_requests"], 1)
+            lane, = pool.snapshot()
+            pool.resume()
+            equal_tree(finish(pool), expected, exact=True)
+        with NativePool(dict(cfg, training_batches=True), audit=True) as resumed:
+            resumed.assign(0, lane["game"], lane)
+            equal_tree(finish(resumed), expected, exact=True)
+
+    def test_reaction_root_keeps_next_full_context_in_fast_search(self):
+        from training.tests.probe_defense import public_board
+
+        view = public_board(1, [1], [(1, "formless", 3, 3, {}), (2, 1, 3, 6, {})], hp=260)
+        source, target = view["units"]
+        view["pending"] = [dict(kind="hit-pull", targetId=target["id"], source=source, amount=0, owner=1)]
+        results = []
+        for training in (False, True):
+            cfg = dict(vars(self.config), max_commands=1, step_limit=1, training_batches=training,
+                       slow_search_fraction=0., deep_fraction=0.)
+            with NativePool(cfg, audit=True) as pool:
+                pool.assign(0, dict(self.game, endgame=True), opening=view)
+                results.append(command(pool))
+                self.assertEqual(pool.status()["paired_requests"], 0)
+        self.assertEqual(len(results[0]["audit"]["edges"]), 2)
+        self.assertEqual(results[0]["audit"]["max_decisions"], 1)
+        self.assertGreater(results[0]["audit"]["max_depth"], 1)
+        equal_tree(*results, exact=True)
+
     def test_pause_at_neural_request_recomputes_original_root(self):
         with NativePool({**vars(self.config), "step_limit": 1}, audit=True) as pool:
             pool.assign(0, self.game)
