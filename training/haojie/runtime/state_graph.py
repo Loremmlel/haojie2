@@ -37,15 +37,22 @@ class _WorkspacePool:
 class StateGraphs:
     """同一槽内的图共用固定参数地址，切换权重不需要重新捕获。"""
 
+    @staticmethod
+    def enabled(device):
+        return device.type == "cuda" and os.environ.get("HAOJIE_CUDA_GRAPH") != "0"
+
     @classmethod
     def create(cls, model, device, *, max_graphs=72):
-        if device.type != "cuda" or os.environ.get("HAOJIE_CUDA_GRAPH") == "0":
+        if not cls.enabled(device):
             return None
         return cls(model, max_graphs=max_graphs)
 
     @torch.inference_mode()
     def __init__(self, model, *, max_graphs=72):
-        self.model = copy.deepcopy(model).eval().requires_grad_(False)
+        # 冻结评测的模型可能已经绑定 Rust 句柄。图槽只拥有张量，不能复制或释放句柄。
+        head = getattr(model, "_frozen_head", None)
+        memo = {id(head): None} if head is not None else {}
+        self.model = copy.deepcopy(model, memo).eval().requires_grad_(False)
         self.parameters = tuple(self.model.parameters())
         self.device = next(self.model.parameters()).device
         self.max_graphs = max(1, int(max_graphs))

@@ -8,12 +8,14 @@ from pathlib import Path
 import tempfile
 import time
 import unittest
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import psutil
 import torch
 
 from training.haojie.evaluation import (
+    FrozenNetworks,
     average_recent_weights,
     evaluate,
     load,
@@ -40,6 +42,44 @@ from training.tests.helpers import tiny_config
 
 
 class EvaluationTests(unittest.TestCase):
+    @unittest.skipUnless(torch.cuda.is_available(), "需要 CUDA 验证评测冻结图")
+    @torch.inference_mode()
+    def test_shared_and_offline_exact_graphs_keep_heads_and_shapes(self):
+        from training.haojie.model import collate_states
+        from training.tests.helpers import empty_bundle
+
+        cfg = Config(device="cuda", inference_batch=16)
+        models = [Network(tiny_config(width)).cuda().eval() for width in (32, 32, 16)]
+        inputs = collate_states([empty_bundle(8)] * 5, torch.device("cuda"))
+        for shared in (True, False):
+            runner = FrozenNetworks(cfg, models, shared)
+            if not runner.graphs_enabled:
+                self.skipTest("已禁用 CUDA Graph")
+            runner.packed_inputs = Mock()
+            runner.packed_inputs.pack.return_value = inputs
+            for version in (0, 1, 0, 2, 1):
+                desc = SimpleNamespace(version=version, n=8, m=0, graph_b=8, graph_n=8,
+                                       graph_m=0, entities=40, records=0, pairs=320, boundaries=0)
+                batch = SimpleNamespace(count=5, slot=0, desc=desc, reply=Mock())
+                model = models[version]
+                (z, h), v, wdl = model.evaluate(*inputs)
+                expected = torch.cat((v[:, None], wdl, z.flatten(1), h.flatten(1)), 1)
+                runner.infer(batch)
+                values, head, padded = batch.reply.call_args.args
+                self.assertFalse(padded)
+                self.assertIs(head, model._frozen_head)
+                self.assertEqual(head.version, version)
+                torch.testing.assert_close(torch.from_numpy(values), expected.cpu(), rtol=0, atol=0)
+            self.assertEqual(list(runner.frozen_graphs.buckets), [(5, 8, 0)])
+            graph = runner.report()["graphs"]
+            self.assertEqual((graph["reuse"], graph["switches"]), (2, 4))
+            self.assertEqual(graph["fallback"], {"cold": 1, "architecture": 1})
+            with patch.object(runner.frozen_graphs, "evaluate", side_effect=torch.cuda.OutOfMemoryError):
+                runner.infer(batch)
+            self.assertIsNone(runner.frozen_graphs)
+            self.assertEqual(runner.report()["graphs"]["fallback"]["frozen_oom"], 1)
+            torch.testing.assert_close(torch.from_numpy(batch.reply.call_args.args[0]), expected.cpu(), rtol=0, atol=0)
+
     def test_shared_round_budget_counts_only_owner_service_and_yields_to_training(self):
         cfg = Config(evaluation_share=.1)
         local = Local(Mock())

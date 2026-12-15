@@ -195,9 +195,19 @@ class FrozenNetworks(Inference):
         self.profile = Profile()
         self.stats = Counter()
         self.models = [model.eval() for model in models]
+        self.init_graphs()
 
     def inference_model(self, version):
         return self.models[version]
+
+    def report(self):
+        return dict(
+            batches=self.stats["inference_batches"],
+            encodes=self.stats["inference_roots"] + self.stats["inference_values"],
+            inference_seconds=self.stats["inference_seconds"],
+            graphs=(dict(**self.frozen_stats.report(), switches=self.frozen_switches)
+                    if self.graphs_enabled else None),
+        )
 
 
 def play_frozen_pairs(

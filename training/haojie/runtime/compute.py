@@ -13,7 +13,8 @@ from ..model import (
     collate_options,
     device_for_bf16,
 )
-from ..profiling import Profile
+from ..profiling import GraphStats, Profile
+from .state_graph import StateGraphs
 from ..native import FrozenHead, check_option_indices
 from ..native_pool import PackedInputs
 
@@ -23,6 +24,42 @@ POLICY_ENTROPY = 0.002
 
 class Inference:
     """一次整批编码，按行回传 WDL、实体和记录投影。调用者管理借用槽。"""
+
+    def init_graphs(self, *, training=False):
+        self.graphs_enabled = StateGraphs.enabled(self.device)
+        self.state_graphs = self.frozen_graphs = None
+        self.frozen_stats = GraphStats()
+        self.frozen_version = None
+        self.frozen_switches = 0
+        self.frozen_oom = False
+        # 训练有单独的发布大批槽。评测整轮只有一个按真实形状执行的槽。
+        self.frozen_batch_limit = 3 if training else self.config.inference_batch
+        self.frozen_capacity = 96 if training else 48
+
+    def bind_frozen_graphs(self, version, model, count):
+        if count > self.frozen_batch_limit:
+            self.frozen_stats.miss("large_batch")
+            return None
+        if self.frozen_graphs is None and not self.frozen_oom:
+            try:
+                # 必须在执行推理的设备线程首次建图，评测线程不接触 CUDA。
+                template = self.state_graphs.model if self.state_graphs else model
+                self.frozen_graphs = StateGraphs(template, max_graphs=self.frozen_capacity)
+                self.frozen_graphs.stats = self.frozen_stats
+            except torch.cuda.OutOfMemoryError:
+                self.frozen_oom = True
+        if self.frozen_graphs is None:
+            self.frozen_stats.miss("frozen_oom")
+            return None
+        if model.config != self.frozen_graphs.model.config:
+            # 独立评测允许双方宽深不同，不能将不同架构装入同一槽。
+            self.frozen_stats.miss("architecture")
+            return None
+        if version != self.frozen_version:
+            self.frozen_graphs.publish(model)
+            self.frozen_version = version
+            self.frozen_switches += 1
+        return self.frozen_graphs
 
     @torch.inference_mode()
     def infer(self, batch, *, asynchronous=False):
@@ -45,25 +82,33 @@ class Inference:
         self.profile.observe("state.records", d.records)
         self.profile.observe("state.attention_pairs", d.pairs)
         sampled = self.profile.select("state", 32, b)
-        graphs = getattr(self, "state_graphs", None)
         # 提交时固定计费形状。异步回填前可能已有新版本发布。
-        use_bucket = graphs is not None and d.version == self.published
+        use_bucket = self.state_graphs is not None and d.version == self.published
         result = None
         with self.profile.stage(
             "inference.state.network_submit",
             cuda=sampled and self.device.type == "cuda",
         ):
-            if graphs is not None and not d.graph_b:
-                graphs.stats.miss("shape")
-            elif graphs is not None:
+            if self.graphs_enabled and not d.graph_b:
+                (self.state_graphs.stats if use_bucket else self.frozen_stats).miss("shape")
+            elif self.graphs_enabled:
                 if use_bucket:
+                    graphs = self.state_graphs
                     key = d.graph_b, d.graph_n, d.graph_m
                 else:
                     # 保留原 Eager 的实际形状，尤其不把分散的单局请求补齐到四局。
                     graphs = self.bind_frozen_graphs(d.version, model, b)
                     key = b, d.n, d.m
                 if graphs is not None:
-                    result = graphs.evaluate(tensors, key, clone_context=False)
+                    try:
+                        result = graphs.evaluate(tensors, key, clone_context=False)
+                    except torch.cuda.OutOfMemoryError:
+                        # 图淘汰后的工作区重建也可能失败。只释放该冻结槽，其余异常上抛。
+                        if use_bucket:
+                            raise
+                        self.frozen_graphs = graphs = None
+                        self.frozen_oom = True
+                        self.frozen_stats.miss("frozen_oom")
             graphed = result is not None
             if graphed:
                 graphs.stats.add_shape(

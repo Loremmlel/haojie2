@@ -846,7 +846,7 @@ class PipelineTests(unittest.TestCase):
             ))
             self.assertIsNone(ex.state_graphs)
             ex.state_graphs = SimpleNamespace(model=ex.model, stats=GraphStats())
-            with patch("training.haojie.runtime.gpu.StateGraphs", side_effect=torch.cuda.OutOfMemoryError) as create:
+            with patch("training.haojie.runtime.compute.StateGraphs", side_effect=torch.cuda.OutOfMemoryError) as create:
                 for version in (2, 3):
                     self.assertIsNone(ex.bind_frozen_graphs(version, ex.model, 1))
             create.assert_called_once()
