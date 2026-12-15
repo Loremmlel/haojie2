@@ -100,6 +100,7 @@ class TrainingSample:
         return (
             self.value_weight > 0
             or self.aux_valid
+            or self.unit_targets is not None
             or any(weight > 0 for _, _, weight in self.decisions)
         )
 
