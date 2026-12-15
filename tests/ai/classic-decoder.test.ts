@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { isDeepStrictEqual } from 'node:util';
 import { add, fixture } from '../helpers';
 import { classicRelations } from '../../src/ai/classic/relations';
 import { selectableAttackRoutes } from '../../src/engine/core/geometry';
@@ -7,6 +8,7 @@ import { asTarget } from '../../src/engine/core/state';
 import { decoderFrontier, decoderTree } from '../../src/ai/classic/decoder';
 import { observe } from '../../src/ai/observation';
 import { combatFixtures } from '../../scripts/native/engine/fixtures/combat';
+import { completeFixtures } from '../../scripts/native/engine/fixtures/phases';
 import { preparationFixtures } from '../../scripts/native/engine/fixtures/preparation';
 import { fixtures } from '../../scripts/native/engine/fixtures/movement';
 import { applyCommand, inspectCommand } from '../../src/engine/commands/game';
@@ -55,6 +57,45 @@ test('冲撞解码排除随机免疫后无处落脚的命令，保留有余步�
     );
     assert.deepEqual(job.state, before);
   }
+});
+
+test('穿透首击遇到随机免疫后，指定来向与逐格路径都要检查后续射程和重复攻击', () => {
+  for (const kind of ['3p', 9]) {
+    const { job } = combatFixtures().find((f) => f.name === `piercing-after-immunity-${kind}`)!;
+    const before = structuredClone(job.state);
+    const tree = decoderTree(observe(job.state));
+    const leaves = tree.flatMap((f) => (f.command ? [f.command] : []));
+    for (const command of job.probes) {
+      assert.equal(inspectCommand(job.state, command).status, 'uncertain');
+      const safe = command.path?.length === 2;
+      for (const roll of [0, 0.99]) {
+        const play = () => applyCommand(job.state, command, () => roll);
+        if (safe || (kind === '3p' && roll === 0)) assert.doesNotThrow(play);
+        else assert.throws(play, kind === '3p' ? /穿透路径不合法/ : /射手不能重复攻击/);
+      }
+      assert.equal(
+        leaves.some((c) => isDeepStrictEqual(c, command)),
+        safe,
+      );
+    }
+    assert.deepEqual(job.state, before);
+  }
+});
+
+test('重铸穿过反制后，首个祭品的亡语不能提前移除第二个祭品', () => {
+  const { job } = completeFixtures().find((f) => f.name === 'complete-reforge-after-counter')!;
+  const [unsafe, reverse] = job.probes;
+  assert.equal(inspectCommand(job.state, unsafe).status, 'uncertain');
+  assert.doesNotThrow(() => applyCommand(job.state, unsafe, () => 0));
+  assert.throws(() => applyCommand(job.state, unsafe, () => 0.99), /仍在场上/);
+  assert.doesNotThrow(() => applyCommand(job.state, reverse, () => 0.99));
+  const choices = () =>
+    decoderTree(observe(job.state)).flatMap((f) =>
+      f.command?.mode === 'double' ? [f.command] : [],
+    );
+  assert.deepEqual(choices(), [reverse]);
+  job.state.units[1].effects.pop();
+  assert.deepEqual(choices(), [unsafe, reverse]);
 });
 
 test('同一改判来源可以选择任意一张当回合手牌', () => {

@@ -1,8 +1,8 @@
 //! 炎魔之心只在实际展开前缀时创建子节点。存在性查询复用一条临时路径。
 use crate::geometry::{base_point, cell_iter, covers, neighbors, targets, top_target};
 use crate::inspection::Queries;
+use crate::learning::parameters::legal;
 use crate::model::{Catalog, Command, Point, State, Unit};
-use crate::options;
 
 fn index(p: Point) -> usize {
     (p.y as usize - 1) * 9 + p.x as usize - 1
@@ -19,13 +19,7 @@ struct Probe<'a> {
 
 impl Probe<'_> {
     fn valid(&mut self, c: &Command) -> Result<bool, String> {
-        Ok(options::inspect(
-            self.state,
-            crate::runtime::viewer(self.state),
-            c,
-            self.catalog,
-            self.queries,
-        )? != "invalid")
+        legal(self.state, c, self.catalog, self.queries)
     }
 
     // 已走格和自身占位不可再进。以剩余射程广搜，敌方基地只作终点。
@@ -112,9 +106,7 @@ pub(super) fn completable(
         .ok_or("穿透攻击缺少来源")?;
     let path = c.path.as_deref().ok_or("穿透攻击缺少路径")?;
     crate::learning::pool::interrupt::path(&u.id, path.len());
-    if path.len() > 1
-        && options::inspect(s, crate::runtime::viewer(s), c, catalog, queries)? != "invalid"
-    {
+    if path.len() > 1 && legal(s, c, catalog, queries)? {
         return Ok(true);
     }
     let stats = queries.attributes(s, u, catalog);
@@ -169,6 +161,7 @@ pub(super) fn completable(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::options;
     use crate::runtime::{place_unit, play_state};
 
     // 只对短射程做完整穷举。逐前缀核对能停、可继续和整枝无解三种情况。

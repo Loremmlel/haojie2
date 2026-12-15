@@ -263,7 +263,7 @@ impl Decoder {
         let first = self.completions.len();
         self.completions
             .resize_with(first + choices.len(), Completion::default);
-        // 最后一个普通参数已经过滤无效项。路径可能继续延伸，移动还需枚举随机落脚。
+        // 普通末参已按完整命令过滤。路径可能继续延伸，移动点域还需枚举随机落脚。
         if last
             && self.steps[p.action][p.offset].kind != "path"
             && c.kind != "move"
@@ -348,15 +348,7 @@ impl Decoder {
             // 炎魔之心的存在性探测不把试走的整棵路径树存入 completions。
             path::completable(s, c, catalog, &mut self.queries)?
         } else if p.offset == self.steps[p.action].len() {
-            let status =
-                options::inspect(s, crate::runtime::viewer(s), c, catalog, &mut self.queries)?;
-            if status == "uncertain" && c.kind == "move" {
-                // 冲撞落脚取决于随机伤害。从根查合法性和实际展开时共用同一次完整枚举。
-                let result = crate::ai::distribution::distribution(s, c, 64, None, catalog)?;
-                !result.sampled && !result.outcomes.is_empty()
-            } else {
-                status != "invalid"
-            }
+            super::parameters::legal(s, c, catalog, &mut self.queries)?
         } else {
             let (first, choices) = self.branches(s, catalog, p, c)?;
             let mut found = false;
@@ -742,6 +734,81 @@ mod tests {
             } else {
                 assert_eq!(directions, [None]);
             }
+        }
+    }
+
+    #[test]
+    fn piercing_checks_later_hits_after_random_immunity() {
+        for kind in ["3p", "9"] {
+            let (catalog, mut state) = play_state(19);
+            let source = place_unit(&mut state, kind, 1, 4., 6., "source", &catalog);
+            source
+                .equipment
+                .push(crate::model::Kind::Text("u28".into()));
+            if kind == "9" {
+                source.mode = "attack".into();
+                source.shots = 1.;
+                source.attacked.push("old".into());
+                place_unit(&mut state, "14", 2, 4., 8., "old", &catalog);
+            }
+            place_unit(&mut state, "17p", 2, 4., 7., "front", &catalog);
+            let y = if kind == "9" { 9 } else { 8 };
+            place_unit(&mut state, "14", 2, 4., y as f64, "rear", &catalog);
+            let before = json!(state);
+            let public = crate::runtime::public_view(&state, 1).unwrap();
+            let s = public.position();
+            let mut decoder = Decoder::new(s, &catalog).unwrap();
+            let mut queue = vec![0];
+            let mut short = false;
+            while let Some(id) = queue.pop() {
+                let front = decoder.front(s, &catalog, id).unwrap();
+                if let Some(command) = front.command {
+                    if command.kind != "attack" {
+                        continue;
+                    }
+                    short |= command.path.as_ref().is_some_and(|p| p.len() == 2);
+                    for roll in [0., 0.99] {
+                        let (result, _) = crate::chance::using(&[roll], None, || {
+                            crate::command::apply_runtime(&state, &command, &catalog)
+                        });
+                        result.unwrap_or_else(|e| panic!("{kind} {} {roll} {e:?}", json!(command)));
+                    }
+                } else {
+                    assert!(!front.children.is_empty(), "前缀没有合法后继: {kind} {id}");
+                    queue.extend(front.children);
+                }
+            }
+            assert!(short, "应当仍能只打前排");
+            assert_eq!(json!(state), before);
+        }
+    }
+
+    #[test]
+    fn reforge_checks_both_sacrifices_before_random_draws() {
+        let (catalog, mut s) = play_state(19);
+        s.hands[1].push(serde_json::from_value(json!({"id":"card","kind":25})).unwrap());
+        place_unit(&mut s, "u21", 1, 4., 6., "healer", &catalog);
+        place_unit(&mut s, "u3", 2, 9., 10., "mage", &catalog);
+        let hut = place_unit(&mut s, "u22", 1, 4., 7., "hut", &catalog);
+        hut.hp = 5.;
+        hut.max_hp = 10.;
+        let mark = json!({"type":"mark","owner":2,"from":4,"until":6,"global":true});
+        let cast: Command = serde_json::from_value(json!({
+            "type":"cast", "cardId":"card", "mode":"double", "sacrificeIds":["healer","hut"]
+        }))
+        .unwrap();
+        for marks in 1..=2 {
+            s.unit_mut("hut")
+                .unwrap()
+                .effects
+                .push(serde_json::from_value(mark.clone()).unwrap());
+            let public = crate::runtime::public_view(&s, 1).unwrap();
+            let view = public.position();
+            let mut decoder = Decoder::new(view, &catalog).unwrap();
+            assert_eq!(decoder.trace(view, &catalog, &cast).is_ok(), marks == 1);
+            let mut reverse = cast.clone();
+            reverse.sacrifice_ids.as_mut().unwrap().reverse();
+            assert!(decoder.trace(view, &catalog, &reverse).is_ok());
         }
     }
 

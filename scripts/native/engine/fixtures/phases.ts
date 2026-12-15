@@ -66,6 +66,29 @@ export function completeFixtures(): { name: string; job: Job }[] {
       ]);
     }
   }
+  {
+    const s = fixture(),
+      healer = add(s, 'u21', 1, 4, 6),
+      hut = add(s, 'u22', 1, 4, 7),
+      catapult = add(s, 10, 2, 4, 10);
+    add(s, 'u3', 2, 9, 10);
+    hut.maxHp = 10;
+    hut.hp = 5;
+    for (let i = 0; i < 2; i++)
+      hut.effects.push({
+        type: 'mark',
+        owner: 2,
+        sourceId: catapult.id,
+        from: s.ply - 1,
+        until: s.ply + 1,
+        global: true,
+      });
+    const cast = { type: 'cast', cardId: card(s, 25), mode: 'double' } as const;
+    push('reforge-after-counter', s, [
+      { ...cast, sacrificeIds: [healer.id, hut.id] },
+      { ...cast, sacrificeIds: [hut.id, healer.id] },
+    ]);
+  }
   for (const d of CATALOG.filter((d) => d.spell !== undefined)) {
     for (const mode of ['plain', 'counter', 'frozen-counter', 'tower', 'inherited-counter']) {
       const s = fixture(),

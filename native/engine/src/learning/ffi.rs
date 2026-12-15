@@ -178,9 +178,23 @@ enum TransitionError {
     Rule(String),
 }
 impl TransitionError {
-    fn text(self) -> String {
+    fn text(self, host: &Host, id: u64, command: &Command, stage: &str) -> String {
         match self {
-            Self::Rejected(message) => format!("合法命令被拒绝: {message}"),
+            Self::Rejected(message) => {
+                // 仅记录公开来源和被拒命令，便于区分搜索试走与正式提交。
+                let s = host.positions[&id].public.position();
+                let kind = command
+                    .unit_id
+                    .as_deref()
+                    .and_then(|id| s.unit(id))
+                    .map(|u| &u.kind);
+                format!(
+                    "合法命令被拒绝: {message}（{stage}，ply={}，来源={}，命令={}）",
+                    s.ply,
+                    json!(kind),
+                    json!(command)
+                )
+            }
             Self::Rule(message) => message,
         }
     }
@@ -557,11 +571,11 @@ impl Host {
     }
     pub fn sample(&mut self, id: u64, command: &Command, seed: u32) -> Result<Info, String> {
         self.transition(id, command, Some(seed))
-            .map_err(TransitionError::text)
+            .map_err(|error| error.text(self, id, command, "模拟"))
     }
     pub fn apply(&mut self, command: &Command) -> Result<Info, String> {
         self.transition(0, command, None)
-            .map_err(TransitionError::text)
+            .map_err(|error| error.text(self, 0, command, "提交"))
     }
 
     fn handle(&mut self, request: Value) -> Result<Value, String> {
@@ -1046,6 +1060,28 @@ mod tests {
             crate::canonical::bytes(host.positions[&0].public.position())
         );
         assert!(host.info_typed(0).unwrap().key != host.info_typed(1).unwrap().key);
+    }
+
+    #[test]
+    fn rejection_reports_public_command_without_referee_state() {
+        let mut host = Host::new(739).unwrap();
+        let (catalog, mut state) = runtime::play_state(739);
+        runtime::place_unit(&mut state, "3p", 1, 4., 6., "source", &catalog);
+        host.positions.insert(0, Position::new(state).unwrap());
+        let before = host.snapshot();
+        let mut attack = Command::new("attack");
+        attack.unit_id = Some("source".into());
+        attack.target_id = Some("base-2".into());
+        for (stage, result) in [
+            ("模拟", host.sample(0, &attack, 991)),
+            ("提交", host.apply(&attack)),
+        ] {
+            let error = result.err().unwrap();
+            assert!(error.contains(stage) && error.contains("3p"));
+            assert!(error.contains(&json!(attack).to_string()));
+            assert!(!error.contains("rng") && !error.contains("seed"));
+        }
+        assert_eq!(host.snapshot(), before);
     }
 
     #[test]

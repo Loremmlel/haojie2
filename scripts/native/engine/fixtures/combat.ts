@@ -7,6 +7,26 @@ import type { Job } from './movement';
 /** 攻击分别验证不致死、致死、随机免疫/暴击和排队反应，不把专项样本算作对局。 */
 export function combatFixtures(): { name: string; job: Job }[] {
   const cases: { name: string; job: Job }[] = [];
+  for (const kind of ['3p', 9] as const) {
+    const state = fixture(),
+      source = add(state, kind, 1, 4, 6);
+    source.equipment = ['u28'];
+    add(state, '17p', 2, 4, 7);
+    if (kind === 9) {
+      source.mode = 'attack';
+      source.shots = 1;
+      source.attacked.push(add(state, 14, 2, 4, 8).id);
+    }
+    const rear = add(state, 14, 2, 4, kind === 9 ? 9 : 8);
+    const path = state.units.map(({ x, y }) => ({ x, y }));
+    const attack = { type: 'attack', unitId: source.id } as const;
+    const probes: Command[] = [
+      { ...attack, targetId: rear.id, direction: 'down' },
+      { ...attack, mode: 'damage', path },
+      { ...attack, mode: 'damage', path: path.slice(0, 2) },
+    ];
+    cases.push({ name: `piercing-after-immunity-${kind}`, job: { state, probes } });
+  }
   for (const random of [false, true]) {
     const state = fixture(),
       cannon = add(state, 4, 1, 4, 6),

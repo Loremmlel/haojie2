@@ -1,6 +1,10 @@
 import { commandDomain } from './parameters';
 import { imagined } from '../observation';
 import { distribution } from '../simulation/simulate';
+import { SUMMON_POOL } from '../../engine/catalog';
+import { applyCommand } from '../../engine/commands/game';
+import { has, piercing } from '../../engine/core/state';
+import { anyTrait, hasTrait } from '../../engine/core/traits';
 import type { Step } from './parameters';
 import type { Command } from '../../engine/types';
 import type { Observation } from '../types';
@@ -39,12 +43,30 @@ function decoder(observation: Observation) {
     if (depth > 256) throw new Error('命令参数深度超出规则表示');
     if (offset === steps[a].length) {
       const status = inspect(c).status;
-      if (status === 'uncertain' && c.type === 'move') {
-        // 冲撞的落脚检查在随机伤害之后；所有分支都须合法，不以抽样代替保证。
-        const result = distribution(imagined(observation), c, 64, 0);
+      if (status !== 'uncertain') return status !== 'invalid';
+      // 冲撞落脚、破碎名刀的实时射程和射手的重复攻击限制，都可能在首次随机效果后才裁决。
+      const u = c.type === 'attack' && observation.units.find((v) => v.id === c.unitId);
+      const checkHits =
+        u &&
+        piercing(u) &&
+        !u.silenced &&
+        (hasTrait(u, '3p') || (hasTrait(u, 9) && u.attacked.length > 0));
+      if (c.type === 'cast' && c.mode === 'double') {
+        const first = observation.units.find((v) => v.id === c.sacrificeIds?.[0]);
+        if (!first || first.silenced || !anyTrait(first, ['sage', 'u21'])) return true;
+        const s = imagined(observation);
+        if (!s.units.some((v) => v.owner === s.active && has(s, v, 'mark'))) return true;
+        // 亡语治疗可能引爆投石标记。到达抽牌池时所有资格已经通过，牌面不影响合法性。
+        const result = distribution(s, c, 64, 0, 0, undefined, undefined, (state, cmd, roll) =>
+          applyCommand(state, cmd, (cuts) =>
+            cuts.length === SUMMON_POOL.length + 1 ? 0 : roll!(cuts),
+          ),
+        );
         return !result.sampled && result.outcomes.length > 0;
       }
-      return status !== 'invalid';
+      if (c.type !== 'move' && !checkHits) return true;
+      const result = distribution(imagined(observation), c, 64, 0);
+      return !result.sampled && result.outcomes.length > 0;
     }
     return expand(c, actions[a], steps[a][offset], offset + 1 === steps[a].length).some(
       ([next, repeat]) => possible(a, next, nextOffset(a, offset, next, repeat), depth + 1),

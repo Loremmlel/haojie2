@@ -116,6 +116,43 @@ pub(super) fn revivable(s: &State, record: &serde_json::Value) -> bool {
     record["kind"] != "grave" && record["revived"] != true && ply < s.ply && ply >= s.ply - 4.
 }
 
+/// 预检停在第一次随机效果。只对之后仍可能被拒绝的命令展开概率分支。
+pub(super) fn legal(
+    s: &State,
+    c: &Command,
+    catalog: &Catalog,
+    queries: &mut Queries,
+) -> Result<bool, String> {
+    let status = options::inspect(s, crate::runtime::viewer(s), c, catalog, queries)?;
+    if status != "uncertain" {
+        return Ok(status != "invalid");
+    }
+    let check_hits = c.kind == "attack"
+        && c.unit_id
+            .as_deref()
+            .and_then(|id| s.unit(id))
+            .is_some_and(|u| {
+                u.piercing()
+                    && !u.silenced
+                    && (u.has("3p") || (u.has("9") && !u.attacked.is_empty()))
+            });
+    // 重铸先献祭治疗者时，亡语回满血会引爆投石标记，可能提前移除第二个祭品。
+    let check_reforge = c.kind == "cast"
+        && c.mode.as_deref() == Some("double")
+        && c.sacrifice_ids
+            .as_ref()
+            .and_then(|ids| ids.first())
+            .and_then(|id| s.unit(id))
+            .is_some_and(|u| !u.silenced && u.any(&["sage", "u21"]))
+        && s.units
+            .iter()
+            .any(|u| u.owner == s.active && s.effect(u, "mark"));
+    if c.kind != "move" && !check_hits && !check_reforge {
+        return Ok(true);
+    }
+    crate::ai::distribution::exact(s, c, 64, catalog, None)
+}
+
 /// 枚举一个参数的规则域；最后参数执行完整预检，随机边界仍保留。
 pub(super) fn expand(
     s: &State,
@@ -305,7 +342,7 @@ pub(super) fn expand(
     if last && step.kind != "path" {
         let mut valid = Vec::new();
         for value in values {
-            if options::inspect(s, actor, &value.0, catalog, queries)? != "invalid" {
+            if legal(s, &value.0, catalog, queries)? {
                 valid.push(value);
             }
         }

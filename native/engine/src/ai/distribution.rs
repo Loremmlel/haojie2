@@ -10,49 +10,57 @@ pub struct Outcome {
     pub state: Rc<SearchState>,
     pub weight: f64,
 }
+#[derive(Default)]
 pub struct Distribution {
     pub outcomes: Vec<Outcome>,
     pub sampled: bool,
     pub attempts: usize,
 }
-pub fn distribution(
+/// 不收集后继时只验证合法性，不保留分支局面，也不以采样代替穷举。
+pub(crate) fn exact(
     s: &State,
     c: &Command,
     limit: usize,
-    sampling: Option<(usize, &dyn Fn() -> u32)>,
     catalog: &Catalog,
-) -> Result<Distribution, String> {
-    let mut result = Distribution {
-        outcomes: vec![],
-        sampled: false,
-        attempts: 0,
-    };
-    let run = |tape: &[f64], fallback| {
-        chance::using(tape, fallback, || {
-            crate::resolution::without_presentation(|| crate::command::apply_runtime(s, c, catalog))
-        })
-    };
+    mut output: Option<&mut Distribution>,
+) -> Result<bool, String> {
+    let reforge = output.is_none() && c.kind == "cast" && c.mode.as_deref() == Some("double");
     let mut queue = VecDeque::from([(vec![], 1.)]);
+    let mut completed = 0;
     while let Some((tape, weight)) = queue.pop_front() {
-        result.attempts += 1;
-        let (next, cuts) = run(&tape, None);
+        if let Some(result) = &mut output {
+            result.attempts += 1;
+        }
+        let (next, cuts) = chance::using(&tape, None, || {
+            crate::resolution::without_presentation(|| crate::command::apply_runtime(s, c, catalog))
+        });
         match next {
             Ok(mut state) => {
-                state.events.clear();
-                state.log = Default::default();
-                result.outcomes.push(Outcome {
-                    state: SearchState::new(state),
-                    weight,
-                });
+                completed += 1;
+                if let Some(result) = &mut output {
+                    state.events.clear();
+                    state.log = Default::default();
+                    result.outcomes.push(Outcome {
+                        state: SearchState::new(state),
+                        weight,
+                    });
+                }
             }
             Err(Failure::Uncertain) if cuts.is_some() => {
                 let cuts = cuts.unwrap();
+                // 普通局重铸抵达抽牌池时，两次献祭和可选的自选资格已全部通过。
+                if reforge && cuts.len() == catalog.pools["normal"].len() + 1 {
+                    completed += 1;
+                    continue;
+                }
                 if (cuts.len() > 5 && !(c.kind == "summon" && limit >= 40 && tape.is_empty()))
-                    || queue.len() + result.outcomes.len() + cuts.len() > limit
+                    || queue.len() + completed + cuts.len() > limit
                     || tape.len() >= 6
                 {
-                    result.sampled = true;
-                    break;
+                    if let Some(result) = &mut output {
+                        result.sampled = true;
+                    }
+                    return Ok(false);
                 }
                 for pair in cuts.windows(2) {
                     let mut tape = tape.clone();
@@ -60,22 +68,37 @@ pub fn distribution(
                     queue.push_back((tape, weight * (pair[1] - pair[0])));
                 }
             }
-            Err(Failure::Invalid(_) | Failure::InvalidOwned(_)) => {
-                result.outcomes.clear();
-                return Ok(result);
-            }
+            Err(Failure::Invalid(_) | Failure::InvalidOwned(_)) => return Ok(false),
             Err(e) => return Err(format!("AI distribution {e:?}")),
         }
     }
-    if result.sampled {
+    Ok(true)
+}
+
+pub fn distribution(
+    s: &State,
+    c: &Command,
+    limit: usize,
+    sampling: Option<(usize, &dyn Fn() -> u32)>,
+    catalog: &Catalog,
+) -> Result<Distribution, String> {
+    let mut result = Distribution::default();
+    if !exact(s, c, limit, catalog, Some(&mut result))? {
         result.outcomes.clear();
+        if !result.sampled {
+            return Ok(result);
+        }
         let Some((samples, sample_seed)) = sampling else {
             return Ok(result);
         };
         let seed = sample_seed();
         for lane in 0..samples {
             result.attempts += 1;
-            let (next, _) = run(&[], Some((seed, lane, samples)));
+            let (next, _) = chance::using(&[], Some((seed, lane, samples)), || {
+                crate::resolution::without_presentation(|| {
+                    crate::command::apply_runtime(s, c, catalog)
+                })
+            });
             match next {
                 Ok(mut state) => {
                     state.events.clear();
