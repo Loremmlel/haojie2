@@ -43,6 +43,7 @@ const deviceLoad = {
   model_build_ms: 0,
   eval_share: 0.118,
   eval_limit: 0.15,
+  eval_next_seconds: 7150,
 };
 const history = Array.from({ length: 120 }, (_, i) => ({
   ...deviceLoad,
@@ -195,6 +196,20 @@ let state = {
     completed: 32,
     total: 64,
     current: { difficulty: '1536', pair: 0, seed: 71, learner: 2, steps: 80 },
+    progress: {
+      active: [
+        { difficulty: '1536', pair: 0, learner: 2, steps: 80, ply: 11 },
+        { difficulty: '512', pair: 3, learner: 1, steps: 109, ply: 14 },
+      ],
+      elapsed: 72,
+      commands: 374,
+      batches: 681,
+      encodes: 2053,
+      queue_wait: 8.4,
+      budget_wait: 44.2,
+      owner_seconds: 10.5,
+      graphs: { reuse_rate: 0.952, eviction: 3 },
+    },
     summary: {
       512: {
         pairs: 16,
@@ -304,7 +319,7 @@ try {
   assert.match(await monitor.innerText(), /2\.5%/);
   assert.match(await monitor.innerText(), /-0\.015/);
   assert.match(await monitor.innerText(), /叶估值温度 1\.5/);
-  assert.match(await page.locator('.stage-track').innerText(), /v9\.4\.1/);
+  assert.match(await page.locator('.stage-track').innerText(), /v9\.4\.2/);
   assert.match(await monitor.innerText(), /深搜混合 24 \/ 80/);
   assert.match(await monitor.innerText(), /t\+4 覆盖 75%/);
   assert.match(await monitor.innerText(), /t\+6 覆盖 40%/);
@@ -352,6 +367,12 @@ try {
   assert.match(await historical.innerText(), /75.0% \/ 78.1%/);
   assert.match(await historical.innerText(), /差异未明/);
   assert.match(await historical.innerText(), /排队 1 轮/);
+  assert.match(await manual.innerText(), /下轮约 120 分钟后/);
+  const detail = historical.getByText(/^在弈 2 局/);
+  await detail.click();
+  assert.match(await historical.innerText(), /图复用 95.2% · 淘汰 3/);
+  assert.match(await historical.innerText(), /模型先手 · 109 步 · 第 14 回合/);
+  await detail.click();
   await manual.getByText(/^逐局记录与镜像种子/).focus();
   await page.keyboard.press('Enter');
   await page.getByText('种子 12345 · 200 步', { exact: true }).waitFor();

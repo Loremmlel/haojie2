@@ -136,6 +136,39 @@ class EvaluationTests(unittest.TestCase):
             self.assertFalse(rounds.wait_for_budget())
         rounds.close()
 
+    def test_budget_carries_only_recent_queue_slack(self):
+        rounds = SharedRounds(Mock(), Config(evaluation_share=.1))
+        self.addCleanup(rounds.close)
+        with patch("time.perf_counter", return_value=1.) as now:
+            rounds.charge("round_infer", .99)
+            now.return_value = 1.12
+            rounds.charge("round_infer", 1.11)
+            self.assertAlmostEqual(rounds.budget_delay(), .07)
+            now.return_value = 1.8
+            rounds.charge("round_infer", 1.79)
+            self.assertAlmostEqual(rounds.budget_delay(), .04)
+            now.return_value = 5.
+            rounds.charge("round_infer", 4.99)
+            self.assertAlmostEqual(rounds.budget_delay(), .09)
+
+    def test_teacher_only_turns_advance_while_device_has_no_budget(self):
+        rounds = SharedRounds(Mock(), Config(evaluation_share=.01))
+        self.addCleanup(rounds.close)
+        rows = [dict(r, left=0, right=None) for r in paired_games(72, 2) if r["learner"] == 2]
+        progress = []
+        with patch.object(rounds, "budget_delay", return_value=60.):
+            results = list(play_frozen_pairs(
+                [Network(tiny_config())], rows, "cpu", 1, 2, 1, 5,
+                shared=rounds, progress=progress.append,
+            ))
+        rounds.local.call.assert_not_called()
+        self.assertEqual([r["steps"] for _, r in results], [1, 1, 1])
+        self.assertEqual(len(progress[0]["active"]), 3)
+        self.assertEqual(progress[-1]["active"], [])
+        self.assertEqual(progress[-1]["commands"], 3)
+        self.assertEqual(progress[-1]["encodes"], 0)
+        self.assertNotIn("seed", json.dumps(progress))
+
     def test_extreme_is_a_standalone_teacher_without_loading_opponent_weights(self):
         with (
             tempfile.TemporaryDirectory() as directory,

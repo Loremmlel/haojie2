@@ -110,7 +110,7 @@ class ValueMonitorTests(unittest.TestCase):
         self.assertEqual(data["multistep"], dict(
             games=1, draws=2, before=1., after=(1. + (5/8)**2)/2))
         detail = json.loads(self.monitor.log.read_text(encoding="utf-8"))
-        self.assertEqual((detail["training_version"], detail["search_version"]), ("v9.4.1", "v9.4"))
+        self.assertEqual((detail["training_version"], detail["search_version"]), ("v9.4.2", "v9.4"))
         self.assertEqual(detail["multistep"]["draws"], 2)
 
     def test_partial_game_survives_resume_and_is_weighted_once(self):

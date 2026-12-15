@@ -248,7 +248,26 @@ def play_frozen_pairs(
     active, done = {}, 0
     start = last_progress = time.monotonic()
     deadline = start + seconds
-    with NativePool(config, audit=on_move is not None) as pool:
+    initial_owner = shared.owner_seconds if shared else 0.
+    budget_wait = queue_wait = 0.
+    commands = 0
+
+    def publish_progress():
+        if progress is None:
+            return
+        live = [
+            dict(difficulty=r["difficulty"], pair=r["pair"], learner=r["learner"],
+                 steps=len(moves), ply=ply)
+            for r, moves, ply in active.values()
+        ]
+        progress(dict(
+            finished=done, active=live, current=live[0] if live else None,
+            elapsed=time.monotonic() - start, commands=commands,
+            owner_seconds=shared.owner_seconds - initial_owner if shared else None,
+            budget_wait=budget_wait, queue_wait=queue_wait, **inference.report(),
+        ))
+
+    with NativePool(config, audit=on_move is not None, record_window=2) as pool:
 
         def fill(lane):
             if not waiting:
@@ -263,25 +282,34 @@ def play_frozen_pairs(
                 game,
                 rng=np.random.default_rng(row["seed"] ^ 0x98AA).bit_generator.state,
             )
-            active[lane] = (row, [], 0.0)
+            active[lane] = (row, [], 0)
 
         for lane in range(slots):
             fill(lane)
+        publish_progress()
         while active and time.monotonic() < deadline:
-            if shared is not None and not shared.wait_for_budget():
+            if shared is not None and shared.stopping.is_set():
+                publish_progress()
                 return
-            batch = pool.take_requests(
-                min(config.inference_batch, len(active)),
-                wait_ms=2,
-                published=0 if shared is not None else None,
-            )
-            if batch is not None:
-                with batch:
-                    if shared is not None:
-                        shared.local.call("round_infer", runner=inference, batch=batch, rounds=shared)
-                    else:
-                        inference.infer(batch)
-            records = pool.take_records()
+            delay = shared.budget_delay() if shared is not None else 0.
+            if delay >= 1e-6:
+                # 限制设备服务，等待期间仍收取、确认手工方命令。不得占着请求槽睡眠。
+                before = time.monotonic()
+                records = pool.take_records(wait_ms=min(20, math.ceil(1000 * delay)))
+                budget_wait += time.monotonic() - before
+            else:
+                batch = pool.take_requests(
+                    min(config.inference_batch, len(active)), wait_ms=5, published=0,
+                )
+                if batch is not None:
+                    with batch:
+                        if shared is not None:
+                            before, owner = time.monotonic(), shared.owner_seconds
+                            shared.local.call("round_infer", runner=inference, batch=batch, rounds=shared)
+                            queue_wait += max(0., time.monotonic() - before - (shared.owner_seconds - owner))
+                        else:
+                            inference.infer(batch)
+                records = pool.take_records()
             ended = []
             for record in records:
                 lane = record["lane"]
@@ -294,6 +322,7 @@ def play_frozen_pairs(
                     continue
                 if on_move is not None:
                     on_move(row, record)
+                commands += 1
                 moves.append(record["command"])
                 info = record["info"]
                 active[lane] = row, moves, info["ply"]
@@ -316,23 +345,12 @@ def play_frozen_pairs(
             for lane, row, result in ended:
                 del active[lane]
                 done += 1
+                publish_progress()
                 yield row, result
-                if time.monotonic() < deadline:
+                if time.monotonic() < deadline and not (shared and shared.stopping.is_set()):
                     fill(lane)
-            if progress and time.monotonic() - last_progress >= 15:
-                current = next(iter(active.values()), None)
-                progress(
-                    dict(
-                        finished=done,
-                        active={str(lane): len(v[1]) for lane, v in active.items()},
-                        current=(
-                            {**current[0], "steps": len(current[1])}
-                            if current
-                            else None
-                        ),
-                        elapsed=round(time.monotonic() - start, 1),
-                    )
-                )
+            if progress and time.monotonic() - last_progress >= 5:
+                publish_progress()
                 last_progress = time.monotonic()
     for row, moves, ply in active.values():
         yield row, dict(
@@ -379,13 +397,15 @@ def _review_move(record):
         move["search"] = {
             key: audit[key]
             for key in (
-                "root_value", "visits", "boundaries", "cutoffs", "cycles",
+                "root_value", "root_return_sum", "visits", "depth_sum", "boundaries", "cutoffs", "cycles",
                 "inherited", "max_depth", "proven", "proposed", "edges",
             )
         }
         move["search"]["stop"] = audit["stop"]
         move["search"]["charge_trials"] = audit["charge_trials"]
         move["search"]["review"] = audit["review"]
+        move["search"]["encodes"] = record["encodes"]
+        move["search"]["cost"] = record["cost"]
     return move
 
 
@@ -485,6 +505,7 @@ def evaluate_round(directory, shared=None):
 
             def progress_batch(progress):
                 status["current"] = progress["current"]
+                status["progress"] = progress
                 report()
 
             with ledger.open("a", encoding="utf-8") as output:

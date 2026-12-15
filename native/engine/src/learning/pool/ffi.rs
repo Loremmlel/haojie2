@@ -412,6 +412,21 @@ mod tests {
     }
 
     #[test]
+    fn evaluation_teacher_record_wakes_neural_wait() {
+        let pool = Pool::new(json!({"workers":1,"games_per_worker":1,"max_commands":1})).unwrap();
+        pool.control(json!({"op":"assign","lane":0,"game":{"id":0,"seed":713,"learner":2,
+            "opponent":"teacher","evaluation":true,"difficulty":"easy","ply_limit":0},
+            "rng":{"bit_generator":"PCG64","state":{"state":"17","inc":"31"},"has_uint32":0,"uinteger":0},"restored":null})).unwrap();
+        let start = Instant::now();
+        assert_eq!(unsafe { hc_pool_take_slot(&pool, 0, 1, 5000, 0, 0) }, 0);
+        assert!(start.elapsed() < Duration::from_secs(3));
+        let records = acknowledge(&pool);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0]["steps"], 1);
+        assert!(records[0]["error"].is_null());
+    }
+
+    #[test]
     fn independent_lane_pause_reply_barrier_and_wake() {
         let pool = Pool::new(json!({"workers":2,"games_per_worker":1,"simulations":1,
             "temperature":0.,"audit":true}))

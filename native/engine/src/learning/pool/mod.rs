@@ -266,6 +266,14 @@ struct Shared {
     workers: Vec<Arc<interrupt::Worker>>,
 }
 impl Shared {
+    fn wake_requests(&self) {
+        self.queues
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .wake_requests = true;
+        self.changed.notify_all();
+    }
+
     fn cancel(&self) {
         for worker in &self.workers {
             worker.cancel();
@@ -276,15 +284,11 @@ impl Shared {
         // 线程退出、回复失败和释放失败都可能接踵而至，诊断始终保留首错。
         let _ = self.error.set(error);
         self.cancel();
-        self.queues
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .wake_requests = true;
+        self.wake_requests();
         self.records
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .wake_records = true;
-        self.changed.notify_all();
         self.record_ready.notify_all();
     }
 }
@@ -516,6 +520,11 @@ fn worker(
                     }
                     shared.records.lock().unwrap().records.push_back(record);
                     shared.record_ready.notify_one();
+                    // 评测由同一个循环取请求和确认命令。手工方单独走子时也须唤醒它；
+                    // 训练有独立记录线程，不能打断其 GPU 合批窗口。
+                    if slot.lane.game["evaluation"] == true {
+                        shared.wake_requests();
+                    }
                 }
             }
         }
@@ -737,10 +746,7 @@ impl Pool {
     }
 
     fn wake(&self) {
-        let mut queues = self.shared.queues.lock().unwrap_or_else(|e| e.into_inner());
-        queues.wake_requests = true;
-        drop(queues);
-        self.shared.changed.notify_all();
+        self.shared.wake_requests();
         self.wake_records();
     }
     fn wake_records(&self) {

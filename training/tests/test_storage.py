@@ -461,7 +461,7 @@ class StorageTests(unittest.TestCase):
             path = Path(tmp) / "checkpoint.pt"
             a = torch.load(path, map_location="cpu", weights_only=False)
             self.assertEqual(a["stats"]["updates"], 2)
-            self.assertEqual(a["training_version"], "v9.4.1")
+            self.assertEqual(a["training_version"], "v9.4.2")
             self.assertEqual(a.pop("search_version"), "v9.4")
             # 搜索升级后丢弃不可比的旧树和监控，保留已走过的对局与首根 WDL。
             for lanes in a["workers"].values():

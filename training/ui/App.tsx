@@ -661,6 +661,7 @@ export default function App() {
           {stat.value_monitor && <ValueMonitor data={stat.value_monitor} compute={compute} />}
           <Evaluation
             status={state?.evaluation}
+            nextSeconds={state?.state === 'running' ? stat.device_load?.eval_next_seconds : null}
             interval={Number(
               state?.config.evaluation_seconds ?? schema?.defaults.evaluation_seconds ?? 14400,
             )}

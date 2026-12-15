@@ -109,6 +109,7 @@ class SharedRounds:
         self.owner_seconds = 0.
         self.batches = 0
         self.last_end = self.last_cost = 0.
+        self.carry = 0.
         self.stopping = threading.Event()
         self.worker = ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="haojie-evaluation"
@@ -116,17 +117,30 @@ class SharedRounds:
 
     def charge(self, op, started):
         # 由设备线程在完成同步回复后记账，不计排队、手工 AI 思考或写棋谱时间。
+        # 上次多等的时间抵扣后续批次等待，最多结转 50 ms。跨轮或长时间空闲不攒额度。
+        if self.last_cost and started - self.last_end < 1:
+            self.carry = max(-.05, self._remaining(started))
+        else:
+            self.carry = 0.
         self.last_end = time.perf_counter()
         self.last_cost = self.last_end - started
         self.owner_seconds += self.last_cost
         self.batches += int(op == "round_infer")
 
+    def _remaining(self, now):
+        share = self.config.evaluation_share
+        if share == 1:
+            return 0.
+        return self.last_cost * (1 / share - 1) + self.carry - (now - self.last_end)
+
+    def budget_delay(self):
+        return max(0., self._remaining(time.perf_counter()))
+
     def wait_for_budget(self):
-        # 只等待评测线程，取原生批之前即可被停机唤醒。空闲时不积攒突发额度。
+        # 仅冻结权重载入前没有可处理的命令记录。
         while not self.stopping.is_set():
-            rest = self.last_cost * (1 / self.config.evaluation_share - 1)
-            remaining = self.last_end + rest - time.perf_counter()
-            if remaining <= 0:
+            remaining = self.budget_delay()
+            if remaining < 1e-6:
                 return True
             self.stopping.wait(min(remaining, .1))
         return False

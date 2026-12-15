@@ -27,6 +27,17 @@ export type EvaluationStatus = {
   completed?: number;
   total?: number;
   current?: Game | null;
+  progress?: {
+    active: (Omit<Game, 'seed'> & { ply: number })[];
+    elapsed: number;
+    commands: number;
+    batches: number;
+    encodes: number;
+    budget_wait: number;
+    queue_wait: number;
+    owner_seconds: number | null;
+    graphs?: { reuse_rate: number; eviction: number } | null;
+  };
   results?: Game[];
   summary?: Record<string, Score>;
   error?: string;
@@ -41,6 +52,7 @@ const states: Record<string, string> = {
   queued: '等待测评',
   starting: '正在启动',
   running: '对弈中',
+  stopped: '随训练停止',
   completed: '本轮结束',
   failed: '评测异常',
 };
@@ -65,15 +77,19 @@ const outcome = (game: Game) =>
 export function Evaluation({
   status,
   interval,
+  nextSeconds,
   kind = 'manual',
   games = 0,
 }: {
   status?: EvaluationStatus | null;
   interval: number;
+  nextSeconds?: number | null;
   kind?: 'manual' | 'history';
   games?: number;
 }) {
   const history = kind === 'history';
+  const progress = status?.progress;
+  const active = status?.state === 'running' && progress?.active.length;
   const id = `${kind}-evaluation-title`;
   const opponents = history
     ? Object.fromEntries(
@@ -119,6 +135,9 @@ export function Evaluation({
             ) : (
               '定时评测已关闭'
             )}
+            {nextSeconds != null && !['running', 'queued'].includes(status?.state ?? '') && (
+              <> · 下轮约 {Math.ceil(nextSeconds / 60)} 分钟后</>
+            )}
           </span>
         </div>
         <span className={`eval-badge ${status?.state || 'idle'}`}>{stateLabel}</span>
@@ -126,7 +145,35 @@ export function Evaluation({
 
       {status ? (
         <>
-          {status.current && status.state === 'running' && (
+          {progress && (
+            <details className="evaluation-progress">
+              <summary>
+                {active ? '在弈 ' + active + ' 局 · ' : ''}用时 {Math.floor(progress.elapsed)} 秒 ·
+                编码 {progress.encodes} 次 · {progress.commands} 步
+              </summary>
+              <div>
+                {progress.batches} 批 · 预算等待 {progress.budget_wait.toFixed(1)} 秒 · 排队{' '}
+                {progress.queue_wait.toFixed(1)} 秒
+                {progress.owner_seconds != null && (
+                  <> · 设备服务 {progress.owner_seconds.toFixed(1)} 秒</>
+                )}
+                {progress.graphs && (
+                  <>
+                    {' '}
+                    · 图复用 {percent(progress.graphs.reuse_rate)} · 淘汰 {progress.graphs.eviction}
+                  </>
+                )}
+              </div>
+              {!!active &&
+                progress.active.map((game) => (
+                  <div key={game.difficulty + '-' + game.pair + '-' + game.learner}>
+                    {label(game.difficulty)} · 第 {game.pair + 1} 对 · 模型
+                    {game.learner === 1 ? '先手' : '后手'} · {game.steps} 步 · 第 {game.ply} 回合
+                  </div>
+                ))}
+            </details>
+          )}
+          {!progress && status.current && status.state === 'running' && (
             <p className="evaluation-progress" role="status">
               进行中：{label(status.current.difficulty)} · 第 {status.current.pair + 1} 对 · 模型
               {status.current.learner === 1 ? '先手' : '后手'} · {status.current.steps ?? 0} 步
@@ -224,9 +271,9 @@ export function Evaluation({
         <p className="eval-empty">
           {history
             ? games
-              ? '首个训练后版本保存为基线，下一次历史归档后开始对比。停止后未开始轮次在续训时继续。'
+              ? '首个训练后版本保存为基线，下一次历史归档后开始对比。停训时清空待评队列。'
               : '默认关闭后台自动历史对弈；需要时可在参数配置中设为正偶数开启，或离线独立评测。'
-            : '训练启动后按间隔冻结权重，镜像对换边对弈；停止训练后已开始轮次继续完成。'}
+            : '每次开训重新计时，按间隔冻结权重并换边对弈。停训时保留已结束的棋局。'}
         </p>
       )}
     </section>

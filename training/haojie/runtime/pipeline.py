@@ -333,6 +333,8 @@ class Coordinator:
             model_builds=delta("builds"), model_build_ms=1000 * delta("build_seconds"),
             eval_batches=batches - done, eval_share=(seconds - spent) / duration,
             eval_limit=cfg.evaluation_share,
+            eval_next_seconds=(max(0, round(self.evaluation.next_at - time.monotonic()))
+                               if cfg.evaluation_seconds else None),
         )
 
     def finish_checkpoint(self, block=False):
