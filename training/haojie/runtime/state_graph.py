@@ -3,6 +3,7 @@
 from collections import OrderedDict
 import copy
 import os
+import time
 
 import torch
 from ..profiling import GraphStats
@@ -13,16 +14,18 @@ from .storage import weight_storage
 @torch.inference_mode()
 def frozen_slot(model, *, initialized):
     """冻结参数和图槽共享相同的连续布局。原地换版时不改变图内参数地址。"""
-    # 只复制骨架和张量，不能复制或释放来源模型的 Rust 句柄。
-    memo = {id(value): None for name in ("_frozen_head", "_flat", "_frozen_parameters")
-            if (value := getattr(model, name, None)) is not None}
-    slot = copy.deepcopy(model, memo).eval().requires_grad_(False)
-    params = slot._frozen_parameters = tuple(slot.parameters())
-    slot._flat, views = weight_storage(params, params[0].device)
+    params = tuple(model.parameters())
+    flat, views = weight_storage(params, params[0].device)
     if initialized:
         torch._foreach_copy_(views, params)
-    for param, view in zip(params, views, strict=True):
-        param.set_(view)
+    # 复制模块骨架时直接绑定新槽视图。空槽不读学习参数，也不复制来源的 Rust 句柄。
+    memo = {id(value): None for name in ("_frozen_head", "_flat", "_frozen_parameters")
+            if (value := getattr(model, name, None)) is not None}
+    memo.update({id(p): torch.nn.Parameter(view, requires_grad=False)
+                 for p, view in zip(params, views, strict=True)})
+    slot = copy.deepcopy(model, memo).eval()
+    slot._flat = flat
+    slot._frozen_parameters = tuple(slot.parameters())
     return slot
 
 
@@ -170,7 +173,12 @@ class StateGraphs:
         if bucket is None:
             if not self.stats.warmed(key):
                 return None
-            bucket = self._capture(key)
+            # 计入预热、淘汰和显存不足回退的设备线程停顿，不为统计增加同步。
+            start = time.perf_counter()
+            try:
+                bucket = self._capture(key)
+            finally:
+                self.stats.capture(time.perf_counter() - start)
             if bucket is None:
                 self.stats.miss("oom")
                 return None

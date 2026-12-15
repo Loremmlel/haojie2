@@ -16,12 +16,19 @@ class GraphStats:
     def __init__(self):
         self.seen = set()
         self.warming = set()
-        self.counts = dict(reuse=0, first=0, recapture=0, eviction=0)
+        self.counts = dict(reuse=0, first=0, recapture=0, eviction=0,
+                           capture_attempts=0, capture_wall_seconds=0.)
+        self.max_capture_wall_seconds = 0.
         self.fallback = {}
         self.shape = {}
 
     def miss(self, reason):
         self.fallback[reason] = self.fallback.get(reason, 0) + 1
+
+    def capture(self, seconds):
+        self.counts["capture_attempts"] += 1
+        self.counts["capture_wall_seconds"] += seconds
+        self.max_capture_wall_seconds = max(self.max_capture_wall_seconds, seconds)
 
     def warmed(self, key):
         # 首见及淘汰后首次再见均走常规推理，下次才允许捕获。
@@ -53,6 +60,9 @@ class GraphStats:
             return result
 
         counts, fallback = merged("counts"), merged("fallback")
+        counts["max_capture_wall_seconds"] = max(
+            self.max_capture_wall_seconds, other.max_capture_wall_seconds if other else 0.
+        )
         total = sum(counts[k] for k in ("reuse", "first", "recapture")) + sum(fallback.values())
         return dict(counts, batches=total, reuse_rate=counts["reuse"]/max(1, total),
                     fallback=fallback, shape=merged("shape"))

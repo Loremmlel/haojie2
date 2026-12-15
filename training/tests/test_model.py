@@ -462,6 +462,31 @@ class ModelTests(unittest.TestCase):
                     ):
                         torch.testing.assert_close(a, b, atol=1e-2, rtol=1e-2)
 
+    def test_frozen_slots_bind_independent_buffers_without_cloning_parameters(self):
+        from training.haojie.runtime.state_graph import frozen_slot
+
+        source = Network(tiny_config())
+        source._frozen_head = object()
+        rng = torch.get_rng_state()
+        with patch.object(torch.nn.Parameter, "__deepcopy__", side_effect=AssertionError("重复复制参数")):
+            empty = frozen_slot(source, initialized=False)
+            full = frozen_slot(source, initialized=True)
+            other = frozen_slot(full, initialized=True)
+        self.assertTrue(torch.equal(torch.get_rng_state(), rng))
+        self.assertEqual(empty._flat.count_nonzero(), 0)
+        self.assertIsNone(full._frozen_head)
+        self.assertNotEqual(full._flat.data_ptr(), other._flat.data_ptr())
+        for slot in (full, other):
+            self.assertFalse(slot.training)
+            for p, expected in zip(slot._frozen_parameters, source.parameters(), strict=True):
+                self.assertFalse(p.requires_grad)
+                self.assertTrue(torch.equal(p, expected))
+                self.assertEqual(p.untyped_storage().data_ptr(), slot._flat.data_ptr())
+                self.assertEqual((p.data_ptr() - slot._flat.data_ptr()) % 256, 0)
+        with torch.inference_mode():
+            full._flat.zero_()
+        self.assertTrue(torch.equal(other.state.weight, source.state.weight))
+
     def test_state_graphs_match_eager_across_padded_buckets_and_publish(self):
         if not torch.cuda.is_available():
             self.skipTest("需要 CUDA 环境验证 CUDA Graph 分桶与发布")
@@ -507,6 +532,8 @@ class ModelTests(unittest.TestCase):
             self.assertIsNotNone(graphs.evaluate(evicted, (16, 32, 32)))
             self.assertEqual(graphs.stats.counts["recapture"], 1)
             self.assertEqual(graphs.stats.counts["eviction"], graphs.captures - 2)
+            self.assertEqual(graphs.stats.counts["capture_attempts"], graphs.captures)
+            self.assertGreater(graphs.stats.max_capture_wall_seconds, 0.)
             before = graphs.captures
             with torch.no_grad():
                 model.projection.bias.add_(1)

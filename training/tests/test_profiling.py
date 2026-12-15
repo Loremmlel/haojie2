@@ -34,6 +34,8 @@ class ProfilingTests(unittest.TestCase):
         stats = GraphStats()
         for hit in (False, True, False):
             stats.executed((4, 16, 0), hit)
+        stats.capture(.25)
+        stats.capture(.5)
         stats.miss("shape")
         result = stats.report()
         self.assertEqual(result["reuse_rate"], 0.25)
@@ -41,6 +43,7 @@ class ProfilingTests(unittest.TestCase):
         self.assertEqual(result["shape"]["bucket_pairs"], 3072)
 
         frozen = GraphStats()
+        frozen.capture(.125)
         frozen.executed((1, 8, 0), False)
         frozen.executed((1, 8, 0), True)
         frozen.miss("shape")
@@ -49,14 +52,18 @@ class ProfilingTests(unittest.TestCase):
         self.assertEqual(combined["batches"], 8)
         self.assertEqual(combined["reuse_rate"], 0.25)
         self.assertEqual(combined["shape"]["bucket_pairs"], 3200)
+        self.assertEqual(combined["capture_attempts"], 3)
+        self.assertEqual(combined["capture_wall_seconds"], .875)
+        self.assertEqual(combined["max_capture_wall_seconds"], .5)
         self.assertEqual(combined["fallback"], {"shape": 2, "cold": 1})
         self.assertEqual(stats.report(), result)
 
     def test_bench_feedback_with_and_without_slots(self):
         import numpy as np
+        from training.haojie.native import ENTITY_WIDTH, POLICY_WIDTH
         from training.tests.bench_pipeline import Feedback
 
-        values = np.arange(68, dtype=np.float32).reshape(1, -1)
+        values = np.arange(4 + ENTITY_WIDTH + POLICY_WIDTH, dtype=np.float32).reshape(1, -1)
 
         class Stub:
             def infer(self, batch, *, asynchronous):
@@ -67,9 +74,9 @@ class ProfilingTests(unittest.TestCase):
                     return None, finish
                 finish()
 
-        def make():
+        def make(context):
             row = SimpleNamespace(
-                index=0, game=3, step=1, context=1, entities=1, records=1
+                index=0, game=0, step=1, context=context, entities=1, records=1
             )
             return SimpleNamespace(
                 rows=[row], desc=SimpleNamespace(n=1), count=1, reply=Mock()
@@ -82,20 +89,28 @@ class ProfilingTests(unittest.TestCase):
             ),
         ):
             record = Feedback(Stub, True)
-            _, finish = record.infer(Stub(), make(), asynchronous=True)
-            finish()
-            record.finish()
-            expected = values.copy()
+            expected = {}
+            for context in (7, 8):
+                values += 1
+                expected[context] = values.copy()
+                _, finish = record.infer(Stub(), make(context), asynchronous=True)
+                finish()
+            record.finish(1)
             values[:] = 3
             for asynchronous in (False, True):
-                batch = make()
-                send = batch.reply
-                result = Feedback(Stub, False).infer(
-                    Stub(), batch, asynchronous=asynchronous
-                )
-                if asynchronous:
-                    result[1]()
-                np.testing.assert_array_equal(send.call_args.args[0], expected)
+                # 同轮预取的两条回应分批逆序到达，仍应逐位置匹配，并检查缺失的行。
+                replay = Feedback(Stub, False)
+                for context in (8, 7):
+                    batch = make(context)
+                    send = batch.reply
+                    result = replay.infer(Stub(), batch, asynchronous=asynchronous)
+                    if asynchronous:
+                        result[1]()
+                    np.testing.assert_array_equal(send.call_args.args[0], expected[context])
+                    if context == 8:
+                        with self.assertRaisesRegex(AssertionError, "数量不匹配"):
+                            replay.finish(1)
+                replay.finish(1)
 
     def test_disabled_never_reads_clock_or_creates_cuda_event(self):
         with (
