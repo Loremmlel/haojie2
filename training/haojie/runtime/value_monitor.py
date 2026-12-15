@@ -3,7 +3,7 @@
 from collections import deque
 import json
 
-from .config import Config, SEARCH_VERSION
+from .config import Config, SEARCH_VERSION, TRAINING_VERSION
 
 
 def _mean(values):
@@ -20,12 +20,12 @@ def _paired(roots, target):
     return dict(roots=len(roots), before=error("v"), after=error("q"))
 
 
-def record_teacher(meta, actor, before, after):
+def record_teacher(meta, actor, before, after, *, key="teacher"):
     # 记录抽样当刻的实际目标。终局时只需一、二阶矩，不能用后来新增的根重算。
     monitor = meta.get("value_monitor")
     if monitor is None:
         return
-    totals = monitor.setdefault("teacher", [0, 0., 0., 0., 0.])
+    totals = monitor.setdefault(key, [0, 0., 0., 0., 0.])
     totals[0] += 1
     for i, value in ((1, before), (3, after)):
         p = (1 + (value if actor == 1 else -value)) / 2
@@ -99,15 +99,18 @@ class ValueMonitor:
                 summary["wrong99"] = (m["low"] if winner == 1 else m["high"]) / n
             summary["deep"] = _paired(m["deep"], y)
             summary["first"] = _paired([r for r in m["deep"] if r["first"]], y)
-            if totals := m.get("teacher"):
+            for key in ("teacher", "multistep"):
+                if not (totals := m.get(key)):
+                    continue
                 count, v, vv, q, qq = totals
-                summary["teacher"] = dict(
+                summary[key] = dict(
                     draws=count,
                     before=max(0., (vv - 2 * y * v) / count + y * y),
                     after=max(0., (qq - 2 * y * q) / count + y * y),
                 )
             self.games.append(summary)
-        detail = dict(summary, search_version=SEARCH_VERSION, updates=updates, start_step=m["start"],
+        detail = dict(summary, training_version=TRAINING_VERSION, search_version=SEARCH_VERSION,
+                      updates=updates, start_step=m["start"],
                       value_temperature=self.value_temperature,
                       steps=meta["steps"], truncation=meta.get("truncation"),
                       plies=[[p, count, total/count] for p, (count, total) in m["plies"].items()],
@@ -127,7 +130,7 @@ class ValueMonitor:
                     "before": _mean(r["before"] for r in rows), "after": _mean(r["after"] for r in rows)}
 
         errors = sorted((g["brier"] for g in self.games), reverse=True)
-        recent = [{k: v for k, v in g.items() if k not in ("deep", "first", "teacher", "saturated")}
+        recent = [{k: v for k, v in g.items() if k not in ("deep", "first", "teacher", "multistep", "saturated")}
                   for g in reversed(self.games)]
         return dict(
             games=len(self.games), brier=_mean(errors), recent=recent,
@@ -137,5 +140,6 @@ class ValueMonitor:
             live=dict(roots=len(self.live), v=_mean(v for v, q in self.live),
                       q=_mean(q for v, q in self.live), gap=_mean(abs(v - q) for v, q in self.live)),
             deep=paired("deep"), first=paired("first"), teacher=paired("teacher", "draws"),
+            multistep=paired("multistep", "draws"),
             value_temperature=self.value_temperature, error=self.error,
         )

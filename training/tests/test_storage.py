@@ -35,6 +35,55 @@ def sample(writer, step=1, winner=None):
 
 
 class StorageTests(unittest.TestCase):
+    def test_multistep_reweights_available_plies_and_projects_before_averaging(self):
+        writer = GameBuffer(dict(id=8, opponent="self"))
+        writer.sample(empty_bundle(), [], 2, 5)
+        writer.transition(dict(ply=5, winner=None, metrics=[0.] * 4))
+        replay = Replay(games=[writer.flush()])
+        rng = np.random.default_rng(37)
+
+        def draw(**kw):
+            return replay.batch(1, rng, **kw)[0]
+
+        # 目标相对二号方。t+2 的 Q 为 +1，先投影到本回合的 ±0.8，再混入 75%。
+        writer.sample(empty_bundle(), [], 1, 7, wdl=[.6, .2, .2], deep_q=-1.)
+        early = draw()
+        self.assertEqual(early.horizons, (2,))
+        np.testing.assert_allclose(early.wdl, [.65, .2, .15])
+        writer.sample(empty_bundle(), [], 2, 9, wdl=[0., .6, .4], slow=False)
+        middle = draw()
+        self.assertEqual(middle.horizons, (2, 4))
+        np.testing.assert_allclose(middle.wdl, [3.25/8, 2.8/8, 1.95/8])
+        # t+6 同一回合反应换人，两根 Q 换向后等权，仍以该回合首根为基准。
+        writer.sample(empty_bundle(), [], 2, 11, wdl=[1., 0., 0.], deep_q=-.4)
+        writer.sample(empty_bundle(), [], 1, 11, wdl=[0., 1., 0.], deep_q=.8)
+        writer.sample(empty_bundle(), [], 1, 13, wdl=[1., 0., 0.], deep_q=1.)
+        late = draw()
+        self.assertEqual(late.horizons, (2, 4, 6))
+        self.assertTrue(late.consistency and late.mixed)
+        self.assertEqual(late.value_weight, .05)
+        np.testing.assert_allclose(late.wdl, [.405, .28, .315])
+        self.assertEqual(late.wdl.dtype, np.float32)
+        unmixed = draw(deep_value_mix=0)
+        self.assertFalse(unmixed.mixed)
+        np.testing.assert_allclose(unmixed.wdl, [.3, .28, .42])
+        np.testing.assert_allclose(early.wdl, [.65, .2, .15])
+
+    def test_multistep_requires_anchor_and_skips_missing_history_turn(self):
+        writer = GameBuffer(dict(id=9, opponent="history"))
+        replay = Replay(games=[sample(writer, step=3)])
+        rng = np.random.default_rng(77)
+        writer.sample(empty_bundle(), [], 1, 9, wdl=[0., 0., 1.], deep_q=1.)
+        self.assertFalse(replay.batch(1, rng)[0].consistency)
+        writer.metadata["predictions"][5] = (2, [1., 0., 0.])
+        row, = replay.batch(1, rng)
+        self.assertEqual(row.horizons, (2, 6))
+        self.assertTrue(row.mixed)
+        np.testing.assert_allclose(row.wdl, [1.5/7, 0., 5.5/7])
+        writer.metadata.update(status="truncated", winner=None)
+        row, = replay.batch(1, rng)
+        self.assertFalse(row.consistency or row.mixed or row.value_weight or row.horizons)
+
     def test_deep_teacher_uses_only_available_same_ply_returns_and_keeps_draw(self):
         writer = GameBuffer(dict(id=3, opponent="self"))
         writer.sample(empty_bundle(), [], 2, 5)
@@ -412,6 +461,7 @@ class StorageTests(unittest.TestCase):
             path = Path(tmp) / "checkpoint.pt"
             a = torch.load(path, map_location="cpu", weights_only=False)
             self.assertEqual(a["stats"]["updates"], 2)
+            self.assertEqual(a["training_version"], "v9.4.1")
             self.assertEqual(a.pop("search_version"), "v9.4")
             # 搜索升级后丢弃不可比的旧树和监控，保留已走过的对局与首根 WDL。
             for lanes in a["workers"].values():

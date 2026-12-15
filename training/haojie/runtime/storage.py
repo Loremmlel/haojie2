@@ -14,6 +14,7 @@ from dataclasses import astuple, dataclass
 import numpy as np
 import torch
 from ..native import ACTION_FEATURES, RELATION_WIDTH
+from .config import Config
 from .value_monitor import record_teacher
 
 
@@ -97,6 +98,7 @@ class TrainingSample:
     course: bool = False
     proven: bool = False
     mixed: bool = False
+    horizons: tuple[int, ...] = ()
 
     def supervised(self):
         return (
@@ -244,6 +246,50 @@ class GameBuffer:
         return self.data
 
 
+def _consistency_target(meta, actor, ply, mix):
+    """按抽样时已经收到的回传重标。t+2 首根是准入条件，远端可单独缺失。"""
+    predictions = meta["predictions"]
+    if ply + 2 not in predictions:
+        return None
+    returns = meta.get("deep_predictions", {})
+    sign = 1 if actor == 1 else -1
+    horizons = []
+    mixed = False
+    wins = draws = losses = baseline = total = 0.
+    for offset, weight in ((2, 5), (4, 3), (6, 2)):
+        future = ply + offset
+        if future not in predictions:
+            continue
+        horizons.append(offset)
+        viewer, wdl = predictions[future]
+        win, draw, loss = wdl if viewer == actor else wdl[::-1]
+        baseline += weight * (win - loss)
+        if mix and (entry := returns.get(future)):
+            # 每个时点按自己的和棋质量投影。深搜已在叶节点校准，不二次降温。
+            q_sum, count = entry
+            room = 1. - draw
+            q = max(-room, min(room, sign * q_sum / count))
+            value = (1. - mix) * (win - loss) + mix * q
+            value = max(-room, min(room, value))
+            win, loss = (room + value) / 2, (room - value) / 2
+            mixed = True
+        if offset == 2:
+            short = win - loss
+        wins += weight * win
+        draws += weight * draw
+        losses += weight * loss
+        total += weight
+
+    target = np.array([wins / total, draws / total, losses / total], np.float32)
+    # 两组配对各只改变一个因素，均以实际送入训练的目标为终点。
+    actual = float(target[0]) - float(target[2])
+    if mixed:
+        record_teacher(meta, actor, baseline / total, actual)
+    if len(horizons) > 1:
+        record_teacher(meta, actor, short, actual, key="multistep")
+    return target, mixed, tuple(horizons)
+
+
 class Replay:
     source_bits = {"terminal": 1, "truncated": 2, "running": 4, "course": 8}
     bootstrap_gamma = 0.98
@@ -335,7 +381,7 @@ class Replay:
             index -= count
         raise RuntimeError("回放位置越界")
 
-    def batch(self, size, rng, *, balance=False, course_fraction=0., deep_value_mix=0.5):
+    def batch(self, size, rng, *, balance=False, course_fraction=0., deep_value_mix=Config.deep_value_mix):
         result = []
         course_draws = 0
         # 有库存时优先取最多两条真终局，另留四分之一批给不同的慢搜策略位置。
@@ -436,6 +482,7 @@ class Replay:
             weight = 0.0
             consistency = False
             mixed = False
+            horizons = ()
             if terminal:
                 target = np.eye(3, dtype=np.float32)[
                     1 if winner == "draw" else (0 if actor == winner else 2)
@@ -456,23 +503,9 @@ class Replay:
             elif (
                 allow_soft
                 and self.consistency_weight
-                and (prediction := meta["predictions"].get(ply + 2))
+                and (future_target := _consistency_target(meta, actor, ply, deep_value_mix))
             ):
-                viewer, wdl = prediction
-                target = np.asarray(wdl if actor == viewer else wdl[::-1], np.float32)
-                # 仅使用抽样时已收到的 t+2 同回合深搜。Q 已经由搜索校准，不再做二次降温。
-                if deep_value_mix and (entry := meta.get("deep_predictions", {}).get(ply + 2)):
-                    q_sum, roots = entry
-                    q = (q_sum if actor == 1 else -q_sum) / roots
-                    # Q 只有胜负差，不能推断和棋概率。保持原和棋质量，将 Q 投影到可行区间。
-                    draw = float(target[1])
-                    room = 1. - draw
-                    baseline = float(target[0]) - float(target[2])
-                    v = baseline + deep_value_mix * (max(-room, min(room, q)) - baseline)
-                    v = max(-room, min(room, v))
-                    target = np.array([(room + v) / 2, draw, (room - v) / 2], np.float32)
-                    mixed = True
-                    record_teacher(meta, actor, baseline, v)
+                target, mixed, horizons = future_target
                 weight = self.consistency_weight
                 consistency = True
             timeline = meta["timeline"]
@@ -509,6 +542,7 @@ class Replay:
                 course,
                 bool(chunk["proven"][i]),
                 mixed,
+                horizons,
             )
             if sample.supervised():
                 source = "course" if course else (

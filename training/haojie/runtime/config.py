@@ -24,6 +24,7 @@ def cpu_limit():
 
 
 CHECKPOINT_FORMAT = "haojie-selfplay-training-v9"
+TRAINING_VERSION = "v9.4.1"
 DEFAULT_SAVE_SECONDS = 600
 
 
@@ -32,6 +33,9 @@ def resume_settings(saved):
     settings = dict(saved["config"])
     if settings.get("save_seconds") == saved.get("default_save_seconds", 3600):
         settings["save_seconds"] = DEFAULT_SAVE_SECONDS
+    # 旧版没有训练版本标记。只迁一次旧默认值，之后用户调回 0.5 也原样恢复。
+    if "training_version" not in saved and settings.get("deep_value_mix") == 0.5:
+        settings["deep_value_mix"] = Config.deep_value_mix
     return settings
 
 
@@ -83,7 +87,7 @@ class Config:
     max_ply: int = 200
     bootstrap_weight: float = 0.25
     consistency_weight: float = 0.05
-    deep_value_mix: float = 0.5
+    deep_value_mix: float = 0.75
     history_fraction: float = 0.2
     learning_rate: float = 0.0003
     lr_decay: int = 1

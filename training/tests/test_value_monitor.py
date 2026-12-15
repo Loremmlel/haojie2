@@ -4,8 +4,10 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+import numpy as np
 
-from training.haojie.runtime.storage import GameBuffer
+from training.haojie.runtime.storage import GameBuffer, Replay
+from training.tests.helpers import empty_bundle
 from training.haojie.runtime.value_monitor import ValueMonitor, record_teacher
 
 
@@ -87,6 +89,29 @@ class ValueMonitorTests(unittest.TestCase):
         self.assertEqual((data["games"], data["draws"]), (2, 3))
         self.assertAlmostEqual(data["before"], .81 / 2)
         self.assertAlmostEqual(data["after"], .49 / 2)
+
+    def test_multistep_and_q_compare_separately_at_sample_time(self):
+        self.observe(2, 1, 0.)
+        writer = GameBuffer(self.meta["game"])
+        writer.sample(empty_bundle(), [], 2, 1)
+        writer.transition(dict(ply=1, winner=None, metrics=[0.] * 4))
+        replay = Replay(games=[writer.flush()])
+        writer.metadata["value_monitor"] = self.meta["value_monitor"]
+        writer.sample(empty_bundle(), [], 1, 3, wdl=[1., 0., 0.])
+        writer.sample(empty_bundle(), [], 2, 5, wdl=[1., 0., 0.], deep_q=-1.)
+        rng = np.random.default_rng(37)
+        # 一号方胜分：只看 t+2 为 1，多步无 Q 为 5/8，完全采用可用 Q 为 1。
+        replay.batch(1, rng, deep_value_mix=1.)
+        replay.batch(1, rng, deep_value_mix=0.)
+        writer.sample(empty_bundle(), [], 2, 7, wdl=[1., 0., 0.], deep_q=1.)
+        self.finish(2)
+        data = ValueMonitor(self.path, self.monitor.snapshot()).report()
+        self.assertEqual(data["teacher"], dict(games=1, draws=1, before=(5/8)**2, after=1.))
+        self.assertEqual(data["multistep"], dict(
+            games=1, draws=2, before=1., after=(1. + (5/8)**2)/2))
+        detail = json.loads(self.monitor.log.read_text(encoding="utf-8"))
+        self.assertEqual((detail["training_version"], detail["search_version"]), ("v9.4.1", "v9.4"))
+        self.assertEqual(detail["multistep"]["draws"], 2)
 
     def test_partial_game_survives_resume_and_is_weighted_once(self):
         self.meta["steps"] = 27

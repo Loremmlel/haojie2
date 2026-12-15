@@ -17,6 +17,25 @@ from training.haojie.web.settings import defaults, schema, validate
 
 
 class WebTests(unittest.TestCase):
+    def test_training_version_migrates_old_mix_only_once(self):
+        self.assertEqual(defaults()["deep_value_mix"], .75)
+        with tempfile.TemporaryDirectory() as folder, patch.object(Controller, "_sample_loop"):
+            control = Controller(folder)
+            self.addCleanup(control.close)
+            path = control.directory("old")
+            path.mkdir()
+            for mix, version, expected in [(.5, None, .75), (0., None, 0.), (.4, None, .4),
+                                           (.5, "v9.4.1", .5), (.75, "v9.4.1", .75)]:
+                saved = dict(format=CHECKPOINT_FORMAT, search_version="v9.4",
+                             config={**defaults(), "deep_value_mix": mix})
+                if version:
+                    saved["training_version"] = version
+                self.assertEqual(Config.from_checkpoint(saved).deep_value_mix, expected)
+                self.assertEqual(saved["config"]["deep_value_mix"], mix)
+                (path / "status.json").write_text(json.dumps(saved), encoding="utf-8")
+                control.control("select", name="old", revision=control.revision, session=control.session)
+                self.assertEqual(control.config["deep_value_mix"], expected)
+
     def test_save_interval_migrates_for_both_resume_entries(self):
         self.assertEqual(defaults()["save_seconds"], 600)
         with tempfile.TemporaryDirectory() as folder, patch.object(Controller, "_sample_loop"):
