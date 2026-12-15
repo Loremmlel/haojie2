@@ -226,37 +226,6 @@ class Compute(Inference):
         if targets:
             torch._foreach_copy_(targets, sources)
 
-    def trim_inference_models(self, limit):
-        while len(self.inference_models) > limit:
-            version = next(iter(self.inference_models))
-            if version in self.live_versions() and version not in self.weights.history:
-                self.weights.get(version)
-            del self.inference_models[version]
-
-    def inference_model(self, version):
-        if version not in self.inference_models:
-            self.trim_inference_models(self.config.inference_model_limit - 1)
-            network = Network.from_weights(self.weights.get(version), self.device, frozen=True)
-            self.inference_models[version] = network.eval()
-            self.weights.prune(self.live_versions())
-        network = self.inference_models.pop(version)
-        self.inference_models[version] = network
-        return network
-
-    def live_versions(self):
-        return (
-            {self.published}
-            | {v for _, v in self.bindings.values()}
-            | set(self.pending_versions.values())
-        )
-
-    def prune_models(self):
-        live = self.live_versions()
-        self.weights.prune(live)
-        for version in list(self.inference_models):
-            if version not in live and version not in self.weights.history:
-                del self.inference_models[version]
-
     def update(self, batch):
         for ready in self.update_steps(batch):
             ready.synchronize()

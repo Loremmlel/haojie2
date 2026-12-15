@@ -1,6 +1,7 @@
 """单进程 GPU 所有者与本地控制队列；原生线程池直接供给神经请求。"""
 
 import copy
+import time
 from collections import deque
 from concurrent.futures import Future
 from queue import Queue, Empty
@@ -50,6 +51,9 @@ class Executor(Compute):
             torch.cuda.set_rng_state_all(initial["cuda_rng"])
         self.stats = {k: initial["stats"].get(k, 0) for k in GPU_KEYS if k != "loss"}
         self.inference_models, self.bindings = {}, {}
+        self.spare = []
+        self.cache = dict(requests=0, misses=0, evictions=0, builds=0, build_seconds=0.,
+                          reload_seconds=0., peak_active=0)
         self.published = initial["published"]
         self.pending_versions = initial.get("pending_versions", {})
         self.weights = Weights(
@@ -65,10 +69,89 @@ class Executor(Compute):
         self.frozen_oom = False
         if initial["optimizer"] is None:
             self.publish(self.published)
-        self.state_graphs = StateGraphs.create(
-            self.inference_model(self.published), self.device
-        )
+        # 图只复制学习器骨架，恢复时发布版可能落后于学习器。图和缓存槽不能互相持有句柄。
+        published = self.inference_model(self.published)
+        self.state_graphs = StateGraphs.create(self.model, self.device)
+        if self.state_graphs is not None:
+            self.state_graphs.publish(published)
         self.queued_requests = initial["stats"].get("inference_queue_requests", 0)
+
+    def live_versions(self):
+        return {self.published, *self.pending_versions.values(),
+                *(v for _, v in self.bindings.values())}
+
+    def _retire(self, version, live):
+        # 活跃的临时版没有归档可回读，覆盖参数之前先留一份 CPU 权重。
+        if version in live and version not in self.weights.history:
+            self.weights.get(version)
+        slot = self.inference_models.pop(version)
+        head = getattr(slot, "_frozen_head", None)
+        if head is not None and version in self.weights.states:
+            self.weights.heads[version] = head
+        slot._frozen_head = None
+        self.spare.append(slot)
+
+    def trim_inference_models(self, limit):
+        live = self.live_versions()
+        while len(self.inference_models) > limit:
+            self._retire(self._victim(live), live)
+            self.cache["evictions"] += 1
+        del self.spare[limit - len(self.inference_models):]
+
+    def _victim(self, live):
+        # 先回收没有根引用的版本。全部活跃时仅轮换最近载入的历史槽，
+        # 避免按版本轮询 17 组请求时，把 16 个槽按相同次序逐一挤掉。
+        for version in self.inference_models:
+            if version not in live:
+                return version
+        for version in reversed(self.inference_models):
+            if version != self.published and version in self.weights.history:
+                return version
+        return next(iter(self.inference_models))
+
+    def prune_models(self):
+        live = self.live_versions()
+        self.cache["peak_active"] = max(self.cache["peak_active"], len(live))
+        self.weights.prune(live)
+        for version in list(self.inference_models):
+            if version not in live and version not in self.weights.history:
+                self._retire(version, live)
+
+    def _slot(self):
+        if len(self.inference_models) >= self.config.inference_model_limit:
+            live = self.live_versions()
+            self._retire(self._victim(live), live)
+            self.cache["evictions"] += 1
+        if self.spare:
+            return self.spare.pop()
+        start = time.perf_counter()
+        slot = copy.deepcopy(self.model).eval().requires_grad_(False)
+        params = slot._frozen_parameters = tuple(slot.parameters())
+        slot._flat = torch.empty(sum(p.numel() for p in params), device=self.device, dtype=torch.bfloat16)
+        offset = 0
+        for param in params:
+            param.set_(slot._flat.narrow(0, offset, param.numel()).view_as(param))
+            offset += param.numel()
+        self.cache["builds"] += 1
+        self.cache["build_seconds"] += time.perf_counter() - start
+        return slot
+
+    @torch.inference_mode()
+    def inference_model(self, version):
+        self.cache["requests"] += 1
+        model = self.inference_models.pop(version, None)
+        if model is None:
+            start = time.perf_counter()
+            self.cache["misses"] += 1
+            packed = self.weights.prepare(version, self.model)
+            model = self._slot()
+            # 同一推理流严格排序。已提交的回复独立持有原版本 Rust 头及输出缓冲。
+            model._flat.copy_(packed, non_blocking=True)
+            model._frozen_head = self.weights.heads.pop(version, None)
+            self.weights.prune(self.live_versions() | {version})
+            self.cache["reload_seconds"] += time.perf_counter() - start
+        self.inference_models[version] = model
+        return model
 
     def bind(self, batch):
         # 首次请求已由原生取批锁定版本。内节点随根推进，不再为其构造 Python 对象。
@@ -84,10 +167,12 @@ class Executor(Compute):
         self.bindings.pop(lane, None)
         self.prune_models()
 
+    @torch.inference_mode()
     def publish(self, version):
         self.published = version
-        self.trim_inference_models(self.config.inference_model_limit - 1)
-        self.inference_models[version] = copy.deepcopy(self.model).eval()
+        slot = self._slot()
+        torch._foreach_copy_(slot._frozen_parameters, tuple(self.model.parameters()))
+        self.inference_models[version] = slot
         if self.state_graphs is not None:
             self.state_graphs.publish(self.model)
         self.prune_models()
@@ -109,8 +194,6 @@ class Executor(Compute):
             self.frozen_graphs.stats.miss("large_batch")
             return None
         if version != self.frozen_version:
-            if not hasattr(model, "_frozen_parameters"):
-                model._frozen_parameters = tuple(model.parameters())
             self.frozen_graphs.publish(model)
             self.frozen_version = version
             self.frozen_switches += 1
@@ -135,6 +218,8 @@ class Executor(Compute):
             "pinned_host_bytes": host_stats.get("allocated_bytes.current"),
             "pinned_host_peak_bytes": host_stats.get("allocated_bytes.peak"),
             "cpu_weight_versions": len(self.weights.states),
+            "model_cache": dict(self.cache, resident=len(self.inference_models), active=len(self.live_versions()),
+                                disk_reads=self.weights.disk_reads),
             "live_temp_versions": len(self.live_versions() - self.weights.history),
         }
         if self.state_graphs is not None:

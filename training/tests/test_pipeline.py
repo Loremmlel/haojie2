@@ -828,7 +828,8 @@ class PipelineTests(unittest.TestCase):
         from training.haojie.runtime.gpu import Executor
         from training.tests.helpers import empty_bundle
 
-        cfg = tiny_trainer_config(device="cuda", width=32, inference_batch=4)
+        # 设备上只留一个槽，强迫异步回复未消费时切换旧归档、当前版和新发布版。
+        cfg = tiny_trainer_config(device="cuda", width=32, inference_batch=4, inference_model_limit=1)
         old = Network(tiny_config(32, expansion=4)).state_dict()
         from training.tests.helpers import legacy_inputs
         old = legacy_inputs(old)
@@ -882,6 +883,8 @@ class PipelineTests(unittest.TestCase):
             self.assertEqual(stats["frozen"]["batches"], 5)
             self.assertEqual(stats["frozen"]["switches"], 4)
             self.assertEqual(stats["frozen"]["reuse"], 3)
+            self.assertEqual(ex.cache["builds"], 1)
+            self.assertGreater(ex.cache["evictions"], 3)
             self.assertEqual(list(ex.frozen_graphs.buckets), [(1, 8, 0)])
             # 大批回退不能覆盖槽内版本或计为捕获。下一次小批仍可复用原图。
             first = ex.frozen_graphs

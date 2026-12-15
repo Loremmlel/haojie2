@@ -3,11 +3,11 @@
 from dataclasses import replace
 import tempfile
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 import numpy as np
 import torch
 
-from training.haojie.native import ACTION_FEATURES, Environment
+from training.haojie.native import ACTION_FEATURES, Environment, FrozenHead
 from training.haojie.model import Network
 from training.haojie.runtime.opponents import Opponents
 from training.haojie.runtime.config import Config
@@ -20,6 +20,57 @@ from training.tests.helpers import empty_bundle, make_compute, tiny_config, tiny
 class TrainingTests(unittest.TestCase):
     def setUp(self):
         torch.set_num_threads(1)
+
+    def test_more_active_versions_than_slots_do_not_rebuild_networks(self):
+        cfg = tiny_trainer_config(width=16, inference_model_limit=3)
+        source = Network(tiny_config(16, expansion=4)).eval()
+        states = {}
+        for i in range(6):
+            with torch.no_grad():
+                source.projection.bias.fill_(i)
+                source.policy.weight.fill_(i)
+            states[i] = {k: v.clone() for k, v in source.state_dict().items()}
+        with tempfile.TemporaryDirectory() as tmp:
+            ex = Executor(tmp, cfg, dict(model=states[5], optimizer=None, weights=states, torch_rng=None,
+                          stats={}, published=5, history=list(range(5))))
+            ex.bindings = {v: ((v, 1), v) for v in range(6)}
+            ex.prune_models()
+            heads = {}
+            slots = set()
+            with patch.object(Network, "from_weights", side_effect=AssertionError("重复建模")):
+                for v in list(range(6)) * 4:
+                    model = ex.inference_model(v)
+                    slots.add(id(model))
+                    self.assertEqual(model.projection.bias[0].item(), v)
+                    self.assertEqual(model.policy.weight[0, 0].item(), v)
+                    if v not in heads:
+                        model._frozen_head = heads[v] = FrozenHead(v, model.policy_weights())
+                    self.assertIs(model._frozen_head, heads[v])
+            self.assertEqual(len(slots), 3)
+            self.assertEqual(ex.cache["builds"], 3)
+            self.assertEqual(ex.report()["model_cache"]["peak_active"], 6)
+            self.assertGreater(ex.cache["evictions"], 0)
+            self.assertLess(ex.cache["misses"], 24)
+            self.assertIn(5, ex.inference_models)
+            ex.trim_inference_models(1)
+            ex.config.inference_model_limit = 1
+            for v in (1, 2, 5):
+                self.assertIs(ex.inference_model(v)._frozen_head, heads[v])
+            self.assertEqual(len(ex.inference_models) + len(ex.spare), 1)
+            self.assertEqual(ex.cache["builds"], 3)
+
+    def test_archived_slot_checks_layout_before_replacing_a_live_model(self):
+        cfg = tiny_trainer_config(width=16, inference_model_limit=1)
+        bad = Network(tiny_config(16, expansion=4)).state_dict()
+        bad["state.weight"] = bad["state.weight"].flatten()
+        with tempfile.TemporaryDirectory() as tmp:
+            ex = Executor(tmp, cfg, dict(model=None, optimizer=None, weights={1: bad}, torch_rng=None,
+                          stats={}, published=2, history=[1]))
+            original = ex.inference_model(2)
+            with self.assertRaisesRegex(ValueError, "布局"):
+                ex.inference_model(1)
+            self.assertIs(ex.inference_model(2), original)
+            self.assertFalse(ex.weights.packed)
 
     def test_public_rng_restore_and_compact_records(self):
         with Environment(713) as env:

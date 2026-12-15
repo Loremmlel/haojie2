@@ -10,7 +10,7 @@ from bisect import bisect_left
 from collections import OrderedDict
 from operator import itemgetter
 from pathlib import Path
-from dataclasses import dataclass
+from dataclasses import astuple, dataclass
 import numpy as np
 import torch
 from ..native import ACTION_FEATURES, RELATION_WIDTH
@@ -545,6 +545,10 @@ class Weights:
         self.history = set(history)
         self.cache_bytes = cache_bytes
         self.resident = resident if resident is not None else {}
+        self.packed = {}
+        self.heads = {}
+        self.sizes = {}
+        self.disk_reads = 0
 
     def get(self, version):
         if version not in self.states and version in self.resident:
@@ -557,13 +561,49 @@ class Weights:
                 map_location="cpu",
                 weights_only=True,
             )
+            self.disk_reads += 1
         self.states.move_to_end(version)
         return self.states[version]
 
     def publish(self, version, model):
+        self._forget(version)
         self.states[version] = {
             k: v.detach().to("cpu", copy=True) for k, v in model.state_dict().items()
         }
+
+    def _forget(self, version):
+        self.states.pop(version, None)
+        self.packed.pop(version, None)
+        self.heads.pop(version, None)
+        self.sizes.pop(version, None)
+
+    def prepare(self, version, template):
+        """按目标网络的参数顺序打包一次，重复切入时只传输一段连续 BF16。"""
+        from ..model import Network
+
+        state = self.get(version)
+        if version in self.packed:
+            return self.packed[version]
+        state = Network.upgrade_weights(state, frozen=True)
+        marker = Network.architecture_key
+        params = dict(template.named_parameters())
+        if (state.keys() != params.keys() | {marker}
+                or tuple(state[marker].tolist()) != astuple(template.config)
+                or any(state[k].shape != v.shape for k, v in params.items())):
+            raise ValueError("冻结权重与当前网络布局不符")
+        flat = torch.empty(sum(v.numel() for v in params.values()), dtype=torch.bfloat16,
+                           pin_memory=template.state.weight.is_cuda)
+        # 各版本独占不可变存储，保留在途异步拷贝的源。归档只在内存中升级，不写回文件。
+        views = {marker: state[marker]}
+        offset = 0
+        for name, param in params.items():
+            views[name] = flat.narrow(0, offset, param.numel()).view_as(param)
+            views[name].copy_(state[name])
+            offset += param.numel()
+        self.states[version] = views
+        self.sizes.pop(version, None)
+        self.packed[version] = flat
+        return flat
 
     def archive(self, version):
         if version not in self.history:
@@ -575,23 +615,20 @@ class Weights:
     def prune(self, live):
         for version in list(self.states):
             if version not in live and version not in self.history:
-                del self.states[version]
+                self._forget(version)
         # 全部版本都在使用时没有可淘汰项，无需在每次换根时遍历权重张量。
         if self.states.keys() <= live:
             return
-        size = sum(
-            v.numel() * v.element_size()
-            for s in self.states.values()
-            for v in s.values()
-        )
+        for key, state in self.states.items():
+            if key not in self.sizes:
+                self.sizes[key] = sum(v.numel() * v.element_size() for v in state.values())
+        size = sum(self.sizes.values())
         for version in list(self.states):
             if size <= self.cache_bytes:
                 break
             if version not in live:
-                size -= sum(
-                    v.numel() * v.element_size() for v in self.states[version].values()
-                )
-                del self.states[version]
+                size -= self.sizes[version]
+                self._forget(version)
 
     def snapshot(self, live):
         return {v: self.get(v) for v in live if v not in self.history}
