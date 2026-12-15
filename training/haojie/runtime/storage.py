@@ -60,13 +60,9 @@ def bf16_bits(array):
 
 def _pack_bf16_steps(arrays):
     # 局部记录与关系矩阵含大量零值，按步无损压缩可缩小约 7 倍，抽样时只解单步。
-    blobs = [zlib.compress(bf16_bits(a).tobytes(), 1) for a in arrays]
+    blobs = [zlib.compress(bf16_bits(a).ravel(), 1) for a in arrays]
     offsets = np.cumsum([0] + [len(b) for b in blobs], dtype=np.int64)
-    packed = (
-        np.frombuffer(b"".join(blobs), dtype=np.uint8).copy()
-        if blobs
-        else np.empty(0, np.uint8)
-    )
+    packed = np.frombuffer(b"".join(blobs), dtype=np.uint8)
     return packed, offsets
 
 
@@ -199,7 +195,7 @@ class GameBuffer:
                 state_blob_offsets=state_blob_offsets,
                 records=packed_records,
                 record_blob_offsets=record_blob_offsets,
-                owners=np.concatenate(owners).astype(np.int32),
+                owners=np.concatenate(owners, dtype=np.int32),
                 relations=packed_relations,
                 relation_blob_offsets=relation_blob_offsets,
                 state_ids=np.concatenate(entity_ids),
@@ -304,6 +300,7 @@ class Replay:
         self.games = []
         # 每局两个片段前缀和，仅保存计数，既不持有样本数组也不进入检查点。
         self.offsets = {}
+        self.terminal_masks = {}
         self.bytes = 0
         self.contributions = (
             contributions
@@ -323,7 +320,8 @@ class Replay:
             return
         rows, policies = self.offsets.get(id(game), ([0], [0]))
         appended = game["chunks"][len(rows) - 1:]
-        if any(_chunk_bytes(c) > self.max_bytes for c in appended):
+        sizes = [_chunk_bytes(c) for c in appended]
+        if any(size > self.max_bytes for size in sizes):
             raise ValueError("单个回放片段超过内存预算，请增大 --replay-mib")
         if id(game) not in self.offsets:
             self.games.append(game)
@@ -331,7 +329,7 @@ class Replay:
         for chunk in appended:
             rows.append(rows[-1] + len(chunk["actors"]))
             policies.append(policies[-1] + len(chunk["policy_rows"]))
-        self.bytes = sum(g["bytes"] for g in self.games)
+        self.bytes += sum(sizes)
         while len(self.games) > self.capacity:
             self._release(0)
         while self.bytes > self.max_bytes:
@@ -344,7 +342,12 @@ class Replay:
             if fattest is None:
                 self._release(0)
             else:
-                dropped = _chunk_bytes(fattest["chunks"].pop(0))
+                chunk = fattest["chunks"].pop(0)
+                dropped = _chunk_bytes(chunk)
+                if id(fattest) in self.terminal_masks:
+                    self.terminal_masks[id(fattest)] = tuple(
+                        mask[len(chunk["actors"]):] for mask in self.terminal_masks[id(fattest)]
+                    )
                 for ends in self.offsets[id(fattest)]:
                     ends.pop(0)
                 fattest["bytes"] -= dropped
@@ -353,6 +356,7 @@ class Replay:
     def _release(self, index):
         game = self.games.pop(index)
         del self.offsets[id(game)]
+        self.terminal_masks.pop(id(game), None)
         self.bytes -= game["bytes"]
         game["chunks"].clear()
         game["bytes"] = 0
@@ -369,27 +373,25 @@ class Replay:
             index = int(rng.integers(size))
         else:
             # 轮换全局、非强制、收官、全局。所有留存位置走完一遍再开始下一轮。
-            used = meta.setdefault("terminal_seen", set())
-            eligible = np.ones(size, dtype=bool)
-            if used:
-                steps = np.concatenate([c["steps"] for c in chunks])
-                eligible = ~np.isin(steps, list(used))
-                if not eligible.any():
-                    used.clear()
-                    eligible[:] = True
+            # 终局不再追加位置。首次抽取时按留存顺序建表，裁剪与淘汰跟随片段一起处理。
+            if id(game) not in self.terminal_masks:
+                self.terminal_masks[id(game)] = (
+                    np.ones(size, dtype=bool),
+                    np.concatenate([c["choices"] for c in chunks]),
+                    np.concatenate([c["plies"] for c in chunks]) >= meta["timeline"][-1][0] - 3,
+                )
+            masks = self.terminal_masks[id(game)]
+            unseen = masks[0]
+            if not unseen.any():
+                unseen.fill(True)
             turn = meta.get("terminal_draws", 0) % 4
-            if turn in (1, 2):
-                selected = (np.concatenate([c["choices"] for c in chunks]) if turn == 1
-                            else np.concatenate([c["plies"] for c in chunks]) >= meta["timeline"][-1][0] - 3)
-                if (eligible & selected).any():
-                    eligible &= selected
-            index = int(rng.choice(np.flatnonzero(eligible)))
+            eligible = unseen & masks[turn] if turn in (1, 2) else unseen
+            options = np.flatnonzero(eligible)
+            index = int(rng.choice(options if len(options) else np.flatnonzero(unseen)))
+            unseen[index] = False
         index += rows[0]
         j = bisect_right(rows, index) - 1
-        chunk, index = chunks[j], index - rows[j]
-        if meta["winner"] is not None:
-            meta["terminal_seen"].add(int(chunk["steps"][index]))
-        return chunk, index
+        return chunks[j], index - rows[j]
 
     def batch(self, size, rng, *, balance=False, course_fraction=0., deep_value_mix=Config.deep_value_mix):
         result = []

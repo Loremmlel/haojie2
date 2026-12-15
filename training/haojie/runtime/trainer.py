@@ -420,6 +420,8 @@ class Trainer:
             value_monitor=self.value_monitor.report(),
             compute=dict(
                 **self.cost_summary(),
+                supervised_per_second=delta("supervised_samples") / max(elapsed, .001),
+                supervised_fraction=delta("supervised_samples") / max(delta("trained_samples"), 1),
                 encodes_per_command=delta("root_encodes") / max(1, delta("commands")),
                 deep_per_minute=delta("complete_deep") / minutes,
                 policy_per_minute=delta("policy_positions") / minutes,

@@ -35,6 +35,38 @@ def sample(writer, step=1, winner=None):
 
 
 class StorageTests(unittest.TestCase):
+    def test_terminal_masks_follow_trim_and_keep_draw_order(self):
+        writer = GameBuffer(dict(id=9))
+        replay = Replay()
+        for i in range(16):
+            writer.sample(empty_bundle(), [], 1, i, version=i, decision=i % 3 == 0)
+            writer.transition(dict(ply=i, winner=1 if i == 15 else None, metrics=[0.] * 4))
+            if i % 4 == 3:
+                replay.add(writer.flush())
+        game = writer.data
+        rng, ref = np.random.default_rng(77), np.random.default_rng(77)
+        seen = set()
+        for draw in range(33):
+            if draw == 6:
+                replay.max_bytes = game["bytes"] - 1
+                replay.add(game)
+            first = 0 if draw < 6 else 4
+            available = [i for i in range(first, 16) if i not in seen]
+            if not available:
+                seen.clear()
+                available = list(range(first, 16))
+            selected = [i for i in available if i % 3 == 0] if draw % 4 == 1 else (
+                [i for i in available if i >= 12] if draw % 4 == 2 else available
+            )
+            ref.integers(1)
+            expected = int(ref.choice(selected or available))
+            seen.add(expected)
+            self.assertEqual(replay.batch(1, rng)[0].version, expected)
+            self.assertEqual(replay.bytes, game["bytes"])
+        self.assertEqual(rng.bit_generator.state, ref.bit_generator.state)
+        replay._release(0)
+        self.assertFalse(replay.terminal_masks)
+
     def test_replay_offsets_keep_sample_order_after_trim_and_append(self):
         # 各片段策略行数不同，中间和开头允许整段没有策略。
         writer = GameBuffer(dict(id=4, opponent="self"))
