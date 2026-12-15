@@ -6,7 +6,7 @@ import os
 import pickle
 import time
 import zlib
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 from collections import OrderedDict
 from operator import itemgetter
 from pathlib import Path
@@ -302,6 +302,8 @@ class Replay:
         self.consistency_weight = consistency_weight
         self.max_bytes = max_bytes
         self.games = []
+        # 每局两个片段前缀和，仅保存计数，既不持有样本数组也不进入检查点。
+        self.offsets = {}
         self.bytes = 0
         self.contributions = (
             contributions
@@ -319,10 +321,16 @@ class Replay:
             raise ValueError("回放格式不兼容，请使用 v9 轨迹")
         if not game["chunks"]:
             return
-        if any(_chunk_bytes(c) > self.max_bytes for c in game["chunks"]):
+        rows, policies = self.offsets.get(id(game), ([0], [0]))
+        appended = game["chunks"][len(rows) - 1:]
+        if any(_chunk_bytes(c) > self.max_bytes for c in appended):
             raise ValueError("单个回放片段超过内存预算，请增大 --replay-mib")
-        if not any(g is game for g in self.games):
+        if id(game) not in self.offsets:
             self.games.append(game)
+            self.offsets[id(game)] = rows, policies
+        for chunk in appended:
+            rows.append(rows[-1] + len(chunk["actors"]))
+            policies.append(policies[-1] + len(chunk["policy_rows"]))
         self.bytes = sum(g["bytes"] for g in self.games)
         while len(self.games) > self.capacity:
             self._release(0)
@@ -337,11 +345,14 @@ class Replay:
                 self._release(0)
             else:
                 dropped = _chunk_bytes(fattest["chunks"].pop(0))
+                for ends in self.offsets[id(fattest)]:
+                    ends.pop(0)
                 fattest["bytes"] -= dropped
                 self.bytes -= dropped
 
     def _release(self, index):
         game = self.games.pop(index)
+        del self.offsets[id(game)]
         self.bytes -= game["bytes"]
         game["chunks"].clear()
         game["bytes"] = 0
@@ -350,16 +361,16 @@ class Replay:
     terminal_reuse = 128
     truncated_reuse = 32
 
-    @staticmethod
-    def _position(game, rng):
+    def _position(self, game, rng):
         chunks, meta = game["chunks"], game["metadata"]
-        sizes = [len(c["actors"]) for c in chunks]
+        rows, _ = self.offsets[id(game)]
+        size = rows[-1] - rows[0]
         if meta["winner"] is None:
-            index = int(rng.integers(sum(sizes)))
+            index = int(rng.integers(size))
         else:
             # 轮换全局、非强制、收官、全局。所有留存位置走完一遍再开始下一轮。
             used = meta.setdefault("terminal_seen", set())
-            eligible = np.ones(sum(sizes), dtype=bool)
+            eligible = np.ones(size, dtype=bool)
             if used:
                 steps = np.concatenate([c["steps"] for c in chunks])
                 eligible = ~np.isin(steps, list(used))
@@ -373,32 +384,29 @@ class Replay:
                 if (eligible & selected).any():
                     eligible &= selected
             index = int(rng.choice(np.flatnonzero(eligible)))
-        for chunk, count in zip(chunks, sizes):
-            if index < count:
-                if meta["winner"] is not None:
-                    meta["terminal_seen"].add(int(chunk["steps"][index]))
-                return chunk, index
-            index -= count
-        raise RuntimeError("回放位置越界")
+        index += rows[0]
+        j = bisect_right(rows, index) - 1
+        chunk, index = chunks[j], index - rows[j]
+        if meta["winner"] is not None:
+            meta["terminal_seen"].add(int(chunk["steps"][index]))
+        return chunk, index
 
     def batch(self, size, rng, *, balance=False, course_fraction=0., deep_value_mix=Config.deep_value_mix):
         result = []
         course_draws = 0
         # 有库存时优先取最多两条真终局，另留四分之一批给不同的慢搜策略位置。
         policy = []
-        counts = []
-        total = 0
+        counts = [0]
         terminal_slots = 0
         if balance and size >= 4:
             terminal_slots = min(2, size // 4)
             for g in self.games:
                 if (g["metadata"]["status"] == "running" and not g["metadata"]["game"].get("course")
                         and "soft_target" not in g["metadata"]):
-                    for c in g["chunks"]:
-                        if len(c["policy_rows"]):
-                            total += len(c["policy_rows"])
-                            policy.append((g, c))
-                            counts.append(total)
+                    _, ends = self.offsets[id(g)]
+                    if ends[-1] > ends[0]:
+                        policy.append(g)
+                        counts.append(counts[-1] + ends[-1] - ends[0])
         selected = set()
         first_terminal = None
         while self.games and len(result) < size:
@@ -415,11 +423,15 @@ class Replay:
                     first_terminal = self.games[choice]
             elif len(result) < terminal_slots + size // 4 and policy:
                 for _ in range(8):
-                    rank = int(rng.integers(total))
-                    j = bisect_left(counts, rank + 1)
-                    g, c = policy[j]
-                    base = counts[j - 1] if j else 0
-                    i = int(c["policy_rows"][rank - base])
+                    # 同一个随机序号，按局和片段两次定位；跳过无策略的空段。
+                    rank = int(rng.integers(counts[-1]))
+                    j = bisect_right(counts, rank) - 1
+                    g = policy[j]
+                    _, ends = self.offsets[id(g)]
+                    rank += ends[0] - counts[j]
+                    k = bisect_right(ends, rank) - 1
+                    c = g["chunks"][k]
+                    i = int(c["policy_rows"][rank - ends[k]])
                     key = (id(c), i)
                     if key not in selected:
                         selected.add(key)

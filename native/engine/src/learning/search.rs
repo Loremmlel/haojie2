@@ -566,6 +566,7 @@ pub struct Search {
     rush_trial: Option<(usize, Vec<usize>)>,
     comparison: Option<(Arc<Bundle>, Vec<Supervision>)>,
     policy: bool,
+    learning: bool,
     budget: usize,
     ply_depth: usize,
     step_limit: usize,
@@ -610,6 +611,7 @@ impl Search {
             comparison: None,
             budget: budget.max(1),
             policy: true,
+            learning: true,
             ply_depth: depth.max(2),
             step_limit: DEFAULT_STEP_LIMIT,
             temperature,
@@ -652,6 +654,11 @@ impl Search {
     }
     pub fn with_policy(mut self, policy: bool) -> Self {
         self.policy = policy;
+        self
+    }
+    // 只决定是否生成回放。绝不能用学习方身份改变预算键、搜索树或随机流。
+    pub fn with_learning(mut self, learning: bool) -> Self {
+        self.learning = learning;
         self
     }
     pub fn with_value_temperature(mut self, value: f64) -> Self {
@@ -777,7 +784,7 @@ impl Search {
             if self.node != 0 && !fuse && !horizon && !self.warmup {
                 if !node.checked_win {
                     node.checked_win = true;
-                    let want_labels = self.policy && self.comparison.is_none();
+                    let want_labels = self.learning && self.policy && self.comparison.is_none();
                     if let Some(path) = host.immediate_win(id, want_labels)? {
                         node.immediate = true;
                         if want_labels {
@@ -825,7 +832,7 @@ impl Search {
                     && (self.node == 0 || node.deferred.is_some()))
             {
                 let bundle = host.encode(id)?;
-                if self.node == 0 {
+                if self.node == 0 && self.learning {
                     self.root_bundle = Some(bundle.clone());
                 }
                 self.pending = Some(!boundary);
@@ -974,7 +981,11 @@ impl Search {
                     if serde_json::to_string(win).map_err(|e| e.to_string())? != node.edges[0].key {
                         return Err("战术证明与合法前缀不一致".into());
                     }
-                    let labels = proof_labels(host, id, &node.edges[0].paths[0].path)?;
+                    let labels = if self.learning {
+                        proof_labels(host, id, &node.edges[0].paths[0].path)?
+                    } else {
+                        vec![]
+                    };
                     return Ok(self.finish(0, labels, past, reuse));
                 }
                 if node.agenda.is_empty() && node.edges.len() == 1 {
@@ -1036,7 +1047,7 @@ impl Search {
                         } else {
                             winner
                         };
-                        let supervision = if self.policy {
+                        let supervision = if self.learning && self.policy {
                             node.targets(completion)
                         } else {
                             vec![]
@@ -1121,6 +1132,7 @@ impl Search {
             }
             if origin == TransitionOrigin::Deterministic {
                 if parent != 0
+                    && self.learning
                     && self.policy
                     && self.comparison.is_none()
                     && winner.as_u64() == Some(self.nodes[parent].info.actor as u64)

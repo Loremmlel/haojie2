@@ -35,6 +35,35 @@ def sample(writer, step=1, winner=None):
 
 
 class StorageTests(unittest.TestCase):
+    def test_replay_offsets_keep_sample_order_after_trim_and_append(self):
+        # 各片段策略行数不同，中间和开头允许整段没有策略。
+        writer = GameBuffer(dict(id=4, opponent="self"))
+        replay = Replay()
+        for step in range(7):
+            if step in (0, 3, 5):
+                writer.sample(empty_bundle(), [], 1, step, slow=False)
+                writer.transition(dict(ply=step, winner=None, metrics=[0.] * 4))
+                data = writer.flush()
+            else:
+                data = sample(writer, step)
+            data["chunks"][-1]["versions"][0] = step
+            if step == 5:
+                replay.max_bytes = data["bytes"] - 1
+            replay.add(data)
+        retained = [int(c["versions"][0]) for c in data["chunks"]]
+        self.assertNotIn(0, retained)
+        policies = [v for v in retained if v not in (0, 3, 5)]
+        rng, reference = np.random.default_rng(8), np.random.default_rng(8)
+        for _ in range(20):
+            expected = []
+            for candidates in (retained, policies, retained, retained):
+                reference.integers(1)
+                expected.append(candidates[reference.integers(len(candidates))])
+            self.assertEqual([s.version for s in replay.batch(4, rng, balance=True)], expected)
+        self.assertEqual(rng.bit_generator.state, reference.bit_generator.state)
+        replay._release(0)
+        self.assertFalse(replay.offsets)
+
     def test_multistep_reweights_available_plies_and_projects_before_averaging(self):
         writer = GameBuffer(dict(id=8, opponent="self"))
         writer.sample(empty_bundle(), [], 2, 5)

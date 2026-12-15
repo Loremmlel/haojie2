@@ -1,6 +1,5 @@
 """单进程 GPU 所有者与本地控制队列；原生线程池直接供给神经请求。"""
 
-import copy
 import time
 from collections import deque
 from concurrent.futures import Future
@@ -12,7 +11,7 @@ import torch
 from ..model import Network
 from .compute import Compute
 from .memory_guard import Progress, cuda_fault
-from .state_graph import StateGraphs
+from .state_graph import StateGraphs, frozen_slot
 from .storage import Weights
 
 GPU_KEYS = (
@@ -123,13 +122,7 @@ class Executor(Compute):
         if self.spare:
             return self.spare.pop()
         start = time.perf_counter()
-        slot = copy.deepcopy(self.model).eval().requires_grad_(False)
-        params = slot._frozen_parameters = tuple(slot.parameters())
-        slot._flat = torch.empty(sum(p.numel() for p in params), device=self.device, dtype=torch.bfloat16)
-        offset = 0
-        for param in params:
-            param.set_(slot._flat.narrow(0, offset, param.numel()).view_as(param))
-            offset += param.numel()
+        slot = frozen_slot(self.model, initialized=False)
         self.cache["builds"] += 1
         self.cache["build_seconds"] += time.perf_counter() - start
         return slot

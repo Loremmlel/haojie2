@@ -719,6 +719,21 @@ fn reroot_retains_q_only_for_matching_deterministic_child_and_version() {
     let (r, _) = run(&mut env, 8, &past, &history);
     assert!(r.audit["inherited"].as_u64().unwrap() > 0);
     assert!(r.audit["inherited_edges"].as_u64().unwrap() > 0);
+    let (opponent, _) = drive(
+        &mut Search::new(8, 2, 1., true).with_learning(false),
+        &mut env,
+        &past,
+        &history,
+    );
+    assert_eq!(r.audit, opponent.audit);
+    assert_eq!(r.tree.budget, opponent.tree.budget);
+    assert_eq!(
+        serde_json::json!(r.command),
+        serde_json::json!(opponent.command)
+    );
+    assert!(opponent.bundle.is_none());
+    assert!(opponent.supervision.is_empty());
+    assert!(opponent.comparison.is_none());
     let (silent, _) = drive(&mut Search::new(8, 2, 1., false), &mut env, &past, &history);
     assert_eq!(silent.simulations, 8);
     assert_eq!(silent.root_return_sum, 8. * 0.75);

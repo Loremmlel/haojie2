@@ -250,7 +250,12 @@ impl Lane {
                     self.config.value_temperature
                 })
                 .with_warmup(warmup_game)
-                .with_policy(slow && !evaluation),
+                .with_policy(slow && !evaluation)
+                .with_learning(
+                    !evaluation
+                        && (self.game["opponent"] == "self"
+                            || self.game["learner"] == self.info.actor as u64),
+                ),
             );
             #[cfg(feature = "search-probe")]
             if self.config.audit
@@ -273,20 +278,14 @@ impl Lane {
             Progress::Request(request) => Ok(Advanced::Request(request)),
             Progress::Done(result) => {
                 let mut result = *result;
-                let learning = self.game["opponent"] == "self"
-                    || self.game["learner"] == result.info.actor as u64;
-                let sample = if !evaluation && learning {
-                    result.bundle.take().map(|bundle| {
-                        (
-                            result.info.clone(),
-                            bundle,
-                            std::mem::take(&mut result.supervision),
-                            result.version,
-                        )
-                    })
-                } else {
-                    None
-                };
+                let sample = result.bundle.take().map(|bundle| {
+                    (
+                        result.info.clone(),
+                        bundle,
+                        std::mem::take(&mut result.supervision),
+                        result.version,
+                    )
+                });
                 self.tree = std::mem::take(&mut result.tree);
                 Ok(Advanced::Record(self.commit(
                     result.command.clone(),

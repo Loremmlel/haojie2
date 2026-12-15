@@ -146,10 +146,17 @@ impl Decoder {
             let mut c = Command::new("deploy");
             c.card_id = Some(card.id.as_str().into());
             c.charge = Some(false);
-            if let Some(points) = options::points(s, actor, &c, catalog, q)?
-                && points.len() >= 2
-            {
-                return Ok(true);
+            if options::permitted_command(s, actor, &c) {
+                use crate::model::Failure;
+                match q.deployment_cells(s, &c, catalog) {
+                    Ok(mut cells) => {
+                        if cells.nth(1).is_some() {
+                            return Ok(true);
+                        }
+                    }
+                    Err(Failure::Invalid(_) | Failure::InvalidOwned(_)) => {}
+                    Err(error) => return Err(format!("point preparation failed: {error:?}")),
+                }
             }
         }
         for u in s.pieces().filter(|u| u.owner == actor && !u.runner()) {

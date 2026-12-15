@@ -35,6 +35,44 @@ impl Queries {
                 .or_insert_with(|| Rc::new(crate::stats::stats(s, u, catalog))),
         )
     }
+    fn stage(&self, s: &State, c: &Command, catalog: &Catalog) -> Result<(), Failure> {
+        movement::stage_with_transit(s, c, || {
+            self.transit
+                .get_or_init(|| movement::transit(s, catalog).map(str::to_owned))
+                .clone()
+        })
+    }
+
+    // 部署点域每个落点都是完整命令。搜索见证可以在第二个落点停下。
+    pub(crate) fn deployment_cells<'a>(
+        &'a mut self,
+        s: &'a State,
+        c: &Command,
+        catalog: &'a Catalog,
+    ) -> Result<impl Iterator<Item = Point> + 'a, Failure> {
+        self.stage(s, c, catalog)?;
+        let query = self
+            .placement
+            .get_or_init(|| geometry::PlacementQuery::new(s));
+        let ghost = self
+            .deployments
+            .entry(c.card_id.clone())
+            .or_insert_with(|| {
+                let card = preparation::deploy_card(s, c, catalog)?;
+                Ok(crate::resolution::template(
+                    s,
+                    &card.kind.key(),
+                    s.active,
+                    Point { x: 1.0, y: 1.0 },
+                    "preview",
+                    catalog,
+                ))
+            })
+            .as_ref()
+            .map_err(Clone::clone)?;
+        Ok(geometry::all_cells().filter(move |&at| query.can_deploy(s, ghost, at, catalog)))
+    }
+
     /// 与 TS points 共用来源和精确落点判定；false 表示冲撞仍须完整预检。
     pub fn points(
         &mut self,
@@ -45,11 +83,14 @@ impl Queries {
         if c.kind != "move" && c.kind != "deploy" && c.kind != "skill" && c.kind != "cast" {
             return Ok(None);
         }
-        movement::stage_with_transit(s, c, || {
-            self.transit
-                .get_or_init(|| movement::transit(s, catalog).map(str::to_owned))
-                .clone()
-        })?;
+        if c.kind == "deploy" {
+            return Ok(Some(
+                self.deployment_cells(s, c, catalog)?
+                    .map(|at| (at, true))
+                    .collect(),
+            ));
+        }
+        self.stage(s, c, catalog)?;
         if c.kind == "cast" {
             return crate::spells::points(s, c, catalog);
         }
@@ -76,30 +117,6 @@ impl Queries {
         let query = self
             .placement
             .get_or_init(|| geometry::PlacementQuery::new(s));
-        if c.kind == "deploy" {
-            let ghost = self
-                .deployments
-                .entry(c.card_id.clone())
-                .or_insert_with(|| {
-                    let card = preparation::deploy_card(s, c, catalog)?;
-                    Ok(crate::resolution::template(
-                        s,
-                        &card.kind.key(),
-                        s.active,
-                        Point { x: 1.0, y: 1.0 },
-                        "preview",
-                        catalog,
-                    ))
-                })
-                .as_ref()
-                .map_err(Clone::clone)?;
-            return Ok(Some(
-                geometry::all_cells()
-                    .filter(|&at| query.can_deploy(s, ghost, at, catalog))
-                    .map(|at| (at, true))
-                    .collect(),
-            ));
-        }
         let u = self
             .actors
             .entry(c.unit_id.clone())
@@ -123,11 +140,7 @@ impl Queries {
         Ok(Some(points))
     }
     pub fn inspect(&mut self, s: &State, c: &Command, catalog: &Catalog) -> Result<(), Failure> {
-        movement::stage_with_transit(s, c, || {
-            self.transit
-                .get_or_init(|| movement::transit(s, catalog).map(str::to_owned))
-                .clone()
-        })?;
+        self.stage(s, c, catalog)?;
         match c.kind.as_str() {
             "deploy" => {
                 preparation::prepare_deploy(s, c, catalog)?;

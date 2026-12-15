@@ -9,17 +9,36 @@ from ..profiling import GraphStats
 from ..native import RELATION_WIDTH
 
 
+@torch.inference_mode()
+def frozen_slot(model, *, initialized):
+    """冻结参数和图槽共享相同的连续布局。原地换版时不改变图内参数地址。"""
+    # 只复制骨架和张量，不能复制或释放来源模型的 Rust 句柄。
+    memo = {id(value): None for name in ("_frozen_head", "_flat", "_frozen_parameters")
+            if (value := getattr(model, name, None)) is not None}
+    slot = copy.deepcopy(model, memo).eval().requires_grad_(False)
+    params = slot._frozen_parameters = tuple(slot.parameters())
+    slot._flat = (torch.nn.utils.parameters_to_vector(params) if initialized
+                  else params[0].new_empty(sum(p.numel() for p in params)))
+    offset = 0
+    for param in params:
+        param.set_(slot._flat.narrow(0, offset, param.numel()).view_as(param))
+        offset += param.numel()
+    return slot
+
+
 class _WorkspacePool:
     """为单条捕获流锁定独立 cuBLAS 工作区池，避免销毁单张图时释放同流存活图共用的工作区。"""
 
     def __init__(self, device, stream):
         self.device = device
         self.stream = stream
-        with torch.cuda.device(device):
+        # 预热张量在捕获流上分配和使用。否则分配器可能复用设备主流上
+        # 尚在异步拼接的旧权重地址，预热矩阵乘会提前覆盖该段参数。
+        with torch.cuda.device(device), torch.cuda.stream(stream):
             self.pool = torch.cuda.MemPool()
-        self._a = torch.zeros((16, 16), device=device, dtype=torch.bfloat16)
-        self._b = torch.zeros((16, 16), device=device, dtype=torch.bfloat16)
-        self._out = torch.zeros((16, 16), device=device, dtype=torch.bfloat16)
+            self._a = torch.zeros((16, 16), device=device, dtype=torch.bfloat16)
+            self._b = torch.zeros((16, 16), device=device, dtype=torch.bfloat16)
+            self._out = torch.zeros((16, 16), device=device, dtype=torch.bfloat16)
         self.prime()
 
     @torch.inference_mode()
@@ -49,11 +68,8 @@ class StateGraphs:
 
     @torch.inference_mode()
     def __init__(self, model, *, max_graphs=72):
-        # 冻结评测的模型可能已经绑定 Rust 句柄。图槽只拥有张量，不能复制或释放句柄。
-        head = getattr(model, "_frozen_head", None)
-        memo = {id(head): None} if head is not None else {}
-        self.model = copy.deepcopy(model, memo).eval().requires_grad_(False)
-        self.parameters = tuple(self.model.parameters())
+        self.model = frozen_slot(model, initialized=True)
+        self.parameters = self.model._frozen_parameters
         self.device = next(self.model.parameters()).device
         self.max_graphs = max(1, int(max_graphs))
         self.pool = torch.cuda.graph_pool_handle()
@@ -74,8 +90,11 @@ class StateGraphs:
         stream = torch.cuda.current_stream(self.device)
         stream.wait_event(self.consumed)
         # 冻结模型可能每批轮换，参数地址在驻留期间不变。
-        source = getattr(model, "_frozen_parameters", None)
-        torch._foreach_copy_(self.parameters, source or tuple(model.parameters()))
+        flat = getattr(model, "_flat", None)
+        if flat is not None:
+            self.model._flat.copy_(flat, non_blocking=True)
+        else:
+            torch._foreach_copy_(self.parameters, tuple(model.parameters()))
         self.weights_ready.record(stream)
 
     def mark_consumed(self, stream=None):

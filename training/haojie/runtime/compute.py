@@ -43,9 +43,10 @@ class Inference:
         if self.frozen_graphs is None and not self.frozen_oom:
             try:
                 # 必须在执行推理的设备线程首次建图，评测线程不接触 CUDA。
-                template = self.state_graphs.model if self.state_graphs else model
-                self.frozen_graphs = StateGraphs(template, max_graphs=self.frozen_capacity)
+                self.frozen_graphs = StateGraphs(model, max_graphs=self.frozen_capacity)
                 self.frozen_graphs.stats = self.frozen_stats
+                self.frozen_version = version
+                self.frozen_switches += 1
             except torch.cuda.OutOfMemoryError:
                 self.frozen_oom = True
         if self.frozen_graphs is None:
