@@ -66,11 +66,10 @@ class Executor(Compute):
         self.init_graphs(training=True)
         if initial["optimizer"] is None:
             self.publish(self.published)
-        # 图只复制学习器骨架，恢复时发布版可能落后于学习器。图和缓存槽不能互相持有句柄。
-        published = self.inference_model(self.published)
-        self.state_graphs = StateGraphs.create(self.model, self.device)
+        # 续训时发布版可能落后于学习器，图槽从实际发布权重初始化。
+        self.state_graphs = StateGraphs.create(self.inference_model(self.published), self.device)
         if self.state_graphs is not None:
-            self.state_graphs.publish(published)
+            self.bucket_version = self.published
         self.queued_requests = initial["stats"].get("inference_queue_requests", 0)
 
     def live_versions(self):
@@ -164,8 +163,9 @@ class Executor(Compute):
         slot = self._slot()
         torch._foreach_copy_(slot._frozen_parameters, tuple(self.model.parameters()))
         self.inference_models[version] = slot
-        if self.state_graphs is not None:
-            self.state_graphs.publish(self.model)
+        # 下一批再按根版本切换，发布时可能仍有旧根排队。
+        if self.bucket_version == version:
+            self.bucket_version = None
         self.prune_models()
 
     def report(self):
@@ -178,6 +178,7 @@ class Executor(Compute):
         result = {
             **self.stats,
             "inference_queue_requests": self.queued_requests,
+            "inference_mix": {k: dict(v) for k, v in self.batch_mix.items()},
             "cuda_peak_bytes": (
                 torch.cuda.max_memory_allocated() if self.device.type == "cuda" else 0
             ),
@@ -193,7 +194,10 @@ class Executor(Compute):
         }
         if self.state_graphs is not None:
             frozen = self.frozen_stats
-            result["cuda_graphs"] = dict(state=self.state_graphs.stats.report(frozen))
+            result["cuda_graphs"] = dict(
+                state=self.state_graphs.stats.report(frozen),
+                bucket_switches=self.bucket_switches,
+            )
             result["cuda_graphs"]["frozen"] = dict(**frozen.report(), switches=self.frozen_switches)
         if self.profile.enabled:
             result["profile_gpu"] = self.profile.report()

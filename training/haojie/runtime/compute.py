@@ -20,6 +20,8 @@ from ..native_pool import PackedInputs
 
 # 只对普通策略行施加轻量熵正则，根胜招和内部证明均保持原监督。
 POLICY_ENTROPY = 0.002
+# 训练发布槽最小图桶是四行。更小的跨版本请求留在等形状槽。
+SMALL_FROZEN_BATCH = 3
 
 
 class Inference:
@@ -32,14 +34,17 @@ class Inference:
         self.frozen_version = None
         self.frozen_switches = 0
         self.frozen_oom = False
-        # 训练有单独的发布大批槽。评测整轮只有一个按真实形状执行的槽。
-        self.frozen_batch_limit = 3 if training else self.config.inference_batch
+        # 训练大批共用一套桶与固定参数地址。独立评测始终按实际形状执行。
+        self.bucket_version = None
+        self.bucket_switches = 0
+        # 统计每个进程实际提交的小批与请求数，避免把换权次数误作缓存未命中。
+        self.batch_mix = {
+            key: dict(batches=0, requests=0)
+            for key in ("published", "frozen_small", "frozen_large")
+        } if training else None
         self.frozen_capacity = 96 if training else 48
 
-    def bind_frozen_graphs(self, version, model, count):
-        if count > self.frozen_batch_limit:
-            self.frozen_stats.miss("large_batch")
-            return None
+    def bind_frozen_graphs(self, version, model):
         if self.frozen_graphs is None and not self.frozen_oom:
             try:
                 # 必须在执行推理的设备线程首次建图，评测线程不接触 CUDA。
@@ -84,7 +89,14 @@ class Inference:
         self.profile.observe("state.attention_pairs", d.pairs)
         sampled = self.profile.select("state", 32, b)
         # 提交时固定计费形状。异步回填前可能已有新版本发布。
-        use_bucket = self.state_graphs is not None and d.version == self.published
+        use_bucket = False
+        if self.batch_mix is not None:
+            group = ("published" if d.version == self.published else
+                     "frozen_small" if b <= SMALL_FROZEN_BATCH else "frozen_large")
+            counts = self.batch_mix[group]
+            counts["batches"] += 1
+            counts["requests"] += b
+            use_bucket = group != "frozen_small" and self.state_graphs is not None
         result = None
         with self.profile.stage(
             "inference.state.network_submit",
@@ -95,10 +107,14 @@ class Inference:
             elif self.graphs_enabled:
                 if use_bucket:
                     graphs = self.state_graphs
+                    # 在途根仍绑定旧头。只改图槽内的 BF16 参数，不改变发布版本或根引用。
+                    if self.bucket_version != d.version:
+                        graphs.publish(model)
+                        self.bucket_version = d.version
+                        self.bucket_switches += 1
                     key = d.graph_b, d.graph_n, d.graph_m
                 else:
-                    # 保留原 Eager 的实际形状，尤其不把分散的单局请求补齐到四局。
-                    graphs = self.bind_frozen_graphs(d.version, model, b)
+                    graphs = self.bind_frozen_graphs(d.version, model)
                     key = b, d.n, d.m
                 if graphs is not None:
                     try:
@@ -145,7 +161,7 @@ class Inference:
         self.profile.collect()
 
         def finish():
-            # Rust 的标志选择图桶尺寸或原批尺寸，冻结图按后者执行并计入算力护栏。
+            # 只按本次实际提交的图桶或原批尺寸计费，回填时不重新判断发布版本。
             batch.reply(array, head, graphed and use_bucket)
 
         if asynchronous:

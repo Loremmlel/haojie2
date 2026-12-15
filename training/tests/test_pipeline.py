@@ -848,7 +848,7 @@ class PipelineTests(unittest.TestCase):
             ex.state_graphs = SimpleNamespace(model=ex.model, stats=GraphStats())
             with patch("training.haojie.runtime.compute.StateGraphs", side_effect=torch.cuda.OutOfMemoryError) as create:
                 for version in (2, 3):
-                    self.assertIsNone(ex.bind_frozen_graphs(version, ex.model, 1))
+                    self.assertIsNone(ex.bind_frozen_graphs(version, ex.model))
             create.assert_called_once()
             self.assertEqual(ex.report()["cuda_graphs"]["state"]["fallback"], {"frozen_oom": 2})
 
@@ -916,13 +916,44 @@ class PipelineTests(unittest.TestCase):
             self.assertEqual(ex.cache["builds"], 1)
             self.assertGreater(ex.cache["evictions"], 3)
             self.assertEqual(list(ex.frozen_graphs.buckets), [(1, 8, 0)])
-            # 大批回退不能覆盖槽内版本或计为捕获。下一次小批仍可复用原图。
+            # 大批借用已有图桶。只留一份缓存权重，两波都提交完再反序回填。
             first = ex.frozen_graphs
-            self.assertIsNone(ex.bind_frozen_graphs(2, ex.inference_model(2), 4))
+            big = collate_states([empty_bundle(8)] * 4, ex.device)
+            ex.packed_inputs.pack.return_value = big
+            for versions in ((2, 4), (1, 2), (4, 1)):
+                replies = []
+                for slot, version in enumerate(versions):
+                    model = ex.inference_model(version)
+                    with torch.inference_mode():
+                        (z, h), v, wdl = model.evaluate(*big)
+                        ref = torch.cat((v[:, None], wdl, z.flatten(1), h.flatten(1)), 1)
+                    desc = SimpleNamespace(
+                        version=version, n=8, m=0, graph_b=4, graph_n=8, graph_m=0,
+                        entities=32, records=0, pairs=256, boundaries=0,
+                    )
+                    batch = SimpleNamespace(count=4, slot=slot, desc=desc, reply=Mock())
+                    event, finish = ex.infer(batch, asynchronous=True)
+                    replies.append((event, finish, batch, ref, model._frozen_head))
+                for event, finish, batch, ref, original in reversed(replies):
+                    event.synchronize()
+                    finish()
+                    values, head, padded = batch.reply.call_args.args
+                    self.assertTrue(padded)
+                    self.assertIs(head, original)
+                    self.assertEqual(head.version, batch.desc.version)
+                    np.testing.assert_array_equal(values, ref.cpu().numpy())
+            self.assertEqual(ex.published, 4)
+            self.assertEqual(ex.bucket_version, 1)
+            self.assertEqual(ex.report()["inference_mix"], {
+                "published": {"batches": 5, "requests": 11},
+                "frozen_small": {"batches": 5, "requests": 5},
+                "frozen_large": {"batches": 4, "requests": 16},
+            })
+            self.assertEqual(ex.state_graphs.captures, 1)
             self.assertEqual(ex.frozen_version, 3)
-            self.assertIs(ex.bind_frozen_graphs(3, ex.inference_model(3), 3), first)
+            self.assertIs(ex.bind_frozen_graphs(3, ex.inference_model(3)), first)
             self.assertEqual(ex.frozen_switches, 4)
-            self.assertEqual(ex.report()["cuda_graphs"]["frozen"]["fallback"]["large_batch"], 1)
+            self.assertEqual(ex.report()["cuda_graphs"]["frozen"]["batches"], 5)
 
     def test_gpu_failure_records_original_error_without_checkpoint(self):
         from training.haojie.runtime.gpu import Executor
