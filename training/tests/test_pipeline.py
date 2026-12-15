@@ -809,13 +809,14 @@ class PipelineTests(unittest.TestCase):
                 time.sleep(0.001)
             lane = pool.snapshot()[0]
             self.assertEqual(lane["root_simulations"], 4)
+            self.assertEqual(lane["root_depth"], 2)
             self.assertEqual(lane["root_step_limit"], 1)
             pool.resume()
             expected = command(pool)
             self.assertEqual(expected["audit"]["visits"], 4)
             self.assertEqual(expected["audit"]["max_depth"], 1)
         with NativePool(
-            dict(vars(self.config), simulations=7, step_limit=96, deep_fraction=1), audit=True
+            dict(vars(self.config), simulations=7, depth=3, step_limit=96, deep_fraction=1), audit=True
         ) as pool:
             pool.assign(0, lane["game"], lane)
             actual = command(pool)

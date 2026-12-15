@@ -62,7 +62,11 @@ class PublicFeatureTests(unittest.TestCase):
         view["siphons"] = [dict(id="s", sourceId=a["id"], owner=1, fromId=b["id"], toId="base-1")]
         view["pending"] = [dict(kind="hit-pull", targetId=c["id"], source=b, amount=1, owner=2),
                            dict(kind="reflect", source=a, amount=2, owner=1)]
-        rel = self.encode(view)[3]
+        _, _, owners, rel, _, record_ids = self.encode(view)
+        # 活体 b 与反应快照同 ID，效果与攻击记录仍分别归属各自的实体。
+        np.testing.assert_array_equal(owners[record_ids[:, 0] == 5], [1, 4, 4, 7, 7])
+        np.testing.assert_array_equal(owners[record_ids[:, 0] == 7], [4, 7])
+        np.testing.assert_array_equal(owners[record_ids[:, 0] == 13], [0, 0])
         expected = np.zeros_like(rel)
         # 首条反应归二号玩家决策，基地顺序因此为二号、一号。
         for i, j, k, value in ((4, 2, 8, 1), (3, 4, 9, 1), (3, 2, 10, 1), (3, 5, 11, 1),
@@ -71,6 +75,9 @@ class PublicFeatureTests(unittest.TestCase):
                                (7, 5, 15, 1), (7, 8, 15, 2)):
             expected[i, j, k] = value
         np.testing.assert_array_equal(rel[..., 8:], expected[..., 8:])
+        view["pending"].append(view["pending"][0])
+        _, _, owners, _, _, record_ids = self.encode(view)
+        np.testing.assert_array_equal(owners[record_ids[:, 0] == 7], [4, 7, 9])
 
     def frontiers(self, i=0):
         meta, opts = self.env.decode(0, i)

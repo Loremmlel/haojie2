@@ -838,14 +838,13 @@ impl Compact {
             .map(|(i, _)| i)
             .collect();
         let mut identities = HashMap::new();
-        for (i, r) in entities.iter().enumerate() {
-            if raw[*r][3] > 0. {
-                identities.entry(raw[*r][3] as usize).or_insert(i);
-            }
-        }
         let mut mapping = vec![0; raw.len()];
         for (i, r) in entities.iter().enumerate() {
             mapping[*r] = i as i32;
+            // 跨实体引用优先指向在场实体；同 ID 的反应快照各有自己的附属记录。
+            if raw[*r][3] > 0. {
+                identities.entry(raw[*r][3] as usize).or_insert(i);
+            }
         }
         let mut records = vec![];
         let mut owners = vec![];
@@ -857,15 +856,17 @@ impl Compact {
             row
         };
         {
+            let mut parent = 0;
             for (i, row) in raw.iter().enumerate() {
                 if i == 0 || matches!(row[0], 1. | 2. | 3.) {
+                    parent = mapping[i];
                     continue;
                 }
-                let owner = identities.get(&(row[4] as usize)).copied().unwrap_or(0);
                 mapping[i] = -(owners.len() as i32) - 1;
                 records.extend_from_slice(&scaled(*row));
                 record_ids.extend([row[0] as i32, row[1] as i32, i as i32]);
-                owners.push(owner as i32);
+                // 基地与单位的子记录紧随所属行，其余记录归全局槽。
+                owners.push(if row[4] == 0. { 0 } else { parent });
             }
         }
         let geometry_scope = timing::scope(Phase::Geometry);

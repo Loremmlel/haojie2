@@ -44,7 +44,10 @@ fn critical(s: &crate::model::State, catalog: &crate::model::Catalog) -> bool {
         || s.bases[1].min(s.bases[2]) <= 60.
         || !s.siphons.is_empty()
         || s.hazards.iter().any(|h| h.due <= s.ply + 2.)
-        || s.ice_marks.iter().any(|m| m.due <= s.ply + 2.)
+        || s.ice_marks.iter().any(|m| {
+            // 冰标按来源的个人时钟到期，冲锋号令可以使该时钟领先。
+            m.due <= s.ply + s.unit(&m.source_id).map_or(0., |u| u.offset) + 2.
+        })
     {
         return true;
     }
@@ -77,6 +80,7 @@ pub struct Lane {
     root_rng: Option<Random>,
     root_temperature: Option<f64>,
     root_simulations: Option<usize>,
+    root_depth: Option<usize>,
     root_slow: Option<bool>,
     root_deep: Option<bool>,
     root_step_limit: Option<usize>,
@@ -131,6 +135,7 @@ impl Lane {
             root_rng: None,
             root_temperature: restored["root_temperature"].as_f64(),
             root_simulations: restored["root_simulations"].as_u64().map(|n| n as usize),
+            root_depth: restored["root_depth"].as_u64().map(|n| n as usize),
             root_slow: restored["root_slow"].as_bool(),
             root_deep: restored["root_deep"].as_bool(),
             root_step_limit: restored["root_step_limit"].as_u64().map(|n| n as usize),
@@ -237,7 +242,7 @@ impl Lane {
             self.search = Some(
                 Search::new(
                     simulations,
-                    self.config.depth,
+                    *self.root_depth.get_or_insert(self.config.depth),
                     *self.root_temperature.get_or_insert_with(|| {
                         if evaluation {
                             0.
@@ -440,6 +445,7 @@ impl Lane {
         self.root_rng = None;
         self.root_temperature = None;
         self.root_simulations = None;
+        self.root_depth = None;
         self.root_slow = None;
         self.root_deep = None;
         self.root_step_limit = None;
@@ -459,7 +465,8 @@ impl Lane {
         let snapshot = json!({"game":self.game,"environment":self.host.snapshot(),"steps":self.steps,
             "rng":self.root_rng.as_ref().unwrap_or(&self.rng).snapshot(),"root_version":self.root_version,"teacher":teacher,
             "tree":self.tree,"repetitions":self.repetitions,"root_temperature":self.root_temperature,
-            "root_simulations":self.root_simulations,"root_step_limit":self.root_step_limit,
+            "root_simulations":self.root_simulations,"root_depth":self.root_depth,
+            "root_step_limit":self.root_step_limit,
             "root_slow":self.root_slow,"root_deep":self.root_deep});
         snapshot
     }
@@ -469,6 +476,42 @@ impl Lane {
 mod tests {
     use super::*;
     use crate::learning::{ffi::TransitionOrigin, random::testing};
+
+    #[test]
+    fn critical_ice_marks_use_the_source_clock() {
+        let (catalog, mut s) = crate::runtime::play_state(73);
+        crate::runtime::place_unit(&mut s, "u24", 1, 3., 3., "tower", &catalog);
+        for offset in [0., 2., 4.] {
+            s.unit_mut("tower").unwrap().offset = offset;
+            for remaining in [2., 3.] {
+                s.ice_marks = serde_json::from_value(json!([{
+                    "id":"ice", "owner":1, "sourceId":"tower", "x":4, "y":4,
+                    "due":s.ply + offset + remaining
+                }]))
+                .unwrap();
+                assert_eq!(critical(&s, &catalog), remaining <= 2.);
+            }
+        }
+    }
+
+    #[test]
+    fn restored_root_keeps_depth_until_commit() {
+        let mut input = json!({"game":{"seed":713,"opponent":"self"}, "rng":testing().snapshot()});
+        let mut lane =
+            Lane::new(&input, Arc::new(Config::read(&json!({"depth":2})).unwrap())).unwrap();
+        assert!(matches!(lane.advance().unwrap(), Advanced::Request(..)));
+        input["restored"] = lane.snapshot();
+        let mut restored =
+            Lane::new(&input, Arc::new(Config::read(&json!({"depth":3})).unwrap())).unwrap();
+        assert!(matches!(restored.advance().unwrap(), Advanced::Request(..)));
+        assert_eq!(restored.snapshot()["root_depth"], 2);
+        let mut summon = Command::new("summon");
+        summon.ultimate = Some(false);
+        restored.commit(summon, None, None).unwrap();
+        assert!(restored.snapshot()["root_depth"].is_null());
+        assert!(matches!(restored.advance().unwrap(), Advanced::Request(..)));
+        assert_eq!(restored.snapshot()["root_depth"], 3);
+    }
 
     #[test]
     fn commit_keeps_same_ply_stats_and_cached_successors_across_plies() {

@@ -506,13 +506,13 @@ class StorageTests(unittest.TestCase):
             path = Path(tmp) / "checkpoint.pt"
             a = torch.load(path, map_location="cpu", weights_only=False)
             self.assertEqual(a["stats"]["updates"], 2)
-            self.assertEqual(a["training_version"], "v9.4.3")
-            self.assertEqual(a.pop("search_version"), "v9.4")
+            self.assertEqual(a["training_version"], "v9.5")
+            self.assertEqual(a.pop("search_version"), "v9.5")
             # 搜索升级后丢弃不可比的旧树和监控，保留已走过的对局与首根 WDL。
             for lanes in a["workers"].values():
                 for lane in lanes:
                     lane["tree"] = {"old_search": True}
-            for previous in (a, *(dict(a, search_version=v) for v in ("v9.1", "v9.1.1", "v9.1.2", "v9.2", "v9.3"))):
+            for previous in (a, *(dict(a, search_version=v) for v in ("v9.1", "v9.1.1", "v9.1.2", "v9.2", "v9.3", "v9.4"))):
                 torch.save(previous, path)
                 t = Trainer(tmp, cfg, resume=True)
                 for index, lanes in t.saved_workers.items():
@@ -530,7 +530,7 @@ class StorageTests(unittest.TestCase):
                 self.assertTrue(torch.equal(v, t.initial["optimizer"]["master"][key]))
             t.run()
             b = torch.load(path, map_location="cpu", weights_only=False)
-            self.assertEqual(b["search_version"], "v9.4")
+            self.assertEqual(b["search_version"], "v9.5")
             equal_tree(Trainer(tmp, cfg, resume=True).saved_workers, b["workers"], exact=True)
             self.assertEqual(b["stats"]["updates"], 4)
             name = "norm.weight"
@@ -554,3 +554,15 @@ class StorageTests(unittest.TestCase):
                 )
                 self.assertNotIn("training/haojie/legacy_model.py", z.namelist())
                 self.assertIn("training/haojie/model.py", z.namelist())
+
+    def test_old_queued_roots_keep_saved_depth_when_resuming_with_new_budget(self):
+        with tempfile.TemporaryDirectory() as root:
+            trainer = Trainer(root, tiny_trainer_config(depth=2))
+            lanes = [dict(root_slow=slow, buffer=GameBuffer(dict(id=i)).flush())
+                     for i, slow in enumerate((False, True, None))]
+            payload = trainer.checkpoint_snapshot({-1: lanes}, tiny_snapshot())
+            payload["search_version"] = "v9.4"
+            trainer.write_checkpoint(payload)
+            restored = Trainer(root, {"depth": 3}, resume=True)
+            self.assertEqual(restored.config.depth, 3)
+            self.assertEqual([r.get("root_depth") for r in restored.saved_workers[-1]], [2, 2, None])

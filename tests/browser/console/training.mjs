@@ -70,8 +70,8 @@ try {
   await wait(async () => (await state()).stats.updates >= 2, '真实 GPU 学习');
   const before = await state();
   assert.equal(before.config.deep_value_mix, 0.75);
-  assert.equal(before.stats.training_version, 'v9.4.3');
-  assert.equal(before.stats.search_version, 'v9.4');
+  assert.equal(before.stats.training_version, 'v9.5');
+  assert.equal(before.stats.search_version, 'v9.5');
   await page.reload();
   await wait(
     async () => await page.getByRole('button', { name: '保存并停止' }).isEnabled(),

@@ -714,7 +714,7 @@ impl Pool {
                 }
                 let groups = self.inspect(false)?;
                 Ok(
-                    json!({"error":error,"search_version":"v9.4","search_probe":cfg!(feature = "search-probe"),"ready":groups.iter().all(|g|g["ready"]==true),
+                    json!({"error":error,"search_version":"v9.5","search_probe":cfg!(feature = "search-probe"),"ready":groups.iter().all(|g|g["ready"]==true),
                     "active":groups.iter().map(|g|g["active"].as_u64().unwrap()).sum::<u64>(),
                     "pending_requests":groups.iter().map(|g|g["pending_requests"].as_u64().unwrap()).sum::<u64>(),
                     "pending_records":groups.iter().map(|g|g["pending_records"].as_u64().unwrap()).sum::<u64>(),
