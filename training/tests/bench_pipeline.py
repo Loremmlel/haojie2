@@ -168,8 +168,9 @@ class Feedback:
         self.values = {}
         # 同轮两路可跨批逆序到达。按局内位置及该位置的第几次请求匹配，不依赖回包次序。
         if not record:
-            for (case, step, _), value in pickle.loads(self.path.read_bytes()).items():
-                self.values.setdefault((case, step, value[0][2]), []).append(value)
+            with self.path.open("rb") as stream:
+                for (case, step, _), value in pickle.load(stream).items():
+                    self.values.setdefault((case, step, value[0][2]), []).append(value)
         self.positions = Counter()
         self.received = Counter()
         offsets = Counter()
@@ -247,6 +248,23 @@ def records(count, buffered, *, exact=False):
     return {"cases": cases}
 
 
+def fixed_learning(trainer, replay, updates):
+    from training.haojie.runtime.storage import Replay
+
+    class FixedReplay(Replay):
+        # 基准固定使用这批源位置，工作量可能超过训练回放的释放上限。
+        terminal_reuse = truncated_reuse = updates * trainer.config.batch + 1
+
+        def add(self, game):
+            pass
+
+    trainer.replay = FixedReplay(games=replay)
+    # 在线比较随搜索完成次序到达，不能改变冻结源学习内容或消耗预付信用。
+    trainer.comparisons = deque(maxlen=0)
+    trainer.rng = np.random.default_rng(818031)
+    trainer.credit = updates * trainer.config.batch
+
+
 def execute(args):
     import torch
     from training.haojie.runtime.config import Config
@@ -295,7 +313,6 @@ def execute(args):
         prefix="haojie-steady-workload-"
     ) as directory, ExitStack() as patches:
         from training.haojie.runtime.trainer import Trainer
-        from training.haojie.runtime.storage import Replay
         from training.haojie.runtime import pipeline, gpu
         from training.haojie.native_pool import NativePool
 
@@ -364,18 +381,7 @@ def execute(args):
                 copyfile(source_models / filename, trainer.models / filename)
                 trainer.pool.entries = [entry.copy()]
 
-        class FixedReplay(Replay):
-            # 基准固定使用这批源位置，工作量可能超过训练回放的释放上限。
-            terminal_reuse = truncated_reuse = args.tasks * args.commands + 1
-
-            def add(self, path):
-                pass
-
-        trainer.replay = FixedReplay(games=replay)
-        # 在线比较随搜索完成次序到达，不能改变冻结源学习内容或消耗预付信用。
-        trainer.comparisons = deque(maxlen=0)
-        trainer.rng = np.random.default_rng(818031)
-        trainer.credit = updates * config.batch
+        fixed_learning(trainer, replay, updates)
         last_progress = None
         changed_at = time.perf_counter()
 

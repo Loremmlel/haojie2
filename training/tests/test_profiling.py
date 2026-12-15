@@ -89,10 +89,10 @@ class ProfilingTests(unittest.TestCase):
             ),
         ):
             record = Feedback(Stub, True)
-            expected = {}
-            for context in (7, 8):
+            expected = []
+            for context in (7, 8, 7):
                 values += 1
-                expected[context] = values.copy()
+                expected.append(values.copy())
                 _, finish = record.infer(Stub(), make(context), asynchronous=True)
                 finish()
             record.finish(1)
@@ -100,17 +100,37 @@ class ProfilingTests(unittest.TestCase):
             for asynchronous in (False, True):
                 # 同轮预取的两条回应分批逆序到达，仍应逐位置匹配，并检查缺失的行。
                 replay = Feedback(Stub, False)
-                for context in (8, 7):
+                for context, index in ((8, 1), (7, 0), (7, 2)):
                     batch = make(context)
                     send = batch.reply
                     result = replay.infer(Stub(), batch, asynchronous=asynchronous)
                     if asynchronous:
                         result[1]()
-                    np.testing.assert_array_equal(send.call_args.args[0], expected[context])
+                    np.testing.assert_array_equal(send.call_args.args[0], expected[index])
                     if context == 8:
                         with self.assertRaisesRegex(AssertionError, "数量不匹配"):
                             replay.finish(1)
                 replay.finish(1)
+                with self.assertRaisesRegex(AssertionError, "多余"):
+                    replay.infer(Stub(), make(8), asynchronous=False)
+
+    def test_fixed_workload_ignores_live_comparisons_and_finishes_last_update(self):
+        from training.haojie.runtime.storage import GameBuffer
+        from training.haojie.runtime.trainer import Trainer
+        from training.tests.bench_pipeline import fixed_learning
+        from training.tests.helpers import empty_bundle, tiny_trainer_config
+
+        with tempfile.TemporaryDirectory() as root:
+            trainer = Trainer(root, tiny_trainer_config(batch=32, sample_reuse=0))
+            writer = GameBuffer(dict(id=0))
+            writer.sample(empty_bundle(), [], 1, 1)
+            writer.transition(dict(ply=1, winner=1, metrics=[0.] * 4))
+            fixed_learning(trainer, [writer.flush()], updates=2)
+            trainer.comparisons.append(dict(bundle=empty_bundle(), decisions=[]))
+            for remaining in (32, 0):
+                self.assertGreaterEqual(trainer.credit, trainer.config.batch)
+                trainer.credit -= len(trainer.training_batch())
+                self.assertEqual(trainer.credit, remaining)
 
     def test_disabled_never_reads_clock_or_creates_cuda_event(self):
         with (
