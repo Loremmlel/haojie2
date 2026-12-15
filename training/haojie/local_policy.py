@@ -44,7 +44,7 @@ class LocalPolicy(nn.Module):
                 self.interaction, self.modes, self.relative.weight, self.spatial,
                 self.path_readout, self.neutral_readout)
 
-    def forward(self, entities, features, ids, categories, spatial, *, has_paths, has_neutral):
+    def forward(self, entities, features, ids, categories, spatial, *, has_paths, has_points, has_neutral):
         # 负引用指向局部记录，由原主路处理。旁路仅索引实体表。
         refs = ids[..., 7:9].clamp_min(0)
         b, k = refs.shape[:2]
@@ -72,12 +72,15 @@ class LocalPolicy(nn.Module):
         occupied = entities[:, None, :, 64] > 0
         neutral = occupied & (entities[:, None, :, 65] < 0)
         visible = occupied & ~neutral
-        out = self.spatial.float()
         if has_paths:
             path = features[..., 28] > 0.5
             active = active | path
             visible = visible | (neutral & path[..., None])
-            out = torch.where(path[..., None], self.path_readout.float(), out)
+            out = self.path_readout.float()
+            if has_points:
+                out = torch.where(path[..., None], out, self.spatial.float())
+        else:
+            out = self.spatial.float()
         low = torch.finfo(torch.float32).min
         weights = logits.masked_fill(~visible, low).softmax(-1) * visible
         local = (weights @ values) * (1 + gate)

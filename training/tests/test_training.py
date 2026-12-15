@@ -72,6 +72,28 @@ class TrainingTests(unittest.TestCase):
             self.assertIs(ex.inference_model(2), original)
             self.assertFalse(ex.weights.packed)
 
+    def test_waiting_versions_survive_publication_without_blocking_it(self):
+        from types import SimpleNamespace
+
+        cfg = tiny_trainer_config(inference_model_limit=1)
+        model = Network(tiny_config()).state_dict()
+        with tempfile.TemporaryDirectory() as tmp:
+            ex = Executor(tmp, cfg, dict(
+                model=model, optimizer=None, weights={1: model, 2: model}, torch_rng=None,
+                stats={}, published=3, history=[], pending_versions={10: 1, 11: 2},
+            ))
+            self.assertEqual(ex.report()["live_temp_versions"], 1)
+            ex.publish(4)
+            self.assertEqual(set(ex.snapshot()["weights"]), {1, 2, 4})
+            ex.bind(SimpleNamespace(
+                desc=SimpleNamespace(roots=1, version=1), count=1,
+                rows=[SimpleNamespace(lane=0, game=10, step=7)],
+            ))
+            self.assertEqual(ex.report()["live_temp_versions"], 2)
+            self.assertEqual(ex.pending_versions, {11: 2})
+            ex.release(0)
+            self.assertEqual(set(ex.snapshot()["weights"]), {2, 4})
+
     def test_public_rng_restore_and_compact_records(self):
         with Environment(713) as env:
             original = env.call("snapshot")
@@ -244,6 +266,52 @@ class TrainingTests(unittest.TestCase):
         c.update([replace(aux, state=empty_bundle(4), unit_targets=unit_targets)])
         self.assertGreater(c.stats["loss"]["units"], 0.)
         self.assertEqual(c.optimizer.state[c.master["unit_future.weight"]]["step"], 1)
+        c.update([aux, replace(aux, aux_valid=False)])
+        self.assertEqual(c.stats["trained_samples"], 6)
+        self.assertEqual(c.stats["supervised_samples"], 5)
+
+    def test_path_only_does_not_advance_ordinary_or_neutral_readouts(self):
+        from training.tests.helpers import equal_tree
+
+        c = make_compute()
+        state = empty_bundle(4)
+        state[4][:, 0] = [0, 1, 1, 2]
+        state[0][1:3, 8] = np.array([1., 2.]) / 256
+        state[0][3, 12:15] = np.log1p([5., 2., 20.]) / 8
+        ids = np.zeros((2, 22), np.int32)
+        point = np.zeros((2, ACTION_FEATURES), np.float32)
+        point[:, 2:4] = np.array([[5., 2.], [5., 12.]]) / 13
+        point[:, 6:8] = 1
+        ordinary = (point, ids, np.empty((0, 4), np.int32))
+        path = point.copy()
+        path[:, 26:28] = point[:, 2:4]
+        path[:, 10], path[:, 28] = 1 / 256, 1
+        route = (path, ids, np.array([[0, 5, 2, 0], [1, 5, 12, 0]], np.int32))
+
+        def row(options, bundle=state):
+            return TrainingSample(
+                bundle, [(options, np.array([1., 0.], np.float32), 1.)],
+                np.zeros(3), 0., np.zeros(4), False, False, False,
+            )
+
+        c.update([row(ordinary)])
+        ordinary_heads = [c.master["local_policy." + k] for k in ("spatial", "neutral_readout")]
+        before = [(p.detach().clone(), {k: v.clone() for k, v in c.optimizer.state[p].items()})
+                  for p in ordinary_heads]
+        c.update([row(route)])
+        for p, (value, slots) in zip(ordinary_heads, before, strict=True):
+            self.assertIsNone(p.grad)
+            self.assertTrue(torch.equal(p, value))
+            equal_tree(c.optimizer.state[p], slots, exact=True)
+        path_head = c.master["local_policy.path_readout"]
+        self.assertEqual(c.optimizer.state[path_head]["step"], 1)
+        # 墓地只出现在路径局面，另一行的普通坐标仍不应让中立读出获得梯度。
+        no_grave = tuple(x.copy() for x in state)
+        no_grave[0][3, 2] = 1
+        c.update([row(route), row(ordinary, no_grave)])
+        self.assertEqual(c.optimizer.state[path_head]["step"], 2)
+        self.assertEqual(c.optimizer.state[ordinary_heads[0]]["step"], 2)
+        self.assertIsNone(ordinary_heads[1].grad)
 
     def test_independent_value_denominators_and_schedule(self):
         c = make_compute()

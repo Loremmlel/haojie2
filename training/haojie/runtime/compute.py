@@ -405,14 +405,20 @@ class Compute(Inference):
         with self.profile.stage("training.forward_loss", cuda=cuda):
             context, values, predicted_aux = self.model.encode(*tensors)
             groups = {}
+            points = set()
             neutral = set()
             stages = [0, 0, 0]
             for sample, row in enumerate(batch):
                 for options, target, weight in row.decisions:
                     check_option_indices(options[1], len(row.state[0]), len(row.state[1]), options[2])
                     stages[int(options[1][0, 6])] += 1
-                    spatial = bool(options[0][:, 6:10].any() or options[2].size)
-                    if spatial and sample not in neutral:
+                    # 路径端点使用独立读出，即使同一候选也带坐标，仍不训练普通空间和中立读出。
+                    coords = options[0][:, 6:10]
+                    paths = bool(options[2].size)
+                    spatial = paths or bool(coords.any())
+                    if (spatial and sample not in points
+                            and (not paths or coords[options[0][:, 28] == 0].any())):
+                        points.add(sample)
                         s, ids = row.state[0], row.state[4]
                         if ((ids[:, 0] == 2) & (s[:, 2] == 0) & (s[:, 4] == 0) & (s[:, 14] != 0)).any():
                             neutral.add(sample)
@@ -451,7 +457,8 @@ class Compute(Inference):
                 ).to(self.device, non_blocking=pinned)
                 logits = self.model.decode(
                     tuple(t.index_select(0, indices) for t in policy_context), *options,
-                    spatial=spatial, neutral=any(i in neutral for i, *_ in decisions)
+                    spatial=spatial, points=any(d[0] in points for d in decisions),
+                    neutral=any(d[0] in neutral for d in decisions),
                 )
                 logp = F.log_softmax(logits, -1).masked_fill(~options[1], 0)
                 selected_logp = (target * logp).sum(-1)
@@ -536,6 +543,9 @@ class Compute(Inference):
         with self.profile.stage("training.report_sync"):
             self.stats["updates"] += 1
             self.stats["trained_samples"] += len(batch)
+            self.stats["supervised_samples"] = self.stats.get("supervised_samples", 0) + sum(
+                int(s.supervised()) for s in batch
+            )
             self.stats["effective_lr"] = lr
             for k, count in zip(("source_labels", "action_labels", "parameter_labels"), stages):
                 self.stats[k] = self.stats.get(k, 0) + count

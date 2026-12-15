@@ -286,7 +286,7 @@ class EntityWDLNetwork(nn.Module):
             valid.sum(-1, keepdim=True).clamp_min(1)
         )
 
-    def decode(self, context, actions, mask, ids, paths, *, spatial=True, neutral=True):
+    def decode(self, context, actions, mask, ids, paths, *, spatial=True, points=True, neutral=True):
         all_entities, records = context
         entities = all_entities[..., :POLICY_WIDTH]
         categories = ids[..., :7] + self.category_offsets
@@ -311,15 +311,15 @@ class EntityWDLNetwork(nn.Module):
             + self.pool_slots(tokens[:, :, 2:], refs[..., 2:] != 0)
         )
         if paths.shape[0]:
-            points = self.path(paths[:, 1:].float() / self.path_scale.float()).relu()
+            path_features = self.path(paths[:, 1:].float() / self.path_scale.float()).relu()
             total = z.new_zeros((b * k, POLICY_WIDTH)).index_add_(
-                0, paths[:, 0], points
+                0, paths[:, 0], path_features
             )
             z = z + total.reshape_as(z) / (actions[..., 10:11].float() * 256).clamp_min(
                 1
             )
         residual = self.local_policy(all_entities, actions, ids, categories, spatial,
-                                     has_paths=bool(paths.shape[0]), has_neutral=neutral)
+                                     has_paths=bool(paths.shape[0]), has_points=points, has_neutral=neutral)
         return (self.policy(z.relu()).squeeze(-1) + residual).masked_fill(~mask, -torch.inf)
 
     def description(self):

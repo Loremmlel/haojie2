@@ -17,6 +17,7 @@ from .storage import Weights
 GPU_KEYS = (
     "updates",
     "trained_samples",
+    "supervised_samples",
     "value_samples",
     "course_value_samples",
     "soft_value_samples",
@@ -76,9 +77,12 @@ class Executor(Compute):
             self.bucket_version = self.published
         self.queued_requests = initial["stats"].get("inference_queue_requests", 0)
 
+    def active_versions(self):
+        return {self.published, *(v for _, v in self.bindings.values())}
+
     def live_versions(self):
-        return {self.published, *self.pending_versions.values(),
-                *(v for _, v in self.bindings.values())}
+        # 等待恢复的局仍需保留冻结权重，真正绑定到运行槽后才占用发布限额。
+        return self.active_versions().union(self.pending_versions.values())
 
     def _retire(self, version, live):
         # 活跃的临时版没有归档可回读，覆盖参数之前先留一份 CPU 权重。
@@ -194,7 +198,7 @@ class Executor(Compute):
             "cpu_weight_versions": len(self.weights.states),
             "model_cache": dict(self.cache, resident=len(self.inference_models), active=len(self.live_versions()),
                                 disk_reads=self.weights.disk_reads),
-            "live_temp_versions": len(self.live_versions() - self.weights.history),
+            "live_temp_versions": len(self.active_versions() - self.weights.history),
         }
         if self.state_graphs is not None:
             frozen = self.frozen_stats
