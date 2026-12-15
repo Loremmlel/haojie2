@@ -77,6 +77,8 @@ let state = {
     updates: 1840,
     memory: { private: 4.7 * 1024 ** 3, commit_free: 16.25 * 1024 ** 3 },
     compute: {
+      supervised_per_second: 9.6,
+      supervised_fraction: 0.805,
       mixed_samples: 24,
       t4_samples: 60,
       t6_samples: 32,
@@ -302,6 +304,7 @@ try {
     /冷启动 · 4 模拟 \/ 1 步 · 3\/8 终局 · 20\/64 真值位置/,
   );
   assert.match(await page.getByLabel('核心运行指标').innerText(), /开局 100 · 分叉 28 · 截断 16/);
+  assert.match(await page.getByLabel('核心运行指标').innerText(), /本次有效 9\.6\/秒 · 80\.5%/);
   assert.match(await page.locator('.chart-panel').last().innerText(), /系统可提交余量 16\.25 GiB/);
   assert.equal(await page.getByRole('button', { name: /私有提交/ }).count(), 1);
   const curriculumBox = await page.getByLabel('训练阶段').boundingBox();

@@ -527,7 +527,11 @@ export default function App() {
           label="样本吞吐"
           value={number(recent?.sps as number)}
           unit="/ 秒"
-          hint="实际训练消费速度"
+          hint={
+            compute?.supervised_fraction == null
+              ? '实际训练消费速度'
+              : `本次有效 ${number(compute.supervised_per_second, 1)}/秒 · ${number(compute.supervised_fraction * 100, 1)}%`
+          }
         />
         <Metric
           label="GPU / 显存"
