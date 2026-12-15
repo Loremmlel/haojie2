@@ -153,7 +153,7 @@ class Inference:
             self.packed_inputs = PackedInputs(self.device, self.config.inference_batch)
             self.outputs = [None, None]
         with self.profile.stage("inference.state.native_pack"):
-            tensors = self.packed_inputs.pack(batch)
+            tensors = self.packed_inputs.pack(batch, compact=self.graphs_enabled)
         self.profile.observe("state.batch", b)
         self.profile.observe("state.elements", d.entities)
         self.profile.observe("state.records", d.records)
@@ -203,7 +203,7 @@ class Inference:
                     real_entities=d.entities, real_records=d.records, real_pairs=d.pairs
                 )
             else:
-                result = model.evaluate(*tensors)
+                result = model.evaluate(*PackedInputs.expand(tensors))
         (entities, records), values, wdl = result
         with self.profile.stage("inference.state.return"):
             # 一次连续 D2H。编码表由 Rust 按行裁掉填充，边界行不保留策略表示。

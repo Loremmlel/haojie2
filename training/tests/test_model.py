@@ -526,6 +526,17 @@ class ModelTests(unittest.TestCase):
                 torch.testing.assert_close(got_aux, ref_aux, atol=1e-2, rtol=1e-2)
                 torch.testing.assert_close(got_ctx[0], ref_ctx[0], atol=1e-2, rtol=1e-2)
                 torch.testing.assert_close(got_ctx[1], ref_ctx[1], atol=1e-2, rtol=1e-2)
+                # 相同实体宽度直接写图缓冲，跨宽度退回稠密复制。后一波空索引清掉前一波关系。
+                dense = tensors[7]
+                for stride in (11, None):
+                    indices = torch.arange(0, b*n*n, stride, device=device) if stride else torch.empty(
+                        0, dtype=torch.long, device=device
+                    )
+                    features = dense.view(-1, 16)[indices, 8:]
+                    sparse = tensors[:7] + (dense[..., :8].contiguous(), indices, features)
+                    expected = graphs.evaluate(PackedInputs.expand(sparse), bucket)
+                    actual = graphs.evaluate(sparse, bucket)
+                    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
             self.assertEqual(len(graphs.buckets), 2)
             evicted = graph_inputs(gen, 16, 32, 32, mark_records=True)
             self.assertIsNone(graphs.evaluate(evicted, (16, 32, 32)))

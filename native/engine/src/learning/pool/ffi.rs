@@ -157,7 +157,7 @@ pub unsafe extern "C" fn hc_pool_take_slot(
 }
 
 /// # Safety
-/// 输出矩阵按 [B, 4+(N+M)×32] 连续存放，head 为推理版本的存活只读句柄。
+/// 输出矩阵按 [B, 4+66×N+32×M] 连续存放，head 为推理版本的存活只读句柄。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hc_pool_reply_states(
     pool: *const Pool,

@@ -97,16 +97,26 @@ class PackedInputs:
         self.views = [{}, {}]
 
     @staticmethod
-    def expand(tensors, links):
-        # 与离线编码和训练完全相同的稠密表。只在传输时压缩，不增加图桶维度。
-        from torch.nn.functional import pad
+    def expand(tensors, out=None):
+        # 稀疏下标按原批次的 N×N 跨度排列。宽度相同才可直接写入静态图输入。
+        if len(tensors) == 8:
+            return tensors
         geometry, index, features = tensors[7:]
-        relations = pad(geometry, (0, RELATION_WIDTH - 8))
-        if links:
-            relations.view(-1, RELATION_WIDTH)[:, 8:].index_copy_(0, index[:links], features[:links])
-        return tensors[:7] + (relations,)
+        if out is None:
+            out = geometry.new_empty((*geometry.shape[:-1], RELATION_WIDTH))
+        out[..., :8].copy_(geometry)
+        out[..., 8:].zero_()
+        if index.numel():
+            out.view(-1, RELATION_WIDTH)[:, 8:].index_copy_(0, index, features)
+        return tensors[:7] + (out,)
 
-    def pack(self, batch):
+    def pack(self, batch, *, compact=False):
+        tensors = self._pack(batch)
+        links = batch.desc.links
+        rows = tensors[:8] + (tensors[8][:links], tensors[9][:links])
+        return rows if compact else self.expand(rows)
+
+    def _pack(self, batch):
         import torch
 
         b, d, slot = batch.count, batch.desc, batch.slot
@@ -119,7 +129,7 @@ class PackedInputs:
             host, buffers, device, tensors = cached
             pool.check(pool.lib.hc_pool_pack(pool.handle, slot, buffers, len(buffers)))
             device.copy_(host, non_blocking=True)
-            return self.expand(tensors, d.links)
+            return tensors
         if key not in self.layout:
             bf, mask, ids = torch.bfloat16, torch.bool, torch.long
             layout = (
@@ -170,7 +180,7 @@ class PackedInputs:
             if len(self.views[slot]) >= 512:
                 self.views[slot].pop(next(iter(self.views[slot])))
             self.views[slot][key] = host, buffers, device, tensors
-        return self.expand(tensors, d.links)
+        return tensors
 
 
 class StateBatch:

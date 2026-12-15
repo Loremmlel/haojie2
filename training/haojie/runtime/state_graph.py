@@ -8,6 +8,7 @@ import time
 import torch
 from ..profiling import GraphStats
 from ..native import RELATION_WIDTH
+from ..native_pool import PackedInputs
 from .storage import weight_storage
 
 
@@ -195,9 +196,13 @@ class StateGraphs:
             inputs[0][:b, :n],
             inputs[1][:b, :n],
             inputs[5][:b, :n],
-            inputs[7][:b, :n, :n],
         ]
-        srcs = [tensors[0], tensors[1], tensors[5], tensors[7]]
+        srcs = [tensors[0], tensors[1], tensors[5]]
+        if len(tensors) == 10 and n == bn:
+            PackedInputs.expand(tensors, inputs[7][:b])
+        else:
+            dsts.append(inputs[7][:b, :n, :n])
+            srcs.append(PackedInputs.expand(tensors)[7])
         if m:
             if b < bb or m < bm:
                 inputs[3].fill_(False)
