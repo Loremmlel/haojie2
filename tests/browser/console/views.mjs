@@ -29,7 +29,24 @@ const schema = JSON.parse(
 );
 const html = await readFile('training/haojie/web/index.html', 'utf8');
 const now = Date.now() / 1000;
+const deviceLoad = {
+  window_seconds: 60,
+  active_versions: 18,
+  resident_versions: 16,
+  cache_limit: 16,
+  history_games_active: 25,
+  cache_requests: 9640,
+  cache_misses: 26,
+  cache_evictions: 22,
+  cache_reload_ms: 32.8,
+  model_builds: 0,
+  model_build_ms: 0,
+  eval_share: 0.118,
+  eval_limit: 0.15,
+};
 const history = Array.from({ length: 120 }, (_, i) => ({
+  ...deviceLoad,
+  cache_misses: i === 119 ? 26 : 135,
   id: i + 1,
   t: now - (119 - i) * 5,
   policy: 3.4 - i * 0.012 + Math.sin(i * 2) * 0.22,
@@ -52,6 +69,7 @@ let state = {
   session: 'visual-fixture',
   config: schema.defaults,
   stats: {
+    device_load: deviceLoad,
     updates: 1840,
     memory: { private: 4.7 * 1024 ** 3, commit_free: 16.25 * 1024 ** 3 },
     compute: {
@@ -276,6 +294,10 @@ try {
     .waitFor();
   assert.match(await page.getByRole('row', { name: /截断局/ }).innerText(), /13\.25/);
   const monitor = page.getByRole('region', { name: '价值校准', exact: true });
+  const load = page.getByRole('region', { name: '推理与评测', exact: true });
+  assert.match(await load.innerText(), /缓存未命中 26/);
+  assert.match(await load.innerText(), /11\.8% \/ 15%/);
+  assert.match(await load.innerText(), /建模 0 次/);
   assert.match(await monitor.innerText(), /2\.5%/);
   assert.match(await monitor.innerText(), /-0\.015/);
   assert.match(await monitor.innerText(), /叶估值温度 1\.5/);
@@ -340,10 +362,12 @@ try {
   await page.keyboard.press('ArrowLeft');
   await page.locator('.chart-tooltip').waitFor();
   assert.equal(await page.locator('.cursor-line').count(), 4);
+  assert.match(await load.innerText(), /缓存未命中 135/);
   assert.equal(await page.locator('.chart-tooltip').count(), 1);
   await page.keyboard.press('Escape');
   assert.equal(await page.locator('.chart-tooltip').count(), 0);
   assert.equal(await page.locator('.cursor-line').count(), 0);
+  assert.match(await load.innerText(), /缓存未命中 26/);
   if (screenshotDir) {
     await mkdir(screenshotDir, { recursive: true });
     await page.screenshot({
@@ -355,6 +379,7 @@ try {
   await toggle.click();
   assert.equal(await toggle.getAttribute('aria-expanded'), 'true');
   await page.locator('#learning_rate').fill('0.0005');
+  await page.locator('#evaluation_share').fill('0.12');
   await page.locator('#deep_fraction').fill('0.03');
   await page.locator('#deep_final_fraction').fill('0.1');
   await page.locator('#critical_multiplier').fill('2');

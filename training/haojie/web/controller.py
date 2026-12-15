@@ -468,6 +468,7 @@ class Controller:
                 )
                 if fresh:
                     resources.update(self.rates)
+                    resources.update(self.stats.get("device_load", {}))
                     resources["replay"] = self.stats.get("replay_bytes", 0) / 1024**3
                     if self.stats.get("updates") != self.loss_update:
                         loss = self.stats.get("loss", {})

@@ -69,12 +69,15 @@ const clock = (t: number, seconds = false) =>
     ...(seconds ? { second: '2-digit' as const } : {}),
   });
 
-function readSample(samples: Sample[], target: number | null) {
+export function readSample<T extends { t: number }>(samples: (T | null)[], target: number | null) {
   if (target == null) {
-    for (let i = samples.length - 1; i >= 0; i--) if (samples[i]) return samples[i];
+    for (let i = samples.length - 1; i >= 0; i--) {
+      const item = samples[i];
+      if (item) return item;
+    }
     return;
   }
-  let best: Exclude<Sample, null> | undefined;
+  let best: T | undefined;
   for (const p of samples) {
     if (!p) continue;
     if (!best || Math.abs(p.t - target) < Math.abs(best.t - target)) best = p;

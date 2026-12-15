@@ -56,6 +56,7 @@ class Coordinator:
         )
         self.checkpoint_future = None
         self.rounds = SharedRounds(self.local, trainer.config)
+        self.load_window = deque([(started, {}, 0., 0)])
         self.evaluation = EvaluationSchedule(
             trainer.directory, trainer.config, self.rounds
         )
@@ -296,6 +297,7 @@ class Coordinator:
             active_games=len(self.active), queued_games=len(self.pending),
             course_active=sum(bool(g.get("course")) for g in self.active.values()),
         )
+        self.device_load(time.perf_counter())
         if "queue_seconds" in status:
             self.trainer.stats["inference_queue_seconds"] = (
                 self.initial.get("inference_queue_seconds", 0.0)
@@ -305,6 +307,33 @@ class Coordinator:
             self.trainer.stats["profile_native"] = status.get("profile")
             self.trainer.stats["profile_coordinator"] = self.profile.report()
         return status
+
+    def device_load(self, now):
+        # 只在状态快照时做差分，微批推理不生成历史样本。重启从新进程的零计数开始。
+        stats = self.trainer.stats
+        cache = stats["model_cache"]
+        seconds, batches = self.rounds.owner_seconds, self.rounds.batches
+        self.load_window.append((now, cache, seconds, batches))
+        while len(self.load_window) > 1 and self.load_window[1][0] <= now - 60:
+            self.load_window.popleft()
+        start, previous, spent, done = self.load_window[0]
+        duration = max(now - start, .001)
+        cfg = self.trainer.config
+
+        def delta(name):
+            return cache[name] - previous.get(name, 0)
+
+        stats["device_load"] = dict(
+            window_seconds=duration,
+            history_games_active=sum(g["opponent"] == "history" for g in self.active.values()),
+            active_versions=cache["active"], resident_versions=cache["resident"],
+            cache_limit=cfg.inference_model_limit, cache_requests=delta("requests"),
+            cache_misses=delta("misses"), cache_evictions=delta("evictions"),
+            cache_reload_ms=1000 * delta("reload_seconds"),
+            model_builds=delta("builds"), model_build_ms=1000 * delta("build_seconds"),
+            eval_batches=batches - done, eval_share=(seconds - spent) / duration,
+            eval_limit=cfg.evaluation_share,
+        )
 
     def finish_checkpoint(self, block=False):
         future = self.checkpoint_future
@@ -485,7 +514,7 @@ class Coordinator:
 
 def run(trainer):
     # 诊断只描述本次启动；恢复模型时不沿用上次运行的分段计数。
-    for key in ("profile_gpu", "profile_native", "profile_coordinator"):
+    for key in ("profile_gpu", "profile_native", "profile_coordinator", "model_cache", "device_load"):
         trainer.stats.pop(key, None)
     started = time.perf_counter()
     initial = trainer.initial

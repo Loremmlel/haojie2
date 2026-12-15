@@ -80,6 +80,7 @@ try {
   await page.locator('#deep_cost_limit').fill('0.48');
   await page.locator('#deep_floor').fill('0.01');
   await page.locator('#slow_search_fraction').fill('0.35');
+  await page.locator('#evaluation_share').fill('0.12');
   await page.getByRole('button', { name: '在线热应用' }).click();
   await wait(async () => {
     const s = await state();
@@ -89,6 +90,7 @@ try {
       s.config.deep_cost_limit === 0.48 &&
       s.config.deep_floor === 0.01 &&
       s.config.slow_search_fraction === 0.35 &&
+      s.config.evaluation_share === 0.12 &&
       s.run === before.run
     );
   }, '搜索比例在线生效');
@@ -137,6 +139,10 @@ try {
   assert.equal(final.config.deep_fraction, 0.03);
   assert.equal(final.config.deep_cost_limit, 0.48);
   assert.equal(final.config.deep_floor, 0.01);
+  assert.equal(final.config.evaluation_share, 0.12);
+  assert.equal(final.stats.device_load.eval_limit, 0.12);
+  assert.ok(final.stats.model_cache.builds > 0);
+  assert.ok(final.history.some((p) => p.active_versions > 0 && p.cache_requests > 0));
   assert.ok(final.stats.compute.encodes_per_command >= 1);
   if (process.platform === 'win32') {
     assert.ok(final.stats.memory.private > 0 && final.stats.memory.commit_free > 0);

@@ -470,6 +470,36 @@ class PipelineTests(unittest.TestCase):
                 row = command(pool)
                 self.assertEqual((row["slow"], row["deep"]), expected)
 
+    def test_device_load_reports_interval_counts_and_separate_version_pressure(self):
+        from training.haojie.runtime.pipeline import Coordinator
+
+        with tempfile.TemporaryDirectory() as tmp:
+            trainer = Trainer(tmp, tiny_trainer_config())
+            coord = Coordinator(trainer, Mock(), 0.)
+            self.addCleanup(coord.checkpoint_writer.shutdown)
+            coord.active = {i: {"opponent": "history"} for i in range(5)}
+            cache = dict(requests=10, misses=3, evictions=1, builds=2, build_seconds=.025,
+                         reload_seconds=.04, active=3, resident=2)
+            trainer.stats["model_cache"] = cache
+            coord.rounds.owner_seconds = .75
+            coord.device_load(5.)
+            first = trainer.stats["device_load"]
+            self.assertAlmostEqual(first["eval_share"], .15)
+            self.assertEqual(first["model_build_ms"], 25)
+            self.assertEqual(first["history_games_active"], 5)
+            self.assertEqual(first["active_versions"], 3)
+            trainer.stats["model_cache"] = dict(cache, requests=50, misses=5, reload_seconds=.05)
+            coord.rounds.batches = 48
+            coord.rounds.owner_seconds = 6.75
+            coord.device_load(65.)
+            recent = trainer.stats["device_load"]
+            self.assertAlmostEqual(recent["eval_share"], .1)
+            self.assertEqual(recent["eval_batches"], 48)
+            self.assertEqual(recent["cache_requests"], 40)
+            self.assertEqual(recent["cache_misses"], 2)
+            self.assertEqual(recent["model_builds"], 0)
+            self.assertAlmostEqual(recent["cache_reload_ms"], 10)
+
     def test_read_controls_leave_waves_running_and_release_waits_for_callbacks(self):
         pool, ex, waves = Mock(), Mock(), Mock()
         local = Local(pool)

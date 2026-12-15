@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Chart, number, type Point, type Series } from './charts';
+import { Chart, number, readSample, type Point, type Series } from './charts';
+import { DeviceLoad } from './DeviceLoad';
 import { Evaluation, type EvaluationStatus } from './Evaluation';
 import { ValueMonitor } from './ValueMonitor';
 
@@ -301,6 +302,11 @@ export default function App() {
         ? stat.memory.commit_free / 1024 ** 3
         : null;
   const compute = stat.compute;
+  const cursorTime =
+    sharedCursor && recent && activePoints.length
+      ? activePoints[0].t + sharedCursor.value * Math.max(1, recent.t - activePoints[0].t)
+      : null;
+  const load = cursorTime == null ? stat.device_load : readSample(activePoints, cursorTime);
   const shares: number[] = compute?.shares ?? [];
   const hasCosts = shares.some((f) => f > 0);
   const curriculum = !creating && stat.curriculum;
@@ -607,6 +613,7 @@ export default function App() {
         </main>
 
         <section className="overview-pane" aria-label="回放、价值监控、评测与运行记录">
+          {stat.device_load && <DeviceLoad sample={load} cursorTime={cursorTime} />}
           {stat.replay_sources && (
             <section className="evaluation replay-card" aria-labelledby="replay-heading">
               <div className="evaluation-heading">
