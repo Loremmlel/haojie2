@@ -42,6 +42,10 @@ training/.venv/Scripts/python.exe -B -m training.haojie web --port 8765
 
 学习率默认按 0、10 万、30 万更新分段为 3e-4、1e-4、3e-5。热更新改基础值，`--lr-decay 0` 使用常量。`--consistency-weight 0.05` 控制在途两 ply 一致性，0 关闭。监控 `curriculum`、`fast_commands`、`local_commands`、`deep_commands`、`proven_wins`、`tactical_comparisons`、`course_completed`、`full_completed`、`endgame_completed`、`truncated`、`policy_positions`、`loss`、`effective_lr`、`compute`、`cuda_graphs.state` 与 `cuda_peak_reserved_bytes`。短跑数据见[本机验收](../docs/ai/STATUS.md)。
 
+冻结推理缓存默认 `--inference-model-limit 16`，按需建槽，版本切换时复用网络和连续权重缓冲。归档数量可以超过槽数。先看训练台“推理与评测”，若活跃版本持续超过驻留上限且每分钟换入耗时明显，再按显存余量在线增大上限。
+
+训练期间手工 AI 和历史模型评测共用 `--evaluation-share 0.15` 的设备执行线程时间预算，可在线改为 0.01–1。降低占比会延长评测用时，每局搜索预算不变。设为 1 取消限速，`--evaluation-seconds 0` 关闭新一轮定时手工评测。独立评测和停训后交接的轮次不限速。
+
 ## 保存与评测
 
 默认每 600 秒写入一次检查点。旧训练目录原默认的 3600 秒在继续时自动迁移。通过训练台启动的 CUDA 训练支持[无人值守恢复](../docs/ai/TRAINING-WEB.md)。明确的 CUDA 故障或设备任务卡死后，控制服务等待 60 秒，在独立进程中检查保存点和 GPU，通过后自动续训。每个目录一小时内最多两次，可在控制台取消。关闭浏览器不影响恢复，须保持控制服务运行。单独调用 `run` 只负责保护退出。
