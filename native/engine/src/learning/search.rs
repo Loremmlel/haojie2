@@ -9,7 +9,7 @@ use super::{
 };
 use crate::model::Command;
 use indexmap::IndexMap;
-pub(crate) use repetition::{Repetitions, repetition_key};
+pub(crate) use repetition::{DeathProjection, Repetitions, repetition_key};
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,

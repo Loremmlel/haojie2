@@ -550,22 +550,57 @@ pub struct PublicKey<'a> {
 }
 impl Canonical for PublicKey<'_> {
     fn write(&self, out: &mut dyn Sink) {
-        self.state
-            .write_fields(out, Some((self.viewer, self.serial)), &self.state.turns);
+        self.state.write_fields(
+            out,
+            Some((self.viewer, self.serial)),
+            &self.state.turns,
+            &self.state.deaths,
+        );
     }
 }
 impl Canonical for State {
     fn write(&self, out: &mut dyn Sink) {
-        self.write_fields(out, None, &self.turns);
+        self.write_fields(out, None, &self.turns, &self.deaths);
     }
 }
 impl State {
-    pub(crate) fn repetition_bytes(&self, turns: &BTreeMap<String, f64>) -> Vec<u8> {
+    pub(crate) fn repetition_bytes(
+        &self,
+        turns: &BTreeMap<String, f64>,
+        deaths: &dyn Canonical,
+    ) -> Vec<u8> {
         let mut out = Vec::new();
-        self.write_fields(&mut out, None, turns);
+        self.write_fields(&mut out, None, turns, deaths);
         out
     }
-    fn write_fields(&self, out: &mut dyn Sink, view: Option<(usize, u64)>, turns: &dyn Canonical) {
+    // 阵亡记录只投影顶层数值 ply。嵌套值、未知字段和旧记录沿用原 JSON 规范顺序。
+    pub(crate) fn write_death_records(&self, out: &mut dyn Sink, project: impl Fn(f64) -> f64) {
+        size(out, 4, self.deaths.len());
+        for record in self.deaths.iter() {
+            let Some(fields) = record.as_object() else {
+                record.write(out);
+                continue;
+            };
+            size(out, 5, fields.len());
+            for (key, value) in fields {
+                key.write(out);
+                if key == "ply"
+                    && let Some(t) = value.as_f64()
+                {
+                    project(t).write(out);
+                } else {
+                    value.write(out);
+                }
+            }
+        }
+    }
+    fn write_fields(
+        &self,
+        out: &mut dyn Sink,
+        view: Option<(usize, u64)>,
+        turns: &dyn Canonical,
+        deaths: &dyn Canonical,
+    ) {
         let serial = view.map_or(self.serial, |v| v.1);
         let rows = if view.is_some() {
             self.live_rows()
@@ -610,7 +645,7 @@ impl State {
                 field("bases", &self.bases),
                 field("bonus", &self.bonus),
                 optional("clockFrames", &self.clock_frames),
-                field("deaths", &self.deaths),
+                ("deaths", Some(deaths)),
                 field("deployRows", &*rows),
                 field("hands", &self.hands),
                 field("hazards", &self.hazards),

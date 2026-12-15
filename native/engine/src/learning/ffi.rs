@@ -10,7 +10,7 @@ use crate::{
 use serde_json::{Value, json};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::{
-    cell::OnceCell,
+    cell::{OnceCell, RefCell},
     collections::BTreeMap,
     panic::{AssertUnwindSafe, catch_unwind},
     rc::Rc,
@@ -168,6 +168,7 @@ pub struct Host {
     pub(super) catalog: Catalog,
     kinds: encoding::KindIds,
     positions: BTreeMap<u64, Position>,
+    deaths: RefCell<super::search::DeathProjection>,
     next: u64,
     tensor: Vec<f32>,
     response: Vec<u8>,
@@ -208,6 +209,7 @@ impl Host {
             kinds: encoding::kind_ids(&catalog),
             catalog,
             positions: BTreeMap::from([(0, Position::new(state)?)]),
+            deaths: RefCell::default(),
             next: 1,
             tensor: vec![],
             response: vec![],
@@ -395,9 +397,9 @@ impl Host {
 
     pub fn repetition_key(&self, id: u64) -> Result<u128, String> {
         let p = self.positions.get(&id).ok_or("重复检测的局面不存在")?;
-        Ok(*p
-            .repetition
-            .get_or_init(|| super::search::repetition_key(&p.public)))
+        Ok(*p.repetition.get_or_init(|| {
+            super::search::repetition_key(&p.public, &mut self.deaths.borrow_mut())
+        }))
     }
 
     pub fn restore(&mut self, snapshot: &Value) -> Result<Info, String> {

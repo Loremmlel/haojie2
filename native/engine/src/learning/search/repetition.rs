@@ -1,10 +1,12 @@
 //! 保留最近正式落子的公开局面，跨单方回合识别无进展回环。
+use crate::canonical::{Canonical, Sink};
 use crate::learning::ffi::repetition_digest;
-use crate::model::{Effect, Unit};
+use crate::model::{Effect, State, Unit};
 use crate::runtime::PublicPosition;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
+use std::rc::{Rc, Weak};
 
 fn remaining(stamp: f64, now: f64) -> f64 {
     (stamp - now).max(0.)
@@ -70,61 +72,38 @@ fn normalize_unit(u: &mut Unit, ply: f64, turns: &[f64; 3], deployments: &[f64])
     }
 }
 
-// 仅遍历本进程 canonical 刚写出的类型化字节。按结构跳过嵌套值，不能搜索字段名，
-// 否则单位快照里的同名 ply 或字符串会被误改。只改键的临时缓冲，公开记录保持共享。
-fn size(bytes: &[u8]) -> usize {
-    u64::from_le_bytes(bytes[1..9].try_into().unwrap()) as usize
+// 每局只保留最近一份投影。弱引用不保活试走分支；写时分离或原列表释放后必定失效。
+#[derive(Default)]
+pub(crate) struct DeathProjection {
+    source: Weak<Vec<Rc<Value>>>,
+    ply: f64,
+    bytes: Vec<u8>,
 }
 
-fn skip(bytes: &[u8]) -> usize {
-    match bytes[0] {
-        0 => 1,
-        1 => 2,
-        2 => 9,
-        3 => 9 + size(bytes),
-        tag @ (4 | 5) => {
-            let mut offset = 9;
-            for _ in 0..size(bytes) * if tag == 5 { 2 } else { 1 } {
-                offset += skip(&bytes[offset..]);
-            }
-            offset
-        }
-        _ => unreachable!("未知的规范编码类型"),
-    }
-}
-
-fn field(bytes: &[u8], name: &[u8]) -> Option<usize> {
-    if bytes[0] != 5 {
-        return None;
-    }
-    let mut offset = 9;
-    for _ in 0..size(bytes) {
-        let end = offset + skip(&bytes[offset..]);
-        if &bytes[offset + 9..end] == name {
-            return Some(end);
-        }
-        offset = end + skip(&bytes[end..]);
-    }
-    None
-}
-
-fn project_deaths(bytes: &mut [u8], ply: f64) {
-    let start = field(bytes, b"deaths").expect("公开局面有阵亡记录表");
-    let mut offset = start + 9;
-    for _ in 0..size(&bytes[start..]) {
-        let record = &mut bytes[offset..];
-        if let Some(at) = field(record, b"ply")
-            && record[at] == 2
+impl DeathProjection {
+    fn project(&mut self, s: &State) -> &Self {
+        if self.ply != s.ply
+            || self
+                .source
+                .upgrade()
+                .is_none_or(|v| !Rc::ptr_eq(&v, &s.deaths))
         {
-            let value = &mut record[at + 1..at + 9];
-            let age = (ply - f64::from_le_bytes(value.try_into().unwrap())).min(5.);
-            value.copy_from_slice(&(if age == 0. { 0. } else { age }).to_le_bytes());
+            self.bytes.clear();
+            s.write_death_records(&mut self.bytes, |t| (s.ply - t).min(5.));
+            self.source = Rc::downgrade(&s.deaths);
+            self.ply = s.ply;
         }
-        offset += skip(record);
+        self
     }
 }
 
-pub(crate) fn repetition_key(view: &PublicPosition) -> u128 {
+impl Canonical for DeathProjection {
+    fn write(&self, out: &mut dyn Sink) {
+        out.put(&self.bytes);
+    }
+}
+
+pub(crate) fn repetition_key(view: &PublicPosition, deaths: &mut DeathProjection) -> u128 {
     let state = view.position();
     let ply = state.ply;
     let turns = [0., state.turn(1), state.turn(2)];
@@ -181,16 +160,13 @@ pub(crate) fn repetition_key(view: &PublicPosition) -> u128 {
         let offset = state.unit(&m.source_id).map_or(0., |u| u.offset);
         m.due = remaining(m.due, ply + offset);
     }
-    let mut bytes = public.repetition_bytes(&relevant_turns);
-    if !public.deaths.is_empty() {
-        project_deaths(&mut bytes, ply);
-    }
+    // 仅复用重复键的字段字节，仍完整拼回旧格式并一次性送入两个摘要。
+    let bytes = public.repetition_bytes(&relevant_turns, deaths.project(state));
     repetition_digest(&bytes)
 }
 
 #[test]
 fn death_projection_matches_normalized_records_byte_for_byte() {
-    use std::rc::Rc;
     let (_, mut state) = crate::runtime::play_state(17);
     let mut deaths: Vec<_> = (0..240)
         .map(|i| {
@@ -198,17 +174,51 @@ fn death_projection_matches_normalized_records_byte_for_byte() {
             "extra":[{"ply":19}, null, true], "unit":{"ply":42}}))
         })
         .collect();
-    deaths.extend([Rc::new(json!({})), Rc::new(json!({"ply":"unknown"}))]);
+    deaths.extend([
+        Rc::new(json!({})),
+        Rc::new(json!({"ply":"unknown"})),
+        Rc::new(json!({"ply":null})),
+        Rc::new(json!([{"ply":23}])),
+        Rc::new(json!(null)),
+    ]);
     state.deaths = Rc::new(deaths);
+    // 非重复键仍逐字段写入。与普通阵亡表逐段对照，覆盖对象、扩展字段和旧记录。
+    #[derive(Default)]
+    struct Segments(Vec<Vec<u8>>);
+    impl Sink for Segments {
+        fn put(&mut self, bytes: &[u8]) {
+            self.0.push(bytes.to_vec());
+        }
+    }
+    let (mut original, mut projected) = (Segments::default(), Segments::default());
+    state.deaths.write(&mut original);
+    state.write_death_records(&mut projected, |t| t);
+    assert!(original.0 == projected.0);
     let turns = Default::default();
-    let mut bytes = state.repetition_bytes(&turns);
-    project_deaths(&mut bytes, 238.);
-    let mut expected = state.fork();
-    for d in Rc::make_mut(&mut expected.deaths) {
-        map_time(Rc::make_mut(d).get_mut("ply"), |t| (238. - t).min(5.));
+    let mut cache = DeathProjection::default();
+    let mut check = |state: &State| {
+        let bytes = state.repetition_bytes(&turns, cache.project(state));
+        let mut expected = state.fork();
+        for d in Rc::make_mut(&mut expected.deaths) {
+            map_time(Rc::make_mut(d).get_mut("ply"), |t| (state.ply - t).min(5.));
+        }
+        assert!(bytes == expected.repetition_bytes(&turns, &expected.deaths));
+    };
+    for ply in [238., 238., 239., 244., 238.] {
+        state.ply = ply;
+        check(&state);
     }
     assert_eq!(state.deaths[1]["ply"], 1);
-    assert!(bytes == expected.repetition_bytes(&turns));
+    let mut branch = state.fork();
+    Rc::make_mut(&mut Rc::make_mut(&mut branch.deaths)[1])["revived"] = json!(false);
+    check(&branch);
+    check(&state);
+    drop(branch);
+    // 某分支只有一个强引用时，make_mut 也必须使旧投影失效。
+    Rc::make_mut(&mut state.deaths).remove(0);
+    check(&state);
+    state.deaths = Rc::default();
+    check(&state);
 }
 
 #[derive(Default, Clone, Deserialize, Serialize)]
