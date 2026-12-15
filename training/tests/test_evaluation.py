@@ -16,6 +16,7 @@ import torch
 
 from training.haojie.evaluation import (
     FrozenNetworks,
+    PairScores,
     average_recent_weights,
     evaluate,
     load,
@@ -29,7 +30,7 @@ from training.haojie.evaluation import (
 )
 from training.haojie.native import Environment
 from training.haojie.model import Network
-from training.haojie.runtime.config import Config
+from training.haojie.runtime.config import Config, SEARCH_VERSION
 from training.haojie.runtime.gpu import Local
 from training.haojie.runtime.evaluation import (
     EvaluationSchedule,
@@ -197,7 +198,8 @@ class EvaluationTests(unittest.TestCase):
         self.assertEqual(len({r["replay"] for r in results}), len(results))
         self.assertFalse(list(job.glob("*.tmp")))
         for result in results:
-            self.assertEqual(result["search_version"], "v9.4")
+            self.assertEqual(result["search_version"], SEARCH_VERSION)
+            self.assertEqual(result["depth"], 2)
             self.assertNotIn("commands", result)
             self.assertEqual(result["truncation"], "command_limit")
             with gzip.open(job / result["replay"], "rt", encoding="utf-8") as stream:
@@ -255,6 +257,12 @@ class EvaluationTests(unittest.TestCase):
                 self.assertEqual(first[0]["value_temperature"], 1.25)
                 self.check_replays(job, first)
                 self.assertEqual(read_evaluation(directory)["state"], "stopped")
+                manifest = json.loads((job / "round.json").read_text(encoding="utf-8"))
+                for changed in (dict(depth=3), dict(seed=9), dict(max_commands=4), dict(simulations=1)):
+                    atomic_json(job / "round.json", {**manifest, **changed})
+                    with self.assertRaisesRegex(ValueError, "清单不一致"):
+                        evaluate_round(job, shared)
+                atomic_json(job / "round.json", manifest)
                 # 仅手动指定目录时才允许继续冻结局。
                 self.assertTrue(evaluate_round(job, shared))
                 results = read_evaluation(directory)["results"]
@@ -369,6 +377,7 @@ class EvaluationTests(unittest.TestCase):
                     format="haojie-selfplay-training-v9",
                     config={},
                     stats={"updates": 5},
+                    pool=[dict(version=v) for v in range(1, 6)],
                     model=weights,
                 ),
                 root / "checkpoint.pt",
@@ -393,6 +402,27 @@ class EvaluationTests(unittest.TestCase):
             for invalid in (0, 6):
                 with self.assertRaises(ValueError):
                     average_recent_weights(root, root / "unused.pt", invalid)
+            # 模型 4 属于已回滚的分支；模型 3 缺失时也不能退回去读 4。
+            saved = torch.load(root / "checkpoint.pt", weights_only=True)
+            saved["pool"] = [dict(version=3)]
+            torch.save(saved, root / "checkpoint.pt")
+            self.assertEqual(average_recent_weights(root, root / "current.pt", 2), [3, 5])
+            (root / "models" / "model-00000003.pt").unlink()
+            with self.assertRaises(FileNotFoundError):
+                average_recent_weights(root, root / "missing.pt", 2)
+            self.assertFalse((root / "missing.pt").exists())
+
+    def test_invalid_budgets_fail_before_loading_or_freezing(self):
+        base = dict(games=2, depth=2, simulations=16, max_commands=100, seconds=0, seed=7,
+                    device="cpu", value_temperature=1.5)
+        with patch("training.haojie.evaluation.device_for_bf16") as device:
+            for field, value in (("games", 3), ("seconds", -1), ("seconds", float("nan")),
+                                 ("simulations", 0), ("max_commands", 0), ("depth", 1)):
+                with self.subTest(field=field), self.assertRaises(ValueError):
+                    evaluate(SimpleNamespace(**{**base, field: value}))
+            device.assert_not_called()
+        with self.assertRaisesRegex(ValueError, "两个单方回合"):
+            list(play_frozen_pairs([], [{}], "cpu", 1, 1, 2, 30))
 
     def test_timed_pairs_preserve_real_commands_and_unfinished_results(self):
         torch.set_num_threads(1)
@@ -463,11 +493,13 @@ class EvaluationTests(unittest.TestCase):
                 schedule.enqueue(entries)
                 for queued in schedule.preparing:
                     queued.result()
-            schedule.close()
             self.assertEqual(shared.launch.call_count, 2)
             current = read_evaluation(directory, "history-evaluations")
             self.assertEqual((current["version"], current["opponents"], current["pending"]), (32, [16], 2))
             self.assertEqual((current["simulations"], current["depth"]), (3, 7))
+            schedule.publish({**current, "state": "running"})
+            self.assertEqual(read_evaluation(directory, "history-evaluations")["pending"], 1)
+            schedule.close()
             for path in models.iterdir():
                 path.unlink()
             job = shared.launch.call_args.args[0]
@@ -534,7 +566,7 @@ class EvaluationTests(unittest.TestCase):
                              for c in shared.launch.call_args_list]
                 self.assertNotEqual(manifests[0]["seed"], manifests[1]["seed"])
                 self.assertEqual([m["simulations"] for m in manifests], [16,16])
-                self.assertTrue(all(m["search_version"] == "v9.4" for m in manifests))
+                self.assertTrue(all(m["search_version"] == SEARCH_VERSION for m in manifests))
             finally:
                 schedule.close()
 
@@ -561,6 +593,41 @@ class EvaluationTests(unittest.TestCase):
         self.assertEqual(score["medium"]["errors"], 1)
         self.assertEqual(score["hard"]["pairs"], 1)
         self.assertEqual(score["hard"]["draws"], 1)
+
+    def test_incremental_score_requires_exactly_one_valid_mirror(self):
+        a, b = list(paired_games(136, 2, ("easy",)))
+        first, second = dict(a, winner=1), dict(b, winner="draw")
+        scores = PairScores(["easy"], [second])
+        scores.add(first)
+        self.assertEqual((scores.counts["easy"]["wins"], scores.counts["easy"]["draws"]), (1, 1))
+        scores.add(first)
+        self.assertEqual(scores.counts["easy"], dict(
+            pairs=0, wins=0, losses=0, draws=0, errors=0, unknown=0))
+        self.assertEqual(paired_summary([first, dict(second, seed=0)])["easy"]["pairs"], 0)
+
+    def test_bad_status_does_not_reset_round_numbers_or_block_training(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "evaluations"
+            for index in [3, 6, 7]:
+                job = root / f"round-{index}"
+                job.mkdir(parents=True)
+                atomic_json(job / "round.json", dict(round_index=index))
+            (job / "round.json").write_text("invalid", encoding="utf-8")
+            (root / "status.json").write_text("{", encoding="utf-8")
+            self.assertEqual(read_evaluation(directory)["state"], "failed")
+            schedule = EvaluationSchedule(directory, Config(), Mock())
+            self.addCleanup(schedule.close)
+            self.assertEqual(schedule.round_index, 6)
+
+    def test_running_history_status_reads_only_committed_rows(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "history-evaluations"
+            job = root / "round-1"
+            job.mkdir(parents=True)
+            atomic_json(root / "status.json", dict(state="running", completed=1, round=job.name))
+            (job / "results.jsonl").write_text('{"seed":71}\n{"seed":', encoding="utf-8")
+            status = read_evaluation(directory, "history-evaluations")
+            self.assertEqual(status["results"], [{"seed": 71}])
 
     def test_async_snapshot_no_overlap_and_failure_isolation(self):
         with tempfile.TemporaryDirectory() as directory:

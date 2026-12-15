@@ -15,7 +15,7 @@ from .native_pool import NativePool
 from .profiling import Profile
 from .runtime.compute import Inference
 from .runtime.config import CHECKPOINT_FORMAT, SEARCH_VERSION, Config
-from .runtime.evaluation import SCHEDULED_OPPONENTS, round_status
+from .runtime.evaluation import SCHEDULED_OPPONENTS, read_evaluation, round_status
 from .runtime.storage import atomic_json, replace_saved_file
 
 
@@ -54,11 +54,8 @@ def average_recent_weights(directory, output, count=4):
     if type(count) is not int or count < 1:
         raise ValueError("平均份数须为正整数")
     latest = saved["stats"]["updates"]
-    history = {}
-    for path in sorted((directory / "models").glob("model-*.pt")):
-        version = path.stem.removeprefix("model-")
-        if version.isdigit() and int(version) < latest:
-            history.setdefault(int(version), path)
+    # 故障回退后磁盘可能保留未提交分支的归档，只沿当前检查点的对手池选取。
+    history = {e["version"] for e in saved.get("pool", ()) if e["version"] < latest}
     versions = [*sorted(history), latest][-count:]
     if len(versions) != count:
         raise ValueError(f"平均 {count} 份权重需要此前 {count - 1} 个历史版本")
@@ -66,7 +63,9 @@ def average_recent_weights(directory, output, count=4):
 
     def snapshots():
         for version in versions:
-            weights = current if version == latest else read_weights(history[version])
+            weights = current if version == latest else read_weights(
+                directory / "models" / f"model-{version:08d}.pt"
+            )
             if weights.keys() != current.keys():
                 raise ValueError("所选历史版本的模型结构不同")
             for name, value in weights.items():
@@ -98,9 +97,13 @@ def average_recent_weights(directory, output, count=4):
     return versions
 
 
-def paired_games(seed, games=4, difficulties=SCHEDULED_OPPONENTS):
-    if games <= 0 or games % 2:
+def _check_games(games):
+    if type(games) is not int or games <= 0 or games % 2:
         raise ValueError("评测局数须为正偶数，保证配对换边")
+
+
+def paired_games(seed, games=4, difficulties=SCHEDULED_OPPONENTS):
+    _check_games(games)
     rng = np.random.default_rng(seed)
     for difficulty in difficulties:
         for pair in range(games // 2):
@@ -111,42 +114,52 @@ def paired_games(seed, games=4, difficulties=SCHEDULED_OPPONENTS):
                 )
 
 
+class PairScores:
+    """每收到一局只更新所在镜像对。第三条重复记录使原来的完整对失效。"""
+
+    def __init__(self, opponents, results):
+        self.counts = {d: dict(pairs=0, wins=0, losses=0, draws=0, unknown=0, errors=0)
+                       for d in opponents}
+        self.mirrors = {}
+        for row in results:
+            self.add(row)
+
+    def add(self, row):
+        difficulty = row["difficulty"]
+        if difficulty not in self.counts:
+            return
+        counts = self.counts[difficulty]
+        if row.get("error"):
+            counts["errors"] += 1
+        elif row.get("winner") is None:
+            counts["unknown"] += 1
+        pair = self.mirrors.setdefault((difficulty, row["pair"]), [])
+        pair.append(row)
+        if len(pair) not in (2, 3):
+            return
+        left, right = pair[:2]
+        if ({left["learner"], right["learner"]} != {1, 2}
+                or left["seed"] != right["seed"]
+                or any(r.get("winner") is None or r.get("error") for r in (left, right))):
+            return
+        delta = 1 if len(pair) == 2 else -1
+        counts["pairs"] += delta
+        for game in (left, right):
+            winner = game["winner"]
+            key = "draws" if winner == "draw" else "wins" if winner == game["learner"] else "losses"
+            counts[key] += delta
+
+
 def paired_summary(results, opponents=SCHEDULED_OPPONENTS):
-    summary = {}
-    for difficulty in opponents:
-        rows = [r for r in results if r["difficulty"] == difficulty]
-        counts = dict(
-            pairs=0,
-            wins=0,
-            losses=0,
-            draws=0,
-            unknown=sum(r.get("winner") is None and not r.get("error") for r in rows),
-            errors=sum(bool(r.get("error")) for r in rows),
-        )
-        for pair in {r["pair"] for r in rows}:
-            mirror = [r for r in rows if r["pair"] == pair]
-            if (
-                len(mirror) != 2
-                or {r["learner"] for r in mirror} != {1, 2}
-                or len({r["seed"] for r in mirror}) != 1
-                or any(r.get("winner") is None or r.get("error") for r in mirror)
-            ):
-                continue
-            counts["pairs"] += 1
-            for row in mirror:
-                counts[
-                    (
-                        "draws"
-                        if row["winner"] == "draw"
-                        else "wins" if row["winner"] == row["learner"] else "losses"
-                    )
-                ] += 1
-        summary[difficulty] = counts
-    return summary
+    return PairScores(opponents, results).counts
 
 
 def history_summary(results, opponents, games):
-    summary = paired_summary(results, [str(v) for v in opponents])
+    return _history_scores(paired_summary(results, map(str, opponents)), games)
+
+
+def _history_scores(summary, games):
+    summary = {key: dict(score) for key, score in summary.items()}
     for score in summary.values():
         n = score["pairs"] * 2
         rate = (score["wins"] + score["draws"] / 2) / n if n else None
@@ -225,10 +238,7 @@ def play_frozen_pairs(
     value_temperature=Config.value_temperature,
 ):
     """并行推进固定镜像局。同一公开局面的两边共用预算，截止时逐局保留棋谱与未知结果。"""
-    if (
-        not fixtures
-        or min(seconds, max_commands, simulations, depth, parallel_games) <= 0
-    ):
+    if not fixtures or not seconds > 0 or type(parallel_games) is not int or parallel_games <= 0:
         raise ValueError("限时换边验收需要正的局数、时间、深度与预算")
     waiting = deque(enumerate(fixtures))
     slots = min(parallel_games, len(fixtures))
@@ -243,6 +253,7 @@ def play_frozen_pairs(
         value_temperature=value_temperature,
         max_commands=max_commands,
     )
+    config.validate()
 
     inference = FrozenNetworks(config, models, shared is not None)
     active, done = {}, 0
@@ -409,7 +420,7 @@ def _review_move(record):
     return move
 
 
-def evaluate_round(directory, shared=None):
+def evaluate_round(directory, shared=None, publish=None):
     directory = Path(directory)
     manifest = json.loads((directory / "round.json").read_text(encoding="utf-8"))
     history = manifest.get("kind") == "history"
@@ -428,7 +439,29 @@ def evaluate_round(directory, shared=None):
     def game_key(row):
         return row["difficulty"], row["pair"], row["learner"]
 
-    finished = {game_key(r) for r in status["results"]}
+    # 先核对既有账本，避免把不同预算、对手或种子的单局合成完整镜像对。
+    depth = manifest.get("depth", Config.depth)
+    _check_games(manifest["games"])
+    Config(device=manifest["device"], seed=manifest["seed"], depth=depth,
+           simulations=manifest["simulations"], max_commands=manifest["max_commands"],
+           value_temperature=temperature).validate()
+    fixtures = list(paired_games(manifest["seed"], manifest["games"], tuple(map(str, opponents))))
+    seeds = {game_key(row): row["seed"] for row in fixtures}
+    finished = set()
+    for result in status["results"]:
+        key = game_key(result)
+        if (key in finished or key not in seeds or result["seed"] != seeds[key]
+                or result["version"] != manifest["version"]
+                or result["simulations"] != manifest["simulations"]
+                or result.get("depth", depth) != depth
+                or result.get("max_commands", manifest["max_commands"]) != manifest["max_commands"]):
+            raise ValueError("评测账本与本轮清单不一致，不能补写对局")
+        finished.add(key)
+    scores = PairScores(map(str, opponents), status["results"])
+    latest = None if shared else read_evaluation(directory.parent.parent, directory.parent.name)
+    # 手工补赛只更新指定轮次，保留后续轮次的对外状态。
+    update_root = (not latest or latest.get("round") == directory.name
+                   or latest.get("started_at", 0) <= manifest["started_at"])
     logs = {}
 
     def log_move(row, record):
@@ -445,17 +478,22 @@ def evaluate_round(directory, shared=None):
 
     def report():
         status["summary"] = (
-            history_summary(status["results"], opponents, manifest["games"])
-            if history
-            else paired_summary(status["results"])
+            _history_scores(scores.counts, manifest["games"]) if history else scores.counts
         )
-        atomic_json(directory / "status.json", status)
-        atomic_json(directory.parent / "status.json", status)
+        # 历史评测可能有上千局。运行中只发布账本已提交行数，结束后保留完整快照。
+        snapshot = ({k: v for k, v in status.items() if k != "results"}
+                    if history and status["state"] == "running" else status)
+        atomic_json(directory / "status.json", snapshot)
+        if publish is not None:
+            publish(snapshot)
+        elif update_root:
+            atomic_json(directory.parent / "status.json", snapshot)
 
     def write_result(output, row, result):
         record = {k: v for k, v in row.items() if k not in ("left", "right")}
         record.update(
             result, version=manifest["version"], simulations=manifest["simulations"],
+            depth=depth, max_commands=manifest["max_commands"],
             value_temperature=temperature,
             search_version=SEARCH_VERSION,
         )
@@ -472,6 +510,7 @@ def evaluate_round(directory, shared=None):
         output.write(json.dumps(record) + "\n")
         output.flush()
         status["results"].append(record)
+        scores.add(record)
         status["completed"] += 1
         report()
 
@@ -488,7 +527,7 @@ def evaluate_round(directory, shared=None):
         index = {str(v): i + 1 for i, v in enumerate(opponents)}
         rows = [
             dict(r, left=0, right=index[r["difficulty"]] if history else None)
-            for r in paired_games(manifest["seed"], manifest["games"], tuple(map(str, opponents)))
+            for r in fixtures
             if game_key(r) not in finished
         ]
         if rows and (shared is None or shared.wait_for_budget()):
@@ -504,13 +543,16 @@ def evaluate_round(directory, shared=None):
                 models = shared.local.call("round_models", paths=paths, rounds=shared)
 
             def progress_batch(progress):
+                progress["finished"] += len(finished)
                 status["current"] = progress["current"]
                 status["progress"] = progress
-                report()
+                # 局末的进度先于结果交付，等对应账本行写好后一起发布。
+                if progress["finished"] == status["completed"]:
+                    report()
 
             with ledger.open("a", encoding="utf-8") as output:
                 for row, result in play_frozen_pairs(
-                    models, rows, device, manifest["simulations"], manifest.get("depth", 2),
+                    models, rows, device, manifest["simulations"], depth,
                     manifest["max_commands"], float("inf"), progress=progress_batch, shared=shared,
                     value_temperature=temperature, on_move=None if history else log_move,
                 ):
@@ -532,10 +574,12 @@ def evaluate_round(directory, shared=None):
 
 
 def evaluate(args):
-    if args.games <= 0 or args.games % 2:
-        raise ValueError("评测局数须为正偶数，保证配对换边")
-    if not 1 <= args.value_temperature <= 2:
-        raise ValueError("叶估值温度须在 1 到 2 内")
+    # 冻结文件只能在全部预算校验通过后创建，限时 0 表示不设截止时间。
+    _check_games(args.games)
+    seconds = getattr(args, "seconds", 0)
+    Config(device=args.device, seed=args.seed, seconds=seconds, depth=args.depth,
+           simulations=args.simulations, max_commands=args.max_commands,
+           value_temperature=args.value_temperature).validate()
     torch.set_num_threads(1)
     device = device_for_bf16(args.device)
     model = load(args.checkpoint, device)
@@ -558,7 +602,6 @@ def evaluate(args):
             torch.save(other.state_dict(), stream)
     results = []
     rows = list(paired_games(args.seed, args.games, (args.opponent,)))
-    seconds = getattr(args, "seconds", 0)
     fixtures = [dict(**row, left=0, right=None if scripted else 1) for row in rows]
     matches = play_frozen_pairs(
         [model] if scripted else [model, other], fixtures, device, args.simulations,
@@ -573,6 +616,7 @@ def evaluate(args):
                 **result,
                 "simulations": args.simulations,
                 "depth": args.depth,
+                "max_commands": args.max_commands,
                 "value_temperature": args.value_temperature,
                 "checkpoint": str(frozen),
                 "source_checkpoint": args.checkpoint,

@@ -1,6 +1,7 @@
 """定时与归档评测只在本次训练内排队，设备和停机信号由同一所有者管理。"""
 
 from concurrent.futures import ThreadPoolExecutor
+from itertools import islice
 import json
 import os
 from pathlib import Path
@@ -15,28 +16,47 @@ from .config import Config, SEARCH_VERSION
 SCHEDULED_OPPONENTS = ("easy", "medium", "hard")
 
 
-def _pending_rounds(root):
-    # 旧轮次仅供查阅。进程崩溃遗留的队列不计入本次训练。
-    for path in sorted(root.glob("round-*/round.json")):
-        status = json.loads(path.with_name("status.json").read_text(encoding="utf-8"))
-        if status["state"] == "queued" and "pid" in status:
+def _read_object(path):
+    value = json.loads(path.read_text(encoding="utf-8"), parse_constant=_nonfinite)
+    if not isinstance(value, dict):
+        raise ValueError(f"{path.name} 应为对象")
+    return value
+
+
+def _nonfinite(value):
+    raise ValueError(f"评测数据含非有限值 {value}")
+
+
+def _last_index(root, previous):
+    # 手工补赛可能把旧轮次置顶。只在启动时核对小清单，不在控制台轮询时扫描历史。
+    index = (previous or {}).get("round_index", 0)
+    try:
+        for path in root.glob("round-*/round.json"):
             try:
-                if psutil.Process(status["pid"]).create_time() == status["process_created"]:
-                    yield status
-            except psutil.Error:
+                value = _read_object(path).get("round_index")
+                if type(value) is int:
+                    index = max(index, value)
+            except (OSError, ValueError):
                 continue
+    except OSError:
+        pass
+    return index
 
 
 def _current_round(root):
     try:
-        status = json.loads((root / "status.json").read_text(encoding="utf-8"))
+        status = _read_object(root / "status.json")
     except FileNotFoundError:
         return None
-    if status["state"] in ("starting", "running", "queued") and "pid" in status:
-        owner = root / status["round"] / "process.json"
-        process = (
-            json.loads(owner.read_text(encoding="utf-8")) if owner.exists() else status
-        )
+    if type(status.get("round_index", 0)) is not int:
+        raise ValueError("轮号无效")
+    name = status.get("round", "")
+    if not isinstance(name, str) or (name and (not name.startswith("round-") or Path(name).name != name)):
+        raise ValueError("轮次目录无效")
+    active = status["state"] in ("starting", "running", "queued")
+    if (active or status.get("pending")) and "pid" in status:
+        owner = root / name / "process.json"
+        process = _read_object(owner) if owner.exists() else status
         try:
             alive = (
                 psutil.Process(process["pid"]).create_time()
@@ -45,24 +65,27 @@ def _current_round(root):
         except psutil.Error:
             alive = False
         if not alive:
-            status.update(
-                state="failed", current=None, error="评测进程已退出，已完成的棋局仍保留。"
-            )
+            status["pending"] = 0
+            if active:
+                status.update(
+                    state="failed", current=None, error="评测进程已退出，已完成的棋局仍保留。"
+                )
+    if status.get("completed") and "results" not in status and name:
+        # 账本先刷盘，随后才发布完成行数。不要读取并发写入中的下一行。
+        with (root / name / "results.jsonl").open(encoding="utf-8") as stream:
+            status["results"] = [json.loads(line, parse_constant=_nonfinite)
+                                 for line in islice(stream, status["completed"])]
+        if len(status["results"]) != status["completed"]:
+            raise ValueError("账本行数少于已完成局数")
     return status
 
 
 def read_evaluation(directory, folder="evaluations"):
-    root = Path(directory) / folder
-    status = _current_round(root)
-    if folder == "history-evaluations":
-        pending = 0
-        for item in _pending_rounds(root):
-            pending += 1
-            if status is None:
-                status = item
-        if status is not None:
-            status["pending"] = pending
-    return status
+    # 这里只降级观测；指定轮次实际补赛仍须严格读取清单和账本。
+    try:
+        return _current_round(Path(directory) / folder)
+    except (OSError, ValueError, TypeError, KeyError, OverflowError) as error:
+        return dict(state="failed", started_at=time.time(), error=f"读取评测状态失败，{error}")
 
 
 def new_round_directory(root):
@@ -145,10 +168,10 @@ class SharedRounds:
             self.stopping.wait(min(remaining, .1))
         return False
 
-    def launch(self, directory):
+    def launch(self, directory, publish=None):
         from ..evaluation import evaluate_round
 
-        return self.worker.submit(evaluate_round, directory, self)
+        return self.worker.submit(evaluate_round, directory, self, publish)
 
     def close(self):
         self.stopping.set()
@@ -160,9 +183,9 @@ class EvaluationSchedule:
         self.shared = shared
         self.directory = Path(directory)
         self.config = config
-        previous = read_evaluation(directory)
         # 轮号只用于轮换种子，停训时间不抵扣新会话的间隔。
-        self.round_index = previous.get("round_index", 0) if previous else 0
+        self.round_index = (_last_index(self.directory / "evaluations", read_evaluation(directory))
+                            if config.evaluation_seconds else 0)
         self.next_at = time.monotonic() + config.evaluation_seconds
         self.snapshot = self.launch = self.running = None
         self.writer = ThreadPoolExecutor(
@@ -260,6 +283,23 @@ class HistoryEvaluationSchedule:
             max_workers=1, thread_name_prefix="history-evaluation"
         )
         self.preparing = []
+        self.waiting = set()
+        self.current = None
+        self.lock = threading.Lock()
+
+    def publish(self, status):
+        from .storage import atomic_json
+
+        # 归档写线程和评测线程共用一个对外状态。新排队任务不能覆盖正在进行的轮次。
+        with self.lock:
+            if status["state"] == "queued":
+                self.waiting.add(status["round"])
+                if self.current and self.current["state"] in ("running", "queued"):
+                    status = self.current
+            else:
+                self.waiting.discard(status.get("round"))
+            self.current = dict(status, pending=len(self.waiting))
+            atomic_json(self.root / "status.json", self.current)
 
     def enqueue(self, entries):
         trained = [e["version"] for e in entries if e["version"] > 0]
@@ -294,13 +334,13 @@ class HistoryEvaluationSchedule:
             shutil.copyfile(
                 self.directory / "models" / f"model-{version:08d}.pt", job / name
             )
-        atomic_json(job / "status.json", round_status(job, manifest, "queued"))
+        status = round_status(job, manifest, "queued")
+        atomic_json(job / "status.json", status)
         atomic_json(job / "round.json", manifest)
-        self.shared.launch(job)
+        self.publish(status)
+        self.shared.launch(job, self.publish)
 
     def tick(self):
-        from .storage import atomic_json
-
         try:
             for future in list(self.preparing):
                 if future.done():
@@ -308,15 +348,7 @@ class HistoryEvaluationSchedule:
                     future.result()
         except Exception as error:
             self.root.mkdir(exist_ok=True)
-            atomic_json(
-                self.root / "status.json",
-                {
-                    "kind": "history",
-                    "state": "failed",
-                    "started_at": time.time(),
-                    "error": str(error),
-                },
-            )
+            self.publish(dict(kind="history", state="failed", started_at=time.time(), error=str(error)))
 
     def close(self):
         self.writer.shutdown(wait=True)
