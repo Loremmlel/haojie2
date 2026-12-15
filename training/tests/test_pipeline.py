@@ -21,7 +21,7 @@ from training.haojie.native import ENTITY_WIDTH, POLICY_WIDTH, Environment
 from training.haojie.native_pool import NativePool
 from training.haojie.runtime.config import Config
 from training.haojie.runtime.gpu import Local
-from training.tests.helpers import equal_tree, tiny_config, tiny_trainer_config
+from training.tests.helpers import equal_tree, tiny_config, tiny_snapshot, tiny_trainer_config
 
 
 @lru_cache(maxsize=8)
@@ -423,7 +423,7 @@ class PipelineTests(unittest.TestCase):
             self.assertEqual(trainer.stats["completed"], 0)
             coord.advance_curriculum()
             self.assertTrue(trainer.warmup_active)
-            frozen = dict(trainer.initial, model=Network(tiny_config()).state_dict())
+            frozen = tiny_snapshot()
             trainer.write_checkpoint(trainer.checkpoint_snapshot({}, frozen))
             restored = Trainer(directory, cfg, resume=True)
             self.assertEqual(restored.course_opening(), trainer.course_opening())
@@ -461,7 +461,7 @@ class PipelineTests(unittest.TestCase):
             t.config.deep_cost_limit = 1.0
             self.assertEqual(t.schedule()["deep_fraction"], 0.08)
             t.config.deep_cost_limit = 0.55
-            frozen = dict(t.initial, model=Network(tiny_config()).state_dict())
+            frozen = tiny_snapshot()
             t.write_checkpoint(t.checkpoint_snapshot({}, frozen))
             restored = Trainer(tmp, t.config, resume=True)
             self.assertEqual(restored.cost_summary(), t.cost_summary())
@@ -664,7 +664,7 @@ class PipelineTests(unittest.TestCase):
             aligned_coord.complete_learning()
             aligned.remote.publish.assert_called_once_with(4)
             self.assertEqual([e["version"] for e in aligned.pool.entries], [4])
-            frozen = dict(trainer.initial, model=Network(tiny_config()).state_dict())
+            frozen = tiny_snapshot()
             for active in (True, False):
                 trainer.warmup_active = active
                 trainer.write_checkpoint(trainer.checkpoint_snapshot({}, frozen))
@@ -882,7 +882,7 @@ class PipelineTests(unittest.TestCase):
             finish(2)
             self.assertEqual((t.stats["full_completed"], t.stats["endgame_completed"]), (1,1))
             self.assertEqual(t.stats["completed"],2)
-            frozen = dict(t.initial, model=Network(tiny_config()).state_dict())
+            frozen = tiny_snapshot()
             t.write_checkpoint(t.checkpoint_snapshot({}, frozen))
             restored = Trainer(directory, t.config, resume=True)
             self.assertEqual(restored.endgames,t.endgames)

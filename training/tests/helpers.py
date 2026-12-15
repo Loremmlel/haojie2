@@ -41,6 +41,12 @@ def make_compute(weights=None, device="cpu", width=32, layers=1):
     return compute
 
 
+def tiny_snapshot():
+    compute = make_compute(width=16)
+    return dict(model=compute.model.state_dict(), optimizer=compute.optimizer_snapshot(),
+                weights={}, torch_rng=torch.get_rng_state(), cuda_rng=None)
+
+
 def tiny_trainer_config(**overrides):
     defaults = dict(
         width=16, layers=1, heads=4,

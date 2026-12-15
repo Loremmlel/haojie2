@@ -2,7 +2,7 @@
 
 import copy
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import numpy as np
 import torch
@@ -15,7 +15,7 @@ from training.haojie.model import (
     expectation,
 )
 from training.haojie.native_pool import NativePool, PackedInputs
-from training.haojie.runtime.compute import Compute
+from training.haojie.runtime.compute import Compute, validate_checkpoint_state
 from training.haojie.runtime.config import Config
 from training.haojie.runtime.gpu import Local
 from training.haojie.runtime.storage import GameBuffer, Replay, TrainingSample
@@ -173,6 +173,10 @@ class ModelTests(unittest.TestCase):
         c = make_compute(old)
         with self.assertRaisesRegex(ValueError, "主权重"):
             c.restore_optimizer(saved)
+        broken = copy.deepcopy(saved)
+        next(iter(broken["adamw"]["state"].values()))["exp_avg_sq"].fill_(-1)
+        with self.assertRaisesRegex(ValueError, "AdamW 动量"):
+            c.restore_optimizer(broken, legacy="architecture_v9")
         c.restore_optimizer(saved, legacy="architecture_v9")
         for k, p in c.master.items():
             if k in masters:
@@ -208,6 +212,54 @@ class ModelTests(unittest.TestCase):
         c.update([row])
         for k in ("kv.weight", "relative.weight", "spatial"):
             self.assertIsNone(c.master["local_policy." + k].grad)
+
+    def test_validate_learning_state_before_loading_or_saving(self):
+        from training.tests.helpers import equal_tree
+
+        c = make_compute(width=16)
+        c.master["state.weight"].grad = torch.ones_like(c.master["state.weight"])
+        c.optimizer.step()
+        c.sync_compute_weights()
+        saved = c.optimizer_snapshot()
+        payload = dict(model=c.model.state_dict(), weights={}, optimizer=saved)
+        validate_checkpoint_state(payload)
+        self.assertEqual(len(saved["adamw"]["state"]), 1)
+        # 旧文件只有组序和编号。加载后补上标准名称，未训练的参数仍然没有动量。
+        unnamed = copy.deepcopy(saved)
+        for group in unnamed["adamw"]["param_groups"]:
+            del group["param_names"]
+        d = make_compute(width=16)
+        d.restore_optimizer(unnamed)
+        equal_tree(d.optimizer_snapshot(), saved, exact=True)
+        group = saved["adamw"]["param_groups"][0]
+        slots = saved["adamw"]["state"]
+        slot = next(iter(slots.values()))
+        moment = slot["exp_avg"]
+        for target, field, invalid in (
+            (saved["master"], "state.weight", torch.full_like(moment, float("nan"))),
+            (slots, 999, slot),
+            (group, "params", [0] * len(group["params"])),
+            (group, "param_names", ["state.weight"] * len(group["params"])),
+            (slot, "exp_avg", moment.half()),
+            (slot, "exp_avg", moment.flatten()),
+            (slot, "exp_avg", None),
+            (slot, "exp_avg", torch.full_like(moment, float("inf"))),
+            (slot, "exp_avg_sq", torch.full_like(moment, -1)),
+            (slot, "step", torch.tensor(1.5)),
+        ):
+            with self.subTest(field=field), patch.dict(target, {field: invalid}):
+                with self.assertRaises(ValueError):
+                    d.restore_optimizer(saved)
+                with self.assertRaises(ValueError):
+                    validate_checkpoint_state(payload)
+        equal_tree(d.optimizer_snapshot(), saved, exact=True)
+        with self.assertRaisesRegex(ValueError, "AdamW"):
+            validate_checkpoint_state(dict(payload, optimizer=None))
+        broken = copy.deepcopy(payload["model"])
+        broken["state.weight"].fill_(float("nan"))
+        for bad in (dict(payload, model=broken), dict(payload, weights={7: broken})):
+            with self.assertRaisesRegex(ValueError, "BF16"):
+                validate_checkpoint_state(bad)
 
     def test_foreach_gradient_buffers_preserve_absent_adamw_steps(self):
         for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):

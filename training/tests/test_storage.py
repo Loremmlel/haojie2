@@ -18,7 +18,7 @@ from training.haojie.native import ACTION_FEATURES, RELATION_WIDTH
 from training.haojie.transfer import export_run
 from training.haojie.runtime.storage import GameBuffer, Replay, Weights, atomic_json
 from training.haojie.runtime.trainer import Trainer
-from training.tests.helpers import empty_bundle, equal_tree, tiny_config, tiny_trainer_config
+from training.tests.helpers import empty_bundle, equal_tree, tiny_config, tiny_snapshot, tiny_trainer_config
 
 
 def sample(writer, step=1, winner=None):
@@ -186,7 +186,7 @@ class StorageTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             cfg = tiny_trainer_config(batch=5, seconds=60, games=3, updates=2)
             original = Trainer(tmp, cfg, initial_weights=Network(tiny_config()).state_dict())
-            original.write_checkpoint(original.checkpoint_snapshot({}, original.initial))
+            original.write_checkpoint(original.checkpoint_snapshot({}, tiny_snapshot()))
             argv = ["haojie", "run", "--directory", tmp, "--resume", "--games", "4"]
             with (
                 patch("sys.argv", argv),
@@ -200,6 +200,22 @@ class StorageTests(unittest.TestCase):
             expected = tiny_trainer_config(batch=5, games=4)
             self.assertEqual(restored, expected)
             self.assertEqual(Trainer(tmp, {"games": 4}, resume=True).config, expected)
+
+    def test_invalid_snapshot_keeps_last_checkpoint(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            trainer = Trainer(tmp, tiny_trainer_config())
+            payload = trainer.checkpoint_snapshot({}, tiny_snapshot())
+            trainer.write_checkpoint(payload)
+            path = Path(tmp) / "checkpoint.pt"
+            before = path.read_bytes()
+            payload["optimizer"]["master"]["norm.weight"].fill_(float("nan"))
+            with self.assertRaisesRegex(ValueError, "主权重"):
+                trainer.write_checkpoint(payload)
+            self.assertEqual(path.read_bytes(), before)
+            self.assertFalse(path.with_suffix(".tmp").exists())
+            torch.save(dict(payload, optimizer=None), path)
+            with self.assertRaisesRegex(ValueError, "AdamW"):
+                Trainer(tmp, {}, resume=True)
 
     def test_proof_flag_survives_replay(self):
         writer = GameBuffer({"id": 15})

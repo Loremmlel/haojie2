@@ -9,7 +9,7 @@ from pathlib import Path
 import torch
 
 from ..model import Network
-from .compute import Compute
+from .compute import Compute, validate_weights
 from .memory_guard import Progress, cuda_fault
 from .state_graph import StateGraphs, frozen_slot
 from .storage import Weights
@@ -43,6 +43,10 @@ class Executor(Compute):
     def __init__(self, directory, config, initial):
         self.config = config
         self.models = Path(directory) / "models"
+        if initial["optimizer"] is not None:
+            validate_weights(initial["model"])
+            for weights in initial["weights"].values():
+                validate_weights(weights)
         self.initialize_network(config.device, initial["model"])
         if initial["optimizer"] is not None:
             self.restore_optimizer(initial["optimizer"], legacy=Network.legacy_key(initial["model"]))

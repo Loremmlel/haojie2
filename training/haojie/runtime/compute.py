@@ -2,6 +2,7 @@
 
 import time
 import math
+from itertools import chain
 
 import torch
 from torch.nn import functional as F
@@ -22,6 +23,76 @@ from ..native_pool import PackedInputs
 POLICY_ENTROPY = 0.002
 # 训练发布槽最小图桶是四行。更小的跨版本请求留在等形状槽。
 SMALL_FROZEN_BATCH = 3
+
+
+def _validate_optimizer(state, expected_groups=None):
+    """在 AdamW 按顺序配对和自动转换精度之前，检查原始参数与已存在的状态。"""
+    master, adamw = state["master"], state["adamw"]
+    groups, slots = adamw["param_groups"], adamw["state"]
+    if expected_groups is not None and len(groups) != len(expected_groups):
+        raise ValueError("AdamW 参数组数量不符")
+    seen = set()
+    for index, group in enumerate(groups):
+        ids = group["params"]
+        names = group.get("param_names")
+        if expected_groups is not None:
+            if names is not None and names != expected_groups[index]:
+                raise ValueError("AdamW 参数名称或顺序不符")
+            names = expected_groups[index]
+        if (names is None or len(names) != len(ids) or any(type(i) is not int for i in ids)
+                or ids != list(range(len(seen), len(seen) + len(ids)))):
+            raise ValueError("AdamW 参数编号或分组无效")
+        for key, name in zip(ids, names, strict=True):
+            if name not in master or name in seen:
+                raise ValueError(f"AdamW 参数名称无效 {name}")
+            seen.add(name)
+            param = master[name]
+            if (not isinstance(param, torch.Tensor) or param.dtype != torch.float32
+                    or not torch.isfinite(param).all()):
+                raise ValueError(f"FP32 主权重精度或数值无效 {name}")
+            # 未参与学习的分支没有状态，首次出现梯度时才由 AdamW 建立。
+            if key not in slots:
+                continue
+            slot = slots[key]
+            step = slot.get("step")
+            if (not isinstance(step, torch.Tensor) or step.ndim != 0 or not step.is_floating_point()
+                    or not float(step).is_integer() or step < 0):
+                raise ValueError(f"AdamW 步数无效 {name}")
+            fields = ["exp_avg", "exp_avg_sq"]
+            if group.get("amsgrad") or "max_exp_avg_sq" in slot:
+                fields.append("max_exp_avg_sq")
+            for field in fields:
+                value = slot.get(field)
+                if (not isinstance(value, torch.Tensor) or value.shape != param.shape
+                        or value.dtype != torch.float32 or not torch.isfinite(value).all()
+                        or field != "exp_avg" and (value < 0).any()):
+                    raise ValueError(f"AdamW 动量无效 {name}.{field}")
+    if len(seen) != len(master) or any(type(i) is not int or not 0 <= i < len(master) for i in slots):
+        raise ValueError("AdamW 参数编号无效")
+
+
+def validate_weights(weights):
+    marker = Network.legacy_key(weights) or Network.architecture_key
+    if marker not in weights:
+        raise ValueError("缺少 v9 网络标记")
+    for name, value in weights.items():
+        if name != marker and (not isinstance(value, torch.Tensor) or value.dtype != torch.bfloat16
+                               or not torch.isfinite(value).all()):
+            raise ValueError(f"BF16 权重精度或数值无效 {name}")
+
+
+def validate_checkpoint_state(payload):
+    """在独立的 CPU 快照上检查写盘数据，失败时保留上一个保存点。"""
+    model, optimizer = payload["model"], payload["optimizer"]
+    if optimizer is None:
+        raise ValueError("检查点缺少 AdamW 学习状态")
+    _validate_optimizer(optimizer)
+    master = optimizer["master"]
+    if (set(model) != master.keys() | {Network.architecture_key}
+            or any(model[k].shape != p.shape for k, p in master.items())):
+        raise ValueError("主权重与模型结构不符")
+    for weights in (model, *payload["weights"].values()):
+        validate_weights(weights)
 
 
 class Inference:
@@ -211,10 +282,17 @@ class Compute(Inference):
         )
 
     def optimizer_snapshot(self):
+        adamw = self.optimizer.state_dict()
+        for group, names in zip(adamw["param_groups"], self._optimizer_names(), strict=True):
+            group["param_names"] = names
         return {
             "master": {k: v.detach() for k, v in self.master.items()},
-            "adamw": self.optimizer.state_dict(),
+            "adamw": adamw,
         }
+
+    def _optimizer_names(self):
+        names = {p: k for k, p in self.master.items()}
+        return [[names[p] for p in g["params"]] for g in self.optimizer.param_groups]
 
     @torch.no_grad()
     def restore_optimizer(self, state, *, legacy=None):
@@ -223,49 +301,39 @@ class Compute(Inference):
                     and not (legacy == "architecture_v9" and k.startswith("local_policy."))]
         if expected != list(state["master"]):
             raise ValueError("FP32 主权重与网络结构不符")
+        names = self._optimizer_names()
+        previous = [[n for n in group if n in state["master"]] for group in names]
+        _validate_optimizer(state, previous)
+        restored = {}
         for name, saved in state["master"].items():
-            param = self.master[name]
             if legacy:
                 saved = Network.migrate_tensor(name, saved)
-            if saved.dtype != torch.float32 or saved.shape != param.shape:
-                raise ValueError(f"主权重精度或形状无效 {name}")
-            param.copy_(saved)
-        self.sync_compute_weights()
+            if saved.shape != self.master[name].shape:
+                raise ValueError(f"主权重形状无效 {name}")
+            restored[name] = saved
         adamw = dict(state["adamw"])
         adamw["param_groups"] = [
-            dict(g, fused=self.device.type == "cuda", lr=self.config.learning_rate)
-            for g in adamw["param_groups"]
+            dict(g, fused=self.device.type == "cuda", lr=self.config.learning_rate, param_names=group)
+            for g, group in zip(adamw["param_groups"], names, strict=True)
         ]
         if legacy:
             # AdamW 按组而非按名字编号。每组末尾新增的参数都会移动后续组的编号。
-            old = {self.master[name]: name for name in expected}
-            mapping = {}
-            names = {}
-            for saved, live, current in zip(
-                adamw["param_groups"], self.optimizer.param_groups,
-                self.optimizer.state_dict()["param_groups"], strict=True,
-            ):
-                group = [(i, old[p]) for i, p in zip(current["params"], live["params"], strict=True) if p in old]
-                ids = [i for i, _ in group]
-                names.update(group)
-                mapping.update(zip(saved["params"], ids, strict=True))
-                saved["params"] = current["params"]
-            if len(mapping) != len(old) or not adamw["state"].keys() <= mapping.keys():
-                raise ValueError("v9 优化器参数编号无效")
-            moment = {}
+            old_names = list(chain.from_iterable(previous))
+            mapping = {n: i for i, n in enumerate(chain.from_iterable(names))}
+            for group in adamw["param_groups"]:
+                group["params"] = [mapping[n] for n in group["param_names"]]
+            moments = {}
             for key, slots in adamw["state"].items():
-                i = mapping[key]
-                name = names[i]
-                moment[i] = dict(slots)
-                for field in ("exp_avg", "exp_avg_sq", "max_exp_avg_sq"):
-                    if field not in slots:
-                        continue
-                    v = Network.migrate_tensor(name, slots[field])
-                    if v.shape != self.master[name].shape or v.dtype != torch.float32:
-                        raise ValueError(f"旧 AdamW 动量形状或精度错误 {name}")
-                    moment[i][field] = v
-            adamw["state"] = moment
+                name = old_names[key]
+                moments[mapping[name]] = {
+                    field: Network.migrate_tensor(name, v) if field != "step" else v
+                    for field, v in slots.items()
+                }
+            adamw["state"] = moments
         self.optimizer.load_state_dict(adamw)
+        for name, saved in restored.items():
+            self.master[name].copy_(saved)
+        self.sync_compute_weights()
 
     @torch.no_grad()
     def sync_compute_weights(self):

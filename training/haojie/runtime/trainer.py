@@ -32,6 +32,8 @@ class Trainer:
         if resume:
             saved = torch.load(path, map_location="cpu", weights_only=False)
             saved_config = Config.from_checkpoint(saved)
+            if saved.get("optimizer") is None:
+                raise ValueError("续训检查点缺少 AdamW 学习状态")
         # 覆盖字典与训练状态取自同一次读取的保存点；续训默认不继承上次的停止上限。
         if isinstance(config, dict):
             overrides = {"seconds": 0, "games": 0, "updates": 0, **config} if resume else config
@@ -384,7 +386,10 @@ class Trainer:
         }
 
     def write_checkpoint(self, payload):
+        from .compute import validate_checkpoint_state
+
         started = time.perf_counter()
+        validate_checkpoint_state(payload)
         path = self.directory / "checkpoint.pt"
         torch.save(payload, path.with_suffix(".tmp"), pickle_module=CheckpointPickle)
         replace_saved_file(path.with_suffix(".tmp"), path)
