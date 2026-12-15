@@ -385,8 +385,11 @@ class Coordinator:
             self.pool.resume()
         pause_seconds = time.perf_counter() - started
         payload = trainer.checkpoint_snapshot(snapshots, state)
-        trainer.stats["checkpoint_pause_seconds"] = pause_seconds
-        payload["stats"]["checkpoint_pause_seconds"] = pause_seconds
+        # 分开记录原生暂停和协调器准备时间，后者会推迟下一次接收和学习。
+        timing = dict(checkpoint_pause_seconds=pause_seconds,
+                      checkpoint_prepare_seconds=time.perf_counter() - started - pause_seconds)
+        trainer.stats.update(timing)
+        payload["stats"].update(timing)
         self.checkpoint_future = self.checkpoint_writer.submit(
             trainer.write_checkpoint, payload
         )

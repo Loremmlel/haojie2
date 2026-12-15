@@ -250,6 +250,31 @@ class StorageTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "AdamW"):
                 Trainer(tmp, {}, resume=True)
 
+    def test_background_snapshot_isolates_mutable_game_and_training_state(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            trainer = Trainer(tmp, tiny_trainer_config())
+            writer = GameBuffer(dict(id=7))
+            sample(writer)
+            writer.metadata.update(recent=[{"observation": {"ply": 5}}],
+                                   value_monitor={"plies": {5: [2, .1]}})
+            trainer.endgames.extend(writer.metadata["recent"])
+            trainer.pool.add(4, 1)
+            snapshot = trainer.checkpoint_snapshot({0: [dict(buffer=writer.data)]}, tiny_snapshot())
+            sample(writer, 2)
+            writer.metadata["recent"].clear()
+            writer.metadata["value_monitor"]["plies"][5][0] += 1
+            trainer.endgames.clear()
+            trainer.pool.record(4, 1)
+            trainer.replay.contributions["running"]["games"] += 1
+            saved = snapshot["workers"][0][0]["buffer"]
+            self.assertEqual(saved["chunks"], [])
+            self.assertEqual(len(saved["metadata"]["timeline"]), 1)
+            self.assertEqual(saved["metadata"]["value_monitor"]["plies"][5], [2, .1])
+            self.assertEqual(saved["metadata"]["recent"], [{"observation": {"ply": 5}}])
+            self.assertEqual(snapshot["endgames"], saved["metadata"]["recent"])
+            self.assertEqual(snapshot["pool"][0]["matches"], 0)
+            self.assertEqual(snapshot["stats"]["replay_sources"]["running"]["games"], 0)
+
     def test_proof_flag_survives_replay(self):
         writer = GameBuffer({"id": 15})
         options = (np.zeros((2, ACTION_FEATURES), np.float32), np.zeros((2, 22), np.int32),

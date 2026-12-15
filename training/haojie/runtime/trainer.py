@@ -358,35 +358,34 @@ class Trainer:
             for lane in lanes:
                 data = lane["buffer"]
                 self.event({"type": "data", "data": data})
+                # 原生快照为本次独占。时间线和公开起点只增删整行，价值累计量会就地更新。
+                meta = data["metadata"]
+                frozen_meta = {
+                    k: v.copy() if k in ("timeline", "recent") else copy.deepcopy(v)
+                    for k, v in meta.items()
+                }
                 compact[index].append(
-                    {**lane, "buffer": {**data, "chunks": [], "bytes": 0}}
+                    {**lane, "buffer": {**data, "chunks": [], "bytes": 0, "metadata": frozen_meta}}
                 )
-        return {
-            **copy.deepcopy(
-                dict(
-                    format=CHECKPOINT_FORMAT,
-                    training_version=TRAINING_VERSION,
-                    default_save_seconds=DEFAULT_SAVE_SECONDS,
-                    search_version=SEARCH_VERSION,
-                    config=asdict(self.config),
-                    warmup_active=self.warmup_active,
-                    workers=compact,
-                    stats=dict(self.stats),
-                    search_costs=list(self.search_costs),
-                    value_monitor=self.value_monitor.snapshot(),
-                    rng=self.rng.bit_generator.state,
-                    pool=self.pool.entries,
-                    endgames=self.endgames,
-                    course_starts=self.course_starts,
-                    published=self.published,
-                    next_game=self.next_game,
-                )
-            ),
-            **{
-                k: frozen[k]
-                for k in ("model", "optimizer", "weights", "torch_rng", "cuda_rng")
-            },
-        }
+        return dict(
+            format=CHECKPOINT_FORMAT,
+            training_version=TRAINING_VERSION,
+            default_save_seconds=DEFAULT_SAVE_SECONDS,
+            search_version=SEARCH_VERSION,
+            config=asdict(self.config),
+            warmup_active=self.warmup_active,
+            workers=compact,
+            stats=copy.deepcopy(dict(self.stats)),
+            search_costs=list(self.search_costs),
+            value_monitor=self.value_monitor.snapshot(),
+            rng=self.rng.bit_generator.state,
+            pool=[entry.copy() for entry in self.pool.entries],
+            endgames=self.endgames.copy(),
+            course_starts=self.course_starts.copy(),
+            published=self.published,
+            next_game=self.next_game,
+            **{k: frozen[k] for k in ("model", "optimizer", "weights", "torch_rng", "cuda_rng")},
+        )
 
     def write_checkpoint(self, payload):
         from .compute import validate_checkpoint_state
