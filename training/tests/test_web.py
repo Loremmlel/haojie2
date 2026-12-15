@@ -193,6 +193,35 @@ class WebTests(unittest.TestCase):
                 control.process = None
                 control.close()
 
+    def test_control_returns_only_new_samples_and_isolated_evaluation_errors(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(Controller, "_sample_loop"):
+            control = Controller(folder)
+            self.addCleanup(control.close)
+            control.name = "run"
+            path = control.directory(control.name)
+            (path / "evaluations").mkdir(parents=True)
+            (path / "evaluations" / "status.json").write_text("{", encoding="utf-8")
+            control.state = "running"
+            control.process = Mock(stdin=io.StringIO())
+            for i in range(4):
+                control._point(dict(cps=i))
+            try:
+                params = dict(config={"temperature": .5}, revision=0, session=control.session)
+                with self.assertRaisesRegex(ValueError, "采样序号"):
+                    control.control("apply", since=-1, **params)
+                with patch("training.haojie.web.controller.read_evaluation") as read:
+                    response = control.control("apply", since=2, **params)
+                    read.assert_not_called()
+                self.assertEqual([p["id"] for p in response["history"]], [3, 4])
+                self.assertEqual(json.loads(control.process.stdin.getvalue()), params["config"])
+                snap = control.snapshot(since=4)
+                self.assertEqual(snap["history"], [])
+                self.assertEqual(snap["evaluation"]["state"], "failed")
+                self.assertIsNone(snap["history_evaluation"])
+                self.assertEqual(snap["state"], "updating")
+            finally:
+                control.process = None
+
     def test_loopback_protocol_revision_and_path_boundary(self):
         with tempfile.TemporaryDirectory() as directory:
             control = Controller(directory)

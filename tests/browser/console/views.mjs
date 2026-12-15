@@ -160,6 +160,9 @@ let state = {
   evaluation: {
     state: 'completed',
     version: 16,
+    simulations: 16,
+    depth: 2,
+    value_temperature: 1.5,
     started_at: now,
     completed: 12,
     total: 12,
@@ -265,14 +268,18 @@ try {
         return route.fulfill({ json: { ...state, history } });
       }
       assert.equal(body.action, 'apply');
-      state = { ...state, state: 'restarting', revision: 1 };
-      await route.fulfill({ json: { ...state, history } });
+      assert.equal(body.revision, state.revision);
+      assert.equal(body.since, state.sequence);
+      assert.deepEqual(Object.keys(body.config), ['workers']);
+      state = { ...state, state: 'restarting', revision: state.revision + 1 };
+      const { evaluation, history_evaluation, ...receipt } = state;
+      await route.fulfill({ json: { ...receipt, history: [] } });
       setTimeout(() => {
         state = {
           ...state,
           state: 'running',
-          config: body.config,
-          revision: 2,
+          config: { ...state.config, ...body.config },
+          revision: state.revision + 1,
         };
       }, 250);
       return;
@@ -323,7 +330,7 @@ try {
   assert.match(await monitor.innerText(), /2\.5%/);
   assert.match(await monitor.innerText(), /-0\.015/);
   assert.match(await monitor.innerText(), /叶估值温度 1\.5/);
-  assert.match(await page.locator('.stage-track').innerText(), /v9\.4\.3/);
+  assert.ok((await page.locator('.stage-track').innerText()).includes(schema.training_version));
   assert.match(await monitor.innerText(), /深搜混合 24 \/ 80/);
   assert.match(await monitor.innerText(), /t\+4 覆盖 75%/);
   assert.match(await monitor.innerText(), /t\+6 覆盖 40%/);
@@ -372,6 +379,7 @@ try {
   assert.match(await historical.innerText(), /差异未明/);
   assert.match(await historical.innerText(), /排队 1 轮/);
   assert.match(await manual.innerText(), /下轮约 120 分钟后/);
+  assert.match(await manual.innerText(), /MCTS 16\/深2 · 叶估值温度 1\.5/);
   const detail = historical.getByText(/^在弈 2 局/);
   await detail.click();
   assert.match(await historical.innerText(), /图复用 95.2% · 淘汰 3/);
@@ -427,7 +435,21 @@ try {
       fullPage: true,
     });
   }
+  // 其他页面同时修改当前草稿字段和未编辑字段，冲突应阻止提交，其余值跟随服务端。
+  state = {
+    ...state,
+    revision: state.revision + 1,
+    config: { ...state.config, learning_rate: 0.0001, temperature: 0.4 },
+  };
+  await page
+    .getByRole('alert')
+    .filter({ hasText: /学习率已在其他页面/ })
+    .waitFor();
+  assert.equal(await page.locator('#temperature').inputValue(), '0.4');
+  assert.equal(await page.locator('#learning_rate').inputValue(), '0.0005');
+  assert.ok(await page.getByRole('button', { name: '在线热应用', exact: true }).isDisabled());
   await page.getByRole('button', { name: '撤销未应用修改', exact: true }).click();
+  assert.equal(await page.locator('#learning_rate').inputValue(), '0.0001');
   const changedWorkers = schema.defaults.workers === 1 ? '2' : '1';
   await page.locator('#workers').fill(changedWorkers);
   await page.getByRole('button', { name: '保存并重启应用', exact: true }).click();
@@ -436,7 +458,7 @@ try {
     async (response) => {
       if (!response.url().includes('/api/state')) return false;
       const payload = await response.json().catch(() => null);
-      return payload?.revision === 2 && payload?.state === 'running';
+      return payload?.revision === 3 && payload?.state === 'running';
     },
     { timeout: 10000 },
   );
@@ -452,6 +474,7 @@ try {
     { timeout: 10000 },
   );
   assert.equal(await page.locator('#workers').inputValue(), changedWorkers);
+  assert.equal(await page.locator('#temperature').inputValue(), '0.4');
   assert.equal(
     await page.getByRole('button', { name: '应用参数', exact: true }).isDisabled(),
     true,
@@ -498,6 +521,9 @@ try {
     history_evaluation: null,
   };
   await page.locator('#run-name').waitFor();
+  assert.equal(await page.locator('#device').inputValue(), 'cuda');
+  await page.locator('#device').selectOption('cpu');
+  assert.equal(await page.locator('#device').inputValue(), 'cpu');
   assert.equal(
     Number(await page.locator('#learning_rate').inputValue()),
     schema.defaults.learning_rate,

@@ -45,6 +45,7 @@ export type EvaluationStatus = {
   games?: number;
   simulations?: number;
   depth?: number;
+  value_temperature?: number;
   pending?: number;
 };
 const difficulty: Record<string, string> = { easy: '简单', medium: '普通', hard: '困难' };
@@ -116,13 +117,14 @@ export function Evaluation({
               <>
                 搜索 {status.search_version ?? 'v9'} · v{status.version ?? '—'} ·{' '}
                 {status.completed ?? 0} / {status.total ?? (history ? 0 : 12)} 局
-                {history && (
+                {(history || status.simulations != null) && (
                   <>
                     {' '}
-                    · MCTS {status.simulations ?? '—'}/深{status.depth ?? '—'} · 排队{' '}
-                    {status.pending ?? 0} 轮
+                    · MCTS {status.simulations ?? '—'}/深{status.depth ?? '—'}
                   </>
                 )}
+                {status.value_temperature != null && <> · 叶估值温度 {status.value_temperature}</>}
+                {history && <> · 排队 {status.pending ?? 0} 轮</>}
               </>
             ) : history ? (
               games ? (

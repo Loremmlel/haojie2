@@ -5,6 +5,7 @@ import { Evaluation, type EvaluationStatus } from './Evaluation';
 import { ValueMonitor } from './ValueMonitor';
 
 type Config = Record<string, number | string>;
+type Edits = Record<string, { base: number | string; value: number | string }>;
 type Field = {
   key: string;
   label: string;
@@ -39,6 +40,14 @@ type Snapshot = {
 };
 
 const historyLimit = 17280;
+function pendingEdits(edits: Edits, config: Config) {
+  return Object.fromEntries(
+    Object.entries(edits).filter(
+      ([key, item]) => item && Object.hasOwn(config, key) && item.value !== config[key],
+    ),
+  );
+}
+
 const names: Record<string, string> = {
   idle: '待开始',
   starting: '正在启动',
@@ -98,7 +107,7 @@ export default function App() {
   const [schema, setSchema] = useState<Schema>();
   const [state, setState] = useState<Snapshot>();
   const [points, setPoints] = useState<Point[]>([]);
-  const [draft, setDraft] = useState<Config>({});
+  const [edits, setEdits] = useState<Edits>({});
   const [creating, setCreating] = useState(true);
   const [name, setName] = useState(freshName);
   const [busy, setBusy] = useState(false);
@@ -116,28 +125,32 @@ export default function App() {
   const initialized = useRef(false);
   const drawerToggleRef = useRef<HTMLButtonElement>(null);
 
-  const accept = (data: Snapshot) => {
-    if (latest.current?.session === data.session && data.revision < latest.current.revision) return;
+  const accept = (data: Snapshot, defaults = schema?.defaults) => {
     const previous = latest.current;
-    latest.current = data;
-    if (previous?.state === 'recovering' && data.running && data.state !== 'recovering') {
-      // 自动续训只带回剩余额度，保留用户在抽屉里尚未提交的改动。
-      setDraft((old) => {
-        const next = { ...old };
-        for (const key of ['seconds', 'games', 'updates']) {
-          if (old[key] === previous.config[key]) next[key] = data.config[key];
-        }
-        return next;
-      });
+    if (
+      previous?.session === data.session &&
+      (data.revision < previous.revision ||
+        (data.revision === previous.revision && data.sequence < previous.sequence))
+    )
+      return;
+    const sameRun = previous?.session === data.session && previous.run === data.run;
+    if (sameRun && !('evaluation' in data)) {
+      data.evaluation = previous.evaluation;
+      data.history_evaluation = previous.history_evaluation;
     }
-    if (previous?.run && !data.run) {
-      setCreating(true);
-      setDraft(schema?.defaults || data.config);
+    latest.current = data;
+    if (previous && (!sameRun || (!previous.running && data.running))) {
+      setCreating(!data.run);
+      setEdits({});
       setName(freshName());
-      setDrawerOpen(true);
+      setDrawerOpen(!data.running);
+    } else if (data.running && data.revision !== previous?.revision) {
+      // 只丢弃已由训练确认的值，其他字段继续跟随当前服务配置。
+      setCreating(false);
+      setEdits((old) => pendingEdits(old, data.config));
     }
     setState(data);
-    if (previous?.session !== data.session || previous?.run !== data.run) {
+    if (!sameRun) {
       setPoints(data.history.slice(-historyLimit));
     } else {
       const added = data.history.filter((p) => p.id > previous.sequence);
@@ -151,10 +164,10 @@ export default function App() {
       setDrawerOpen(!data.running);
       let saved: {
         run?: string;
-        draft?: Config;
+        session?: string;
+        edits?: Edits;
         creating?: boolean;
         name?: string;
-        saveDefault?: number;
       } = {};
       try {
         saved = JSON.parse(sessionStorage.getItem('haojie-training-v9-draft') || '{}');
@@ -162,19 +175,15 @@ export default function App() {
         /* 损坏草稿不影响服务端训练。 */
       }
       if (
-        saved.draft?.save_seconds === 3600 &&
-        data.config.save_seconds === 600 &&
-        !saved.saveDefault
+        saved?.session === data.session &&
+        saved.run === (data.run || '') &&
+        !(saved.creating && data.running)
       ) {
-        delete saved.draft.save_seconds;
-      }
-      setDraft(
-        saved.run === (data.run || '') && saved.draft
-          ? { ...data.config, ...saved.draft }
-          : data.config,
-      );
-      if (saved.run === (data.run || '') && saved.creating != null) {
-        setCreating(saved.creating);
+        if (saved.edits) {
+          const base = saved.creating && defaults ? defaults : data.config;
+          setEdits(pendingEdits(saved.edits, base));
+        }
+        if (saved.creating != null) setCreating(saved.creating);
         if (saved.name) setName(saved.name);
       }
     }
@@ -190,7 +199,7 @@ export default function App() {
           schema ? Promise.resolve(null) : api('/api/schema'),
         ]);
         if (!cancelled) {
-          accept(data);
+          accept(data, definitions?.defaults);
           if (definitions) setSchema(definitions);
         }
       } catch {
@@ -210,13 +219,13 @@ export default function App() {
       try {
         sessionStorage.setItem(
           'haojie-training-v9-draft',
-          JSON.stringify({ run: state?.run || '', draft, creating, name, saveDefault: 600 }),
+          JSON.stringify({ run: state?.run || '', session: state?.session, edits, creating, name }),
         );
       } catch {
         /* 页面存储不可用时仍可操作服务。 */
       }
     }
-  }, [draft, creating, name, state?.run]);
+  }, [edits, creating, name, state?.run, state?.session]);
 
   useEffect(() => {
     if (!drawerOpen) return;
@@ -233,8 +242,22 @@ export default function App() {
   const recovering = state?.state === 'recovering';
   const pending =
     busy || ['starting', 'stopping', 'restarting', 'updating'].includes(state?.state || '');
-  const baseline = creating ? schema?.defaults : state?.config;
-  const changedKeys = baseline ? Object.keys(draft).filter((k) => draft[k] !== baseline[k]) : [];
+  const baseline = (creating ? schema?.defaults : state?.config) ?? {};
+  const edit = (key: string, value: number | string) => {
+    setEdits((old) => {
+      const next = { ...old };
+      if (baseline[key] === value) delete next[key];
+      else next[key] = { base: baseline[key], value };
+      return next;
+    });
+  };
+  const changedKeys = Object.keys(edits).filter((k) => edits[k].value !== baseline[k]);
+  const changes = Object.fromEntries(changedKeys.map((k) => [k, edits[k].value]));
+  const draft: Config = { ...baseline, ...changes };
+  const conflict = changedKeys.find((k) => edits[k].base !== baseline[k]);
+  const warning = conflict
+    ? `${schema?.fields.find((f) => f.key === conflict)?.label ?? conflict}已在其他页面或恢复时变更，请重新填写或撤销修改。`
+    : error;
   const changed = changedKeys.length > 0;
   const hotFields = schema?.fields.filter((f) => f.hot) || [];
   const onlyHotChanged = changed && changedKeys.every((k) => hotFields.some((f) => f.key === k));
@@ -242,6 +265,7 @@ export default function App() {
   const act = async (action: string, selected?: string) => {
     setError('');
     if (['start', 'resume', 'apply'].includes(action) && schema) {
+      if (conflict) return;
       const invalid = schema.fields.find(
         (f) =>
           typeof draft[f.key] !== 'number' ||
@@ -264,15 +288,21 @@ export default function App() {
       const data = await api('/api/control', {
         action,
         name: selected || name,
-        ...(action !== 'stop' && action !== 'select' ? { config: draft } : {}),
-        revision: latest.current?.revision ?? 0,
-        session: latest.current?.session,
+        config:
+          action === 'start'
+            ? draft
+            : action === 'apply' || action === 'resume'
+              ? changes
+              : undefined,
+        revision: state?.revision,
+        session: state?.session,
+        since: state?.sequence,
       });
       accept(data);
       if (action === 'stop') {
         setDrawerOpen(true);
       } else {
-        if (action !== 'apply') setDraft(data.config);
+        if (action !== 'apply') setEdits({});
         setCreating(false);
         if (action === 'start' || action === 'resume') setDrawerOpen(false);
       }
@@ -333,7 +363,7 @@ export default function App() {
           value={draft[f.key] ?? 1}
           disabled={pending || !creating}
           aria-describedby={`${f.key}-help`}
-          onChange={(e) => setDraft((v) => ({ ...v, [f.key]: Number(e.target.value) }))}
+          onChange={(e) => edit(f.key, Number(e.target.value))}
         >
           <option value={1}>开启</option>
           <option value={0}>关闭</option>
@@ -349,12 +379,7 @@ export default function App() {
           disabled={pending || (!creating && f.initial)}
           aria-describedby={`${f.key}-help`}
           aria-invalid={error.startsWith(f.label) || undefined}
-          onChange={(e) =>
-            setDraft((v) => ({
-              ...v,
-              [f.key]: e.target.value === '' ? '' : Number(e.target.value),
-            }))
-          }
+          onChange={(e) => edit(f.key, e.target.value === '' ? '' : Number(e.target.value))}
         />
       )}
       <small id={`${f.key}-help`}>{f.help}</small>
@@ -388,7 +413,7 @@ export default function App() {
               }
               if (!e.target.value) {
                 setCreating(true);
-                setDraft(schema?.defaults || {});
+                setEdits({});
                 setName(freshName());
                 setDrawerOpen(true);
               } else void act('select', e.target.value);
@@ -445,7 +470,9 @@ export default function App() {
               className="button primary"
               form="parameters"
               type="submit"
-              disabled={!connected || pending || !schema || (!creating && !state?.checkpoint)}
+              disabled={
+                !connected || pending || !schema || !!conflict || (!creating && !state?.checkpoint)
+              }
             >
               <span aria-hidden="true">▶</span> {creating ? '开始训练' : '继续训练'}
             </button>
@@ -455,11 +482,11 @@ export default function App() {
 
       <div className="status-strip">
         <div
-          className={`feedback ${error || (!connected && state) ? 'failure' : ''}`}
-          role={error ? 'alert' : 'status'}
+          className={`feedback ${warning || (!connected && state) ? 'failure' : ''}`}
+          role={warning ? 'alert' : 'status'}
           aria-live="polite"
         >
-          {error ||
+          {warning ||
             (!connected && state
               ? '暂时无法连接控制服务。保留当前读数，恢复连接后可继续操作。'
               : state?.message || '正在连接本地训练服务…')}
@@ -741,6 +768,20 @@ export default function App() {
                 <small>新建独立目录，保存点不会覆盖其他训练。</small>
               </label>
             )}
+            {creating && (
+              <label className="field">
+                训练设备
+                <select
+                  id="device"
+                  value={draft.device ?? 'cuda'}
+                  disabled={pending}
+                  onChange={(e) => edit('device', e.target.value)}
+                >
+                  <option value="cuda">CUDA</option>
+                  <option value="cpu">CPU</option>
+                </select>
+              </label>
+            )}
             {state?.running && hotFields.length > 0 && (
               <details open className="parameter-group hot-group">
                 <summary>
@@ -779,7 +820,7 @@ export default function App() {
                 <button
                   className="button primary"
                   type="submit"
-                  disabled={!connected || pending || recovering || !changed}
+                  disabled={!connected || pending || recovering || !changed || !!conflict}
                 >
                   {applyLabel}
                 </button>
@@ -789,7 +830,7 @@ export default function App() {
                 type="button"
                 disabled={pending || !schema || !changed}
                 onClick={() => {
-                  setDraft(creating ? schema!.defaults : state!.config);
+                  setEdits({});
                   setError('');
                 }}
               >

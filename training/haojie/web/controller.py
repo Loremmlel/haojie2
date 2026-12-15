@@ -84,7 +84,7 @@ class Controller:
                 )
         return sorted(result, key=lambda row: row["updated"], reverse=True)
 
-    def snapshot(self, since=0):
+    def snapshot(self, since=0, *, include_evaluation=True):
         with self.lock:
             alive = self.recovery_cancel is not None or self.process is not None
             if not alive and self.name and not self.directory(self.name).exists():
@@ -98,7 +98,14 @@ class Controller:
                 self.rates = {}
                 self.last_status = self.rate_base = self.loss_update = None
                 self.revision += 1
-            return dict(
+            # 按序号从尾部取增量。首次打开仍能得到整个保留窗口。
+            history = []
+            for point in reversed(self.history):
+                if point["id"] <= since:
+                    break
+                history.append(point)
+            history.reverse()
+            result = dict(
                 run=self.name,
                 state=self.state,
                 message=self.message,
@@ -110,33 +117,33 @@ class Controller:
                 checkpoint=bool(
                     self.name and (self.directory(self.name) / "checkpoint.pt").exists()
                 ),
-                history=[p for p in self.history if p["id"] > since],
+                history=history,
                 sequence=self.sequence,
                 logs=list(self.logs),
                 runs=self.runs(),
                 cpu_count=psutil.cpu_count(),
                 memory_gib=round(psutil.virtual_memory().total / 1024**3, 1),
-                evaluation=(
-                    read_evaluation(self.directory(self.name)) if self.name else None
-                ),
-                history_evaluation=(
-                    read_evaluation(self.directory(self.name), "history-evaluations")
-                    if self.name
-                    else None
-                ),
             )
+        # 评测进度只在轮询时读取，不占控制锁，也不影响已下发命令的回执。
+        if include_evaluation:
+            path = self.directory(result["run"]) if result["run"] else None
+            result["evaluation"] = read_evaluation(path) if path else None
+            result["history_evaluation"] = read_evaluation(path, "history-evaluations") if path else None
+        return result
 
-    def control(self, action, name=None, config=None, revision=None, session=None):
+    def control(self, action, name=None, config=None, revision=None, session=None, since=0):
         with self.lock:
             if (revision, session) != (self.revision, self.session):
                 raise ValueError("运行状态已在其他页面改变，请刷新状态后重试")
+            if type(since) is not int or not 0 <= since <= self.sequence:
+                raise ValueError("采样序号无效")
             if self.recovery_cancel is not None:
                 if action != "stop":
                     raise ValueError("请等待自动恢复完成或取消恢复")
                 self.recovery_cancel.set()
                 self.state, self.message = "stopping", "正在取消自动恢复。"
                 self.revision += 1
-                return self.snapshot()
+                return self.snapshot(since, include_evaluation=False)
             # 子进程退出到读线程处理完退出码之间，停止请求仍须阻止自动恢复。
             alive = self.process is not None
             if self.state in ("starting", "stopping", "restarting", "updating"):
@@ -145,7 +152,10 @@ class Controller:
                 if alive:
                     raise ValueError("请先保存并停止当前训练")
                 path = self.directory(name)
-                status = json.loads((path / "status.json").read_text(encoding="utf-8"))
+                try:
+                    status = json.loads((path / "status.json").read_text(encoding="utf-8"))
+                except FileNotFoundError:
+                    raise ValueError("缺少 status.json，控制台无法读取配置。可通过命令行 --resume 恢复检查点。") from None
                 self.config = validate({}, resume_settings(status))
                 self.name, self.stats = name, status
                 self.history.clear()
@@ -200,7 +210,7 @@ class Controller:
             else:
                 raise ValueError("未知操作")
             self.revision += 1
-            return self.snapshot()
+            return self.snapshot(since, include_evaluation=False)
 
     def _launch(self, name, config, resume, *, automatic=False):
         path = self.directory(name)
