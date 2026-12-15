@@ -297,8 +297,8 @@ class Coordinator:
             active_games=len(self.active), queued_games=len(self.pending),
             course_active=sum(bool(g.get("course")) for g in self.active.values()),
         )
-        self.device_load(time.perf_counter())
         self.trainer.stats["paired_requests"] = status["paired_requests"]
+        self.device_load(time.perf_counter())
         if "queue_seconds" in status:
             self.trainer.stats["inference_queue_seconds"] = (
                 self.initial.get("inference_queue_seconds", 0.0)
@@ -312,7 +312,14 @@ class Coordinator:
     def device_load(self, now):
         # 只在状态快照时做差分，微批推理不生成历史样本。重启从新进程的零计数开始。
         stats = self.trainer.stats
-        cache = stats["model_cache"]
+        mix = stats.get("inference_mix", {})
+        cache = dict(
+            stats["model_cache"],
+            batch_rows=sum(group["requests"] for group in mix.values()),
+            batch_count=sum(group["batches"] for group in mix.values()),
+            small_batches=mix.get("frozen_small", {}).get("batches", 0),
+            paired=stats.get("paired_requests", 0),
+        )
         seconds, batches = self.rounds.owner_seconds, self.rounds.batches
         self.load_window.append((now, cache, seconds, batches))
         while len(self.load_window) > 1 and self.load_window[1][0] <= now - 60:
@@ -324,6 +331,7 @@ class Coordinator:
         def delta(name):
             return cache[name] - previous.get(name, 0)
 
+        count = delta("batch_count")
         stats["device_load"] = dict(
             window_seconds=duration,
             history_games_active=sum(g["opponent"] == "history" for g in self.active.values()),
@@ -332,6 +340,9 @@ class Coordinator:
             cache_misses=delta("misses"), cache_evictions=delta("evictions"),
             cache_reload_ms=1000 * delta("reload_seconds"),
             model_builds=delta("builds"), model_build_ms=1000 * delta("build_seconds"),
+            mean_batch=delta("batch_rows") / count if count else None,
+            small_frozen_share=delta("small_batches") / count if count else None,
+            paired_requests=delta("paired"),
             eval_batches=batches - done, eval_share=(seconds - spent) / duration,
             eval_limit=cfg.evaluation_share,
             eval_next_seconds=(max(0, round(self.evaluation.next_at - time.monotonic()))

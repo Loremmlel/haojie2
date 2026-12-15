@@ -44,6 +44,9 @@ const deviceLoad = {
   eval_share: 0.118,
   eval_limit: 0.15,
   eval_next_seconds: 7150,
+  mean_batch: 9.49,
+  small_frozen_share: 0.365,
+  paired_requests: 431,
 };
 const history = Array.from({ length: 120 }, (_, i) => ({
   ...deviceLoad,
@@ -316,10 +319,11 @@ try {
   assert.match(await load.innerText(), /缓存未命中 26/);
   assert.match(await load.innerText(), /11\.8% \/ 15%/);
   assert.match(await load.innerText(), /建模 0 次/);
+  assert.match(await load.innerText(), /平均批量 9\.49 · 冻结小批占比 36\.5% · 同轮预取 431 次/);
   assert.match(await monitor.innerText(), /2\.5%/);
   assert.match(await monitor.innerText(), /-0\.015/);
   assert.match(await monitor.innerText(), /叶估值温度 1\.5/);
-  assert.match(await page.locator('.stage-track').innerText(), /v9\.4\.2/);
+  assert.match(await page.locator('.stage-track').innerText(), /v9\.4\.3/);
   assert.match(await monitor.innerText(), /深搜混合 24 \/ 80/);
   assert.match(await monitor.innerText(), /t\+4 覆盖 75%/);
   assert.match(await monitor.innerText(), /t\+6 覆盖 40%/);

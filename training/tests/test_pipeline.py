@@ -481,6 +481,10 @@ class PipelineTests(unittest.TestCase):
             cache = dict(requests=10, misses=3, evictions=1, builds=2, build_seconds=.025,
                          reload_seconds=.04, active=3, resident=2)
             trainer.stats["model_cache"] = cache
+            trainer.stats["inference_mix"] = dict(
+                published=dict(batches=8, requests=96), frozen_small=dict(batches=2, requests=3)
+            )
+            trainer.stats["paired_requests"] = 14
             coord.rounds.owner_seconds = .75
             coord.device_load(5.)
             first = trainer.stats["device_load"]
@@ -488,7 +492,12 @@ class PipelineTests(unittest.TestCase):
             self.assertEqual(first["model_build_ms"], 25)
             self.assertEqual(first["history_games_active"], 5)
             self.assertEqual(first["active_versions"], 3)
+            self.assertAlmostEqual(first["mean_batch"], 9.9)
+            self.assertAlmostEqual(first["small_frozen_share"], .2)
+            self.assertEqual(first["paired_requests"], 14)
             trainer.stats["model_cache"] = dict(cache, requests=50, misses=5, reload_seconds=.05)
+            trainer.stats["inference_mix"]["frozen_large"] = dict(batches=2, requests=20)
+            trainer.stats["paired_requests"] += 3
             coord.rounds.batches = 48
             coord.rounds.owner_seconds = 6.75
             coord.device_load(65.)
@@ -498,6 +507,9 @@ class PipelineTests(unittest.TestCase):
             self.assertEqual(recent["cache_requests"], 40)
             self.assertEqual(recent["cache_misses"], 2)
             self.assertEqual(recent["model_builds"], 0)
+            self.assertEqual(recent["mean_batch"], 10)
+            self.assertEqual(recent["small_frozen_share"], 0)
+            self.assertEqual(recent["paired_requests"], 3)
             self.assertAlmostEqual(recent["cache_reload_ms"], 10)
 
     def test_read_controls_leave_waves_running_and_release_waits_for_callbacks(self):

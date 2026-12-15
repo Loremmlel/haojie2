@@ -40,6 +40,15 @@ export function DeviceLoad({
               </b>
             </span>
           </div>
+          {sample.mean_batch != null && (
+            <div
+              className="eval-foot"
+              title="平均批量按真实请求数计算。冻结小批包含历史对手和跨发布旧根中每批 1～3 条的请求。预取只统计同轮提前提交的第二条请求。"
+            >
+              平均批量 {value('mean_batch', 2)} · 冻结小批占比 {percent('small_frozen_share')} ·
+              同轮预取 {value('paired_requests')} 次
+            </div>
+          )}
           <div
             className="eval-foot"
             title="换入耗时含未命中时的 CPU 准备、建槽和传输提交。建模只统计创建网络槽的时间。"
