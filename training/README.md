@@ -1,6 +1,6 @@
 # 普通局纯自对弈训练
 
-v9.4 沿用 `entity-wdl-v9.3` 的 256×6×8 主干和 5,164,898 个参数。GPU 每次状态推理输出 WDL、66 列实体表示和 32 列记录表示。Rust 使用同版本冻结策略头展开完整命令，在搜索边界校准网络估值。训练复用已有深搜回传改进在途目标，真终局优先跨局抽样。新建可用 `--width 384 --layers 6 --heads 8` 切换架构，续训沿用保存的主干配置。
+v9.4.1 沿用 v9.4 搜索和 `entity-wdl-v9.3` 的 256×6×8 主干，共 5,164,898 个参数。GPU 每次状态推理输出 WDL、66 列实体表示和 32 列记录表示。Rust 使用同版本冻结策略头展开完整命令，在搜索边界校准网络估值。训练复用已有深搜回传改进多步在途目标，真终局优先跨局抽样。新建可用 `--width 384 --layers 6 --heads 8` 切换架构，续训沿用保存的主干配置。
 
 ## 安装
 
@@ -22,7 +22,7 @@ Linux 对应使用 `training/.venv/bin/python`。规则库默认为 `artifacts/n
 
 ## 运行与恢复
 
-升级 v9.4 时先保存停止训练并退出旧服务，备份原目录中的 `checkpoint.pt` 和 `models/`，按上文重建原生库。控制台选中原训练，点击“继续训练”，会自动移除 `STOP`。以下命令在仓库根目录运行，新建用空目录，续训使用原目录。
+从 v9.4 升级到 v9.4.1 时保存停止训练，退出旧控制台服务后重新启动。可直接使用原 v9.4 原生库，旧搜索版本按上文重建。控制台选中原训练，点击“继续训练”，会自动移除 `STOP`。以下命令在仓库根目录运行，新建用空目录，续训使用原目录。
 
 ```powershell
 training/.venv/Scripts/python.exe -B -m training.haojie run --directory artifacts/selfplay-v9
@@ -30,9 +30,9 @@ training/.venv/Scripts/python.exe -B -m training.haojie run --directory artifact
 training/.venv/Scripts/python.exe -B -m training.haojie web --port 8765
 ```
 
-`--resume` 保留原有有效 FP32 主权重、AdamW 步数和动量、冻结版本、在途局面、随机流与预算签。跨搜索版本或修改叶估值温度时重新累计树统计、回传和价值监控，原始诊断日志保留。同版同温恢复保留这些数据，内存回放照常重新积累。首次正常保存写入 `search_version=v9.4`。回退使用升级前的备份与对应旧程序。`--init-weights` 用于只继承网络参数的新训练。
+`--resume` 保留原有有效 FP32 主权重、AdamW 步数和动量、冻结版本、在途局面、随机流与预算签。跨搜索版本或修改叶估值温度时重新累计树统计、回传和价值监控，原始诊断日志保留。同版同温恢复保留这些数据，内存回放照常重新积累。首次正常保存写入 `training_version=v9.4.1` 和 `search_version=v9.4`。`--init-weights` 用于只继承网络参数的新训练。
 
-采样温度 `--temperature 1` 控制自对弈探索，评测固定为 0。叶估值温度 `--value-temperature 1.5` 用于正式搜索和评测，范围 1–2，设为 1 关闭校准。深搜回传混合比例 `--deep-value-mix 0.5` 可在线调到 0 恢复原在途目标。两者都不会平滑真实胜负标签。详见[搜索与价值目标](../docs/ai/TRAINING.md#奖励与截断)。
+采样温度 `--temperature 1` 控制自对弈探索，评测固定为 0。叶估值温度 `--value-temperature 1.5` 用于正式搜索和评测，范围 1–2，设为 1 关闭校准。深搜回传混合比例 `--deep-value-mix 0.75` 可热调，0 仅关闭 Q 混合，多步监督仍生效。缺少训练版本标记的旧配置若为 0.5，首次升级时按原默认值迁到 0.75，其他自定义值保留。要保留 0.5，可在控制台明确指定或用 `--deep-value-mix 0.5` 覆盖，新版保存后按实值恢复。详见[搜索与价值目标](../docs/ai/TRAINING.md#奖励与截断)。
 
 控制台监听本机 8765 端口。学习率、温度、冻结推理模型上限、策略搜索总比例、初始及成熟深搜比例、成熟局数、关键局面倍率、深搜算力目标和保底概率均可在线应用。新训练的上限默认 16，显存紧张时可用 `--inference-model-limit 6` 调低，已有检查点沿用保存的设置。线程数、批量、搜索预算等变更会保存并重启，在途棋局继续，内存回放重新采集。Ctrl+C 或运行目录中的 `STOP` 会请求正常保存。命令行续训前移除本次创建的 `STOP`。
 
@@ -40,7 +40,7 @@ training/.venv/Scripts/python.exe -B -m training.haojie web --port 8765
 
 随机权重启动使用至多 24 局、4 模拟、单步浅展。默认最多 25% 并行槽位预留给人工低血量课程，等首批自产中盘后补入。`--course-fraction 0` 关闭。课程与截断均不计毕业。默认要求 `--warmup-games 32` 盘自然终局且学习过 `--warmup-positions 512` 个不同真值位置。毕业时清零积压信用、发布归档，原浅展局继续至结束。`--warmup 0` 关闭冷启动。毕业后从自然终局前 2–16 ply 的公开状态独立分叉，默认 `--endgame-fraction 0.2`，设为 0 关闭。
 
-学习率默认按 0、10 万、30 万更新分段为 3e-4、1e-4、3e-5。热更新改基础值，`--lr-decay 0` 使用常量。`--consistency-weight 0.05` 控制在途两 ply 一致性，0 关闭。监控 `curriculum`、`fast_commands`、`local_commands`、`deep_commands`、`proven_wins`、`tactical_comparisons`、`course_completed`、`full_completed`、`endgame_completed`、`truncated`、`policy_positions`、`loss`、`effective_lr`、`compute`、`cuda_graphs.state` 与 `cuda_peak_reserved_bytes`。短跑数据见[本机验收](../docs/ai/STATUS.md)。
+学习率默认按 0、10 万、30 万更新分段为 3e-4、1e-4、3e-5。热更新改基础值，`--lr-decay 0` 使用常量。`--consistency-weight 0.05` 控制 t+2、t+4、t+6 的多步一致性，0 关闭。监控 `curriculum`、`fast_commands`、`local_commands`、`deep_commands`、`proven_wins`、`tactical_comparisons`、`course_completed`、`full_completed`、`endgame_completed`、`truncated`、`policy_positions`、`loss`、`effective_lr`、`compute`、`cuda_graphs.state` 与 `cuda_peak_reserved_bytes`。短跑数据见[本机验收](../docs/ai/STATUS.md)。
 
 冻结推理缓存默认 `--inference-model-limit 16`，按需建槽，版本切换时复用网络和连续权重缓冲。归档数量可以超过槽数。先看训练台“推理与评测”，若活跃版本持续超过驻留上限且每分钟换入耗时明显，再按显存余量在线增大上限。
 
