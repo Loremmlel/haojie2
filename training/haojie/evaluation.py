@@ -318,7 +318,7 @@ def play_frozen_pairs(
         for lane in range(slots):
             fill(lane)
         while active and time.monotonic() < deadline:
-            if shared is not None and shared.stopping.is_set():
+            if shared is not None and not shared.wait_for_budget():
                 return
             batch = pool.take_requests(
                 min(config.inference_batch, len(active)),
@@ -328,7 +328,7 @@ def play_frozen_pairs(
             if batch is not None:
                 with batch:
                     if shared is not None:
-                        shared.local.call("round_infer", runner=inference, batch=batch)
+                        shared.local.call("round_infer", runner=inference, batch=batch, rounds=shared)
                     else:
                         inference.infer(batch)
             records = pool.take_records()
@@ -518,12 +518,12 @@ def evaluate_round(directory, shared=None):
                 )
                 if game_key(r) not in finished
             ]
-            if rows and (shared is None or not shared.stopping.is_set()):
+            if rows and (shared is None or shared.wait_for_budget()):
                 paths = [(manifest["version"], directory / "model.pt")]
                 if history:
                     paths += [(v, directory / f"opponent-{v}.pt") for v in opponents]
                 models = (
-                    shared.local.call("round_models", paths=paths)
+                    shared.local.call("round_models", paths=paths, rounds=shared)
                     if shared is not None
                     else [load(path, device) for _, path in paths]
                 )

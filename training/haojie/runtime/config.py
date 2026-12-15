@@ -40,7 +40,9 @@ SEARCH_FIELDS = frozenset({
     "slow_search_fraction", "deep_fraction", "deep_final_fraction",
     "deep_ramp_games", "critical_multiplier", "deep_cost_limit", "deep_floor",
 })
-HOT_FIELDS = SEARCH_FIELDS | {"learning_rate", "temperature", "deep_value_mix", "inference_model_limit"}
+HOT_FIELDS = SEARCH_FIELDS | {
+    "learning_rate", "temperature", "deep_value_mix", "inference_model_limit", "evaluation_share",
+}
 
 
 @dataclass
@@ -92,6 +94,7 @@ class Config:
     updates: int = 0
     save_seconds: float = DEFAULT_SAVE_SECONDS
     evaluation_seconds: float = 14400
+    evaluation_share: float = 0.15
     history_evaluation_games: int = 0
     temperature: float = 1
     value_temperature: float = 1.5
@@ -131,6 +134,8 @@ class Config:
             raise ValueError("深搜回传混合比例须在 0 到 1 内")
         if not 1 <= self.value_temperature <= 2:
             raise ValueError("叶估值温度须在 1 到 2 内")
+        if not 0.01 <= self.evaluation_share <= 1:
+            raise ValueError("训练中评测占比上限须在 0.01 到 1 内")
         if max(self.slow_search_fraction, self.endgame_fraction) > 1:
             raise ValueError("策略搜索和残局比例须在 0 到 1 内")
         if self.course_fraction > 0.5:

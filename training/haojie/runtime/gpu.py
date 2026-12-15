@@ -409,6 +409,9 @@ class Local:
             return
         try:
             self.progress.evaluating = op in ("round_infer", "round_models")
+            rounds = payload.get("rounds")
+            if rounds is not None:
+                started = time.perf_counter()
             self.progress.transfer = op in ("publish", "snapshot", "bootstrap")
             # 发布创建独立的冻结副本，评测持有独立的模型与上下文，均不影响已提交的推理波。
             if waves is not None and op not in (
@@ -518,6 +521,8 @@ class Local:
                 result = executor.report()
             else:
                 raise ValueError(f"未知 GPU 控制: {op}")
+            if rounds is not None:
+                rounds.charge(op, started)
             future.set_result(result)
             if op == "learn":
                 self.progress.updates += 1

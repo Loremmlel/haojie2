@@ -55,7 +55,7 @@ class Coordinator:
             max_workers=1, thread_name_prefix="haojie-checkpoint"
         )
         self.checkpoint_future = None
-        self.rounds = SharedRounds(self.local)
+        self.rounds = SharedRounds(self.local, trainer.config)
         self.evaluation = EvaluationSchedule(
             trainer.directory, trainer.config, self.rounds
         )

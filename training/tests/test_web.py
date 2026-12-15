@@ -41,6 +41,7 @@ class WebTests(unittest.TestCase):
         )
         self.assertEqual(validate({})["max_ply"], 200)
         self.assertEqual(validate({})["warmup"], 1)
+        self.assertEqual(validate({})["evaluation_share"], .15)
         self.assertEqual(validate({})["width"], 256)
         self.assertEqual(validate({})["slow_search_fraction"], 0.25)
         self.assertEqual(validate({"endgame_fraction":0})["endgame_fraction"], 0)
@@ -54,6 +55,8 @@ class WebTests(unittest.TestCase):
             {"batch": float("nan")},
             {"workers": True},
             {"inference_model_limit": 0},
+            {"evaluation_share": 0},
+            {"evaluation_share": 1.01},
             {"history_updates": 0},
             {"depth": 1},
             {"warmup": 2},
@@ -133,13 +136,15 @@ class WebTests(unittest.TestCase):
                 child.stdin = io.StringIO()
                 control.control(
                     "apply",
-                    config={"learning_rate": 0.001, "inference_model_limit": 8, "deep_fraction": 0.04},
+                    config={"learning_rate": 0.001, "inference_model_limit": 8, "deep_fraction": 0.04,
+                            "evaluation_share": .1},
                     revision=0,
                     session=control.session,
                 )
                 self.assertEqual(
                     json.loads(child.stdin.getvalue()),
-                    {"learning_rate": 0.001, "inference_model_limit": 8, "deep_fraction": 0.04},
+                    {"learning_rate": 0.001, "inference_model_limit": 8, "deep_fraction": 0.04,
+                     "evaluation_share": .1},
                 )
                 self.assertEqual(control.state, "updating")
                 self.assertFalse((path / "STOP").exists())

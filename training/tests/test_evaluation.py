@@ -27,6 +27,7 @@ from training.haojie.evaluation import (
 from training.haojie.native import Environment
 from training.haojie.model import Network
 from training.haojie.runtime.config import Config
+from training.haojie.runtime.gpu import Local
 from training.haojie.runtime.evaluation import (
     EvaluationSchedule,
     HistoryEvaluationSchedule,
@@ -38,6 +39,62 @@ from training.tests.helpers import tiny_config
 
 
 class EvaluationTests(unittest.TestCase):
+    def test_shared_round_budget_counts_only_owner_service_and_yields_to_training(self):
+        cfg = Config(evaluation_share=.1)
+        local = Local(Mock())
+        rounds = SharedRounds(local, cfg)
+        ex = Mock()
+        ex.device = torch.device("cpu")
+        clock = [0.]
+        waits = []
+
+        def advance(seconds):
+            clock[0] += seconds
+
+        def wait(seconds):
+            waits.append(seconds)
+            advance(seconds)
+
+        try:
+            with patch("time.perf_counter", side_effect=lambda: clock[0]), patch.object(
+                rounds.stopping, "wait", side_effect=wait
+            ):
+                runner = Mock()
+                runner.infer.side_effect = lambda _: advance(.01)
+                request = local.submit("round_infer", runner=runner, batch=None, rounds=rounds)
+                advance(3.)  # 在队列里等待的时间不计入评测。
+                local.execute_one(ex)
+                request.result()
+                self.assertAlmostEqual(rounds.owner_seconds, .01)
+                self.assertEqual(rounds.batches, 1)
+                # 还欠 90 毫秒，训练控制队列现在就可以继续服务。
+                stats = local.submit("stats")
+                local.execute_one(ex)
+                self.assertIs(stats.result(), ex.report.return_value)
+                advance(.03)
+                self.assertTrue(rounds.wait_for_budget())
+                self.assertAlmostEqual(sum(waits), .06)
+                # 热调无需重新建线程；闲置后仍按实际执行时间记账。
+                advance(90.)
+                rounds.charge("round_models", clock[0] - .01)
+                cfg.evaluation_share = .5
+                self.assertTrue(rounds.wait_for_budget())
+                self.assertAlmostEqual(sum(waits), .07)
+                self.assertEqual(rounds.batches, 1)
+                rounds.charge("round_infer", clock[0] - .01)
+                cfg.evaluation_share = 1.
+                self.assertTrue(rounds.wait_for_budget())
+                self.assertAlmostEqual(sum(waits), .07)
+        finally:
+            rounds.close()
+
+    def test_shared_round_stop_interrupts_a_long_budget_wait(self):
+        rounds = SharedRounds(Mock(), Config(evaluation_share=.01))
+        rounds.charge("round_infer", time.perf_counter() - 1.)
+        with patch.object(rounds.stopping, "wait", side_effect=lambda _: rounds.stopping.set()):
+            self.assertFalse(rounds.wait_for_budget())
+        rounds.close()
+
     def test_extreme_is_a_standalone_teacher_without_loading_opponent_weights(self):
         with (
             tempfile.TemporaryDirectory() as directory,

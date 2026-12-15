@@ -12,7 +12,7 @@ import threading
 
 import psutil
 
-from .config import SEARCH_VERSION
+from .config import Config, SEARCH_VERSION
 
 SCHEDULED_OPPONENTS = ("easy", "medium", "hard")
 
@@ -140,14 +140,35 @@ def launch_round(directory, manifest, following=()):
 class SharedRounds:
     """训练期间用同一 GPU 所有者服务两种评测，停机时交接已冻结且尚未完成的轮次。"""
 
-    def __init__(self, local):
+    def __init__(self, local, config=None):
         self.local = local
+        self.config = config or Config()
+        self.owner_seconds = 0.
+        self.batches = 0
+        self.last_end = self.last_cost = 0.
         self.stopping = threading.Event()
         self.worker = ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="haojie-evaluation"
         )
         self.jobs = []
         self.lock = threading.Lock()
+
+    def charge(self, op, started):
+        # 由设备线程在完成同步回复后记账，不计排队、手工 AI 思考或写棋谱时间。
+        self.last_end = time.perf_counter()
+        self.last_cost = self.last_end - started
+        self.owner_seconds += self.last_cost
+        self.batches += int(op == "round_infer")
+
+    def wait_for_budget(self):
+        # 只等待评测线程，取原生批之前即可被停机唤醒。空闲时不积攒突发额度。
+        while not self.stopping.is_set():
+            rest = self.last_cost * (1 / self.config.evaluation_share - 1)
+            remaining = self.last_end + rest - time.perf_counter()
+            if remaining <= 0:
+                return True
+            self.stopping.wait(min(remaining, .1))
+        return False
 
     def launch(self, directory, manifest):
         from ..evaluation import evaluate_round
