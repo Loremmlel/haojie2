@@ -574,6 +574,19 @@ class Replay:
         return result
 
 
+def weight_storage(parameters, device, *, pinned=False):
+    # CPU 换入、设备缓存和图槽必须共用布局。小头有奇数个 BF16，直接紧排会让
+    # 后续矩阵地址失去对齐，改变矩阵乘实现和舍入结果。填充区清零，不写入未初始化数据。
+    spans = [(p.numel() + 127) // 128 * 128 for p in parameters]
+    flat = torch.zeros(sum(spans), dtype=torch.bfloat16, device=device, pin_memory=pinned)
+    views = []
+    offset = 0
+    for param, span in zip(parameters, spans, strict=True):
+        views.append(flat.narrow(0, offset, param.numel()).view_as(param))
+        offset += span
+    return flat, tuple(views)
+
+
 class Weights:
     """临时发布只在内存；历史文件按需读入 CPU 缓存。"""
 
@@ -637,17 +650,13 @@ class Weights:
                 or tuple(state[marker].tolist()) != astuple(template.config)
                 or any(state[k].shape != v.shape for k, v in params.items())):
             raise ValueError("冻结权重与当前网络布局不符")
-        flat = torch.empty(sum(v.numel() for v in params.values()), dtype=torch.bfloat16,
-                           pin_memory=template.state.weight.is_cuda)
+        flat, tensors = weight_storage(params.values(), "cpu", pinned=template.state.weight.is_cuda)
         # 各版本独占不可变存储，保留在途异步拷贝的源。归档只在内存中升级，不写回文件。
         views = {marker: state[marker]}
-        offset = 0
-        for name, param in params.items():
-            views[name] = flat.narrow(0, offset, param.numel()).view_as(param)
-            views[name].copy_(state[name])
-            offset += param.numel()
+        for name, tensor in zip(params, tensors, strict=True):
+            views[name] = tensor.copy_(state[name])
         self.states[version] = views
-        self.sizes.pop(version, None)
+        self.sizes[version] = flat.nbytes + state[marker].nbytes
         self.packed[version] = flat
         return flat
 

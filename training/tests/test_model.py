@@ -422,10 +422,9 @@ class ModelTests(unittest.TestCase):
         with torch.inference_mode():
             # 预热与参数拼接跨流，必须在第一次发布前逐元素保持相等。
             torch.cuda.synchronize()
-            torch.testing.assert_close(
-                graphs.model._flat, torch.nn.utils.parameters_to_vector(model.parameters()),
-                rtol=0, atol=0,
-            )
+            for param, original in zip(graphs.parameters, model.parameters(), strict=True):
+                self.assertEqual(param.data_ptr() % 256, 0)
+                torch.testing.assert_close(param, original, rtol=0, atol=0)
             # 先跑大尺寸写满桶内全部位置，再跑同桶更小尺寸，验证 padding 零污染。
             for b, n, m in (
                 (16, 32, 32),

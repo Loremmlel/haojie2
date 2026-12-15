@@ -7,6 +7,7 @@ import os
 import torch
 from ..profiling import GraphStats
 from ..native import RELATION_WIDTH
+from .storage import weight_storage
 
 
 @torch.inference_mode()
@@ -17,12 +18,11 @@ def frozen_slot(model, *, initialized):
             if (value := getattr(model, name, None)) is not None}
     slot = copy.deepcopy(model, memo).eval().requires_grad_(False)
     params = slot._frozen_parameters = tuple(slot.parameters())
-    slot._flat = (torch.nn.utils.parameters_to_vector(params) if initialized
-                  else params[0].new_empty(sum(p.numel() for p in params)))
-    offset = 0
-    for param in params:
-        param.set_(slot._flat.narrow(0, offset, param.numel()).view_as(param))
-        offset += param.numel()
+    slot._flat, views = weight_storage(params, params[0].device)
+    if initialized:
+        torch._foreach_copy_(views, params)
+    for param, view in zip(params, views, strict=True):
+        param.set_(view)
     return slot
 
 
