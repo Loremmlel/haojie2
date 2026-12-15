@@ -557,6 +557,7 @@ def run(trainer):
         {
             **asdict(trainer.config),
             **trainer.schedule(),
+            "training_batches": True,
             "simulations": trainer.simulations,
             "step_limit": trainer.step_limit,
         },

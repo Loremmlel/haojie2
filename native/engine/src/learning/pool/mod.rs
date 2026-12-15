@@ -1,4 +1,5 @@
 //! 单进程内固定归属线程池；工作线程之间只移动请求、结果与控制值。
+mod batching;
 mod ffi;
 pub(crate) mod interrupt;
 mod lane;
@@ -105,6 +106,7 @@ impl Schedule {
 }
 
 struct Config {
+    training_batches: bool,
     record_window: usize,
     workers: usize,
     games_per_worker: usize,
@@ -124,6 +126,7 @@ struct Config {
 impl Config {
     fn read(v: &Value) -> Result<Self, String> {
         let result = Self {
+            training_batches: v["training_batches"] == true,
             record_window: v["record_window"].as_u64().unwrap_or(1).clamp(1, 2) as usize,
             workers: v["workers"].as_u64().unwrap_or(4) as usize,
             games_per_worker: v["games_per_worker"].as_u64().unwrap_or(16) as usize,
@@ -189,41 +192,11 @@ enum Take {
     Drain,
 }
 
-const BATCH_WAIT: Duration = Duration::from_millis(2);
-const FAIR_WAIT: Duration = Duration::from_millis(200);
-
 #[derive(Default)]
 struct Queues {
     requests: indexmap::IndexMap<i64, VecDeque<RequestEnvelope>>,
     wake_requests: bool,
     batching: Batching,
-}
-
-impl Queues {
-    // 每波只服务一个实际版本。新根与已绑定发布版的内节点合批，旧版本按等待档位防饥饿。
-    fn select(
-        &self,
-        published: i64,
-        batch: usize,
-        now: Instant,
-        flush: bool,
-    ) -> Option<(i64, usize)> {
-        let mut groups = indexmap::IndexMap::new();
-        for (&model, queue) in &self.requests {
-            let version = if model < 0 { published } else { model };
-            let (count, oldest) = groups.entry(version).or_insert((0, queue[0].at));
-            *count += queue.len();
-            *oldest = (*oldest).min(queue[0].at);
-        }
-        groups
-            .into_iter()
-            .filter(|(_, (n, at))| flush || *n >= batch || now.duration_since(*at) >= BATCH_WAIT)
-            .max_by_key(|(_, (n, at))| {
-                let age = now.duration_since(*at);
-                (age.as_nanos() / FAIR_WAIT.as_nanos(), *n, age)
-            })
-            .map(|(v, (n, _))| (v, n))
-    }
 }
 
 #[derive(Default)]
@@ -775,7 +748,6 @@ impl Pool {
             return Err("前一请求批次尚未释放".into());
         }
         let wait = if mode == Take::Wait { wait_ms } else { 0 };
-        let age_limit = BATCH_WAIT;
         let published = published.unwrap_or(0);
         let deadline = Instant::now() + Duration::from_millis(wait);
         let mut queues = self.shared.queues.lock().unwrap_or_else(|e| e.into_inner());
@@ -787,48 +759,20 @@ impl Pool {
                 return Err(error.clone());
             }
             let now = Instant::now();
-            let batch_deadline = queues
-                .requests
-                .values()
-                .map(|q| q[0].at + age_limit)
-                .min()
-                .unwrap_or(deadline)
-                .min(deadline);
             let flush = mode == Take::Drain;
             let available = queues.requests.values().map(VecDeque::len).sum::<usize>();
             let live = self.shared.active_lanes.load(Ordering::Relaxed);
-            let threshold = maximum.min(
-                if live == 0 {
-                    self.config.workers * self.config.games_per_worker
-                } else {
-                    live
-                }
-                .div_ceil(2),
-            );
-            let selected = queues.select(published, threshold, now, flush);
-            let full = selected.is_some_and(|(_, n)| n >= threshold);
+            let live = if live == 0 {
+                self.config.workers * self.config.games_per_worker
+            } else {
+                live
+            };
+            let plan =
+                batching::Plan::new(published, maximum, live, mode, self.config.training_batches);
+            let (selected, batch_deadline) = queues.select(&plan, now, deadline);
             if flush || selected.is_some() || queues.wake_requests || now >= deadline {
                 if let Some((version, n)) = selected {
-                    for _ in 0..maximum.min(n) {
-                        let key = if version == published
-                            && queues.requests.contains_key(&-1)
-                            && queues
-                                .requests
-                                .get(&version)
-                                .is_none_or(|q| queues.requests[&-1][0].at < q[0].at)
-                        {
-                            -1
-                        } else {
-                            version
-                        };
-                        let group = queues.requests.get_mut(&key).unwrap();
-                        let mut request = group.pop_front().unwrap();
-                        request.model = version;
-                        held.push(request);
-                        if group.is_empty() {
-                            queues.requests.swap_remove(&key);
-                        }
-                    }
+                    queues.take_group(&plan, version, maximum.min(n), &mut held);
                 }
                 let count = held.len();
                 if self.config.profile {
@@ -856,7 +800,7 @@ impl Pool {
                         row.wake += 1;
                     } else if mode == Take::Prefetch && count > 0 {
                         row.prefetch += 1;
-                    } else if full {
+                    } else if count >= plan.threshold {
                         row.full += 1;
                     } else if count > 0 {
                         row.age_deadline += 1;
@@ -1043,15 +987,82 @@ mod wave_tests {
             .entry(1)
             .or_default()
             .push_back(queued(1, 1, now));
-        assert!(q.select(1, 2, now, false).is_none());
-        assert!(q.select(1, 2, now, true).is_some());
+        let choose = |q: &Queues, n, mode| {
+            q.select(&batching::Plan::new(1, n, 8, mode, false), now, now)
+                .0
+        };
+        assert!(choose(&q, 2, Take::Wait).is_none());
+        assert!(choose(&q, 2, Take::Drain).is_some());
         q.requests
             .entry(2)
             .or_default()
             .extend([queued(2, 2, now), queued(3, 2, now)]);
-        assert_eq!(q.select(1, 1, now, false), Some((2, 2)));
-        q.requests.get_mut(&1).unwrap()[0].at = now - FAIR_WAIT;
-        assert_eq!(q.select(1, 1, now, false), Some((1, 1)));
+        assert_eq!(choose(&q, 1, Take::Wait), Some((2, 2)));
+        q.requests.get_mut(&1).unwrap()[0].at = now - Duration::from_millis(200);
+        assert_eq!(choose(&q, 1, Take::Wait), Some((1, 1)));
+    }
+
+    #[test]
+    fn frozen_wait_yields_to_ready_published_without_starvation() {
+        let now = Instant::now();
+        let deadline = now + Duration::from_secs(1);
+        let overlap = batching::Plan::new(9, 64, 128, Take::Prefetch, true);
+        let idle = batching::Plan::new(9, 64, 128, Take::Wait, true);
+        assert_eq!(overlap.threshold, 32);
+        let mut q = Queues::default();
+        let first = now - Duration::from_millis(3);
+        q.requests
+            .entry(1)
+            .or_default()
+            .push_back(queued(0, 1, first));
+        assert_eq!(
+            q.select(&overlap, now, deadline),
+            (None, first + Duration::from_millis(8))
+        );
+        assert_eq!(q.select(&idle, now, deadline).0, Some((1, 1)));
+        q.requests.get_mut(&1).unwrap()[0].at = now - Duration::from_millis(9);
+        for i in 1..=8 {
+            let key = if i % 2 == 0 { -1 } else { 9 };
+            q.requests
+                .entry(key)
+                .or_default()
+                .push_back(queued(i, key, now));
+        }
+        assert_eq!(q.select(&overlap, now, deadline).0, Some((9, 8)));
+        q.requests.get_mut(&1).unwrap()[0].at = now - Duration::from_millis(101);
+        assert_eq!(q.select(&overlap, now, deadline).0, Some((1, 1)));
+    }
+
+    #[test]
+    fn size_groups_keep_fifo_and_do_not_bind_deferred_new_roots() {
+        let start = Instant::now();
+        let plan = batching::Plan::new(8, 64, 64, Take::Wait, true);
+        let mut q = Queues::default();
+        for id in 0..16 {
+            let key = if id % 4 < 2 { -1 } else { 8 };
+            let mut item = queued(id, key, start + Duration::from_micros(id));
+            Arc::get_mut(&mut item.request.bundle)
+                .unwrap()
+                .relation_shape[0] = 48 + (id % 2) as usize;
+            q.requests.entry(key).or_default().push_back(item);
+        }
+        let mut held = vec![];
+        q.take_group(&plan, 8, 16, &mut held);
+        assert_eq!(
+            held.iter().map(|r| r.id).collect::<Vec<_>>(),
+            [0, 2, 4, 6, 8, 10, 12, 14]
+        );
+        assert!(held.iter().all(|r| r.model == 8));
+        assert_eq!(q.requests[&-1][0].at, start + Duration::from_micros(1));
+        let drain = batching::Plan::new(9, 64, 64, Take::Drain, true);
+        held.clear();
+        q.take_group(&drain, 9, 4, &mut held);
+        assert_eq!(held.iter().map(|r| r.id).collect::<Vec<_>>(), [1, 5, 9, 13]);
+        assert!(held.iter().all(|r| r.model == 9));
+        assert_eq!(
+            q.requests[&8].iter().map(|r| r.id).collect::<Vec<_>>(),
+            [3, 7, 11, 15]
+        );
     }
 
     #[test]
