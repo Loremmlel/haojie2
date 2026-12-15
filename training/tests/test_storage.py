@@ -1,6 +1,7 @@
 """内存回放、历史权重和 v9 恢复点的完整生命周期验收。"""
 
 import gc
+import json
 import os
 import tempfile
 import unittest
@@ -576,10 +577,15 @@ class StorageTests(unittest.TestCase):
                     Config.from_checkpoint({"format": old})
 
             archive = Path(tmp) / "transfer.zip"
+            (Path(tmp) / "status.json").write_text('{"updates":999}', encoding="utf-8")
             info = export_run(tmp, archive)
             self.assertEqual(info["format"], b["format"])
             with zipfile.ZipFile(archive) as z:
                 self.assertIn("run/checkpoint.pt", z.namelist())
+                status = json.loads(z.read("run/status.json"))
+                self.assertEqual(status["updates"], b["stats"]["updates"])
+                self.assertEqual(status["config"], b["config"])
+                self.assertEqual(status["status"], "saved")
                 self.assertEqual(
                     z.read("rust-toolchain.toml"),
                     Path("rust-toolchain.toml").read_bytes(),
