@@ -15,6 +15,7 @@ import sys
 import tempfile
 import threading
 import time
+from collections import Counter, deque
 from unittest.mock import patch
 
 import numpy as np
@@ -162,10 +163,16 @@ def starting_lane(game, starts):
 
 class Feedback:
     def __init__(self, executor_class, record):
-        self.record = record
         self.path = Path(os.environ["HAOJIE_BENCH_FEEDBACK"])
-        self.values = {} if record else pickle.loads(self.path.read_bytes())
-        self.positions = {}
+        self.captured = {} if record else None
+        self.values = {}
+        # 同轮两路可跨批逆序到达。按局内位置及该位置的第几次请求匹配，不依赖回包次序。
+        if not record:
+            for (case, step, _), value in pickle.loads(self.path.read_bytes()).items():
+                self.values.setdefault((case, step, value[0][2]), []).append(value)
+        self.positions = Counter()
+        self.received = Counter()
+        offsets = Counter()
         original = executor_class.infer
 
         def controlled(executor, batch, *, asynchronous=False):
@@ -176,18 +183,28 @@ class Feedback:
 
                 for row in batch.rows[: batch.count]:
                     game, step = row.game, row.step
-                    cursor = self.positions.get((game, step), 0)
-                    self.positions[game, step] = cursor + 1
-                    key = game % 16, step, cursor
+                    pos = game, step, row.context
+                    cursor = self.positions[pos]
+                    self.positions[pos] += 1
+                    self.received[game] += 1
+                    key = game % 16, step, row.context
                     desc = row.entities, row.records, row.context
                     out = outputs[row.index]
                     ent = out[: 4 + row.entities * ENTITY_WIDTH]
                     offset = 4 + batch.desc.n * ENTITY_WIDTH
                     rec = out[offset : offset + row.records * POLICY_WIDTH]
-                    if record and key not in self.values:
-                        self.values[key] = (desc, ent.copy(), rec.copy())
+                    entries = self.values.setdefault(key, [])
+                    if record and cursor == len(entries):
+                        # 保留旧版文件布局，逐根编号只用于存储。
+                        case = game % 16
+                        value = desc, ent.copy(), rec.copy()
+                        self.captured[case, step, offsets[case, step]] = value
+                        offsets[case, step] += 1
+                        entries.append(value)
                     else:
-                        saved, a, b = self.values[key]
+                        if cursor >= len(entries):
+                            raise AssertionError(f"多余冻结请求 {key} 第 {cursor + 1} 次")
+                        saved, a, b = entries[cursor]
                         if saved != desc:
                             raise AssertionError(
                                 f"冻结请求分岔 {key}: {saved} != {desc}"
@@ -200,9 +217,16 @@ class Feedback:
 
         self.infer = controlled
 
-    def finish(self):
-        if self.record:
-            self.path.write_bytes(pickle.dumps(self.values))
+    def finish(self, tasks):
+        counts = Counter()
+        for (case, _, _), entries in self.values.items():
+            counts[case] += len(entries)
+        for game in range(tasks):
+            if not self.received[game] or self.received[game] != counts[game % 16]:
+                raise AssertionError(f"冻结请求数量不匹配，局号 {game}")
+        if self.captured is not None:
+            with self.path.open("xb") as stream:
+                pickle.dump(self.captured, stream)
 
 
 def records(count, buffered, *, exact=False):
@@ -267,7 +291,6 @@ def execute(args):
     capacity = config.workers * config.games_per_worker
     state = {"assigned": 0, "completed": 0, "full_at": None, "last_write": 0.0}
     sampler = None
-    feedback = None
     with tempfile.TemporaryDirectory(
         prefix="haojie-steady-workload-"
     ) as directory, ExitStack() as patches:
@@ -349,11 +372,21 @@ def execute(args):
                 pass
 
         trainer.replay = FixedReplay(games=replay)
+        # 在线比较随搜索完成次序到达，不能改变冻结源学习内容或消耗预付信用。
+        trainer.comparisons = deque(maxlen=0)
         trainer.rng = np.random.default_rng(818031)
         trainer.credit = updates * config.batch
+        last_progress = None
+        changed_at = time.perf_counter()
 
         def progress(force=False):
+            nonlocal last_progress, changed_at
             now = time.perf_counter()
+            counts = state["completed"], trainer.stats["updates"], trainer.stats["commands"]
+            if counts != last_progress:
+                last_progress, changed_at = counts, now
+            elif now - changed_at >= 180:
+                raise TimeoutError(f"固定作业无进展，完成局数、更新、命令 {counts}，剩余信用 {trainer.credit}")
             if force or now - state["last_write"] >= 0.5:
                 state["last_write"] = now
                 atomic_json(
@@ -448,6 +481,7 @@ def execute(args):
             elapsed = time.perf_counter() - started
             if trainer.stats["updates"] != updates:
                 raise AssertionError("学习更新数量改变")
+            feedback.finish(args.tasks)
             signature = records(args.tasks, buffered, exact=bool(numerical))
             signature["learning_rng"] = trainer.rng.bit_generator.state
             signature["counts"] = {
@@ -523,8 +557,6 @@ def execute(args):
             (output / "STOP-MONITOR").touch()
             if sampler is not None:
                 sampler.wait(timeout=15)
-            if feedback is not None:
-                feedback.finish()
 
 
 def summarize(values):

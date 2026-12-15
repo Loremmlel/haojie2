@@ -75,6 +75,37 @@ class PipelineTests(unittest.TestCase):
     config = Config(workers=1, games_per_worker=1, simulations=4, depth=2, slow_search_fraction=1)
     game = dict(id=0, seed=713, learner=1, opponent="self", ply_limit=200)
 
+    def test_frozen_feedback_matches_context_across_reverse_replies(self):
+        from training.tests.bench_pipeline import Feedback
+
+        def infer(value, batch, **kwargs):
+            batch.reply(np.full((1, 4 + ENTITY_WIDTH), value, np.float32), None)
+
+        def send(feedback, context, value):
+            row = SimpleNamespace(game=0, step=1, context=context, entities=1, records=0, index=0)
+            reply = Mock()
+            batch = SimpleNamespace(rows=[row], count=1, desc=SimpleNamespace(n=1), reply=reply)
+            feedback.infer(value, batch)
+            return reply.call_args.args[0][0, 0]
+
+        with tempfile.TemporaryDirectory() as root, patch.dict(
+            "os.environ", HAOJIE_BENCH_FEEDBACK=str(Path(root) / "feedback.pkl")
+        ):
+            executor = SimpleNamespace(infer=infer)
+            capture = Feedback(executor, True)
+            for context, value in [(7, .25), (8, .5), (7, .75)]:
+                send(capture, context, value)
+            capture.finish(1)
+            replay = Feedback(executor, False)
+            self.assertEqual(send(replay, 8, 0), .5)
+            self.assertEqual(send(replay, 7, 0), .25)
+            with self.assertRaisesRegex(AssertionError, "数量"):
+                replay.finish(1)
+            self.assertEqual(send(replay, 7, 0), .75)
+            replay.finish(1)
+            with self.assertRaisesRegex(AssertionError, "多余"):
+                send(replay, 8, 0)
+
     def test_deep_returns_match_audit_without_changing_play(self):
         cfg = dict(vars(self.config), deep_fraction=1., max_commands=4)
         results = []
