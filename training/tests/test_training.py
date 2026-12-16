@@ -128,17 +128,46 @@ class TrainingTests(unittest.TestCase):
             self.assertEqual(len(compact[1]), 0)
             self.assertEqual(len(env.call("observe")["deaths"]), 50)
 
-    def test_old_models_remain_reachable(self):
+    def test_history_anchors_follow_archive_age_and_keep_baseline_once(self):
         pool = Opponents()
-        pool.entries = [dict(version=1, wins=1, matches=1), dict(version=2, wins=36, matches=60)]
-        self.assertEqual([e["version"] for e in pool.challengers()], [2])
-        pool = Opponents()
-        for i in range(1, 100):
+        rng = Mock()
+        self.assertIsNone(pool.choose(rng))
+        self.assertEqual(rng.mock_calls, [])
+        cases = {
+            1: [1], 7: list(range(1, 8)), 8: list(range(1, 9)),
+            9: [1], 10: [1, 2], 13: [1, 5], 16: [1, 8],
+            17: [1, 9, 5], 18: [1, 10, 6, 2],
+            107: [1, 99, 95, 91, 83, 75, 59, 43],
+            108: [1, 100, 96, 92, 84, 76, 60, 44],
+            129: [1, 121, 117, 113, 105, 97, 81, 65, 33],
+            130: [1, 122, 118, 114, 106, 98, 82, 66, 34, 2],
+        }
+        for i in range(1, 131):
             pool.add(i, i * 64)
-        rng = np.random.default_rng(7)
-        choices = {pool.choose(rng) for _ in range(1000)}
-        self.assertIn(1, choices)
-        self.assertTrue(choices & set(range(92, 100)))
+            anchors = [e["version"] for e in pool.anchors()]
+            self.assertEqual(len(set(anchors)), len(anchors))
+            self.assertIn(1, anchors)
+            if i > 8:
+                self.assertLessEqual(max(anchors), i - 8)
+            if i in cases:
+                self.assertEqual(anchors, cases[i], f"{i} 版")
+
+    def test_history_restore_preserves_scores_and_random_draws(self):
+        entries = [dict(version=i * 17, games=64, wins=1, matches=2) for i in range(1, 19)]
+        entries[2].update(wins=36, matches=60)
+        pool = Opponents(entries)
+        pool.add(51, 128)
+        self.assertEqual(len(pool.entries), 18)
+        self.assertEqual([e["version"] for e in pool.challengers()], [51])
+        for bucket, size, version in ((0, 8, 306), (1, 4, 34), (2, 1, 51)):
+            rng = Mock()
+            rng.choice.return_value = bucket
+            rng.integers.return_value = size - 1
+            self.assertEqual(pool.choose(rng), version)
+            rng.choice.assert_called_once_with(3, p=[0.4, 0.4, 0.2])
+            rng.integers.assert_called_once_with(size)
+        pool.record(51, .5)
+        self.assertEqual(pool.entries[2], dict(version=51, games=64, wins=36.5, matches=61))
 
     def test_fully_masked_batch_waits_for_supervision(self):
         sample = TrainingSample(

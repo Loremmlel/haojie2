@@ -1,4 +1,4 @@
-"""在纯自对弈训练中按近期、时期与实战成绩抽取归档对手。"""
+"""在纯自对弈训练中按近期、归档间隔与实战成绩抽取对手。"""
 
 
 class Opponents:
@@ -14,16 +14,30 @@ class Opponents:
     def choose(self, rng):
         if not self.entries:
             return None
-        recent = self.entries[-8:]
-        # 全历史按完成局数的对数区间留下锚点，早期模型不会被近期窗口挤走。
-        anchors = {}
-        for entry in self.entries:
-            bucket = max(1, entry["games"]).bit_length()
-            anchors.setdefault(bucket, entry)
-        challenging = self.challengers() or recent
         bucket = int(rng.choice(3, p=[0.4, 0.4, 0.2]))
-        choices = [recent, list(anchors.values()), challenging][bucket]
+        if bucket == 1:
+            choices = self.anchors()
+        elif bucket == 2:
+            choices = self.challengers() or self.entries[-8:]
+        else:
+            choices = self.entries[-8:]
         return choices[int(rng.integers(len(choices)))]["version"]
+
+    def anchors(self):
+        # 不足一个历史窗口时沿用近期组；此后保留首版，其余位置随归档移动。
+        latest = len(self.entries) - 1
+        if latest < 8:
+            return self.entries
+        choices = [self.entries[0]]
+        distance = 8
+        while distance <= latest:
+            # 到达 16、32、64… 期才加入前一段中点 12、24、48…，首版不重复占位。
+            if distance > 8:
+                choices.append(self.entries[latest - distance * 3 // 4])
+            if distance < latest:
+                choices.append(self.entries[latest - distance])
+            distance *= 2
+        return choices
 
     def challengers(self):
         # 至少八局才进入挑战组，等效十六局的对称先验抑制小样本波动。
