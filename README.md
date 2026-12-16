@@ -1,6 +1,6 @@
 # 浩劫 3.0 · 神龛 / haojie2
 
-当前 AI 与训练维护入口见[状态说明](docs/ai/STATUS.md)。
+[训练状态与续训](docs/ai/STATUS.md) · [手工 AI](docs/ai/AI.md) · [实验与实测](docs/ai/history/README.md) · [游戏规则](docs/RULES.md) · [界面设计](docs/DESIGN.md)
 
 React + TypeScript 回合制战棋，支持经典 / 神龛模式、同屏双人和四档本地 AI。游戏发行物是一个可离线打开的 HTML，React、样式、棋子、特效和 AI Worker 全部内联。
 
@@ -45,7 +45,7 @@ CLI 对局与回放使用 `npm run play:cli`，参数见[CLI 手册](docs/CLI.md
 | `tests/`                           | 游戏、浏览器、状态内核及手工 AI 验证      |
 | `docs/`                            | 当前接口、规则与维护说明                  |
 
-职责与接入边界见[架构说明](docs/ARCHITECTURE.md)；TS / Rust 的状态所有权和采样对应见[运行内核](docs/ai/RUNTIME.md)。
+职责与接入边界见[架构说明](docs/ARCHITECTURE.md)。TS / Rust 的状态所有权和采样对应见[运行内核](docs/ai/RUNTIME.md)。
 
 ## 嵌入现有网站
 
