@@ -86,6 +86,22 @@ try {
 }
 ```
 
+### 固定对手、落点与价值诊断
+
+下面三项使用正式原生库，结果写标准输出。将路径替换为实际的独立副本。以同一代网络做对比，并为正式验收另留一批种子。
+
+```powershell
+training/.venv/Scripts/python.exe -B -m training.tests.probe_pairs --reference reference.pt --candidates a.pt b.pt --seeds 497023 821093 --device cpu --seconds 3600
+training/.venv/Scripts/python.exe -B -m training.tests.probe_deployment --weights checkpoint.pt --games 160 --seed 110500 --epochs 8
+training/.venv/Scripts/python.exe -B -m training.tests.probe_horizons --directory artifacts/selfplay-v9 --version v9.5 --holdout-updates 300000
+```
+
+- `probe_pairs` 冻结双方，按给定实际局种逐对换边。默认 16 模拟、2 ply、叶温度 1.5，默认设备 CUDA。每份候选各限 300 秒，设 0 可不限时。单候选按完成对计分，多候选只比较共同完成的种子。没有共同对时得分留空。CPU 全预算对局可能很慢。
+- `probe_deployment` 只在 CPU 内存副本上用 FP32 进行小规模策略读出拟合。每个自对弈种子在前十个单方回合随机抽起始回合，之后取首次可比较的部署。按原策略抽两格，再从剩余合法格均匀补两格。三条独立模拟随机带各自在同牌同模式四个落点间共享。按冻结网络逐前缀贪心走到 t+2 或真终局，另记局部四次多选决策的读数。96 条命令内未到达的整组剔除。前两条带生成软目标，末一条只验收。末三分之一局面留出。全域对照用实测格先验加权均值补全，条件对照只归一四格，组合对照均分两项损失。此处无树继承和正式搜索的额外复核。`delta_q` 表示留出四格上相对冻结读出的平均估值增量，`vs_full` 是相对全域对照的逐局差，`legal_tv` 是全合法域概率变化。三者均不计为棋力。无输出权重，不覆盖检查点。
+- `probe_horizons` 分析单一连续分支的 `value-monitor.jsonl`。要求切分前后都有完整标准自对弈自然终局。分别输出用回合均值重建的对照及日志中真实抽样的配对误差。遇到同版重复局号或回退时先按原保存点分支分别分析。
+
+### 流水线基准
+
 工程回归与流水线基准使用正式库。
 
 ```powershell
