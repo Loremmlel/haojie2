@@ -53,6 +53,8 @@ class ValueMonitorTests(unittest.TestCase):
         self.assertEqual(detail["plies"], [[9, 2, .5], [10, 2, .5]])
         self.assertEqual([d["first"] for d in detail["returns"]], [True, False, False])
         self.assertEqual(detail["returns"][0]["simulations"], 24)
+        self.assertNotIn("learner", detail)
+        self.assertNotIn("opponent_version", detail)
         self.assertNotIn("value_monitor", self.meta)
         self.assertEqual(self.meta["predictions"][9], (1, [0., 0, 1.]))
 
@@ -70,6 +72,22 @@ class ValueMonitorTests(unittest.TestCase):
         self.assertIsNone(r["deep"]["before"])
         self.assertEqual(r["deep"]["roots"], 0)
         self.assertEqual(r["live"]["roots"], 1)
+        legacy = json.loads(self.monitor.log.read_text(encoding="utf-8").splitlines()[-1])
+        self.assertIsNone(legacy["learner"])
+        self.assertIsNone(legacy["opponent_version"])
+
+    def test_history_log_separates_frozen_opponent_from_learning_root(self):
+        for index, winner in enumerate((2, None)):
+            game = dict(id=10 + index, opponent="history", learner=2, version=9)
+            self.meta = GameBuffer(game).metadata
+            self.observe(2, 1, .5, .25)
+            self.finish(winner)
+        rows = list(map(json.loads, self.monitor.log.read_text(encoding="utf-8").splitlines()))
+        self.assertEqual([r["winner"] for r in rows], [2, None])
+        for row in rows:
+            self.assertEqual((row["learner"], row["opponent_version"]), (2, 9))
+            self.assertEqual(row["returns"][0]["version"], 17)
+        self.assertEqual(self.monitor.report()["games"], 1)
 
     def test_teachers_use_draw_time_values_and_equal_game_weight(self):
         self.observe(1, 3, .8, 0.)

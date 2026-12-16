@@ -146,6 +146,60 @@ class StorageTests(unittest.TestCase):
         row, = replay.batch(1, rng)
         self.assertFalse(row.consistency or row.mixed or row.value_weight or row.horizons)
 
+    def test_uniform_shadow_pairs_current_draws_without_changing_training(self):
+        with tempfile.TemporaryDirectory() as folder:
+            cfg = tiny_trainer_config()
+            trainer = Trainer(folder, cfg)
+            writer = GameBuffer(dict(id=1, opponent="self"))
+            meta = writer.metadata
+            trainer.value_monitor.observe(meta, dict(
+                steps=1, sample=dict(actor=2, ply=5, wdl=[.5, 0., .5]),
+            ))
+            writer.sample(empty_bundle(), [], 2, 5)
+            writer.transition(dict(ply=5, metrics=[0.] * 4, winner=None))
+            trainer.replay.add(writer.flush())
+            monitor = meta["value_monitor"]
+
+            def draw(rng):
+                return trainer.replay.batch(1, rng, deep_value_mix=1.)[0]
+
+            # 缺 t+2 不得入组。只有偶数时点时不写影子配对。
+            future = meta["predictions"]
+            future[6] = (1, [.25, .5, .25])
+            self.assertFalse(draw(np.random.default_rng(1)).consistency)
+            odd = future.pop(6)
+            future[7] = (2, [.75, .25, 0.])
+            reference_rng = np.random.default_rng(2)
+            expected = draw(reference_rng)
+            self.assertNotIn("shadow", monitor)
+            future[6] = odd
+            meta["deep_predictions"] = {6: (1., 1)}
+            rng = np.random.default_rng(2)
+            actual = draw(rng)
+            self.assertEqual(rng.bit_generator.state, reference_rng.bit_generator.state)
+            np.testing.assert_array_equal(actual.wdl, expected.wdl)
+            self.assertEqual(actual.horizons, (2,))
+            self.assertFalse(actual.mixed)
+            self.assertNotIn("teacher", monitor)
+            self.assertNotIn("multistep", monitor)
+            # 一号方胜分为 .125；奇数点 Q 受和棋概率限制为 .5，均匀目标胜分为 .4375。
+            self.assertEqual(monitor["shadow"], [1, .125, .125**2, .4375, .4375**2])
+            workers = {0: [dict(game=writer.game, buffer=writer.data)]}
+            trainer.write_checkpoint(trainer.checkpoint_snapshot(workers, tiny_snapshot()))
+            restored = Trainer(folder, cfg, resume=True)
+            saved = restored.saved_workers[0][0]["buffer"]["metadata"]
+            self.assertEqual(saved["value_monitor"]["shadow"], monitor["shadow"])
+            meta["status"] = "truncated"
+            self.assertFalse(draw(rng).consistency)
+            self.assertEqual(monitor["shadow"][0], 1)
+            trainer.value_monitor.finish(meta, 10)
+            saved["winner"] = 2
+            restored.value_monitor.finish(saved, 11)
+            truncated, terminal = map(json.loads, restored.value_monitor.log.read_text(encoding="utf8").splitlines())
+            self.assertNotIn("shadow", truncated)
+            self.assertEqual(terminal["shadow"], dict(draws=1, before=.125**2, after=.4375**2))
+            self.assertNotIn("shadow", restored.value_monitor.games[-1])
+
     def test_deep_teacher_uses_only_available_same_ply_returns_and_keeps_draw(self):
         writer = GameBuffer(dict(id=3, opponent="self"))
         writer.sample(empty_bundle(), [], 2, 5)

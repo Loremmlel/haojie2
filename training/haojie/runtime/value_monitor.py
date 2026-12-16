@@ -33,6 +33,13 @@ def record_teacher(meta, actor, before, after, *, key="teacher"):
         totals[i + 1] += p * p
 
 
+def _sample_errors(totals, target):
+    count, v, vv, q, qq = totals
+    return dict(draws=count,
+                before=max(0., (vv - 2 * target * v) / count + target * target),
+                after=max(0., (qq - 2 * target * q) / count + target * target))
+
+
 class ValueMonitor:
     def __init__(self, directory, saved=None, *, value_temperature=Config.value_temperature):
         self.log = directory / "value-monitor.jsonl"
@@ -100,14 +107,8 @@ class ValueMonitor:
             summary["deep"] = _paired(m["deep"], y)
             summary["first"] = _paired([r for r in m["deep"] if r["first"]], y)
             for key in ("teacher", "multistep"):
-                if not (totals := m.get(key)):
-                    continue
-                count, v, vv, q, qq = totals
-                summary[key] = dict(
-                    draws=count,
-                    before=max(0., (vv - 2 * y * v) / count + y * y),
-                    after=max(0., (qq - 2 * y * q) / count + y * y),
-                )
+                if totals := m.get(key):
+                    summary[key] = _sample_errors(totals, y)
             self.games.append(summary)
         detail = dict(summary, training_version=TRAINING_VERSION, search_version=SEARCH_VERSION,
                       updates=updates, start_step=m["start"],
@@ -115,6 +116,12 @@ class ValueMonitor:
                       steps=meta["steps"], truncation=meta.get("truncation"),
                       plies=[[p, count, total/count] for p, (count, total) in m["plies"].items()],
                       returns=m["deep"])
+        # 影子目标只写终局日志，不进入最近 64 局窗口。
+        if winner is not None and "shadow" in m:
+            detail["shadow"] = _sample_errors(m["shadow"], y)
+        if kind == "history":
+            # 对手整局冻结，学习方逐根绑定的版本仍由 returns 记录。旧记录缺失时留空。
+            detail.update(learner=game.get("learner"), opponent_version=game.get("version"))
         # 每局只追加一次。日志写入失败不应打断对弈或保存。
         try:
             with self.log.open("a", encoding="utf-8") as f:
