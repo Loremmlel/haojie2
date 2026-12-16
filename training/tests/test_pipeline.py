@@ -125,6 +125,36 @@ class PipelineTests(unittest.TestCase):
                     self.assertTrue(all(c["charge"] == first["charge"] for c in sites))
                     self.assertEqual(len({(c["x"], c["y"]) for c in sites}), 4)
 
+    def test_deployment_comparison_splits_only_the_matching_full_prefix(self):
+        with Environment(713) as env:
+            view = env.call("observe")
+        view.update(phase="play", summonSlots=0)
+
+        def search(kind, deep=1., value=None):
+            view["hands"]["1"] = [{"id": "choice", "kind": kind}]
+            cfg = dict(vars(self.config), simulations=16, temperature=1., deep_fraction=deep)
+            with NativePool(cfg, audit=True) as pool:
+                pool.assign(0, dict(self.game, endgame=True), opening=view)
+                return command(pool, value=value)
+
+        result = search(11)
+        self.assertEqual(result["sample"]["deployment_comparisons"], 1)
+        full, pair = result["sample"]["decisions"]
+        self.assertEqual((len(full[1]), len(pair[1])), (71, 8))
+        self.assertEqual((full[2], pair[2]), (.5, .5))
+        self.assertAlmostEqual(float(pair[1].sum()), 1., places=6)
+        self.assertEqual(set(map(tuple, np.rint(pair[0][0][:, 2:4] * 13))),
+                         {(e["command"]["x"], e["command"]["y"]) for e in result["audit"]["edges"]})
+        equal_tree(result, search(11), exact=True)
+        self.assertNotIn("deployment_comparisons", search(11, deep=0.)["sample"])
+        self.assertNotIn("deployment_comparisons", search(11, value=.125)["sample"])
+        modes = search(1)["sample"]
+        self.assertEqual(modes["deployment_comparisons"], 2)
+        for opts, target, weight in modes["decisions"][-2:]:
+            self.assertEqual(len(set(opts[0][:, 0])), 1)
+            self.assertAlmostEqual(float(target.sum()), 1., places=6)
+            self.assertGreater(weight, 0)
+
     def test_blocking_admission_and_forced_loss_proofs(self):
         from training.tests.probe_defense import at, blocking_cases, easy_case, siphon_cases
 

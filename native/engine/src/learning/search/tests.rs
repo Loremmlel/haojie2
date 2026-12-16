@@ -318,13 +318,13 @@ fn completed_q_preserves_unseen_mass_and_skips_unchanged_ancestors() {
             },
         });
     }
-    let rows = n.targets(0.);
+    let rows = n.targets(0., &Default::default());
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].weight, 1.);
     let p = &rows[0].target;
     assert!((p.iter().sum::<f32>() - 1.).abs() < 1e-6 && p[0] > 0.2 && p[1] < 0.3 && p[2] > 0.49);
     n.edges[1].stats.total = 0.;
-    let rows = n.targets(0.);
+    let rows = n.targets(0., &Default::default());
     assert_eq!(rows.len(), 2);
     assert!(rows[1].weight < rows[0].weight);
     assert!((rows[1].weight / rows[0].weight - (rows[0].target[0] as f64).sqrt()).abs() < 1e-6);
@@ -380,7 +380,7 @@ fn mixed_value_weights_aliases_and_preserves_unvisited_conditional_mass() {
     assert!((rank - (ROOT_PRIOR_SCALE * prior[3].ln() + 4. * mixed - 100.)).abs() < 1e-12);
     let w = [0.5, 0.5, -1., mixed, mixed].map(|q| (4. * q).exp());
     let normalizer: f64 = prior.iter().zip(w).map(|(p, w)| p * w).sum();
-    let target = &node.targets(mixed)[0].target;
+    let target = &node.targets(mixed, &Default::default())[0].target;
     for (i, p) in target.iter().enumerate() {
         assert!((f64::from(*p) - prior[i] * w[i] / normalizer).abs() < 1e-6);
     }
@@ -541,7 +541,7 @@ fn deep_prefix_races_and_conditional_targets_survive_linear_underflow() {
             repeats: false,
             cached: None,
         });
-        let labels = node.targets(0.);
+        let labels = node.targets(0., &Default::default());
         let label = labels
             .iter()
             .find(|s| Arc::ptr_eq(&s.options, &node.prefixes[&last].options))
@@ -892,7 +892,7 @@ fn stop_compares_raw_group_priors_without_relabeling_moves() {
     assert_eq!(d.winner, 0);
     let prior_odds = ROOT_PRIOR_SCALE * (0.92_f64 / 0.08).ln();
     assert!((d.log_odds - prior_odds).abs() < 1e-12);
-    assert!(n.targets(0.).is_empty());
+    assert!(n.targets(0., &Default::default()).is_empty());
     assert!(n.review_conflict([0, 1], Some(0)).is_none());
     n.edges[1].stats.total = 0.4;
     assert!(n.review_conflict([0, 1], Some(0)).is_some());
@@ -909,7 +909,7 @@ fn stop_compares_raw_group_priors_without_relabeling_moves() {
     let d = n.stop.as_ref().unwrap();
     assert_eq!(d.winner, 1);
     assert!((d.log_odds - (prior_odds - 2.6)).abs() < 1e-12);
-    let rows = n.targets(0.);
+    let rows = n.targets(0., &Default::default());
     let t = &rows[0].target;
     let attack = 0.03 * 2.6_f64.exp();
     let sum = 0.92 + attack + 0.05;
@@ -978,11 +978,11 @@ fn paired_charge_uses_the_same_prior_and_q_as_plain_deployment() {
         n.tried_attack = tried;
         n.edges[1].stats.total = 0.;
         assert!(n.root_rank(1, 0., 0., false) > n.root_rank(0, 0., 0., false));
-        assert!(n.targets(0.).is_empty());
+        assert!(n.targets(0., &Default::default()).is_empty());
         n.edges[1].stats.total = -0.05;
         assert!(n.root_rank(1, 0., 0., false) < n.root_rank(0, 0., 0., false));
         let charge = 0.52 * (-0.2_f64).exp();
-        let t = n.targets(0.)[0].target[1];
+        let t = n.targets(0., &Default::default())[0].target[1];
         assert!((t as f64 - charge / (0.48 + charge)).abs() < 1e-6);
     }
     // 与动作类别无关，两名决赛者相互调换后复核条件不变。
@@ -1119,7 +1119,7 @@ fn losing_stop_cannot_reserve_review_or_distort_the_completion() {
     assert_eq!(node.stop_decision(1, 0, 1.).winner, 1);
     assert!(node.review_conflict([0, 1], Some(0)).is_none());
     assert_eq!(node.mixed_value(), 0.25);
-    let labels = node.targets(node.mixed_value());
+    let labels = node.targets(node.mixed_value(), &Default::default());
     assert_eq!(&*labels[0].target, &[0., 0.7, 0.3]);
     assert!((labels[0].tv - 0.99).abs() < 1e-6 && labels[0].kl > 4.);
     let mut plan = Halving::new(3, 8);
@@ -1138,7 +1138,7 @@ fn losing_stop_cannot_reserve_review_or_distort_the_completion() {
             value: -1.,
         });
     }
-    assert!(node.targets(0.).is_empty());
+    assert!(node.targets(0., &Default::default()).is_empty());
     assert_eq!(node.solved(), Some(-1.));
     assert!(!node.needs_expansion(2, true));
     node.agenda.push(node.edges[0].paths[0].clone());
@@ -1199,7 +1199,7 @@ fn dead_prefix_cannot_resurrect_from_roundoff_or_erase_a_rare_survivor() {
             }),
         });
     }
-    let labels = node.targets(0.);
+    let labels = node.targets(0., &Default::default());
     assert_eq!(labels.len(), 2);
     for label in labels {
         assert_eq!(&*label.target, &[0., 1.]);

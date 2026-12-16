@@ -1,5 +1,6 @@
 //! 公开信息上的完整命令搜索。在条件策略前缀上按需展开 Gumbel 排名。
 mod decision;
+mod deployment;
 mod repetition;
 mod tree;
 use super::{
@@ -148,6 +149,7 @@ pub struct Supervision {
     pub weight: f64,
     pub kl: f64,
     pub tv: f64,
+    pub deployment: bool,
 }
 pub struct SearchResult {
     pub root_wdl: Option<[f32; 3]>,
@@ -401,7 +403,7 @@ impl Node {
         let visits = visited().map(|e| e.stats.visits).sum::<u64>() as f64;
         (value + visits * mean) / (1. + visits)
     }
-    fn targets(&self, completion: f64) -> Vec<Supervision> {
+    fn targets(&self, completion: f64, trials: &deployment::Trials) -> Vec<Supervision> {
         if self
             .edges
             .iter()
@@ -480,6 +482,7 @@ impl Node {
                         (
                             p,
                             Supervision {
+                                deployment: false,
                                 kl: kl.max(0.),
                                 tv,
                                 options: prefix.options.clone(),
@@ -497,6 +500,7 @@ impl Node {
         for (_, row) in &mut labels {
             row.weight = (row.weight - max).exp().max(1e-12);
         }
+        trials.split(self, &mut labels);
         // 根分布确有变化时，归一化后至少占本步策略梯度的三分之一。
         let suffix: f64 = labels
             .iter()
@@ -617,6 +621,7 @@ pub struct Search {
     plan: Option<Halving>,
     review: Option<decision::Review>,
     scenarios: RootScenarios,
+    deployment: deployment::Trials,
     root_bundle: Option<Arc<Bundle>>,
     root_wdl: Option<[f32; 3]>,
     version: i64,
@@ -663,6 +668,7 @@ impl Search {
             plan: None,
             review: None,
             scenarios: RootScenarios::default(),
+            deployment: deployment::Trials::default(),
             root_bundle: None,
             root_wdl: None,
             version: -1,
@@ -709,7 +715,7 @@ impl Search {
             self.value_temperature.to_bits(),
         )
     }
-    fn backup(&mut self, mut actor: usize, mut value: f64) {
+    fn backup(&mut self, mut actor: usize, mut value: f64, complete: bool) {
         self.max_depth = self.max_depth.max(self.path.len());
         self.max_decisions = self.max_decisions.max(self.decisions);
         let mut proof = self.nodes[self.node].immediate.then_some(1.);
@@ -738,6 +744,9 @@ impl Search {
         self.decisions = 0;
         // 已换算回根决策者视角，仅统计本次模拟（含复核），不重复计入继承访问。
         self.root_return_sum += value;
+        if self.deployment.active {
+            self.deployment.record(self.path[0].1, value, complete);
+        }
         if self.audit {
             self.depth_sum += self.path.len();
         }
@@ -842,7 +851,7 @@ impl Search {
                 }
                 if node.immediate {
                     let actor = node.info.actor;
-                    self.backup(actor, 1.);
+                    self.backup(actor, 1., true);
                     continue;
                 }
             }
@@ -898,7 +907,7 @@ impl Search {
                 } else {
                     self.boundaries += 1;
                 }
-                self.backup(actor, value);
+                self.backup(actor, value, horizon && !fuse);
                 continue;
             }
             let width = if self.node == 0 && self.tactics.win.is_some() {
@@ -1100,7 +1109,7 @@ impl Search {
                             winner
                         };
                         let supervision = if self.learning && self.policy {
-                            node.targets(completion)
+                            node.targets(completion, &self.deployment)
                         } else {
                             vec![]
                         };
@@ -1213,9 +1222,18 @@ impl Search {
         self.seen.insert(host.repetition(id)?);
         self.path.push((parent, choice));
         let edge = &self.nodes[parent].edges[choice];
+        if parent == 0 {
+            // 逐轮减半首次顺序走过所有根边。只配对首遍，绝不混入继承访问或晋级后的额外模拟。
+            self.deployment.active = choice == self.completed
+                && self.learning
+                && self.policy
+                && !self.warmup
+                && self.step_limit == DEFAULT_STEP_LIMIT
+                && edge.command.kind == "deploy";
+        }
         let (next, origin) = match edge.cached {
             Some(Child::Terminal { actor, value }) => {
-                self.backup(actor, value);
+                self.backup(actor, value, true);
                 return Ok(());
             }
             Some(Child::Node(n)) => (self.nodes[n].info.clone(), TransitionOrigin::Retained),
@@ -1232,7 +1250,10 @@ impl Search {
                         None => self.root_transition(host, rng, choice)?,
                     }
                 } else {
-                    host.transition(id, &edge.command, &edge.key, rng.simulation_seed())?
+                    let seed = self
+                        .deployment
+                        .seed(self.path.len() - 2, rng.simulation_seed());
+                    host.transition(id, &edge.command, &edge.key, seed)?
                 }
             }
         };
@@ -1267,7 +1288,7 @@ impl Search {
                 }
                 self.nodes[parent].edges[choice].cached = Some(Child::Terminal { actor, value });
             }
-            self.backup(actor, value);
+            self.backup(actor, value, true);
             return Ok(());
         }
         let key = host.repetition(next.id)?;
@@ -1279,7 +1300,7 @@ impl Search {
                 host.discard_sample(next.id);
             }
             self.cycles += 1;
-            self.backup(next.actor, 0.);
+            self.backup(next.actor, 0., false);
             return Ok(());
         }
         if let Some(Child::Node(n)) = self.nodes[parent].edges[choice].cached {
@@ -1425,6 +1446,7 @@ fn proof_labels(
             let mut target = vec![0.; front.next.len()];
             target[i] = 1.;
             rows.push(Supervision {
+                deployment: false,
                 kl: 0.,
                 tv: 0.,
                 options: front.options,

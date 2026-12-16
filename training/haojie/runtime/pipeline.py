@@ -198,6 +198,8 @@ class Coordinator:
                     trainer.stats["tactical_comparisons"] += 1
                 if sample["decisions"]:
                     trainer.stats["policy_positions"] += 1
+                    if paired := sample.get("deployment_comparisons"):
+                        trainer.stats["deployment_comparisons"] += paired
                 # 普通策略前缀按步内权重归约。确定胜招单独计数，不用差异大小筛选标签。
                 if "policy_kl" in sample:
                     trainer.stats["policy_compared"] += 1
