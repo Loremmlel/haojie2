@@ -49,13 +49,12 @@ pub(crate) trait Environment {
     fn tactics(&mut self) -> Result<super::decoder::Tactics, String> {
         Ok(Default::default())
     }
-    fn deployment_paths(
+    fn deployment_pair(
         &mut self,
         _source: usize,
         _c: &Command,
-        _spread: bool,
-    ) -> Result<Vec<Vec<usize>>, String> {
-        Ok(vec![])
+    ) -> Result<Option<Vec<usize>>, String> {
+        Ok(None)
     }
     fn release_scratch(&mut self, _id: u64, _complete: bool) {}
     fn info(&self, id: u64) -> Result<Info, String>;
@@ -86,13 +85,12 @@ impl Environment for Host {
     fn rush_attack(&mut self, id: u64, c: &Command) -> Result<Vec<usize>, String> {
         self.rush_attack(id, c)
     }
-    fn deployment_paths(
+    fn deployment_pair(
         &mut self,
         source: usize,
         c: &Command,
-        spread: bool,
-    ) -> Result<Vec<Vec<usize>>, String> {
-        self.deployment_paths(source, c, spread)
+    ) -> Result<Option<Vec<usize>>, String> {
+        self.deployment_pair(source, c)
     }
     fn tactics(&mut self) -> Result<super::decoder::Tactics, String> {
         self.tactics()
@@ -520,6 +518,38 @@ impl Node {
 fn best(n: usize, score: impl Fn(usize) -> f64) -> usize {
     (1..n).fold(0, |a, b| if score(b) > score(a) { b } else { a })
 }
+
+// 首格已从队列取走。即使它来自战术提议，也只在同牌同模式的剩余合法格中
+// 取最早的策略到达时间 T。由指数分布的无记忆性，其余 pᵢ(tᵢ−T) 独立同分布，
+// 取最小两项就是均匀无放回抽样。复用原竞赛，不抽新随机数、不改变分数。
+fn deployment_sites(agenda: &[Branch], mode: usize) -> [Option<usize>; 3] {
+    let siblings = agenda
+        .iter()
+        .filter(|b| b.path.last().is_some_and(|&(parent, _)| parent == mode));
+    let Some(policy) = siblings
+        .clone()
+        .reduce(|a, b| if b.score > a.score { b } else { a })
+    else {
+        return [None; 3];
+    };
+    let mut uniform = [(f64::INFINITY, None); 2];
+    for b in siblings {
+        if b.prefix == policy.prefix {
+            continue;
+        }
+        // score = −ln(t)。在对数域求差，避免极小先验下溢及相近到达时间相减失精。
+        let gap = (-(b.score - policy.score).exp_m1()).max(f64::MIN_POSITIVE);
+        let key = b.log_prior - b.score + gap.ln();
+        if key < uniform[1].0 {
+            uniform[1] = (key, Some(b.prefix));
+            if key < uniform[0].0 {
+                uniform.swap(0, 1);
+            }
+        }
+    }
+    [uniform[0].1, Some(policy.prefix), uniform[1].1]
+}
+
 fn exponential(rng: &mut Random) -> f64 {
     -rng.random().clamp(f64::MIN_POSITIVE, 1.).ln()
 }
@@ -919,15 +949,20 @@ impl Search {
                             && node.edges.len() + 1 < width
                             && command.kind == "deploy"
                             && !node.edges.iter().any(|e| e.command.kind == "deploy")
-                            && let Some(&(source, _)) = branch.path.get(1)
+                            && let &[_, (source, _), (mode, _)] = branch.path.as_slice()
                         {
-                            let spread = width >= 4;
-                            for path in host.deployment_paths(source, &command, spread)? {
-                                if !self.proposals.contains(&path) {
-                                    self.proposals.push(path);
-                                    if self.proposals.len() == cap {
-                                        break;
-                                    }
+                            let mut slots =
+                                (cap - self.proposals.len()).min(width - node.edges.len() - 1);
+                            if let Some(pair) = host.deployment_pair(source, &command)?
+                                && !self.proposals.contains(&pair)
+                            {
+                                self.proposals.push(pair);
+                                slots -= 1;
+                            }
+                            if noise && width >= 4 && slots > 0 {
+                                let sites = deployment_sites(&node.agenda, mode);
+                                for site in sites.into_iter().flatten().take(slots) {
+                                    self.proposals.push(vec![source, mode, site]);
                                 }
                             }
                         }

@@ -99,33 +99,31 @@ class PipelineTests(unittest.TestCase):
             self.assertGreater(local["audit"]["visits"], 0)
             self.assertNotIn("root_return_sum", local["sample"])
 
-    def test_zero_temperature_spreads_deployment_and_pairs_charge(self):
+    def test_deployment_exploration_is_training_only_and_keeps_charge_pair(self):
         with Environment(713) as env:
             view = env.call("observe")
-        cfg = dict(vars(self.config), simulations=16, temperature=0, step_limit=1)
-        for kind in (1, 11):
-            view.update(phase="play", summonSlots=0)
-            view["hands"]["1"] = [{"id": "choice", "kind": kind}]
-            with NativePool(cfg, audit=True) as pool:
-                pool.assign(0, dict(self.game, endgame=True), opening=view)
-                row = command(pool)
-            edges = row["audit"]["edges"]
-            self.assertEqual((len(edges), row["audit"]["visits"]), (8, 16))
-            self.assertEqual(len({json.dumps(e["command"], sort_keys=True) for e in edges}), 8)
-            positions = {}
-            for edge in edges:
-                c = edge["command"]
-                positions.setdefault((c["x"], c["y"]), set()).add(c["charge"])
-                self.assertAlmostEqual(edge["prior"], 1 / (142 if kind == 1 else 71))
-            cols = {x for x, _ in positions}
-            self.assertTrue(min(cols) < 5 < max(cols) and 5 in cols)
-            if kind == 1:
-                first, paired, *rest = [e["command"] for e in edges]
-                self.assertEqual(positions[first["x"], first["y"]], {False, True})
-                self.assertNotEqual(first["charge"], paired["charge"])
-                self.assertTrue(all(c["charge"] == first["charge"] for c in rest[:2]))
-                self.assertEqual(len({(c["x"], c["y"]) for c in [first, *rest[:2]]}), 3)
-            self.assertGreaterEqual(max(y for x, y in positions) - min(y for x, y in positions), 6)
+        view.update(phase="play", summonSlots=0)
+        for temperature in (0., 1.):
+            cfg = dict(vars(self.config), simulations=16, temperature=temperature, step_limit=1)
+            for kind, count in ((1, 142), (11, 71), (5, 54), ("u27", 115)):
+                view["hands"]["1"] = [{"id": "choice", "kind": kind}]
+                with NativePool(cfg, audit=True) as pool:
+                    pool.assign(0, dict(self.game, endgame=True), opening=view)
+                    audit = command(pool)["audit"]
+                edges = audit["edges"]
+                self.assertEqual((len(edges), audit["visits"]), (8, 16))
+                self.assertEqual(audit["proposal_count"], int(kind == 1) + (3 if temperature else 0))
+                self.assertEqual(len({json.dumps(e["command"], sort_keys=True) for e in edges}), 8)
+                for edge in edges:
+                    self.assertAlmostEqual(edge["prior"], 1 / count)
+                first, *rest = [e["command"] for e in edges]
+                if kind == 1:
+                    paired = rest.pop(0)
+                    self.assertEqual(paired, dict(first, charge=not first["charge"]))
+                if temperature:
+                    sites = [first, *rest[:3]]
+                    self.assertTrue(all(c["charge"] == first["charge"] for c in sites))
+                    self.assertEqual(len({(c["x"], c["y"]) for c in sites}), 4)
 
     def test_blocking_admission_and_forced_loss_proofs(self):
         from training.tests.probe_defense import at, blocking_cases, easy_case, siphon_cases
@@ -423,6 +421,10 @@ class PipelineTests(unittest.TestCase):
             self.assertAlmostEqual(
                 q * 1000 / (0.75 * 4 + (0.25 - q) * 40 + q * 1000), 0.55
             )
+            # 开局非关键根从旧三元组窗口中接续，附加半份倍率，预算总量不变。
+            t.search_costs.extend([(0, 4., False, True)] * 128)
+            self.assertEqual(t.cost_summary()["opening_boost"], .125)
+            self.assertAlmostEqual(t.schedule()["deep_fraction"] * (1 + 2 * 64 / 1024 + .125), q)
             t.config.deep_cost_limit = 0.01
             self.assertEqual(
                 t.curriculum()["critical_deep_fraction"], 3 * t.config.deep_floor

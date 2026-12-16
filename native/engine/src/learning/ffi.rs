@@ -304,20 +304,18 @@ impl Host {
         p.decoder.rush_attack(s, &self.catalog, c)
     }
 
-    pub(super) fn deployment_paths(
+    pub(super) fn deployment_pair(
         &mut self,
         source: usize,
         c: &Command,
-        spread: bool,
-    ) -> Result<Vec<Vec<usize>>, String> {
+    ) -> Result<Option<Vec<usize>>, String> {
         let _scope = timing::scope(Phase::Decoder);
         let p = self.positions.get_mut(&0).unwrap();
         let s = p.public.position();
-        if !spread && !crate::preparation::card(s, c).is_some_and(|v| v.kind.is("1")) {
-            return Ok(vec![]);
+        if !crate::preparation::card(s, c).is_some_and(|v| v.kind.is("1")) {
+            return Ok(None);
         }
-        p.decoder
-            .deployment_paths(s, &self.catalog, source, c, spread)
+        p.decoder.deployment_pair(s, &self.catalog, source, c)
     }
     pub(super) fn release_scratch(&mut self, id: u64, complete: bool) {
         if id == 0 {

@@ -455,6 +455,34 @@ fn ordinary_log_races_match_linear_arrivals_and_pcg_consumption() {
 }
 
 #[test]
+fn deployment_exploration_removes_policy_time_and_prior_without_replacement() {
+    // 同模式的策略钟在 10 到达，其余三个去条件后的时钟为 0.098、0.05、0.3。
+    // 直接比较 t 或 p*t 会排错。另一模式即使更早到达也不得混入。
+    let site = |prefix, mode, prior: f64, time: f64| Branch {
+        prefix,
+        path: vec![(mode, 0)],
+        log_prior: prior.ln(),
+        score: -time.ln(),
+    };
+    let mut agenda = vec![
+        site(11, 1, 0.4, 10.),
+        site(12, 1, 0.49, 10.2),
+        site(13, 1, 0.1, 10.5),
+        site(14, 1, 0.01, 40.),
+        site(15, 2, 1., 1.),
+    ];
+    assert_eq!(deployment_sites(&agenda, 1), [Some(13), Some(11), Some(12)]);
+    assert_eq!(deployment_sites(&agenda, 2), [None, Some(15), None]);
+    assert_eq!(deployment_sites(&agenda, 3), [None; 3]);
+    for b in &mut agenda {
+        b.log_prior -= 10_000.;
+        b.score -= 10_000.;
+    }
+    agenda.reverse();
+    assert_eq!(deployment_sites(&agenda, 1), [Some(13), Some(11), Some(12)]);
+}
+
+#[test]
 fn deep_prefix_races_and_conditional_targets_survive_linear_underflow() {
     assert_eq!(
         log_softmax(&[f32::MAX, f32::MAX]).unwrap(),

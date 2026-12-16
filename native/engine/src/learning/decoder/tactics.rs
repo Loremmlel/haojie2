@@ -7,7 +7,7 @@ use crate::model::{Catalog, Command, Point, State, Winner};
 mod tests {
     use super::*;
     #[test]
-    fn deployment_uses_one_mode_pair_and_minimizes_uncovered_area() {
+    fn deployment_pair_keeps_card_and_square_and_only_switches_mode() {
         let (catalog, mut s) = crate::runtime::play_state(15);
         s.hands[1].push(serde_json::from_value(serde_json::json!({"id":"a","kind":1})).unwrap());
         let mut d = Decoder::default();
@@ -27,32 +27,15 @@ mod tests {
                 .iter()
                 .find(|c| c.x == Some(9.) && c.y == Some(8.))
                 .unwrap();
-            let paths = d
-                .deployment_paths(&s, &catalog, source, first, true)
+            let pair = d
+                .deployment_pair(&s, &catalog, source, first)
+                .unwrap()
                 .unwrap();
-            let selected: Vec<_> = paths.iter().map(|p| &d.nodes[p[2]].command).collect();
-            assert_eq!(selected.len(), 3);
-            assert_ne!(selected[0].charge, first.charge);
-            assert_eq!((selected[0].x, selected[0].y), (first.x, first.y));
-            assert!(selected[1..].iter().all(|c| c.charge == first.charge));
-            assert_eq!((selected[1].x, selected[1].y), (Some(5.), Some(2.)));
-            let cost = |c: &Command| {
-                points
-                    .commands
-                    .iter()
-                    .map(|v| {
-                        [first, selected[1], c]
-                            .into_iter()
-                            .map(|p| {
-                                (p.x.unwrap() - v.x.unwrap()).powi(2)
-                                    + (p.y.unwrap() - v.y.unwrap()).powi(2)
-                            })
-                            .fold(f64::INFINITY, f64::min)
-                    })
-                    .sum::<f64>()
-            };
-            assert!(points.commands.iter().all(|p| cost(p) >= cost(selected[2])));
-            assert_ne!((selected[2].x, selected[2].y), (Some(1.), Some(8.)));
+            let other = &d.nodes[pair[2]].command;
+            assert_eq!(pair[0], source);
+            assert_eq!(other.card_id, first.card_id);
+            assert_ne!(other.charge, first.charge);
+            assert_eq!((other.x, other.y), (first.x, first.y));
         }
     }
 
@@ -642,78 +625,28 @@ impl Decoder {
         Ok(())
     }
 
-    // 只在第一枚落点入围后取同牌的实际合法兄弟。普通与冲锋共用坐标、不共享概率。
-    pub(crate) fn deployment_paths(
+    // 仅查同牌同格的另一种合法部署方式。落点探索由搜索复用已展开的前缀。
+    pub(crate) fn deployment_pair(
         &mut self,
         s: &State,
         catalog: &Catalog,
         source: usize,
         c: &Command,
-        spread: bool,
-    ) -> Result<Vec<Vec<usize>>, String> {
+    ) -> Result<Option<Vec<usize>>, String> {
         let actions = self.front(s, catalog, source)?;
-        let mut modes = vec![];
         for (id, cmd) in actions.children.into_iter().zip(actions.commands) {
-            if cmd.kind == "deploy" && cmd.card_id == c.card_id {
-                modes.push((id, cmd.charge, self.front(s, catalog, id)?));
+            if cmd.kind != "deploy" || cmd.card_id != c.card_id || cmd.charge == c.charge {
+                continue;
             }
-        }
-        let mut paths = vec![];
-        let (Some(x), Some(y)) = (c.x, c.y) else {
-            return Ok(paths);
-        };
-        let mut points = vec![(x, y)];
-        if spread && let Some((_, _, front)) = modes.iter().find(|(_, mode, _)| *mode == c.charge) {
-            let legal: Vec<_> = front
+            let points = self.front(s, catalog, id)?;
+            if let Some(i) = points
                 .commands
                 .iter()
-                .filter_map(|v| Some((v.x?, v.y?)))
-                .collect();
-            let distance =
-                |(a, b): (f64, f64), (i, j): (f64, f64)| ((a - i).powi(2) + (b - j).powi(2)) as i32;
-            // 首先保留中轴纵深。第三点使全部合法格到最近代表点的平方距离之和最小。
-            if let Some(center) = legal
-                .iter()
-                .copied()
-                .filter(|&p| p != (x, y))
-                .min_by_key(|&(col, row)| ((col - 5.).abs() as i32, -((row - y).abs() as i32)))
+                .position(|v| (v.x, v.y) == (c.x, c.y))
             {
-                points.push(center);
-                let nearest: Vec<_> = legal
-                    .iter()
-                    .map(|&p| distance(p, (x, y)).min(distance(p, center)))
-                    .collect();
-                if let Some(region) = legal
-                    .iter()
-                    .copied()
-                    .filter(|p| !points.contains(p))
-                    .min_by_key(|&v| {
-                        legal
-                            .iter()
-                            .zip(&nearest)
-                            .map(|(&p, &best)| best.min(distance(p, v)))
-                            .sum::<i32>()
-                    })
-                {
-                    points.push(region);
-                }
+                return Ok(Some(vec![source, id, points.children[i]]));
             }
         }
-        for (col, row) in points {
-            for (id, charge, front) in &modes {
-                // 只给首发格补另一模式，其余位置只走首发模式。
-                if (col == x && row == y) == (c.charge == *charge) {
-                    continue;
-                }
-                if let Some(i) = front
-                    .commands
-                    .iter()
-                    .position(|v| v.x == Some(col) && v.y == Some(row))
-                {
-                    paths.push(vec![source, *id, front.children[i]]);
-                }
-            }
-        }
-        Ok(paths)
+        Ok(None)
     }
 }
