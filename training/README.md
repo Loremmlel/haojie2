@@ -1,6 +1,6 @@
 # 普通局纯自对弈训练
 
-v9.5 搜索沿用 `entity-wdl-v9.3` 的 256×6×8 主干，共 5,164,898 个参数。GPU 每次状态推理输出 WDL、66 列实体表示和 32 列记录表示。Rust 使用同版本冻结策略头展开完整命令，在搜索边界校准网络估值。训练复用已有深搜回传改进多步在途目标，真终局优先跨局抽样。新建可用 `--width 384 --layers 6 --heads 8` 切换架构，续训沿用保存的主干配置。
+v9.6 搜索沿用 `entity-wdl-v9.3` 的 256×6×8 主干，共 5,164,898 个参数。GPU 每次状态推理输出 WDL、66 列实体表示和 32 列记录表示。Rust 使用同版本冻结策略头展开完整命令，在搜索边界校准网络估值。训练复用已有深搜回传改进多步在途目标，真终局优先跨局抽样。新建可用 `--width 384 --layers 6 --heads 8` 切换架构，续训沿用保存的主干配置。
 
 ## 安装
 
@@ -22,7 +22,7 @@ Linux 对应使用 `training/.venv/bin/python`。规则库默认为 `artifacts/n
 
 ## 运行与恢复
 
-升级至 v9.5 时保存并停止旧版训练，退出旧控制台服务，按上文重建原生库，再启动新版服务。命令行和控制台启动的训练进程会独占运行目录。控制台手动继续时在取得锁后移除 `STOP`。进程退出自动释放锁，保留的 `.training.lock` 文件无需手动清理。以下命令在仓库根目录运行，新建用空目录，续训使用原目录。
+升级至 v9.6 时保存并停止旧版训练，退出旧控制台服务，按上文重建原生库，再启动新版服务。命令行和控制台启动的训练进程会独占运行目录。控制台手动继续时在取得锁后移除 `STOP`。进程退出自动释放锁，保留的 `.training.lock` 文件无需手动清理。以下命令在仓库根目录运行，新建用空目录，续训使用原目录。
 
 ```powershell
 training/.venv/Scripts/python.exe -B -m training.haojie run --directory artifacts/selfplay-v9
@@ -30,7 +30,7 @@ training/.venv/Scripts/python.exe -B -m training.haojie run --directory artifact
 training/.venv/Scripts/python.exe -B -m training.haojie web --port 8765
 ```
 
-`--resume` 保留原有有效 FP32 主权重、AdamW 步数和动量、冻结版本、在途局面、随机流与预算签。跨搜索版本或修改叶估值温度时重新累计树统计、回传和价值监控，原始诊断日志保留。同版同温恢复保留这些数据，内存回放照常重新积累。首次正常保存写入 `training_version=v9.5` 和 `search_version=v9.5`。已开始的根保留原深度，新根采用调整后的深度。`--init-weights` 用于只继承网络参数的新训练。
+`--resume` 保留原有有效 FP32 主权重、AdamW 步数和动量、冻结版本、在途局面、随机流与预算签。跨搜索版本或修改叶估值温度时重新累计树统计、回传和价值监控，原始诊断日志保留。同版同温恢复保留这些数据，内存回放照常重新积累。首次正常保存写入 `training_version=v9.6` 和 `search_version=v9.6`。已开始的根保留原深度，新根采用调整后的深度。`--init-weights` 用于只继承网络参数的新训练。
 
 训练自动按版本和实体数合批，在同轮筛选时预取已确定的下一席，大批冻结推理复用主图桶。原有 8 线程 × 8 局配置可直接继续。在训练台“推理与评测”查看最近窗口的平均批量、冻结小批占比和同轮预取次数。调整并发时比较样本和策略位置吞吐，同时留意进程私有内存。见[本机对照](../docs/ai/STATUS.md)。
 
@@ -38,11 +38,11 @@ training/.venv/Scripts/python.exe -B -m training.haojie web --port 8765
 
 控制台监听本机 8765 端口。学习率、温度、冻结推理模型上限、策略搜索总比例、初始及成熟深搜比例、成熟局数、关键局面倍率、深搜算力目标和保底概率均可在线应用。新训练的上限默认 16，显存紧张时可用 `--inference-model-limit 6` 调低，已有检查点沿用保存的设置。线程数、批量、搜索预算等变更会保存并重启，在途棋局继续，内存回放重新采集。Ctrl+C 或运行目录中的 `STOP` 会请求正常保存。命令行续训前移除本次创建的 `STOP`。
 
-默认使用 8 线程 × 8 局，推理上限 64，学习批量 32，每局每 8 条命令交付样本，样本复用 2，每 128 次更新尝试发布。正式阶段默认 75% 快搜（4 模拟、1 个决策），其余 25% 分为局部搜索（16 模拟、4 个决策）和深搜（基础 16 模拟、2 ply、96 步熔断，决赛分歧时双方各追加 4 次）。深搜基础概率从 1/64 随完整开局自然终局数增加，512 局目标为 8%，关键局面乘 3，最高不超过策略搜索总比例。默认按最近 1024 个正式根的实际推理形状估算深搜工作量，目标份额 55%（`--deep-cost-limit 0.55`），普通根保底 1/128（`--deep-floor 0.0078125`）。算力紧张时将一部分未来的深搜名额交给局部搜索。只在正式阶段全深搜可设 `--slow-search-fraction 1 --deep-fraction 1 --deep-final-fraction 1 --deep-cost-limit 1`。标准开局在历史池可用时按 20% 比例尝试历史对战，默认关闭后台自动历史评测。普通局默认上限 200 ply、20,000 条命令，截断结果保留未知。
+默认使用 8 线程 × 8 局，推理上限 64，学习批量 32，每局每 8 条命令交付样本，样本复用 2，每 128 次更新尝试发布。正式阶段默认 75% 快搜（4 模拟、1 个决策），其余 25% 分为局部搜索（16 模拟、4 个决策）和深搜（基础 16 模拟、2 ply、96 步熔断，决赛分歧时双方各追加 4 次）。深搜基础概率从 1/64 随完整开局自然终局数增加，512 局目标为 8%，标准开局前 10 个单方回合普通学习根乘 2，关键局面乘 3，二者互斥，最高不超过策略搜索总比例。默认按最近 1024 个正式根的实际推理形状估算深搜工作量，目标份额 55%（`--deep-cost-limit 0.55`），普通根保底 1/128（`--deep-floor 0.0078125`）。算力紧张时将一部分未来的深搜名额交给局部搜索。只在正式阶段全深搜可设 `--slow-search-fraction 1 --deep-fraction 1 --deep-final-fraction 1 --deep-cost-limit 1`。标准开局在历史池可用时按 20% 比例尝试历史对战，默认关闭后台自动历史评测。普通局默认上限 200 ply、20,000 条命令，截断结果保留未知。
 
 随机权重启动使用至多 24 局、4 模拟、单步浅展。默认最多 25% 并行槽位预留给人工低血量课程，等首批自产中盘后补入。`--course-fraction 0` 关闭。课程与截断均不计毕业。默认要求 `--warmup-games 32` 盘自然终局且学习过 `--warmup-positions 512` 个不同真值位置。毕业时清零积压信用、发布归档，原浅展局继续至结束。`--warmup 0` 关闭冷启动。毕业后从自然终局前 2–16 ply 的公开状态独立分叉，默认 `--endgame-fraction 0.2`，设为 0 关闭。
 
-学习率默认按 0、10 万、30 万更新分段为 3e-4、1e-4、3e-5。热更新改基础值，`--lr-decay 0` 使用常量。`--consistency-weight 0.05` 控制 t+2、t+4、t+6 的多步一致性，0 关闭。监控 `curriculum`、`fast_commands`、`local_commands`、`deep_commands`、`proven_wins`、`tactical_comparisons`、`course_completed`、`full_completed`、`endgame_completed`、`truncated`、`policy_positions`、`loss`、`effective_lr`、`compute`、`cuda_graphs.state` 与 `cuda_peak_reserved_bytes`。短跑数据见[本机验收](../docs/ai/STATUS.md)。
+学习率默认按 0、10 万、30 万更新分段为 3e-4、1e-4、3e-5。热更新改基础值，`--lr-decay 0` 使用常量。`--consistency-weight 0.05` 控制在收到 t+2 后对 t+1 至 t+6 可用预测等权求均的一致性目标，0 关闭。监控 `curriculum`、`fast_commands`、`local_commands`、`deep_commands`、`proven_wins`、`tactical_comparisons`、`deployment_comparisons`、`course_completed`、`full_completed`、`endgame_completed`、`truncated`、`policy_positions`、`loss`、`effective_lr`、`compute`、`cuda_graphs.state` 与 `cuda_peak_reserved_bytes`。短跑数据见[本机验收](../docs/ai/STATUS.md)。
 
 冻结推理缓存默认 `--inference-model-limit 16`，按需建槽，版本切换时复用网络和连续权重缓冲。归档数量可以超过槽数。先看训练台“推理与评测”，若活跃版本持续超过驻留上限且每分钟换入耗时明显，再按显存余量在线增大上限。
 
@@ -94,11 +94,12 @@ try {
 training/.venv/Scripts/python.exe -B -m training.tests.probe_pairs --reference reference.pt --candidates a.pt b.pt --seeds 497023 821093 --device cpu --seconds 3600
 training/.venv/Scripts/python.exe -B -m training.tests.probe_deployment --weights checkpoint.pt --games 160 --seed 110500 --epochs 8
 training/.venv/Scripts/python.exe -B -m training.tests.probe_horizons --directory artifacts/selfplay-v9 --version v9.5 --holdout-updates 300000
+training/.venv/Scripts/python.exe -B -m training.tests.probe_horizons --directory artifacts/selfplay-v9 --version v9.6
 ```
 
 - `probe_pairs` 冻结双方，按给定实际局种逐对换边。默认 16 模拟、2 ply、叶温度 1.5，默认设备 CUDA。每份候选各限 300 秒，设 0 可不限时。单候选按完成对计分，多候选只比较共同完成的种子。没有共同对时得分留空。CPU 全预算对局可能很慢。
 - `probe_deployment` 只在 CPU 内存副本上用 FP32 进行小规模策略读出拟合。每个自对弈种子在前十个单方回合随机抽起始回合，之后取首次可比较的部署。按原策略抽两格，再从剩余合法格均匀补两格。三条独立模拟随机带各自在同牌同模式四个落点间共享。按冻结网络逐前缀贪心走到 t+2 或真终局，另记局部四次多选决策的读数。96 条命令内未到达的整组剔除。前两条带生成软目标，末一条只验收。末三分之一局面留出。全域对照用实测格先验加权均值补全，条件对照只归一四格，组合对照均分两项损失。此处无树继承和正式搜索的额外复核。`delta_q` 表示留出四格上相对冻结读出的平均估值增量，`vs_full` 是相对全域对照的逐局差，`legal_tv` 是全合法域概率变化。三者均不计为棋力。无输出权重，不覆盖检查点。
-- `probe_horizons` 分析单一连续分支的 `value-monitor.jsonl`。要求切分前后都有完整标准自对弈自然终局。分别输出用回合均值重建的对照及日志中真实抽样的配对误差。遇到同版重复局号或回退时先按原保存点分支分别分析。
+- `probe_horizons` 分析单一连续分支的 `value-monitor.jsonl`。v9.5 默认按 30 万步切分，v9.6 默认不切分。指定切分时，两侧都须有完整标准自对弈自然终局。v9.6 未切分时，跨版本接手局的真实配对另列。分别输出用回合均值重建的对照及日志中真实抽样的配对误差。遇到同版重复局号或回退时先按原保存点分支分别分析。
 
 ### 流水线基准
 
