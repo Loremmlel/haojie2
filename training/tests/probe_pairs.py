@@ -54,7 +54,6 @@ def main(argv=None):
     budget = dict(simulations=args.simulations, depth=args.depth, max_commands=args.max_commands,
                   value_temperature=args.value_temperature)
     Config(device=args.device, seconds=args.seconds, **budget).validate()
-    torch.set_num_threads(1)
     device = device_for_bf16(args.device)
     fixtures = [dict(difficulty="reference", pair=i, seed=seed, learner=side, left=0, right=1)
                 for i, seed in enumerate(args.seeds) for side in (1, 2)]
@@ -85,4 +84,5 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
+    torch.set_num_threads(1)
     main()
