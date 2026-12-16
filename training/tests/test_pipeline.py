@@ -155,6 +155,24 @@ class PipelineTests(unittest.TestCase):
             self.assertAlmostEqual(float(target.sum()), 1., places=6)
             self.assertGreater(weight, 0)
 
+    def test_opening_and_deployment_reporting_uses_current_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = tiny_trainer_config(
+                deep_fraction=1., deep_final_fraction=1., deep_cost_limit=1.,
+                simulations=16, max_commands=8, batch=1, updates=1, seconds=10, warmup=0,
+            )
+            t = Trainer(tmp, config)
+            t.stats.update(opening_positions=100, opening_deep=80, deployment_comparisons=70)
+            with patch("sys.stdout", io.StringIO()):
+                t.run()
+            data = json.loads((Path(tmp) / "status.json").read_bytes())
+            metrics = data["compute"]
+            self.assertEqual(data["curriculum"]["opening_deep_fraction"], 1.)
+            self.assertEqual(metrics["opening_positions"], data["commands"])
+            self.assertGreater(metrics["opening_deep"], 0)
+            self.assertLess(metrics["opening_deep"], data["commands"])
+            self.assertEqual(metrics["deployment_comparisons"], data["deployment_comparisons"] - 70)
+
     def test_blocking_admission_and_forced_loss_proofs(self):
         from training.tests.probe_defense import at, blocking_cases, easy_case, siphon_cases
 

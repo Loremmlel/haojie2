@@ -25,6 +25,7 @@ type Monitor = {
   teacher?: TargetPair;
   multistep?: TargetPair;
   value_temperature?: number;
+  consistency_target?: string;
   error: string | null;
 };
 
@@ -196,7 +197,9 @@ export function ValueMonitor({ data, compute }: Props) {
                   title={
                     i === 0
                       ? '同一组未来时点，比较混入深搜 Q 前后。只统计实际混入的样本，近 64 局自然终局逐局等权。'
-                      : '保持抽样时的深搜比例，比较只用 t+2 和加入 t+4 或 t+6 后的目标。近 64 局自然终局逐局等权。'
+                      : data.consistency_target === 'uniform_1_6'
+                        ? '仅统计含 t+4 或 t+6 的行，比较只用 t+2 和等权使用 t+1 至 t+6 可用估值。近 64 局自然终局逐局等权。'
+                        : '保持抽样时的深搜比例，比较只用 t+2 和加入 t+4 或 t+6 后的目标。近 64 局自然终局逐局等权。'
                   }
                 >
                   {i === 0 ? '混入深搜' : '延长回传'} · {pair.games} 局 {number(pair.draws, 0)}{' '}

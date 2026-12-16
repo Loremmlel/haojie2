@@ -86,6 +86,9 @@ let state = {
       encodes_per_command: 14.51,
       shares: [0.12, 0.4, 0.48],
       deep_per_minute: 58,
+      opening_positions: 413,
+      opening_deep: 11,
+      deployment_comparisons: 74,
       policy_per_minute: 1693,
       natural_per_hour: 32.5,
     },
@@ -314,6 +317,7 @@ try {
     phase: 'standard',
     simulations: 16,
     deep_fraction: 0.02,
+    opening_deep_fraction: 0.04,
     critical_deep_fraction: 0.06,
     max_ply: 200,
   };
@@ -325,6 +329,9 @@ try {
     .waitFor();
   assert.match(await page.getByRole('row', { name: /截断局/ }).innerText(), /13\.25/);
   const monitor = page.getByRole('region', { name: '价值校准', exact: true });
+  const costs = page.getByRole('region', { name: '搜索算力与产出', exact: true });
+  assert.match(await costs.innerText(), /开局深搜\s*11 \/ 413/);
+  assert.match(await costs.innerText(), /落点对照\s*74/);
   const load = page.getByRole('region', { name: '推理与评测', exact: true });
   assert.match(await load.innerText(), /缓存未命中 26/);
   assert.match(await load.innerText(), /11\.8% \/ 15%/);

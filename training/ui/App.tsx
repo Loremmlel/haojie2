@@ -560,6 +560,21 @@ export default function App() {
         <span title="至少一次抵达完整视野的深搜根">
           完整深搜 / 分 <b>{number(compute?.deep_per_minute, 1)}</b>
         </span>
+        {compute?.opening_positions != null && (
+          <span
+            title={`本次启动以来，标准开局前 10 个单方回合有模拟的深搜根 / 有预测的学习根。开局普通根当前抽签概率 ${number(100 * curriculum?.opening_deep_fraction, 2)}%`}
+          >
+            开局深搜{' '}
+            <b>
+              {number(compute.opening_deep, 0)} / {number(compute.opening_positions, 0)}
+            </b>
+          </span>
+        )}
+        {compute?.deployment_comparisons != null && (
+          <span title="本次启动以来同牌同模式的实测落点比较组数，按生成的训练标签统计">
+            落点对照 <b>{number(compute.deployment_comparisons, 0)}</b>
+          </span>
+        )}
         <span
           title={`本次启动以来，普通策略目标相对冻结先验的平均 KL ${number(compute?.policy_kl, 5)} · 总变差 ${number(compute?.policy_tv, 5)} · 搜索监督权重 ${number(compute?.policy_quality, 3)}`}
         >

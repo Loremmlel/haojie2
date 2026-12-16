@@ -191,6 +191,12 @@ class Coordinator:
                     trainer.course_starts.append(entry)
                     del trainer.course_starts[:-64]
             if sample:
+                # 分母只含标准起点的学习席；强制命令有预测但零模拟时不算实际深搜。
+                if (sample["ply"] <= 10 and kind != "warmup" and sample.get("wdl") is not None
+                        and not writer.game.get("course") and not writer.game.get("endgame")):
+                    trainer.stats["opening_positions"] += 1
+                    if record["deep"] and sample.get("simulations", 0) > 0:
+                        trainer.stats["opening_deep"] += 1
                 if sample["proven"]:
                     trainer.stats["proven_wins"] += 1
                 if "comparison" in record and not writer.game.get("course"):
