@@ -32,7 +32,7 @@ training/.venv/Scripts/python.exe -B -m training.haojie web --port 8765
 
 `--resume` 保留原有有效 FP32 主权重、AdamW 步数和动量、冻结版本、在途局面、随机流与预算签。跨搜索版本或修改叶估值温度时重新累计树统计、回传和价值监控，原始诊断日志保留。同版同温恢复保留这些数据，内存回放照常重新积累。首次正常保存写入 `training_version=v9.6` 和 `search_version=v9.6`。已开始的根保留原深度，新根采用调整后的深度。`--init-weights` 用于只继承网络参数的新训练。
 
-训练自动按版本和实体数合批，在同轮筛选时预取已确定的下一席，大批冻结推理复用主图桶。原有 8 线程 × 8 局配置可直接继续。在训练台“推理与评测”查看最近窗口的平均批量、冻结小批占比和同轮预取次数。调整并发时比较样本和策略位置吞吐，同时留意进程私有内存。见[本机对照](../docs/ai/STATUS.md)。
+训练自动按版本和实体数合批，在同轮筛选时预取已确定的下一席，大批冻结推理复用主图桶。原有 8 线程 × 8 局配置可直接继续。在训练台“推理与评测”查看最近窗口的平均批量、冻结小批占比和同轮预取次数。调整并发时比较样本和策略位置吞吐，同时留意进程私有内存。见[v9.4.3 合批与预取对照](../docs/ai/history/INFERENCE.md#v943-实体合批与同轮预取)。
 
 采样温度 `--temperature 1` 控制自对弈探索，评测固定为 0。叶估值温度 `--value-temperature 1.5` 用于正式搜索和评测，范围 1–2，设为 1 关闭校准。深搜回传混合比例 `--deep-value-mix 0.75` 可热调，0 仅关闭 Q 混合，多步监督仍生效。缺少训练版本标记的旧配置若为 0.5，首次升级时按原默认值迁到 0.75，其他自定义值保留。要保留 0.5，可在控制台明确指定或用 `--deep-value-mix 0.5` 覆盖，新版保存后按实值恢复。详见[搜索与价值目标](../docs/ai/TRAINING.md#奖励与截断)。
 
@@ -42,7 +42,7 @@ training/.venv/Scripts/python.exe -B -m training.haojie web --port 8765
 
 随机权重启动使用至多 24 局、4 模拟、单步浅展。默认最多 25% 并行槽位预留给人工低血量课程，等首批自产中盘后补入。`--course-fraction 0` 关闭。课程与截断均不计毕业。默认要求 `--warmup-games 32` 盘自然终局且学习过 `--warmup-positions 512` 个不同真值位置。毕业时清零积压信用、发布归档，原浅展局继续至结束。`--warmup 0` 关闭冷启动。毕业后从自然终局前 2–16 ply 的公开状态独立分叉，默认 `--endgame-fraction 0.2`，设为 0 关闭。
 
-学习率默认按 0、10 万、30 万更新分段为 3e-4、1e-4、3e-5。热更新改基础值，`--lr-decay 0` 使用常量。`--consistency-weight 0.05` 控制在收到 t+2 后对 t+1 至 t+6 可用预测等权求均的一致性目标，0 关闭。监控 `curriculum`、`fast_commands`、`local_commands`、`deep_commands`、`proven_wins`、`tactical_comparisons`、`deployment_comparisons`、`course_completed`、`full_completed`、`endgame_completed`、`truncated`、`policy_positions`、`loss`、`effective_lr`、`compute`、`cuda_graphs.state` 与 `cuda_peak_reserved_bytes`。短跑数据见[本机验收](../docs/ai/STATUS.md)。
+学习率默认按 0、10 万、30 万更新分段为 3e-4、1e-4、3e-5。热更新改基础值，`--lr-decay 0` 使用常量。`--consistency-weight 0.05` 控制在收到 t+2 后对 t+1 至 t+6 可用预测等权求均的一致性目标，0 关闭。监控 `curriculum`、`fast_commands`、`local_commands`、`deep_commands`、`proven_wins`、`tactical_comparisons`、`deployment_comparisons`、`course_completed`、`full_completed`、`endgame_completed`、`truncated`、`policy_positions`、`loss`、`effective_lr`、`compute`、`cuda_graphs.state` 与 `cuda_peak_reserved_bytes`。见[v9.5 同机吞吐短测](../docs/ai/history/RECOVERY.md#独立副本与吞吐)。
 
 冻结推理缓存默认 `--inference-model-limit 16`，按需建槽，版本切换时复用网络和连续权重缓冲。归档数量可以超过槽数。先看训练台“推理与评测”，若活跃版本持续超过驻留上限且每分钟换入耗时明显，再按显存余量在线增大上限。
 
@@ -133,4 +133,4 @@ foreach ($budget in 16,4) {
 
 使用 `--execute --feedback <文件>` 可运行单组，`--save-numerics <文件>` 与 `--compare-numerics <文件>` 分别记录、核对确定性 CUDA 下的正式命令、监督、随机状态、网络与完整优化器状态。普通吞吐使用正常的 CUDA 算子。独立剖析可在真实检查点副本上设置 `HAOJIE_PROFILE=1`、`HAOJIE_TRACE=<trace.json>` 后运行限时续训。
 
-学习步使用 Eager，活跃发布版推理默认自动分桶，历史对手与旧发布根共用独立的 1～3 条小批量图缓存。总计见 `cuda_graphs.state`，冻结槽明细见 `cuda_graphs.frozen`。训练用 Python 桥与原生库须匹配，批量 ABI 改动后需要重新构建原生库。详见[状态图](../docs/ai/TRAINING-RUNTIME.md#状态图)与[本机验收数据](../docs/ai/STATUS.md)。
+学习步使用 Eager，活跃发布版推理默认自动分桶，历史对手与旧发布根共用独立的 1～3 条小批量图缓存。总计见 `cuda_graphs.state`，冻结槽明细见 `cuda_graphs.frozen`。训练用 Python 桥与原生库须匹配，批量 ABI 改动后需要重新构建原生库。详见[状态图](../docs/ai/TRAINING-RUNTIME.md#状态图)与[冻结推理与评测实测](../docs/ai/history/INFERENCE.md)。
