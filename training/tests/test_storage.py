@@ -115,7 +115,7 @@ class StorageTests(unittest.TestCase):
         writer.sample(empty_bundle(), [], 2, 9, wdl=[0., .6, .4], slow=False)
         middle = draw()
         self.assertEqual(middle.horizons, (2, 4))
-        np.testing.assert_allclose(middle.wdl, [3.25/8, 2.8/8, 1.95/8])
+        np.testing.assert_allclose(middle.wdl, [.325, .4, .275])
         # t+6 同一回合反应换人，两根 Q 换向后等权，仍以该回合首根为基准。
         writer.sample(empty_bundle(), [], 2, 11, wdl=[1., 0., 0.], deep_q=-.4)
         writer.sample(empty_bundle(), [], 1, 11, wdl=[0., 1., 0.], deep_q=.8)
@@ -124,11 +124,11 @@ class StorageTests(unittest.TestCase):
         self.assertEqual(late.horizons, (2, 4, 6))
         self.assertTrue(late.consistency and late.mixed)
         self.assertEqual(late.value_weight, .05)
-        np.testing.assert_allclose(late.wdl, [.405, .28, .315])
+        np.testing.assert_allclose(late.wdl, [.35, .8/3, 1.15/3])
         self.assertEqual(late.wdl.dtype, np.float32)
         unmixed = draw(deep_value_mix=0)
         self.assertFalse(unmixed.mixed)
-        np.testing.assert_allclose(unmixed.wdl, [.3, .28, .42])
+        np.testing.assert_allclose(unmixed.wdl, [.4, .8/3, 1/3])
         np.testing.assert_allclose(early.wdl, [.65, .2, .15])
 
     def test_multistep_requires_anchor_and_skips_missing_history_turn(self):
@@ -141,12 +141,12 @@ class StorageTests(unittest.TestCase):
         row, = replay.batch(1, rng)
         self.assertEqual(row.horizons, (2, 6))
         self.assertTrue(row.mixed)
-        np.testing.assert_allclose(row.wdl, [1.5/7, 0., 5.5/7])
+        np.testing.assert_allclose(row.wdl, [.375, 0., .625])
         writer.metadata.update(status="truncated", winner=None)
         row, = replay.batch(1, rng)
         self.assertFalse(row.consistency or row.mixed or row.value_weight or row.horizons)
 
-    def test_uniform_shadow_pairs_current_draws_without_changing_training(self):
+    def test_uniform_target_pairs_old_weights_without_changing_sampling(self):
         with tempfile.TemporaryDirectory() as folder:
             cfg = tiny_trainer_config()
             trainer = Trainer(folder, cfg)
@@ -163,7 +163,7 @@ class StorageTests(unittest.TestCase):
             def draw(rng):
                 return trainer.replay.batch(1, rng, deep_value_mix=1.)[0]
 
-            # 缺 t+2 不得入组。只有偶数时点时不写影子配对。
+            # 缺 t+2 不得入组。只有偶数时点时对照单列。
             future = meta["predictions"]
             future[6] = (1, [.25, .5, .25])
             self.assertFalse(draw(np.random.default_rng(1)).consistency)
@@ -171,24 +171,38 @@ class StorageTests(unittest.TestCase):
             future[7] = (2, [.75, .25, 0.])
             reference_rng = np.random.default_rng(2)
             expected = draw(reference_rng)
+            np.testing.assert_array_equal(expected.wdl, [.75, .25, 0.])
             self.assertNotIn("shadow", monitor)
+            self.assertEqual(monitor["shadow_even"], [1, .125, .125**2, .125, .125**2])
             future[6] = odd
             meta["deep_predictions"] = {6: (1., 1)}
             rng = np.random.default_rng(2)
             actual = draw(rng)
             self.assertEqual(rng.bit_generator.state, reference_rng.bit_generator.state)
-            np.testing.assert_array_equal(actual.wdl, expected.wdl)
-            self.assertEqual(actual.horizons, (2,))
-            self.assertFalse(actual.mixed)
-            self.assertNotIn("teacher", monitor)
+            np.testing.assert_array_equal(actual.wdl, [.375, .375, .25])
+            self.assertEqual(actual.horizons, (1, 2))
+            self.assertTrue(actual.mixed)
+            self.assertEqual(monitor["teacher"], [1, .3125, .3125**2, .4375, .4375**2])
             self.assertNotIn("multistep", monitor)
             # 一号方胜分为 .125；奇数点 Q 受和棋概率限制为 .5，均匀目标胜分为 .4375。
             self.assertEqual(monitor["shadow"], [1, .125, .125**2, .4375, .4375**2])
             workers = {0: [dict(game=writer.game, buffer=writer.data)]}
-            trainer.write_checkpoint(trainer.checkpoint_snapshot(workers, tiny_snapshot()))
+            payload = trainer.checkpoint_snapshot(workers, tiny_snapshot())
+            trainer.write_checkpoint(payload)
             restored = Trainer(folder, cfg, resume=True)
             saved = restored.saved_workers[0][0]["buffer"]["metadata"]
             self.assertEqual(saved["value_monitor"]["shadow"], monitor["shadow"])
+            self.assertEqual(saved["value_monitor"]["shadow_even"], monitor["shadow_even"])
+            # 搜索升级时整个旧窗口随旧 Q 清除，已有首根 WDL 仍供在途局续走。
+            payload.update(training_version="v9.5", search_version="v9.5")
+            payload["value_monitor"]["live"] = [(.1, .3)]
+            with patch.object(torch, "load", return_value=payload):
+                migrated = Trainer(folder, cfg, resume=True)
+            old = migrated.saved_workers[0][0]["buffer"]["metadata"]
+            self.assertFalse(migrated.value_monitor.live)
+            self.assertNotIn("value_monitor", old)
+            self.assertNotIn("deep_predictions", old)
+            self.assertEqual(old["predictions"], future)
             meta["status"] = "truncated"
             self.assertFalse(draw(rng).consistency)
             self.assertEqual(monitor["shadow"][0], 1)
@@ -197,8 +211,32 @@ class StorageTests(unittest.TestCase):
             restored.value_monitor.finish(saved, 11)
             truncated, terminal = map(json.loads, restored.value_monitor.log.read_text(encoding="utf8").splitlines())
             self.assertNotIn("shadow", truncated)
+            self.assertNotIn("shadow_even", truncated)
+            self.assertEqual(terminal["consistency_target"], "uniform_1_6")
             self.assertEqual(terminal["shadow"], dict(draws=1, before=.125**2, after=.4375**2))
+            self.assertEqual(terminal["shadow_even"], dict(draws=1, before=.125**2, after=.125**2))
             self.assertNotIn("shadow", restored.value_monitor.games[-1])
+
+    def test_all_available_horizons_are_equal_without_monitor(self):
+        writer = GameBuffer(dict(id=8, opponent="self"))
+        replay = Replay(games=[sample(writer)])
+        rng = np.random.default_rng(7)
+        future = writer.metadata["predictions"]
+        for i in range(1, 7):
+            # t+1 到 t+6 依次为两个胜、两个和、两个负，奇偶时点都可能换人。
+            future[i + 1] = (1, np.eye(3)[(i - 1) // 2].tolist())
+        future[2] = (2, [0., 0., 1.])
+        future[7] = (2, [1., 0., 0.])
+        future[8] = (1, [1., 0., 0.])
+        row, = replay.batch(1, rng)
+        self.assertEqual(row.horizons, (1, 2, 3, 4, 5, 6))
+        np.testing.assert_array_equal(row.wdl, np.full(3, 1/3, np.float32))
+        del future[5]
+        row, = replay.batch(1, rng)
+        self.assertEqual(row.horizons, (1, 2, 3, 5, 6))
+        np.testing.assert_allclose(row.wdl, [.4, .2, .4])
+        del future[3]
+        self.assertFalse(replay.batch(1, rng)[0].consistency)
 
     def test_deep_teacher_uses_only_available_same_ply_returns_and_keeps_draw(self):
         writer = GameBuffer(dict(id=3, opponent="self"))
@@ -210,21 +248,21 @@ class StorageTests(unittest.TestCase):
         def draw(mix=.5):
             return replay.batch(1, rng, deep_value_mix=mix)[0]
 
-        # 后续根还在打包，旧位置已经可以抽到。只有 t+2 的真实学习根能参与。
+        # 后续根还在打包，旧位置已经可以抽到。缺少 t+2 时，已有的 t+1 也不能参与。
         writer.sample(empty_bundle(), [], 2, 6, wdl=[1., 0., 0.], deep_q=-1.)
         self.assertFalse(draw().consistency)
         writer.sample(empty_bundle(), [], 1, 7, wdl=[.75, .2, .05], slow=False)
         fallback = draw()
-        self.assertFalse(fallback.mixed)
-        np.testing.assert_allclose(fallback.wdl, [.05, .2, .75])
+        self.assertTrue(fallback.mixed)
+        np.testing.assert_allclose(fallback.wdl, [.275, .1, .625])
         writer.sample(empty_bundle(), [], 2, 7, wdl=[1., 0., 0.], deep_q=1.)
-        np.testing.assert_allclose(draw(1).wdl, [.8, .2, 0.])
+        np.testing.assert_allclose(draw(1).wdl, [.4, .1, .5])
         writer.sample(empty_bundle(), [], 1, 7, wdl=[1., 0., 0.], deep_q=-.2)
         mixed = draw()
         self.assertTrue(mixed.mixed and mixed.consistency)
         self.assertEqual(mixed.value_weight, .05)
-        np.testing.assert_allclose(mixed.wdl, [.375, .2, .425])
-        np.testing.assert_array_equal(draw(0).wdl, fallback.wdl)
+        np.testing.assert_allclose(mixed.wdl, [.4375, .1, .4625])
+        np.testing.assert_allclose(draw(0).wdl, [.525, .1, .375])
         writer.metadata.update(status="truncated", soft_target=dict(
             actor=1, ply=8, wdl=[1., 0., 0.], weight=.25))
         truncated = draw()
@@ -618,13 +656,13 @@ class StorageTests(unittest.TestCase):
             path = Path(tmp) / "checkpoint.pt"
             a = torch.load(path, map_location="cpu", weights_only=False)
             self.assertEqual(a["stats"]["updates"], 2)
-            self.assertEqual(a["training_version"], "v9.5")
-            self.assertEqual(a.pop("search_version"), "v9.5")
+            self.assertEqual(a["training_version"], "v9.6")
+            self.assertEqual(a.pop("search_version"), "v9.6")
             # 搜索升级后丢弃不可比的旧树和监控，保留已走过的对局与首根 WDL。
             for lanes in a["workers"].values():
                 for lane in lanes:
                     lane["tree"] = {"old_search": True}
-            for previous in (a, *(dict(a, search_version=v) for v in ("v9.1", "v9.1.1", "v9.1.2", "v9.2", "v9.3", "v9.4"))):
+            for previous in (a, *(dict(a, search_version=v) for v in ("v9.1", "v9.1.1", "v9.1.2", "v9.2", "v9.3", "v9.4", "v9.5"))):
                 torch.save(previous, path)
                 t = Trainer(tmp, cfg, resume=True)
                 for index, lanes in t.saved_workers.items():
@@ -642,7 +680,7 @@ class StorageTests(unittest.TestCase):
                 self.assertTrue(torch.equal(v, t.initial["optimizer"]["master"][key]))
             t.run()
             b = torch.load(path, map_location="cpu", weights_only=False)
-            self.assertEqual(b["search_version"], "v9.5")
+            self.assertEqual(b["search_version"], "v9.6")
             equal_tree(Trainer(tmp, cfg, resume=True).saved_workers, b["workers"], exact=True)
             self.assertEqual(b["stats"]["updates"], 4)
             name = "norm.weight"

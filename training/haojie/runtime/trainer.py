@@ -75,7 +75,7 @@ class Trainer:
             self.initial = {k: saved[k] for k in self.initial}
             self.saved_workers = saved["workers"]
             previous_search = saved.get("search_version", "v9")
-            if previous_search not in ("v9", "v9.1", "v9.1.1", "v9.1.2", "v9.2", "v9.3", "v9.4", SEARCH_VERSION):
+            if previous_search not in ("v9", "v9.1", "v9.1.1", "v9.1.2", "v9.2", "v9.3", "v9.4", "v9.5", SEARCH_VERSION):
                 raise ValueError(f"不支持该检查点的搜索版本 {previous_search}")
             if previous_search != SEARCH_VERSION or config.value_temperature != saved_config.value_temperature:
                 # 旧 Q 不能混入新回传或监控。保留正式局面、首根 WDL、重复历史与根预算签。
@@ -145,17 +145,22 @@ class Trainer:
     def cost_summary(self):
         # 每行来自已交付的正式根，含历史席。冷启动浅展不参与正式三档估算。
         counts, costs = [0] * 3, [0.0] * 3
-        critical = 0
-        for tier, cost, important in self.search_costs:
+        critical = opening = 0
+        for row in self.search_costs:
+            # v9.5 及更早的三元组只记录关键根，原窗口逐步自然换出。
+            tier, cost, important = row[0], row[1], row[2]
             counts[tier] += 1
             costs[tier] += cost
             critical += important
+            if len(row) == 4:
+                opening += row[3]
         total = sum(costs)
         return dict(
             counts=counts,
             shares=[c / max(total, 1) for c in costs],
             means=[c / max(n, 1) for c, n in zip(costs, counts)],
             critical=critical / max(len(self.search_costs), 1),
+            opening_boost=opening / max(len(self.search_costs), 1),
         )
 
     def schedule(self):
@@ -177,7 +182,8 @@ class Trainer:
                     / ((1 - limit) * deep + limit * local)
                 )
                 # 对关键根保留倍率，保底也受用户设定的阶段目标与总策略比例限制。
-                boost = 1 + summary["critical"] * (cfg.critical_multiplier - 1)
+                # 关键开局已经计入关键根，只有其余开局额外占半份增量。
+                boost = 1 + (summary["critical"] + .5 * summary["opening_boost"]) * (cfg.critical_multiplier - 1)
                 d = min(d, max(cfg.deep_floor, cap / boost))
         return dict(
             slow_search_fraction=p,

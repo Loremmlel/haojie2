@@ -5,6 +5,8 @@ import json
 
 from .config import Config, SEARCH_VERSION, TRAINING_VERSION
 
+CONSISTENCY_TARGET = "uniform_1_6"
+
 
 def _mean(values):
     values = [v for v in values if v is not None]
@@ -111,14 +113,17 @@ class ValueMonitor:
                     summary[key] = _sample_errors(totals, y)
             self.games.append(summary)
         detail = dict(summary, training_version=TRAINING_VERSION, search_version=SEARCH_VERSION,
+                      consistency_target=CONSISTENCY_TARGET,
                       updates=updates, start_step=m["start"],
                       value_temperature=self.value_temperature,
                       steps=meta["steps"], truncation=meta.get("truncation"),
                       plies=[[p, count, total/count] for p, (count, total) in m["plies"].items()],
                       returns=m["deep"])
-        # 影子目标只写终局日志，不进入最近 64 局窗口。
-        if winner is not None and "shadow" in m:
-            detail["shadow"] = _sample_errors(m["shadow"], y)
+        # 两组均按旧目标到新目标记录。含奇数时点与仅偶数时点互斥，只写自然终局日志。
+        if winner is not None:
+            for key in ("shadow", "shadow_even"):
+                if totals := m.get(key):
+                    detail[key] = _sample_errors(totals, y)
         if kind == "history":
             # 对手整局冻结，学习方逐根绑定的版本仍由 returns 记录。旧记录缺失时留空。
             detail.update(learner=game.get("learner"), opponent_version=game.get("version"))
@@ -148,5 +153,5 @@ class ValueMonitor:
                       q=_mean(q for v, q in self.live), gap=_mean(abs(v - q) for v, q in self.live)),
             deep=paired("deep"), first=paired("first"), teacher=paired("teacher", "draws"),
             multistep=paired("multistep", "draws"),
-            value_temperature=self.value_temperature, error=self.error,
+            consistency_target=CONSISTENCY_TARGET, value_temperature=self.value_temperature, error=self.error,
         )

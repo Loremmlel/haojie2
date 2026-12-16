@@ -15,6 +15,7 @@ WEIGHTS = {
     "three": (0, .5, .2, 0, 0, .3),
     "uniform": (1 / 6,) * 6,
 }
+PAIR_KEYS = ("teacher", "multistep", "shadow", "shadow_even")
 
 
 def series(row, mix):
@@ -67,11 +68,27 @@ def summarize(errors):
     return summary
 
 
-def analyze(rows, *, holdout_updates=300000, version="v9.5", mix=.75):
+def logged_pairs(rows):
+    result = {}
+    for key in PAIR_KEYS:
+        pairs = [r[key] for r in rows if r.get(key, {}).get("draws", 0)]
+        if pairs:
+            result[key] = dict(games=len(pairs), draws=sum(r["draws"] for r in pairs),
+                               before=fmean(r["before"] for r in pairs),
+                               after=fmean(r["after"] for r in pairs),
+                               delta=fmean(r["after"] - r["before"] for r in pairs))
+    return result
+
+
+def analyze(rows, *, holdout_updates=None, version="v9.5", mix=.75):
     if not 0 <= mix <= 1:
         raise ValueError("Q 混合比例应在 0 到 1 内")
+    if holdout_updates is None and version == "v9.5":
+        holdout_updates = 300000
     groups, logged = defaultdict(list), defaultdict(list)
     seen, counts, excluded = set(), Counter(), Counter()
+    partial = []
+    target = "even_532" if version == "v9.5" else None
     previous = -1
     for row in rows:
         if row.get("training_version") != version:
@@ -82,42 +99,51 @@ def analyze(rows, *, holdout_updates=300000, version="v9.5", mix=.75):
             raise ValueError(f"检测到重复局号或训练回退，请提供单一连续分支，局号 {game}")
         seen.add(game)
         previous = updates
+        if marker := row.get("consistency_target"):
+            if target is not None and marker != target:
+                raise ValueError("同版日志混入不同的一致性目标")
+            target = marker
         if row.get("kind") != "full":
             excluded["other_source"] += 1
             continue
-        if (row.get("partial") is not False or row.get("start_step") != 1
-                or row.get("truncation") is not None or row.get("winner") not in (1, 2, "draw")
-                or row["positions"] != row["steps"] or len(row["plies"]) < 7):
+        if row.get("truncation") is not None or row.get("winner") not in (1, 2, "draw"):
             excluded["incomplete_or_short"] += 1
             continue
-        split = "holdout" if updates >= holdout_updates else "earlier"
+        # 不持有历史逐步回传和逐回合列表。
+        pairs = {key: row[key] for key in PAIR_KEYS if key in row}
+        # 新版接手时已在途的局只单列其实际抽样，不能与完整开局混合或用于重建代理。
+        if (row.get("partial") is not False or row.get("start_step") != 1
+                or row["positions"] != row["steps"] or (holdout_updates is not None and len(row["plies"]) < 7)):
+            if (holdout_updates is None and row.get("partial") is True and row.get("start_step", 0) > 1
+                    and row["positions"] == row["steps"] - row["start_step"] + 1):
+                partial.append(pairs)
+            excluded["incomplete_or_short"] += 1
+            continue
+        split = "all" if holdout_updates is None else "holdout" if updates >= holdout_updates else "earlier"
         counts[split] += 1
         outcome = {1: 1., 2: 0., "draw": .5}[row["winner"]]
         for source, scores in series(row, mix).items():
             for window, errors in paired_errors(scores, outcome):
                 groups[split, source, window].append(errors)
-        for key in ("teacher", "multistep", "shadow"):
-            if row.get(key, {}).get("draws", 0):
-                logged[split, key].append(row[key])
-    if not counts["earlier"] or not counts["holdout"]:
+        logged[split].append(pairs)
+    if holdout_updates is not None and (not counts["earlier"] or not counts["holdout"]):
         raise ValueError("按完局更新步数切分后两侧都须有合格对局")
+    if not counts and not partial:
+        raise ValueError("没有符合条件的标准自对弈自然终局")
     proxy = {split: defaultdict(dict) for split in counts}
-    actual = {split: {} for split in counts}
     for (split, source, window), errors in groups.items():
         proxy[split][source][window] = summarize(errors)
-    for (split, key), pairs in logged.items():
-        actual[split][key] = dict(games=len(pairs), draws=sum(r["draws"] for r in pairs),
-                                  before=fmean(r["before"] for r in pairs),
-                                  after=fmean(r["after"] for r in pairs))
     return dict(
-        training_version=version, holdout_updates=holdout_updates, games=counts, excluded=excluded,
+        training_version=version, consistency_target=target, holdout_updates=holdout_updates,
+        games=counts, excluded=excluded,
         weights=WEIGHTS, deep_mix=mix,
         proxy_scope="逐 ply 平均胜分代替首根，取完整的六个未来 ply。Q 按实际根等权，缺和棋概率无法复原裁剪。"
-                    "开局为起点 1–10，奇偶表示先后手回合。delta 为相对现行权重的 Brier 差，负值较好。",
+                    "开局为起点 1–10，奇偶表示先后手回合。current 始终指 v9.5 的 5∶3∶2 基线。",
         proxy=proxy,
-        logged_scope="日志中的实际抽样配对，全局逐局等权。shadow 比较现行目标与可用时点均匀平均，"
-                     "仅含额外奇数时点可用的行，旧日志不补写。",
-        logged_training_pairs=actual,
+        logged_scope="实际抽样按局等权，shadow 和 shadow_even 均比较偶数 5∶3∶2 到可用时点等权，"
+                     "前者含奇数时点，后者仅偶数。delta 为 Brier 差，负值较好。接手在途局单列。",
+        logged_training_pairs={split: logged_pairs(data) for split, data in logged.items()},
+        logged_partial_pairs=logged_pairs(partial),
     )
 
 
@@ -125,7 +151,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--directory", type=Path, required=True)
     parser.add_argument("--version", default="v9.5")
-    parser.add_argument("--holdout-updates", type=int, default=300000)
+    parser.add_argument("--holdout-updates", type=int, help="按完局步数留出。v9.5 默认 30 万，其他版本默认不切分")
     parser.add_argument("--deep-value-mix", type=float, default=.75)
     args = parser.parse_args()
     with (args.directory / "value-monitor.jsonl").open(encoding="utf-8") as stream:

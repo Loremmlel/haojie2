@@ -244,7 +244,7 @@ class GameBuffer:
 
 
 def _consistency_target(meta, actor, ply, mix):
-    """按抽样时已经收到的回传重标。t+2 首根是准入条件，远端可单独缺失。"""
+    """以 t+2 首根为准入条件，等权使用 t+1 至 t+6 已收到的学习席预测。"""
     predictions = meta["predictions"]
     anchor = predictions.get(ply + 2)
     if anchor is None:
@@ -253,22 +253,18 @@ def _consistency_target(meta, actor, ply, mix):
     sign = 1 if actor == 1 else -1
     horizons = []
     mixed = False
-    wins = draws = losses = baseline = total = 0.
-    shadow = meta.get("value_monitor") is not None
-    shadow_wins = shadow_losses = 0.
-    available = 0
-    # 奇数时点只用于诊断。每个可用回合仅查询和投影一次，偶数时点保持原有计算顺序。
-    for offset, weight in enumerate((0, 5, 0, 3, 0, 2), 1):
-        if not weight and not shadow:
-            continue
+    wins = draws = losses = baseline = 0.
+    old_wins = old_losses = old_total = 0.
+    has_odd = False
+    # 同一份回传只投影一次。原有偶数时点权重只用于同样本对照。
+    for offset, old_weight in enumerate((0, 5, 0, 3, 0, 2), 1):
         future = ply + offset
         prediction = anchor if offset == 2 else predictions.get(future)
         if prediction is None:
             continue
         viewer, wdl = prediction
         win, draw, loss = wdl if viewer == actor else wdl[::-1]
-        if weight:
-            baseline += weight * (win - loss)
+        baseline += win - loss
         if mix and (entry := returns.get(future)):
             # 每个时点按自己的和棋质量投影。深搜已在叶节点校准，不二次降温。
             q_sum, count = entry
@@ -277,33 +273,32 @@ def _consistency_target(meta, actor, ply, mix):
             value = (1. - mix) * (win - loss) + mix * q
             value = max(-room, min(room, value))
             win, loss = (room + value) / 2, (room - value) / 2
-            if weight:
-                mixed = True
-        if shadow:
-            available += 1
-            shadow_wins += win
-            shadow_losses += loss
-        if not weight:
-            continue
+            mixed = True
+        if old_weight:
+            old_wins += old_weight * win
+            old_losses += old_weight * loss
+            old_total += old_weight
+        else:
+            has_odd = True
         horizons.append(offset)
         if offset == 2:
             short = win - loss
-        wins += weight * win
-        draws += weight * draw
-        losses += weight * loss
-        total += weight
+        wins += win
+        draws += draw
+        losses += loss
 
+    total = len(horizons)
     target = np.array([wins / total, draws / total, losses / total], np.float32)
-    # 两组配对各只改变一个因素，均以实际送入训练的目标为终点。
-    actual = float(target[0]) - float(target[2])
-    if mixed:
-        record_teacher(meta, actor, baseline / total, actual)
-    if len(horizons) > 1:
-        record_teacher(meta, actor, short, actual, key="multistep")
-    if available > len(horizons):
-        # 与实际目标一样先将胜、负概率分别舍入到 FP32。只比较有额外奇数时点的行。
-        uniform = float(np.float32(shadow_wins / available)) - float(np.float32(shadow_losses / available))
-        record_teacher(meta, actor, actual, uniform, key="shadow")
+    if meta.get("value_monitor") is not None:
+        actual = float(target[0]) - float(target[2])
+        if mixed:
+            record_teacher(meta, actor, baseline / total, actual)
+        # 延长回传仍只统计覆盖了 t+4 或 t+6 的行。
+        if 4 in horizons or 6 in horizons:
+            record_teacher(meta, actor, short, actual, key="multistep")
+        # 旧目标沿用先分别舍入胜负概率、再求差的顺序。
+        old = float(np.float32(old_wins / old_total)) - float(np.float32(old_losses / old_total))
+        record_teacher(meta, actor, old, actual, key="shadow" if has_odd else "shadow_even")
     return target, mixed, tuple(horizons)
 
 

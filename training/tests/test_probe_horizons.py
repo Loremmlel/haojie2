@@ -56,6 +56,23 @@ class HorizonTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "连续分支"):
             analyze(rows + rows[:1], holdout_updates=300)
 
+    def test_single_version_pairs_separate_partial_games_and_even_only_rows(self):
+        fields = dict(training_version="v9.6", consistency_target="uniform_1_6",
+                      shadow=dict(draws=3, before=.25, after=.125))
+        started = game(2, 10, .5, **fields, start_step=5, partial=True, steps=14)
+        early = analyze([started], version="v9.6")
+        self.assertFalse(early["proxy"] or early["logged_training_pairs"])
+        self.assertEqual(early["logged_partial_pairs"]["shadow"]["draws"], 3)
+        complete = game(3, 10, .5, **fields, shadow_even=dict(draws=7, before=.5, after=.5))
+        result = analyze([game(1, 10, .5), started, complete], version="v9.6")
+        self.assertEqual(result["consistency_target"], "uniform_1_6")
+        self.assertEqual(result["games"], {"all": 1})
+        pairs = result["logged_training_pairs"]["all"]
+        self.assertEqual(pairs["shadow"], dict(games=1, draws=3, before=.25, after=.125, delta=-.125))
+        self.assertEqual(pairs["shadow_even"]["draws"], 7)
+        with self.assertRaisesRegex(ValueError, "两侧"):
+            analyze([complete], version="v9.6", holdout_updates=300000)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -175,7 +175,8 @@ class Coordinator:
             trainer.stats["root_encodes"] += record["encodes"]
             if kind != "warmup":
                 tier = 2 if record["deep"] else int(record["slow"])
-                trainer.search_costs.append((tier, record["cost"], record["critical"]))
+                trainer.search_costs.append((tier, record["cost"], record["critical"],
+                                             record.get("opening_boost", False)))
                 if tier == 2 and record["boundaries"] > 0:
                     trainer.stats["complete_deep"] += 1
                 if (trainer.stats["slow_commands"] + trainer.stats["fast_commands"]) % 128 == 0:

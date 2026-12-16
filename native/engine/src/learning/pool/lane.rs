@@ -181,6 +181,26 @@ impl Lane {
         self.answers[index] = Some(answer);
     }
 
+    // 只给从标准开局出发的学习席增加看完回应的机会。历史对手、残局和课程沿用旧预算。
+    fn opening(&self) -> bool {
+        self.info.ply <= 10.
+            && self.game["endgame"] != true
+            && self.game["course"] != true
+            && (self.game["opponent"] == "self" || self.game["learner"] == self.info.actor as u64)
+    }
+
+    fn draw_budget(&self, cfg: super::Schedule, ticket: f64) -> (bool, bool) {
+        if ticket >= cfg.policy {
+            return (false, false);
+        }
+        // 在普通与关键之间取一半增量。同一张签，关键开局不叠乘，不突破慢搜份额。
+        let deep = ticket < cfg.deep
+            || (ticket < cfg.deep * cfg.critical
+                && ((ticket < cfg.deep * (1. + cfg.critical) * 0.5 && self.opening())
+                    || critical(self.host.public_state(), &self.host.catalog)));
+        (true, deep)
+    }
+
     pub fn advance(&mut self) -> Result<Advanced, String> {
         let evaluation = self.game["evaluation"].as_bool().unwrap_or(false);
         if self.search.is_none() {
@@ -201,12 +221,7 @@ impl Lane {
                 } else {
                     let cfg = *self.config.schedule.lock().unwrap();
                     let ticket = self.rng.random();
-                    let slow = ticket < cfg.policy;
-                    let deep = slow
-                        && (ticket < cfg.deep
-                            || (ticket < cfg.deep * cfg.critical
-                                && critical(self.host.public_state(), &self.host.catalog)));
-                    (slow, deep)
+                    self.draw_budget(cfg, ticket)
                 };
                 self.root_slow = Some(slow);
                 self.root_deep = Some(deep);
@@ -429,6 +444,9 @@ impl Lane {
         }
         if let Some(r) = result {
             metadata["critical"] = json!(key_decision);
+            if !key_decision && self.opening() {
+                metadata["opening_boost"] = json!(true);
+            }
             metadata["encodes"] = json!(r.encodes);
             metadata["cost"] = json!(r.cost);
             metadata["boundaries"] = json!(r.boundaries);
@@ -476,6 +494,44 @@ impl Lane {
 mod tests {
     use super::*;
     use crate::learning::{ffi::TransitionOrigin, random::testing};
+
+    #[test]
+    fn early_training_redistributes_only_local_search() {
+        let input = json!({"game":{"seed":713,"opponent":"self"}, "rng":testing().snapshot()});
+        let mut lane = Lane::new(&input, Arc::new(Config::read(&json!({})).unwrap())).unwrap();
+        let cfg = super::super::Schedule {
+            policy: 0.25,
+            deep: 0.1,
+            critical: 3.,
+        };
+        lane.info.ply = 10.;
+        assert_eq!(lane.draw_budget(cfg, 0.19), (true, true));
+        assert_eq!(lane.draw_budget(cfg, 0.21), (true, false));
+        assert_eq!(lane.draw_budget(cfg, 0.25), (false, false));
+        assert_eq!(
+            lane.draw_budget(
+                super::super::Schedule {
+                    critical: 1.,
+                    ..cfg
+                },
+                0.19
+            ),
+            (true, false)
+        );
+        lane.info.ply = 11.;
+        assert_eq!(lane.draw_budget(cfg, 0.19), (true, false));
+        lane.info.ply = 1.;
+        lane.game["opponent"] = json!("history");
+        lane.game["learner"] = json!(3 - lane.info.actor);
+        assert!(!lane.opening());
+        lane.game["learner"] = json!(lane.info.actor);
+        assert!(lane.opening());
+        for k in ["course", "endgame"] {
+            lane.game[k] = json!(true);
+            assert!(!lane.opening());
+            lane.game[k] = json!(false);
+        }
+    }
 
     #[test]
     fn critical_ice_marks_use_the_source_clock() {

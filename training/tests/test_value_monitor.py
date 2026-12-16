@@ -118,17 +118,21 @@ class ValueMonitorTests(unittest.TestCase):
         writer.sample(empty_bundle(), [], 1, 3, wdl=[1., 0., 0.])
         writer.sample(empty_bundle(), [], 2, 5, wdl=[1., 0., 0.], deep_q=-1.)
         rng = np.random.default_rng(37)
-        # 一号方胜分：只看 t+2 为 1，多步无 Q 为 5/8，完全采用可用 Q 为 1。
+        # 一号方胜分只看 t+2 为 1。多步无 Q 时，新目标为 1/2，旧目标为 5/8。
         replay.batch(1, rng, deep_value_mix=1.)
         replay.batch(1, rng, deep_value_mix=0.)
         writer.sample(empty_bundle(), [], 2, 7, wdl=[1., 0., 0.], deep_q=1.)
         self.finish(2)
         data = ValueMonitor(self.path, self.monitor.snapshot()).report()
-        self.assertEqual(data["teacher"], dict(games=1, draws=1, before=(5/8)**2, after=1.))
+        self.assertEqual(data["consistency_target"], "uniform_1_6")
+        self.assertEqual(data["teacher"], dict(games=1, draws=1, before=.5**2, after=1.))
         self.assertEqual(data["multistep"], dict(
-            games=1, draws=2, before=1., after=(1. + (5/8)**2)/2))
+            games=1, draws=2, before=1., after=(1. + .5**2)/2))
         detail = json.loads(self.monitor.log.read_text(encoding="utf-8"))
-        self.assertEqual((detail["training_version"], detail["search_version"]), ("v9.5", "v9.5"))
+        self.assertNotIn("shadow", detail)
+        self.assertEqual(detail["shadow_even"], dict(
+            draws=2, before=(1. + (5/8)**2)/2, after=(1. + .5**2)/2))
+        self.assertEqual((detail["training_version"], detail["search_version"]), ("v9.6", "v9.6"))
         self.assertEqual(detail["multistep"]["draws"], 2)
 
     def test_partial_game_survives_resume_and_is_weighted_once(self):
