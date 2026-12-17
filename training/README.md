@@ -4,15 +4,18 @@ v9.7 训练使用 v9.6 搜索，沿用 `entity-wdl-v9.3` 的 256×6×8 主干，
 
 ## 安装
 
-在仓库根目录执行。需要 Python 3.12、rustup 和平台链接器，Rust 工具链由 [rust-toolchain.toml](../rust-toolchain.toml) 指定。安装依赖后，正式训练不需要 Node、V8、C++ 宿主或 LibTorch 开发包。
+在仓库根目录执行。需要 Python 3.12、PyTorch 2.15 或更高的 2.x 版本、rustup 和平台链接器，Rust 工具链由 [rust-toolchain.toml](../rust-toolchain.toml) 指定。安装依赖后，正式训练不需要 Node、V8、C++ 宿主或 LibTorch 开发包。
+
+本机 Windows + RTX 3060 Laptop 已验证 `2.15.0+cu132`。已有虚拟环境可退出训练和控制服务后只执行下面的 PyTorch 安装命令。其他设备按[官方安装说明](https://pytorch.org/get-started/locally/)选择与驱动匹配的包。
 
 ```powershell
 python -B -m venv training/.venv
+training/.venv/Scripts/python.exe -B -m pip install torch==2.15.0+cu132 --index-url https://download.pytorch.org/whl/cu132
 training/.venv/Scripts/python.exe -B -m pip install -r training/requirements.txt
 cargo build --locked --release --lib --manifest-path native/engine/Cargo.toml --target-dir artifacts/native-target
 ```
 
-PyTorch 请使用与本机驱动匹配的 [官方安装命令](https://pytorch.org/get-started/locally/)。安装后用以下命令确认实际设备：
+保持 `TORCH_CUBLAS_WORKSPACE_CACHE` 未设置，以免开启会导致[多图回放误写](../docs/ai/TRAINING-RUNTIME.md#状态图)的旧缓存。安装后用以下命令确认实际设备：
 
 ```powershell
 training/.venv/Scripts/python.exe -B -c "import torch; print(torch.__version__, torch.cuda.is_available()); print(torch.cuda.get_device_name() if torch.cuda.is_available() else 'CPU')"

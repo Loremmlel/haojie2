@@ -2,6 +2,7 @@
 
 import copy
 import gc
+import os
 import unittest
 from unittest.mock import Mock, patch
 
@@ -21,13 +22,6 @@ from training.haojie.runtime.config import Config
 from training.haojie.runtime.gpu import Local
 from training.haojie.runtime.storage import GameBuffer, Replay, TrainingSample
 from training.tests.helpers import legacy_inputs, make_compute, tiny_config
-
-
-def _expect_old_pytorch_cudagraph_bug(test):
-    parts = torch.__version__.split("+", 1)[0].split(".")
-    if torch.cuda.is_available() and (int(parts[0]), int(parts[1])) < (2, 15):
-        return unittest.expectedFailure(test)
-    return test
 
 
 def graph_inputs(gen, b, n, m, *, mark_records=False):
@@ -562,6 +556,17 @@ class ModelTests(unittest.TestCase):
             torch.testing.assert_close(actual, expected, atol=1e-2, rtol=1e-2)
             self.assertEqual(before, graphs.captures)
 
+    def test_state_graphs_reject_shared_cublas_workspace(self):
+        from torch.torch_version import TorchVersion
+        from training.haojie.runtime.state_graph import StateGraphs
+
+        with patch.object(torch, "__version__", TorchVersion("2.14.0+cu130")):
+            with self.assertRaisesRegex(ValueError, "PyTorch 2.15"):
+                StateGraphs(None)
+        with patch.dict(os.environ, TORCH_CUBLAS_WORKSPACE_CACHE="1"):
+            with self.assertRaisesRegex(ValueError, "TORCH_CUBLAS_WORKSPACE_CACHE"):
+                StateGraphs(None)
+
     def test_state_graphs_replay_after_eviction_and_empty_cache(self):
         if not torch.cuda.is_available():
             self.skipTest("需要 CUDA 环境验证 CUDA Graph 淘汰后的回放")
@@ -647,7 +652,6 @@ class ModelTests(unittest.TestCase):
                 torch.testing.assert_close(got[0][0], ref_ctx[0], atol=1e-2, rtol=1e-2)
                 torch.testing.assert_close(got[0][1], ref_ctx[1], atol=1e-2, rtol=1e-2)
 
-    @_expect_old_pytorch_cudagraph_bug
     def test_cudagraph_reset_does_not_free_sibling_workspace(self):
         if not torch.cuda.is_available():
             self.skipTest("需要 CUDA 环境复现 PyTorch CUDAGraph 工作区释放问题")

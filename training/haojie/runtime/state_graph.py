@@ -30,33 +30,6 @@ def frozen_slot(model, *, initialized):
     return slot
 
 
-class _WorkspacePool:
-    """为单条捕获流锁定独立 cuBLAS 工作区池，避免销毁单张图时释放同流存活图共用的工作区。"""
-
-    def __init__(self, device, stream):
-        self.device = device
-        self.stream = stream
-        # 预热张量在捕获流上分配和使用。否则分配器可能复用设备主流上
-        # 尚在异步拼接的旧权重地址，预热矩阵乘会提前覆盖该段参数。
-        with torch.cuda.device(device), torch.cuda.stream(stream):
-            self.pool = torch.cuda.MemPool()
-            self._a = torch.zeros((16, 16), device=device, dtype=torch.bfloat16)
-            self._b = torch.zeros((16, 16), device=device, dtype=torch.bfloat16)
-            self._out = torch.zeros((16, 16), device=device, dtype=torch.bfloat16)
-        self.prime()
-
-    @torch.inference_mode()
-    def prime(self):
-        # PyTorch 销毁任一张 CUDA Graph 会清空其 capture_stream 的 cuBLAS 工作区；
-        # 放进独立 MemPool 并在删图后立即重新触发，保证同流所有图始终复用同一固定地址。
-        with (
-            torch.cuda.device(self.device),
-            torch.cuda.stream(self.stream),
-            torch.cuda.use_mem_pool(self.pool),
-        ):
-            torch.mm(self._a, self._b, out=self._out)
-
-
 class StateGraphs:
     """同一槽内的图共用固定参数地址，切换权重不需要重新捕获。"""
 
@@ -72,13 +45,17 @@ class StateGraphs:
 
     @torch.inference_mode()
     def __init__(self, model, *, max_graphs=72):
+        # 同流多图共用旧版 cuBLAS 工作区时，淘汰一张图会让存活图写入已回收的地址。
+        if torch.__version__ < (2, 15):
+            raise ValueError("CUDA Graph 需要 PyTorch 2.15 或更高版本，请升级或设置 HAOJIE_CUDA_GRAPH=0")
+        if os.environ.get("TORCH_CUBLAS_WORKSPACE_CACHE") == "1":
+            raise ValueError("CUDA Graph 不支持共享工作区，请取消 TORCH_CUBLAS_WORKSPACE_CACHE=1")
         self.model = frozen_slot(model, initialized=True)
         self.parameters = self.model._frozen_parameters
         self.device = next(self.model.parameters()).device
         self.max_graphs = max(1, int(max_graphs))
         self.pool = torch.cuda.graph_pool_handle()
         self.capture_stream = torch.cuda.Stream(device=self.device)
-        self._workspace = _WorkspacePool(self.device, self.capture_stream)
         self.buckets = OrderedDict()
         self.disabled = set()
         self.stats = GraphStats()
@@ -112,9 +89,7 @@ class StateGraphs:
         self.capture_stream.wait_event(self.consumed)
         if len(self.buckets) >= self.max_graphs:
             self.capture_stream.synchronize()
-            _, evicted = self.buckets.popitem(last=False)
-            del evicted
-            self._workspace.prime()
+            self.buckets.popitem(last=False)
             self.stats.counts["eviction"] += 1
         bf, mask, ids = torch.bfloat16, torch.bool, torch.long
         layout = (
@@ -156,7 +131,6 @@ class StateGraphs:
                 graph = None
             inputs = outputs = None
             self.disabled.add(key)
-            self._workspace.prime()
             torch.cuda.empty_cache()
             return None
 

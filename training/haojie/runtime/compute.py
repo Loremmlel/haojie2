@@ -238,7 +238,7 @@ class Inference:
                     try:
                         result = graphs.evaluate(tensors, key, clone_context=False)
                     except torch.cuda.OutOfMemoryError:
-                        # 图淘汰后的工作区重建也可能失败。只释放该冻结槽，其余异常上抛。
+                        # 冻结槽显存不足时回退 Eager，主槽异常仍上抛。
                         if use_bucket:
                             raise
                         self.frozen_graphs = graphs = None
