@@ -1,6 +1,7 @@
 """第九代数值边界与原生张量布局。"""
 
 import copy
+import gc
 import unittest
 from unittest.mock import Mock, patch
 
@@ -20,6 +21,13 @@ from training.haojie.runtime.config import Config
 from training.haojie.runtime.gpu import Local
 from training.haojie.runtime.storage import GameBuffer, Replay, TrainingSample
 from training.tests.helpers import legacy_inputs, make_compute, tiny_config
+
+
+def _expect_old_pytorch_cudagraph_bug(test):
+    parts = torch.__version__.split("+", 1)[0].split(".")
+    if torch.cuda.is_available() and (int(parts[0]), int(parts[1])) < (2, 15):
+        return unittest.expectedFailure(test)
+    return test
 
 
 def graph_inputs(gen, b, n, m, *, mark_records=False):
@@ -554,12 +562,14 @@ class ModelTests(unittest.TestCase):
             torch.testing.assert_close(actual, expected, atol=1e-2, rtol=1e-2)
             self.assertEqual(before, graphs.captures)
 
-    def test_state_graphs_eviction_preserves_cublas_workspace(self):
+    def test_state_graphs_replay_after_eviction_and_empty_cache(self):
         if not torch.cuda.is_available():
-            self.skipTest("需要 CUDA 环境验证 CUDA Graph 淘汰后工作区保活")
+            self.skipTest("需要 CUDA 环境验证 CUDA Graph 淘汰后的回放")
         from training.haojie.model import ModelConfig
         from training.haojie.runtime.state_graph import StateGraphs
 
+        gc.collect()
+        torch.cuda.empty_cache()
         device = torch.device("cuda")
         torch.manual_seed(123)
         model = (
@@ -571,65 +581,143 @@ class ModelTests(unittest.TestCase):
         graphs = StateGraphs(model, max_graphs=2)
         gen = torch.Generator(device=device).manual_seed(88)
 
-        def active_workspace_blocks():
-            return [
-                (block["address"], block["size"])
-                for seg in graphs._workspace.pool.snapshot(include_traces=False)
-                for block in seg["blocks"]
-                if block["state"] != "inactive"
-            ]
+        def bucket_key(tensors):
+            return len(tensors[0]), tensors[0].size(1), tensors[2].size(1)
 
-        initial_ws = active_workspace_blocks()
-        self.assertTrue(initial_ws)
+        def capture(tensors):
+            key = bucket_key(tensors)
+            self.assertIsNone(graphs.evaluate(tensors, key))
+            self.assertIsNotNone(graphs.evaluate(tensors, key))
+            return key
+
         with torch.inference_mode():
-            # 填满 2 个桶后再捕获新桶触发 LRU 淘汰与 empty_cache，验证存活旧图仍共用原工作区且回放正确。
+            # 同一条流先捕获 t1/t2，再捕获 t3 淘汰 t1、回放 t2、捕获 t4 淘汰 t3。
+            # 若淘汰单张图会释放同流共享的 cuBLAS 工作区，t4 的大关系输入或捕流哨兵块会复用该地址，
+            # 再次回放 t2 会直接踩写这些存活张量，无需等整段被 empty_cache 卸载即可稳定暴露。
             t1 = graph_inputs(gen, 12, 64, 384)
             t2 = graph_inputs(gen, 12, 96, 512)
             t3 = graph_inputs(gen, 12, 64, 512)
-            t4 = graph_inputs(gen, 12, 80, 384)
-            for tensors in (t1, t2, t3):
-                self.assertIsNone(
-                    graphs.evaluate(
-                        tensors,
-                        (len(tensors[0]), tensors[0].size(1), tensors[2].size(1)),
-                    )
-                )
-                self.assertIsNotNone(
-                    graphs.evaluate(
-                        tensors,
-                        (len(tensors[0]), tensors[0].size(1), tensors[2].size(1)),
-                    )
-                )
-            torch.cuda.empty_cache()
-            self.assertEqual(active_workspace_blocks(), initial_ws)
+            t4 = graph_inputs(gen, 12, 112, 512)
+            k1 = capture(t1)
+            k2 = capture(t2)
+            k3 = capture(t3)
+            self.assertNotIn(k1, graphs.buckets)
             ref_ctx, ref_v, ref_aux = model.evaluate(*t2)
-            got_ctx, got_v, got_aux = graphs.evaluate(
-                t2, (len(t2[0]), t2[0].size(1), t2[2].size(1))
-            )
+            got_ctx, got_v, got_aux = graphs.evaluate(t2, k2)
             torch.cuda.synchronize()
             torch.testing.assert_close(got_v, ref_v, atol=1e-2, rtol=1e-2)
             torch.testing.assert_close(got_aux, ref_aux, atol=1e-2, rtol=1e-2)
             torch.testing.assert_close(got_ctx[0], ref_ctx[0], atol=1e-2, rtol=1e-2)
             torch.testing.assert_close(got_ctx[1], ref_ctx[1], atol=1e-2, rtol=1e-2)
-            # 再淘汰一次（此时 LRU 顺序为 [t3, t2]，捕获 t4 会淘汰 t3）并继续回放最老存活桶 t2，
-            # 确认连续两次淘汰后旧图仍共用原工作区地址。
-            self.assertIsNone(
-                graphs.evaluate(t4, (len(t4[0]), t4[0].size(1), t4[2].size(1)))
-            )
-            self.assertIsNotNone(
-                graphs.evaluate(t4, (len(t4[0]), t4[0].size(1), t4[2].size(1)))
-            )
-            torch.cuda.empty_cache()
+            # 此时 LRU 顺序为 [t3, t2]，捕获 t4 淘汰 t3 后保留 t2。
+            k4 = capture(t4)
+            self.assertNotIn(k3, graphs.buckets)
             self.assertEqual(graphs.stats.counts["eviction"], 2)
-            self.assertEqual(active_workspace_blocks(), initial_ws)
-            got_ctx2, got_v2, got_aux2 = graphs.evaluate(
-                t2, (len(t2[0]), t2[0].size(1), t2[2].size(1))
-            )
+            t4_inputs = graphs.buckets[k4][0]
+            t4_snapshot = [tensor.clone() for tensor in t4_inputs]
+            with torch.cuda.stream(graphs.capture_stream):
+                sentinels = [
+                    torch.full(
+                        (2 * 1024 * 1024,), 0x5A, device=device, dtype=torch.uint8
+                    )
+                    for _ in range(4)
+                ]
+            graphs.capture_stream.synchronize()
+            got_ctx2, got_v2, got_aux2 = graphs.evaluate(t2, k2)
             torch.cuda.synchronize()
-            torch.testing.assert_close(got_v2, ref_v, atol=1e-2, rtol=1e-2)
-            torch.testing.assert_close(got_aux2, ref_aux, atol=1e-2, rtol=1e-2)
-            torch.testing.assert_close(got_ctx2[0], ref_ctx[0], atol=1e-2, rtol=1e-2)
-            torch.testing.assert_close(got_ctx2[1], ref_ctx[1], atol=1e-2, rtol=1e-2)
+            corrupted_inputs = sum(
+                int((a.view(torch.uint8) != b.view(torch.uint8)).sum().item())
+                for a, b in zip(t4_inputs, t4_snapshot, strict=True)
+            )
+            corrupted_sentinels = sum(
+                int((buf != 0x5A).sum().item()) for buf in sentinels
+            )
+            self.assertEqual(
+                (corrupted_inputs, corrupted_sentinels),
+                (0, 0),
+                "淘汰同流旧图后回放存活图踩写了同流新分配的显存",
+            )
+            del sentinels, t4_snapshot, t4_inputs
+            torch.cuda.empty_cache()
+            got_ctx3, got_v3, got_aux3 = graphs.evaluate(t2, k2)
+            torch.cuda.synchronize()
+            for got in ((got_ctx2, got_v2, got_aux2), (got_ctx3, got_v3, got_aux3)):
+                torch.testing.assert_close(got[1], ref_v, atol=1e-2, rtol=1e-2)
+                torch.testing.assert_close(got[2], ref_aux, atol=1e-2, rtol=1e-2)
+                torch.testing.assert_close(got[0][0], ref_ctx[0], atol=1e-2, rtol=1e-2)
+                torch.testing.assert_close(got[0][1], ref_ctx[1], atol=1e-2, rtol=1e-2)
+
+    @_expect_old_pytorch_cudagraph_bug
+    def test_cudagraph_reset_does_not_free_sibling_workspace(self):
+        if not torch.cuda.is_available():
+            self.skipTest("需要 CUDA 环境复现 PyTorch CUDAGraph 工作区释放问题")
+        gc.collect()
+        torch.cuda.empty_cache()
+        device = torch.device("cuda")
+        gen = torch.Generator(device=device).manual_seed(2026)
+        # 在默认流分配输入输出，让捕获流私有段只容纳 cuBLAS 工作区；
+        # 覆盖大 K split-K 与本模型前馈层形状，确保内核实际写入工作区。
+        pairs = []
+        for m, k, n in ((64, 4096, 64), (128, 8192, 128), (768, 1024, 256)):
+            scale = k**-0.25
+            pairs.append(
+                (
+                    (torch.randn(m, k, device=device, dtype=torch.bfloat16, generator=gen) * scale).to(torch.bfloat16),
+                    (torch.randn(k, n, device=device, dtype=torch.bfloat16, generator=gen) * scale).to(torch.bfloat16),
+                    torch.empty(m, n, device=device, dtype=torch.bfloat16),
+                    torch.empty(m, n, device=device, dtype=torch.bfloat16),
+                )
+            )
+        torch.cuda.synchronize()
+        refs = [torch.mm(a, b) for a, b, _, _ in pairs]
+        torch.cuda.synchronize()
+
+        stream = torch.cuda.Stream(device=device)
+        pool = torch.cuda.graph_pool_handle()
+        with torch.inference_mode(), torch.cuda.stream(stream):
+            for _ in range(2):
+                for a, b, out1, _ in pairs:
+                    torch.mm(a, b, out=out1)
+            stream.synchronize()
+            g1 = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g1, pool=pool, stream=stream):
+                for a, b, out1, _ in pairs:
+                    torch.mm(a, b, out=out1)
+            g2 = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g2, pool=pool, stream=stream):
+                for a, b, _, out2 in pairs:
+                    torch.mm(a, b, out=out2)
+            stream.synchronize()
+
+        # 先用哨兵张量占位检测释放后被复写，在旧版 PyTorch 上不会触发驱动重置或污染上下文；
+        # 占位通过后再执行 empty_cache + 回放，一并验证整段卸载路径。
+        del g1
+        with torch.cuda.stream(stream):
+            sentinels = [
+                torch.full(
+                    (4 * 1024 * 1024,), 0x5A, device=device, dtype=torch.uint8
+                )
+                for _ in range(8)
+            ]
+        stream.synchronize()
+        for _, _, _, out2 in pairs:
+            out2.zero_()
+        g2.replay()
+        torch.cuda.synchronize()
+        corrupted = sum(int((buf != 0x5A).sum().item()) for buf in sentinels)
+        self.assertEqual(
+            corrupted,
+            0,
+            f"PyTorch {torch.__version__} 销毁 g1 后释放了同流 cuBLAS 工作区，g2 回放踩写了 {corrupted} 字节",
+        )
+        del sentinels
+        torch.cuda.empty_cache()
+        for _, _, _, out2 in pairs:
+            out2.zero_()
+        g2.replay()
+        torch.cuda.synchronize()
+        for (_, _, _, out2), ref in zip(pairs, refs, strict=True):
+            torch.testing.assert_close(out2, ref, atol=2e-2, rtol=2e-2)
 
     def test_value_pools_only_live_units_and_hands(self):
         model = Network(tiny_config(32))
