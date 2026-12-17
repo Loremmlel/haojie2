@@ -439,7 +439,7 @@ class TrainingTests(unittest.TestCase):
         config = Config(device="cpu")
         self.assertEqual(config.workers * config.games_per_worker, 64)
         self.assertEqual(config.max_ply, 200)
-        self.assertEqual(config.inference_model_limit, 16)
+        self.assertEqual(config.inference_model_limit, 24)
         self.assertEqual(
             (
                 config.batch,

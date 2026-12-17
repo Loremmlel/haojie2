@@ -52,22 +52,25 @@ class WebTests(unittest.TestCase):
                 control.control("select", name="old", revision=control.revision, session=control.session)
                 self.assertEqual(control.config["deep_value_mix"], expected)
 
-    def test_save_interval_migrates_for_both_resume_entries(self):
+    def test_saved_defaults_migrate_for_both_resume_entries(self):
         self.assertEqual(defaults()["save_seconds"], 600)
         with tempfile.TemporaryDirectory() as folder, patch.object(Controller, "_sample_loop"):
             control = Controller(folder)
             self.addCleanup(control.close)
             path = control.directory("old")
             path.mkdir()
-            for interval, previous, expected in [(3600, None, 600), (0, None, 0),
-                                                 (1200, None, 1200), (3600, 600, 3600)]:
-                saved = dict(format=CHECKPOINT_FORMAT, config={**defaults(), "save_seconds": interval})
-                if previous:
-                    saved["default_save_seconds"] = previous
-                self.assertEqual(Config.from_checkpoint(saved).save_seconds, expected)
-                (path / "status.json").write_text(json.dumps(saved), encoding="utf-8")
-                control.control("select", name="old", revision=control.revision, session=control.session)
-                self.assertEqual(control.config["save_seconds"], expected)
+            for field, cases in {
+                "save_seconds": [(3600, None, 600), (0, None, 0), (1200, None, 1200), (3600, 600, 3600)],
+                "inference_model_limit": [(16, None, 24), (6, None, 6), (32, None, 32), (16, 24, 16)],
+            }.items():
+                for value, previous, expected in cases:
+                    saved = dict(format=CHECKPOINT_FORMAT, config={**defaults(), field: value})
+                    if previous is not None:
+                        saved[f"default_{field}"] = previous
+                    self.assertEqual(getattr(Config.from_checkpoint(saved), field), expected)
+                    (path / "status.json").write_text(json.dumps(saved), encoding="utf-8")
+                    control.control("select", name="old", revision=control.revision, session=control.session)
+                    self.assertEqual(control.config[field], expected)
 
     def test_v9_fields_and_invalid_controls(self):
         self.assertEqual({f["key"] for f in schema() if f["hot"]}, HOT_FIELDS)
@@ -114,7 +117,7 @@ class WebTests(unittest.TestCase):
                 validate(changes)
         with self.assertRaisesRegex(ValueError, "仅能在新建"):
             validate({"seed": 99}, defaults())
-        self.assertEqual(validate({})["inference_model_limit"], 16)
+        self.assertEqual(validate({})["inference_model_limit"], 24)
         self.assertEqual(
             validate({"inference_model_limit": 8})["inference_model_limit"], 8
         )

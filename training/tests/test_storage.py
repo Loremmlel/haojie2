@@ -718,13 +718,16 @@ class StorageTests(unittest.TestCase):
             Replay(games=[record])
 
         with tempfile.TemporaryDirectory() as tmp:
-            cfg = tiny_trainer_config(batch=1, updates=2, max_commands=2)
+            cfg = tiny_trainer_config(batch=1, updates=2, max_commands=2, inference_model_limit=16)
             t = Trainer(tmp, cfg, initial_weights=Network(tiny_config()).state_dict())
             t.run()
             path = Path(tmp) / "checkpoint.pt"
             a = torch.load(path, map_location="cpu", weights_only=False)
             self.assertEqual(a["stats"]["updates"], 2)
             self.assertEqual(a["training_version"], "v9.7")
+            self.assertEqual(a["default_inference_model_limit"], 24)
+            self.assertEqual(Config.from_checkpoint(a).inference_model_limit, 16)
+            self.assertEqual(json.loads((Path(tmp) / "status.json").read_bytes())["default_inference_model_limit"], 24)
             self.assertEqual(a["replay_rng"], t.replay_rng.bit_generator.state)
             old = {**copy.deepcopy(a), "training_version": "v9.6"}
             del old["replay_rng"]
@@ -784,6 +787,7 @@ class StorageTests(unittest.TestCase):
                 status = json.loads(z.read("run/status.json"))
                 self.assertEqual(status["updates"], b["stats"]["updates"])
                 self.assertEqual(status["config"], b["config"])
+                self.assertEqual(status["default_inference_model_limit"], 24)
                 self.assertEqual(status["status"], "saved")
                 self.assertEqual(
                     z.read("rust-toolchain.toml"),

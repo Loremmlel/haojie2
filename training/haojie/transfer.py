@@ -53,7 +53,7 @@ def export_run(directory, output):
                     shutil.copyfileobj(stream, dest, 1024 * 1024)
             # 导出的状态与同一次保存严格对应，运行中的 status.json 可能已领先多个更新。
             status = dict(saved["stats"], status="saved", config=saved["config"], published=saved["published"])
-            for key in ("training_version", "search_version", "default_save_seconds"):
+            for key in ("training_version", "search_version", "default_save_seconds", "default_inference_model_limit"):
                 if key in saved:
                     status[key] = saved[key]
             archive.writestr("run/status.json", json.dumps(status, ensure_ascii=False, allow_nan=False))

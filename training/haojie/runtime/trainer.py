@@ -392,6 +392,7 @@ class Trainer:
             format=CHECKPOINT_FORMAT,
             training_version=TRAINING_VERSION,
             default_save_seconds=DEFAULT_SAVE_SECONDS,
+            default_inference_model_limit=Config.inference_model_limit,
             search_version=SEARCH_VERSION,
             config=asdict(self.config),
             warmup_active=self.warmup_active,
@@ -472,6 +473,7 @@ class Trainer:
             ),
             status=status,
             default_save_seconds=DEFAULT_SAVE_SECONDS,
+            default_inference_model_limit=Config.inference_model_limit,
             memory=sample(),
             elapsed_seconds=elapsed,
             commands_per_second=(self.stats["commands"] - initial["commands"])

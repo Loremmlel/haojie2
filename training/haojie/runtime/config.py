@@ -33,6 +33,9 @@ def resume_settings(saved):
     settings = dict(saved["config"])
     if settings.get("save_seconds") == saved.get("default_save_seconds", 3600):
         settings["save_seconds"] = DEFAULT_SAVE_SECONDS
+    # 旧档的默认驻留上限为 16；新档显式调低到 16 时保留用户设置。
+    if settings.get("inference_model_limit") == saved.get("default_inference_model_limit", 16):
+        settings["inference_model_limit"] = Config.inference_model_limit
     # 旧版没有训练版本标记。只迁一次旧默认值，之后用户调回 0.5 也原样恢复。
     if "training_version" not in saved and settings.get("deep_value_mix") == 0.5:
         settings["deep_value_mix"] = Config.deep_value_mix
@@ -72,7 +75,7 @@ class Config:
     depth: int = 2
     batch: int = 32
     inference_batch: int = 64
-    inference_model_limit: int = 16
+    inference_model_limit: int = 24
     sample_reuse: float = 2
     publish_updates: int = 128
     history_games: int = 64
