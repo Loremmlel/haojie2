@@ -21,8 +21,55 @@ from ..native_pool import PackedInputs
 
 # 只对普通策略行施加轻量熵正则，根胜招和内部证明均保持原监督。
 POLICY_ENTROPY = 0.002
+GRADIENT_LIMIT = 1.0
 # 训练发布槽最小图桶是四行。更小的跨版本请求留在等形状槽。
 SMALL_FROZEN_BATCH = 3
+
+
+class LearningMetrics:
+    """设备线程按完成的更新累计。只保留本次状态区间见到的终局编号。"""
+
+    def __init__(self):
+        self.counts = dict(steps=0, clipped=0, terminal_samples=0, terminal_games=0,
+                           terminal_steps=0, single_game_steps=0)
+        self.sums = dict.fromkeys(("value", "terminal", "consistency", "bootstrap", "gradient_norm"), 0.)
+        self._start_interval()
+
+    def _start_interval(self):
+        self.start = self.counts.copy()
+        self.subtotals = dict.fromkeys(self.sums, 0.)
+        self.peaks = {}
+        self.games = set()
+
+    def add(self, batch, loss):
+        # 缺失局号仍计样本，不能据此认定整批真值都来自同一局。
+        terminal = [s.terminal_game for s in batch if s.terminal and not s.course and s.value_weight > 0]
+        games = set(terminal)
+        counts = self.counts
+        counts["steps"] += 1
+        counts["clipped"] += int(loss["gradient_norm"] > GRADIENT_LIMIT)
+        counts["terminal_samples"] += len(terminal)
+        counts["terminal_steps"] += int(bool(terminal))
+        counts["single_game_steps"] += int(len(games) == 1 and None not in games)
+        games.discard(None)
+        counts["terminal_games"] += len(games)
+        self.games.update(games)
+        for key in self.sums:
+            value = loss[key]
+            self.sums[key] += value
+            self.subtotals[key] += value
+            self.peaks[key] = max(value, self.peaks.get(key, value))
+
+    def report(self, *, advance=False):
+        interval = {k: v - self.start[k] for k, v in self.counts.items()}
+        steps = interval["steps"]
+        interval.update(unique_games=len(self.games),
+                        mean={k: v / steps for k, v in self.subtotals.items()} if steps else None,
+                        peak=self.peaks.copy() if steps else None)
+        result = dict(self.counts, sum=self.sums.copy(), interval=interval)
+        if advance:
+            self._start_interval()
+        return result
 
 
 def _validate_optimizer(state, expected_groups=None):
@@ -248,6 +295,7 @@ class Compute(Inference):
 
     def initialize_network(self, device, weights=None):
         self.profile = Profile()
+        self.learning_metrics = LearningMetrics()
         torch.set_num_threads(1)
         torch.manual_seed(self.config.seed)
         self.device = device_for_bf16(device)
@@ -507,7 +555,7 @@ class Compute(Inference):
             self.copy_gradients()
         with self.profile.stage("training.clip_grad", cuda=cuda):
             norm = torch.nn.utils.clip_grad_norm_(
-                self.master.values(), 1.0, error_if_nonfinite=False
+                self.master.values(), GRADIENT_LIMIT, error_if_nonfinite=False
             )
         scalars = torch.stack(
             (
@@ -571,5 +619,6 @@ class Compute(Inference):
                 "units": units,
                 "gradient_norm": gradient,
             }
+            self.learning_metrics.add(batch, self.stats["loss"])
         self.profile.collect()
         self.stats["learning_seconds"] += time.perf_counter() - started

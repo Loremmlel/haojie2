@@ -51,6 +51,7 @@ class Trainer:
         self.course_starts = []
         self.comparisons = deque(maxlen=64)
         self.search_costs = deque(maxlen=1024)
+        self.learning_error = None
         self.stats.update(full_completed=0, endgame_completed=0, full_truncated=0, endgame_truncated=0,
                           slow_commands=0, deep_commands=0, local_commands=0, fast_commands=0,
                           warmup_commands=0, policy_positions=0)
@@ -91,6 +92,7 @@ class Trainer:
                         meta.pop("deep_predictions", None)
             self.warmup_active = saved["warmup_active"]
             self.stats.update(saved["stats"])
+            self.stats.pop("learning", None)
             self.search_costs.extend(saved["search_costs"])
             self.pool = Opponents(saved["pool"])
             self.endgames = saved["endgames"]
@@ -382,7 +384,8 @@ class Trainer:
             config=asdict(self.config),
             warmup_active=self.warmup_active,
             workers=compact,
-            stats=copy.deepcopy(dict(self.stats)),
+            # 学习损失与裁剪的区间统计只属于当前进程。
+            stats=copy.deepcopy({k: v for k, v in self.stats.items() if k != "learning"}),
             search_costs=list(self.search_costs),
             value_monitor=self.value_monitor.snapshot(),
             rng=self.rng.bit_generator.state,
@@ -419,8 +422,19 @@ class Trainer:
 
         minutes = max(elapsed, 0.001) / 60
         improvements = max(1, delta("policy_compared"))
+        # 每个状态区间覆盖全部已更新批次。异常退出沿用旧读数，不重复写最后一窗。
+        interval = self.stats.get("learning", {}).get("interval")
+        if status in ("running", "saved") and interval and interval["steps"]:
+            record = dict(training_version=TRAINING_VERSION, time=time.time(),
+                          updates=self.stats["updates"], **interval)
+            try:
+                with (self.directory / "learning.jsonl").open("a", encoding="utf-8") as log:
+                    log.write(json.dumps(record, separators=(",", ":"), allow_nan=False) + "\n")
+            except OSError as error:
+                self.learning_error = str(error)
         value = dict(
             self.stats,
+            learning_error=self.learning_error,
             training_version=TRAINING_VERSION,
             search_version=SEARCH_VERSION,
             value_monitor=self.value_monitor.report(),

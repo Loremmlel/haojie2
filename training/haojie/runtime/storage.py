@@ -95,6 +95,7 @@ class TrainingSample:
     proven: bool = False
     mixed: bool = False
     horizons: tuple[int, ...] = ()
+    terminal_game: int | None = None
 
     def supervised(self):
         return (
@@ -573,6 +574,7 @@ class Replay:
                 bool(chunk["proven"][i]),
                 mixed,
                 horizons,
+                terminal_game=meta["game"].get("id") if terminal and not course else None,
             )
             if sample.supervised():
                 source = "course" if course else (

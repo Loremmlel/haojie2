@@ -176,7 +176,7 @@ class Executor(Compute):
             self.bucket_version = None
         self.prune_models()
 
-    def report(self):
+    def report(self, *, include_learning=False, advance_interval=False):
         host_stats = (
             torch.cuda.memory.host_memory_stats()
             if self.device.type == "cuda"
@@ -200,6 +200,8 @@ class Executor(Compute):
                                 disk_reads=self.weights.disk_reads),
             "live_temp_versions": len(self.active_versions() - self.weights.history),
         }
+        if include_learning or advance_interval:
+            result["learning"] = self.learning_metrics.report(advance=advance_interval)
         if self.state_graphs is not None:
             frozen = self.frozen_stats
             result["cuda_graphs"] = dict(
@@ -228,7 +230,7 @@ class Executor(Compute):
             "cuda_rng": (
                 torch.cuda.get_rng_state_all() if self.device.type == "cuda" else None
             ),
-            "stats": self.report(),
+            "stats": self.report(include_learning=True),
             "weights": self.weights.snapshot(self.live_versions()),
         }
 
@@ -496,7 +498,8 @@ class Local:
                 else:
                     result = payload["runner"].infer(payload["batch"])
             elif op == "stats":
-                result = executor.report()
+                # 只有定期状态刷新才切分区间。学习回执和保存快照只读取，最终保存也包含剩余更新。
+                result = executor.report(advance_interval=True)
             else:
                 raise ValueError(f"未知 GPU 控制: {op}")
             if rounds is not None:
