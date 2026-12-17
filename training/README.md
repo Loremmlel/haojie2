@@ -6,7 +6,7 @@ v9.7 训练使用 v9.6 搜索，沿用 `entity-wdl-v9.3` 的 256×6×8 主干，
 
 在仓库根目录执行。需要 Python 3.12、PyTorch 2.15 或更高的 2.x 版本、rustup 和平台链接器，Rust 工具链由 [rust-toolchain.toml](../rust-toolchain.toml) 指定。安装依赖后，正式训练不需要 Node、V8、C++ 宿主或 LibTorch 开发包。
 
-本机 Windows + RTX 3060 Laptop 已验证 `2.15.0+cu132`。已有虚拟环境可退出训练和控制服务后只执行下面的 PyTorch 安装命令。其他设备按[官方安装说明](https://pytorch.org/get-started/locally/)选择与驱动匹配的包。
+本机 Windows + RTX 3060 Laptop 已验证 `2.15.0+cu132`。已有虚拟环境可跳过第一行，更新依赖并重建原生库。其他设备按[官方安装说明](https://pytorch.org/get-started/locally/)选择与驱动匹配的包。
 
 ```powershell
 python -B -m venv training/.venv
@@ -25,7 +25,7 @@ Linux 对应使用 `training/.venv/bin/python`。规则库默认为 `artifacts/n
 
 ## 运行与恢复
 
-升级到 v9.7 时先保存停止，退出旧控制台服务，再启动新版服务并核对顶部版本。已有 v9.6 原生库可直接使用，旧库按上文重建。命令行和控制台启动的训练进程会独占运行目录。控制台手动继续时在取得锁后移除 `STOP`。进程退出自动释放锁，保留的 `.training.lock` 文件无需手动清理。以下命令在仓库根目录运行，新建用空目录，续训使用原目录。
+升级时先保存停止，退出旧控制台服务，按上文更新依赖并重建原生库，再启动新版服务并核对顶部版本。冻结小批调度在原生库内生效，沿用 v9.6 搜索版本。命令行和控制台启动的训练进程会独占运行目录。控制台手动继续时在取得锁后移除 `STOP`。进程退出自动释放锁，保留的 `.training.lock` 文件无需手动清理。以下命令在仓库根目录运行，新建用空目录，续训使用原目录。
 
 ```powershell
 training/.venv/Scripts/python.exe -B -m training.haojie run --directory artifacts/selfplay-v9
