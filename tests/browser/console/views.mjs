@@ -149,6 +149,7 @@ let state = {
       first: { games: 0, roots: 0, before: null, after: null },
       teacher: { games: 2, draws: 18, before: 0.1681, after: 0.1172 },
       multistep: { games: 2, draws: 35, before: 0.1758, after: 0.1394 },
+      calibration: { games: 1, draws: 25, before: 0.125, after: 0.121 },
       value_temperature: 1.5,
       recent: [
         {
@@ -387,6 +388,7 @@ try {
   assert.match(await monitor.innerText(), /t\+4 覆盖 75%/);
   assert.match(await monitor.innerText(), /t\+6 覆盖 40%/);
   assert.match(await monitor.innerText(), /延长回传 · 2 局 35 次抽样 · Brier 0\.1758 → 0\.1394/);
+  assert.match(await monitor.innerText(), /在途校准 · 1 局 25 次抽样 · Brier 0\.125 → 0\.121/);
   assert.match(await monitor.innerText(), /0\.1681 → 0\.1172/);
   assert.match(await monitor.getByRole('row', { name: /全部深搜/ }).innerText(), /0\.0832/);
   assert.match(await monitor.getByRole('row', { name: /回合首根/ }).innerText(), /—/);

@@ -498,7 +498,7 @@ class Local:
                 else:
                     result = payload["runner"].infer(payload["batch"])
             elif op == "stats":
-                # 只有定期状态刷新才切分区间。学习回执和保存快照只读取，最终保存也包含剩余更新。
+                # 只有定期状态刷新才切分区间。学习回执跳过统计，保存快照只读取。
                 result = executor.report(advance_interval=True)
             else:
                 raise ValueError(f"未知 GPU 控制: {op}")

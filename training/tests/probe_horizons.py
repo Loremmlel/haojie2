@@ -15,7 +15,7 @@ WEIGHTS = {
     "three": (0, .5, .2, 0, 0, .3),
     "uniform": (1 / 6,) * 6,
 }
-PAIR_KEYS = ("teacher", "multistep", "shadow", "shadow_even")
+PAIR_KEYS = ("teacher", "multistep", "shadow", "shadow_even", "calibration")
 
 
 def series(row, mix):
@@ -140,7 +140,8 @@ def analyze(rows, *, holdout_updates=None, version="v9.5", mix=.75):
         proxy_scope="逐 ply 平均胜分代替首根，取完整的六个未来 ply。Q 按实际根等权，缺和棋概率无法复原裁剪。"
                     "开局为起点 1–10，奇偶表示先后手回合。current 始终指 v9.5 的 5∶3∶2 基线。",
         proxy=proxy,
-        logged_scope="实际抽样按局等权，shadow 和 shadow_even 均比较偶数 5∶3∶2 到可用时点等权，"
+        logged_scope="实际抽样按局等权，calibration 比较同样本原始与校准后的在途目标。"
+                     "旧版 shadow 和 shadow_even 均比较偶数 5∶3∶2 到可用时点等权，"
                      "前者含奇数时点，后者仅偶数。delta 为 Brier 差，负值较好。接手在途局单列。",
         logged_training_pairs={split: logged_pairs(data) for split, data in logged.items()},
         logged_partial_pairs=logged_pairs(partial),

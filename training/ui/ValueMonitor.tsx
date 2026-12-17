@@ -24,6 +24,7 @@ type Monitor = {
   first: Pair;
   teacher?: TargetPair;
   multistep?: TargetPair;
+  calibration?: TargetPair;
   value_temperature?: number;
   consistency_target?: string;
   error: string | null;
@@ -282,23 +283,29 @@ export function ValueMonitor({ data, compute }: Props) {
               </>
             )}
           </div>
-          {[teacher, multistep].map(
-            (pair, i) =>
+          {(
+            [
+              ['混入深搜', teacher, '同一组未来时点，比较混入深搜 Q 前后。只统计实际混入的样本。'],
+              [
+                '延长回传',
+                multistep,
+                data.consistency_target?.startsWith('uniform_1_6')
+                  ? '仅统计含 t+4 或 t+6 的行，比较只用 t+2 和等权使用 t+1 至 t+6 可用估值。'
+                  : '保持抽样时的深搜比例，比较只用 t+2 和加入 t+4 或 t+6 后的目标。',
+              ],
+              [
+                '在途校准',
+                data.calibration,
+                '标准开局学习席同一批抽样，比较校准网络预测前后。和棋概率、深搜 Q 与混合比例不变。',
+              ],
+            ] as const
+          ).map(
+            ([name, pair, help]) =>
               pair &&
               pair.games > 0 && (
-                <div
-                  key={i}
-                  className="eval-foot"
-                  title={
-                    i === 0
-                      ? '同一组未来时点，比较混入深搜 Q 前后。只统计实际混入的样本，近 64 局自然终局逐局等权。'
-                      : data.consistency_target === 'uniform_1_6'
-                        ? '仅统计含 t+4 或 t+6 的行，比较只用 t+2 和等权使用 t+1 至 t+6 可用估值。近 64 局自然终局逐局等权。'
-                        : '保持抽样时的深搜比例，比较只用 t+2 和加入 t+4 或 t+6 后的目标。近 64 局自然终局逐局等权。'
-                  }
-                >
-                  {i === 0 ? '混入深搜' : '延长回传'} · {pair.games} 局 {number(pair.draws, 0)}{' '}
-                  次抽样 · Brier {number(pair.before, 4)} → {number(pair.after, 4)}
+                <div key={name} className="eval-foot" title={help + '近 64 局自然终局逐局等权。'}>
+                  {name} · {pair.games} 局 {number(pair.draws, 0)} 次抽样 · Brier{' '}
+                  {number(pair.before, 4)} → {number(pair.after, 4)}
                 </div>
               ),
           )}

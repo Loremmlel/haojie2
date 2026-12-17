@@ -90,6 +90,14 @@ class Trainer:
                         meta = lane["buffer"]["metadata"]
                         meta.pop("value_monitor", None)
                         meta.pop("deep_predictions", None)
+            elif saved.get("training_version") == "v9.6":
+                # 只重开在途局的诊断窗口，保留搜索树、首根与深搜回传。已完成局的原始校准仍可比。
+                for lanes in self.saved_workers.values():
+                    for lane in lanes:
+                        lane["buffer"]["metadata"].pop("value_monitor", None)
+                for game in saved.get("value_monitor", {}).get("games", []):
+                    game.pop("teacher", None)
+                    game.pop("multistep", None)
             self.warmup_active = saved["warmup_active"]
             self.stats.update(saved["stats"])
             self.stats.pop("learning", None)

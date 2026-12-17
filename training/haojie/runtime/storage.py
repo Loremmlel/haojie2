@@ -2,6 +2,7 @@
 
 import copyreg
 import json
+import math
 import os
 import pickle
 import time
@@ -256,32 +257,35 @@ def _consistency_target(meta, actor, ply, mix):
     horizons = []
     mixed = False
     wins = draws = losses = baseline = 0.
-    old_wins = old_losses = old_total = 0.
-    has_odd = False
-    # 同一份回传只投影一次。原有偶数时点权重只用于同样本对照。
-    for offset, old_weight in enumerate((0, 5, 0, 3, 0, 2), 1):
+    calibrate = not meta["game"].get("endgame")
+    raw_wins = raw_losses = 0.
+    for offset in range(1, 7):
         future = ply + offset
         prediction = anchor if offset == 2 else predictions.get(future)
         if prediction is None:
             continue
         viewer, wdl = prediction
         win, draw, loss = wdl if viewer == actor else wdl[::-1]
+        raw_win, raw_loss = win, loss
+        if calibrate and win > 0 and loss > 0:
+            # 只将非和棋条件下的胜负对数赔率除以 2。直接开方，保留小概率和原和棋质量。
+            w, l = math.sqrt(win), math.sqrt(loss)
+            mass = (win + loss) / (w + l)
+            win, loss = mass * w, mass * l
         baseline += win - loss
         if mix and (entry := returns.get(future)):
             # 每个时点按自己的和棋质量投影。深搜已在叶节点校准，不二次降温。
             q_sum, count = entry
             room = 1. - draw
             q = max(-room, min(room, sign * q_sum / count))
+            raw = max(-room, min(room, (1. - mix) * (raw_win - raw_loss) + mix * q))
+            raw_win, raw_loss = (room + raw) / 2, (room - raw) / 2
             value = (1. - mix) * (win - loss) + mix * q
             value = max(-room, min(room, value))
             win, loss = (room + value) / 2, (room - value) / 2
             mixed = True
-        if old_weight:
-            old_wins += old_weight * win
-            old_losses += old_weight * loss
-            old_total += old_weight
-        else:
-            has_odd = True
+        raw_wins += raw_win
+        raw_losses += raw_loss
         horizons.append(offset)
         if offset == 2:
             short = win - loss
@@ -298,9 +302,10 @@ def _consistency_target(meta, actor, ply, mix):
         # 延长回传仍只统计覆盖了 t+4 或 t+6 的行。
         if 4 in horizons or 6 in horizons:
             record_teacher(meta, actor, short, actual, key="multistep")
-        # 旧目标沿用先分别舍入胜负概率、再求差的顺序。
-        old = float(np.float32(old_wins / old_total)) - float(np.float32(old_losses / old_total))
-        record_teacher(meta, actor, old, actual, key="shadow" if has_odd else "shadow_even")
+        if calibrate:
+            # 与实际标签同样先将两项分别转为 FP32，避免把舍入差计作校准收益。
+            before = float(np.float32(raw_wins / total)) - float(np.float32(raw_losses / total))
+            record_teacher(meta, actor, before, actual, key="calibration")
     return target, mixed, tuple(horizons)
 
 

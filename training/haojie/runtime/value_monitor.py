@@ -5,7 +5,7 @@ import json
 
 from .config import Config, SEARCH_VERSION, TRAINING_VERSION
 
-CONSISTENCY_TARGET = "uniform_1_6"
+CONSISTENCY_TARGET = "uniform_1_6_conditional_t2"
 
 
 def _mean(values):
@@ -108,7 +108,7 @@ class ValueMonitor:
                 summary["wrong99"] = (m["low"] if winner == 1 else m["high"]) / n
             summary["deep"] = _paired(m["deep"], y)
             summary["first"] = _paired([r for r in m["deep"] if r["first"]], y)
-            for key in ("teacher", "multistep"):
+            for key in ("teacher", "multistep", "calibration"):
                 if totals := m.get(key):
                     summary[key] = _sample_errors(totals, y)
             self.games.append(summary)
@@ -119,11 +119,6 @@ class ValueMonitor:
                       steps=meta["steps"], truncation=meta.get("truncation"),
                       plies=[[p, count, total/count] for p, (count, total) in m["plies"].items()],
                       returns=m["deep"])
-        # 两组均按旧目标到新目标记录。含奇数时点与仅偶数时点互斥，只写自然终局日志。
-        if winner is not None:
-            for key in ("shadow", "shadow_even"):
-                if totals := m.get(key):
-                    detail[key] = _sample_errors(totals, y)
         if kind == "history":
             # 对手整局冻结，学习方逐根绑定的版本仍由 returns 记录。旧记录缺失时留空。
             detail.update(learner=game.get("learner"), opponent_version=game.get("version"))
@@ -142,7 +137,7 @@ class ValueMonitor:
                     "before": _mean(r["before"] for r in rows), "after": _mean(r["after"] for r in rows)}
 
         errors = sorted((g["brier"] for g in self.games), reverse=True)
-        recent = [{k: v for k, v in g.items() if k not in ("deep", "first", "teacher", "multistep", "saturated")}
+        recent = [{k: v for k, v in g.items() if k not in ("deep", "first", "teacher", "multistep", "calibration", "saturated")}
                   for g in reversed(self.games)]
         return dict(
             games=len(self.games), brier=_mean(errors), recent=recent,
@@ -153,5 +148,6 @@ class ValueMonitor:
                       q=_mean(q for v, q in self.live), gap=_mean(abs(v - q) for v, q in self.live)),
             deep=paired("deep"), first=paired("first"), teacher=paired("teacher", "draws"),
             multistep=paired("multistep", "draws"),
+            calibration=paired("calibration", "draws"),
             consistency_target=CONSISTENCY_TARGET, value_temperature=self.value_temperature, error=self.error,
         )

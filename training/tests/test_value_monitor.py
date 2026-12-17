@@ -118,20 +118,20 @@ class ValueMonitorTests(unittest.TestCase):
         writer.sample(empty_bundle(), [], 1, 3, wdl=[1., 0., 0.])
         writer.sample(empty_bundle(), [], 2, 5, wdl=[1., 0., 0.], deep_q=-1.)
         rng = np.random.default_rng(37)
-        # 一号方胜分只看 t+2 为 1。多步无 Q 时，新目标为 1/2，旧目标为 5/8。
+        # 一号方胜分只看 t+2 为 1。纯胜负端点保持不变，比较 Q 前后与校准前后。
         replay.batch(1, rng, deep_value_mix=1.)
         replay.batch(1, rng, deep_value_mix=0.)
         writer.sample(empty_bundle(), [], 2, 7, wdl=[1., 0., 0.], deep_q=1.)
         self.finish(2)
         data = ValueMonitor(self.path, self.monitor.snapshot()).report()
-        self.assertEqual(data["consistency_target"], "uniform_1_6")
+        self.assertEqual(data["consistency_target"], "uniform_1_6_conditional_t2")
         self.assertEqual(data["teacher"], dict(games=1, draws=1, before=.5**2, after=1.))
         self.assertEqual(data["multistep"], dict(
             games=1, draws=2, before=1., after=(1. + .5**2)/2))
         detail = json.loads(self.monitor.log.read_text(encoding="utf-8"))
         self.assertNotIn("shadow", detail)
-        self.assertEqual(detail["shadow_even"], dict(
-            draws=2, before=(1. + (5/8)**2)/2, after=(1. + .5**2)/2))
+        self.assertEqual(detail["calibration"], dict(
+            draws=2, before=(1. + .5**2)/2, after=(1. + .5**2)/2))
         self.assertEqual((detail["training_version"], detail["search_version"]), ("v9.7", "v9.6"))
         self.assertEqual(detail["multistep"]["draws"], 2)
 
