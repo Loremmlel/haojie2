@@ -1,16 +1,27 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { launchBrowser, testContext } from '../support/harness.mjs';
 
-const directory = await mkdtemp(join(tmpdir(), 'haojie-console-'));
 const python =
   process.env.PYTHON ||
   (process.platform === 'win32'
     ? 'training/.venv/Scripts/python.exe'
     : 'training/.venv/bin/python');
+const [trainingVersion, searchVersion] = execFileSync(
+  python,
+  [
+    '-B',
+    '-c',
+    'from training.haojie.runtime.config import TRAINING_VERSION, SEARCH_VERSION; print(TRAINING_VERSION, SEARCH_VERSION)',
+  ],
+  { encoding: 'utf8', windowsHide: true },
+)
+  .trim()
+  .split(/\s+/);
+const directory = await mkdtemp(join(tmpdir(), 'haojie-console-'));
 const child = spawn(
   python,
   ['-u', '-B', '-m', 'training.haojie', 'web', '--root', directory, '--port', '0'],
@@ -70,8 +81,8 @@ try {
   await wait(async () => (await state()).stats.updates >= 2, '真实 GPU 学习');
   const before = await state();
   assert.equal(before.config.deep_value_mix, 0.75);
-  assert.equal(before.stats.training_version, 'v9.5');
-  assert.equal(before.stats.search_version, 'v9.5');
+  assert.equal(before.stats.training_version, trainingVersion);
+  assert.equal(before.stats.search_version, searchVersion);
   await page.reload();
   await wait(
     async () => await page.getByRole('button', { name: '保存并停止' }).isEnabled(),
