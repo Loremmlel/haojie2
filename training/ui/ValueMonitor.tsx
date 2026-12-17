@@ -34,6 +34,101 @@ const percent = (p: number | null) =>
 const source = { full: '开局', endgame: '分叉', history: '历史' };
 const result = { 1: '一号胜', 2: '二号胜', draw: '和棋' };
 
+type Counts = {
+  steps: number;
+  clipped: number;
+  terminal_samples: number;
+  terminal_games: number;
+  terminal_steps: number;
+  single_game_steps: number;
+};
+const terms = [
+  ['value', '价值合计'],
+  ['terminal', '终局'],
+  ['consistency', '在途一致性'],
+  ['bootstrap', '截断自举'],
+  ['gradient_norm', '裁剪前范数'],
+] as const;
+type Values = Record<(typeof terms)[number][0], number>;
+type Learning = Counts & {
+  sum: Values;
+  interval: Counts & { unique_games: number; mean: Values | null; peak: Values | null };
+};
+
+const clipRate = (c: Counts) => percent(c.steps ? c.clipped / c.steps : null);
+const updateRows: [string, (c: Counts) => string][] = [
+  ['更新步数', (c) => number(c.steps, 0)],
+  ['梯度裁剪率', clipRate],
+  ['真值样本 / 批次', (c) => `${number(c.terminal_samples, 0)} / ${number(c.terminal_steps, 0)}`],
+  ['批均真值局数', (c) => number(c.steps ? c.terminal_games / c.steps : null, 2)],
+  ['真值单局率', (c) => percent(c.terminal_steps ? c.single_game_steps / c.terminal_steps : null)],
+];
+
+export function LearningDiagnostics({ data }: { data: Learning }) {
+  const { interval } = data;
+  return (
+    <details className="evaluation learning-details">
+      <summary>
+        学习区间诊断{' '}
+        <span>
+          {interval.steps
+            ? `最近 ${number(interval.steps, 0)} 步 · 裁剪 ${clipRate(interval)}`
+            : '最近区间暂无更新'}
+        </span>
+      </summary>
+      <div className="evaluation-table">
+        <table aria-label="学习更新与真值来源">
+          <thead>
+            <tr>
+              <th>更新统计</th>
+              <th>最近区间</th>
+              <th>本次启动</th>
+            </tr>
+          </thead>
+          <tbody>
+            {updateRows.map(([label, format]) => (
+              <tr key={label}>
+                <th scope="row">{label}</th>
+                <td>{format(interval)}</td>
+                <td>{format(data)}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      <p className="eval-foot">
+        最近区间取自相邻两次状态刷新，真值来自 {number(interval.unique_games, 0)}{' '}
+        局自然终局。批均按全部更新计算，单局率只看含真值的批次。
+      </p>
+      <div className="evaluation-table">
+        <table aria-label="价值损失与梯度范数">
+          <thead>
+            <tr>
+              <th>每步指标</th>
+              <th>区间均值</th>
+              <th>区间峰值</th>
+              <th>本次均值</th>
+            </tr>
+          </thead>
+          <tbody>
+            {terms.map(([key, label]) => (
+              <tr key={key}>
+                <th scope="row">{label}</th>
+                <td>{number(interval.mean?.[key], 5)}</td>
+                <td>{number(interval.peak?.[key], 5)}</td>
+                <td>{number(data.steps ? data.sum[key] / data.steps : null, 5)}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      <p className="eval-foot">
+        按成功更新逐步平均，缺少监督的损失分项计零。梯度范数超过 1 时计入裁剪。
+      </p>
+    </details>
+  );
+}
+
 type Props = {
   data: Monitor;
   compute?: {

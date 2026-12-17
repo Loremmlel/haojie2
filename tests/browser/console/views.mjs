@@ -112,6 +112,26 @@ let state = {
       target_value_samples: 64,
     },
     queued_games: 0,
+    learning: {
+      steps: 100,
+      clipped: 35,
+      terminal_samples: 208,
+      terminal_games: 120,
+      terminal_steps: 80,
+      single_game_steps: 32,
+      sum: { value: 43, terminal: 36, consistency: 5, bootstrap: 2, gradient_norm: 110 },
+      interval: {
+        steps: 10,
+        clipped: 2,
+        terminal_samples: 26,
+        terminal_games: 14,
+        terminal_steps: 8,
+        single_game_steps: 2,
+        unique_games: 5,
+        mean: { value: 0.24, terminal: 0.2, consistency: 0.04, bootstrap: 0, gradient_norm: 0.84 },
+        peak: { value: 0.52, terminal: 0.48, consistency: 0.06, bootstrap: 0, gradient_norm: 2.01 },
+      },
+    },
     replay_sources: {
       terminal: { games: 12, positions: 70, draws: 120, value_weight: 120 },
       truncated: { games: 9, positions: 54, draws: 61, value_weight: 13.25 },
@@ -328,6 +348,28 @@ try {
     .filter({ hasText: /正式 · 16 模拟 · 深 5 \/ 局部 20 \/ 快 75 · 深搜/ })
     .waitFor();
   assert.match(await page.getByRole('row', { name: /截断局/ }).innerText(), /13\.25/);
+  const loss = page.getByRole('region', { name: '学习损失', exact: true });
+  assert.equal(await loss.getByRole('button').count(), 3);
+  assert.match(await loss.locator('.legend').innerText(), /策略[\s\S]*价值[\s\S]*辅助/);
+  const learning = page.locator('summary').filter({ hasText: '学习区间诊断' });
+  const counts = page.getByRole('table', { name: '学习更新与真值来源' });
+  const valuesTable = page.getByRole('table', { name: '价值损失与梯度范数' });
+  const cells = (table, name) =>
+    table.getByRole('row', { name }).getByRole('cell').allTextContents();
+  assert.match(await learning.innerText(), /最近 10 步 · 裁剪 20%/);
+  assert.equal(await counts.count(), 0);
+  await learning.focus();
+  await page.keyboard.press('Enter');
+  assert.deepEqual(await cells(counts, /梯度裁剪率/), ['20%', '35%']);
+  assert.deepEqual(await cells(counts, /真值样本/), ['26 / 8', '208 / 80']);
+  assert.deepEqual(await cells(counts, /批均真值局数/), ['1.4', '1.2']);
+  assert.deepEqual(await cells(counts, /真值单局率/), ['25%', '40%']);
+  assert.deepEqual(await cells(valuesTable, /价值合计/), ['0.24', '0.52', '0.43']);
+  assert.deepEqual(await cells(valuesTable, /终局/), ['0.2', '0.48', '0.36']);
+  assert.deepEqual(await cells(valuesTable, /在途一致性/), ['0.04', '0.06', '0.05']);
+  assert.deepEqual(await cells(valuesTable, /截断自举/), ['0', '0', '0.02']);
+  assert.deepEqual(await cells(valuesTable, /裁剪前范数/), ['0.84', '2.01', '1.1']);
+  await page.keyboard.press('Enter');
   const monitor = page.getByRole('region', { name: '价值校准', exact: true });
   const costs = page.getByRole('region', { name: '搜索算力与产出', exact: true });
   assert.match(await costs.innerText(), /开局深搜\s*11 \/ 413/);
@@ -492,6 +534,8 @@ try {
   await page.keyboard.press('Escape');
   assert.equal(await toggle.getAttribute('aria-expanded'), 'false');
   await page.setViewportSize({ width: 390, height: 844 });
+  await learning.click();
+  await valuesTable.waitFor();
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
   const mobileFlow = await page.evaluate(() => {
     const charts = document.querySelector('.charts-pane').getBoundingClientRect();
@@ -506,6 +550,25 @@ try {
     mobileFlow.chartsHeight > 600 && mobileFlow.chartsBottom <= mobileFlow.overviewTop + 1,
     `移动端图表区塌陷或与总览重叠: ${JSON.stringify(mobileFlow)}`,
   );
+  // 有累计量但本区间没有成功更新，保留过程均值，区间分母为零处显示空值。
+  state.stats.learning.interval = {
+    steps: 0,
+    clipped: 0,
+    terminal_samples: 0,
+    terminal_games: 0,
+    terminal_steps: 0,
+    single_game_steps: 0,
+    unique_games: 0,
+    mean: null,
+    peak: null,
+  };
+  state.stats.learning_error = '合成日志写入错误';
+  await learning.filter({ hasText: /最近区间暂无更新/ }).waitFor();
+  assert.deepEqual(await cells(counts, /真值单局率/), ['—', '40%']);
+  assert.deepEqual(await cells(valuesTable, /价值合计/), ['—', '—', '0.43']);
+  await learning.click();
+  await page.getByRole('alert').filter({ hasText: '合成日志写入错误' }).waitFor();
+  delete state.stats.learning_error;
   await historical.getByText(/^逐局记录与镜像种子/).focus();
   await page.keyboard.press('Enter');
   await historical.getByText('种子 71 · 1600 步', { exact: true }).waitFor();
@@ -531,6 +594,7 @@ try {
     history_evaluation: null,
   };
   await page.locator('#run-name').waitFor();
+  assert.equal(await learning.count(), 0);
   assert.equal(await page.locator('#device').inputValue(), 'cuda');
   await page.locator('#device').selectOption('cpu');
   assert.equal(await page.locator('#device').inputValue(), 'cpu');

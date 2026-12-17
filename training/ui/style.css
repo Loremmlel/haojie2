@@ -655,6 +655,27 @@
 .eval-error {
   color: var(--ember);
   font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.learning-details summary {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--teal);
+}
+.learning-details summary span {
+  color: var(--text-secondary);
+  font-weight: 400;
+  margin-left: 4px;
+}
+.learning-details .evaluation-table {
+  margin-top: 6px;
+}
+.learning-details tr > :not(:first-child) {
+  text-align: right;
+}
+.learning-details .eval-foot {
+  line-height: 1.5;
+  margin-bottom: 0;
 }
 .evaluation-table {
   overflow-x: auto;

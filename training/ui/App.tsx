@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { Chart, number, readSample, type Point, type Series } from './charts';
 import { DeviceLoad } from './DeviceLoad';
 import { Evaluation, type EvaluationStatus } from './Evaluation';
-import { ValueMonitor } from './ValueMonitor';
+import { LearningDiagnostics, ValueMonitor } from './ValueMonitor';
 
 type Config = Record<string, number | string>;
 type Edits = Record<string, { base: number | string; value: number | string }>;
@@ -703,6 +703,12 @@ export default function App() {
                 </table>
               </div>
             </section>
+          )}
+          {stat.learning && <LearningDiagnostics data={stat.learning} />}
+          {stat.learning_error && (
+            <p className="eval-error" role="alert">
+              学习日志写入失败，{stat.learning_error}
+            </p>
           )}
           {stat.value_monitor && <ValueMonitor data={stat.value_monitor} compute={compute} />}
           <Evaluation
