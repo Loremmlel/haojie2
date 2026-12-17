@@ -8,6 +8,7 @@ import time
 import zlib
 from bisect import bisect_left, bisect_right
 from collections import OrderedDict
+from itertools import islice
 from operator import itemgetter
 from pathlib import Path
 from dataclasses import astuple, dataclass
@@ -318,6 +319,8 @@ class Replay:
         # 每局两个片段前缀和，仅保存计数，既不持有样本数组也不进入检查点。
         self.offsets = {}
         self.terminal_masks = {}
+        # 与 games 共用同一份压缩轨迹，按终局到达次序轮换。只在内存中持有。
+        self.terminals = OrderedDict()
         self.bytes = 0
         self.contributions = (
             contributions
@@ -347,6 +350,9 @@ class Replay:
             rows.append(rows[-1] + len(chunk["actors"]))
             policies.append(policies[-1] + len(chunk["policy_rows"]))
         self.bytes += sum(sizes)
+        meta = game["metadata"]
+        if meta["winner"] is not None and not meta["game"].get("course"):
+            self.terminals[id(game)] = game
         while len(self.games) > self.capacity:
             self._release(0)
         while self.bytes > self.max_bytes:
@@ -374,6 +380,7 @@ class Replay:
         game = self.games.pop(index)
         del self.offsets[id(game)]
         self.terminal_masks.pop(id(game), None)
+        self.terminals.pop(id(game), None)
         self.bytes -= game["bytes"]
         game["chunks"].clear()
         game["bytes"] = 0
@@ -381,6 +388,11 @@ class Replay:
     # 终局确认后，同一盘棋最多再向学习器贡献这么多个样本。
     terminal_reuse = 128
     truncated_reuse = 32
+
+    @staticmethod
+    def terminal_slots(size, population):
+        # 默认批量 32 时每 8 局给一个席位，库存增加时加快消费。给策略及普通抽样留出空间。
+        return min(population, size // 4, (population * size + 255) // 256)
 
     def _position(self, game, rng):
         chunks, meta = game["chunks"], game["metadata"]
@@ -413,12 +425,23 @@ class Replay:
     def batch(self, size, rng, *, balance=False, course_fraction=0., deep_value_mix=Config.deep_value_mix):
         result = []
         course_draws = 0
-        # 有库存时优先取最多两条真终局，另留四分之一批给不同的慢搜策略位置。
+        # 真值只从轮转席进入，避免普通抽样再次抽中同一终局。另留四分之一批给在途策略。
         policy = []
         counts = [0]
-        terminal_slots = 0
+        rotation = []
+        pool = self.games
+        policy_start = 0
         if balance and size >= 4:
-            terminal_slots = min(2, size // 4)
+            if self.terminals:
+                rest = [g for g in self.games if id(g) not in self.terminals]
+                if any(not g["metadata"]["game"].get("course") for g in rest):
+                    pool = rest
+                    slots = self.terminal_slots(size, len(self.terminals))
+                else:
+                    # 仅有终局或课程时仍能填批，耗尽前先各局取一次。
+                    slots = min(size, len(self.terminals))
+                rotation = list(islice(self.terminals.values(), slots))
+            policy_start = len(rotation) or min(2, size // 4)
             for g in self.games:
                 if (g["metadata"]["status"] == "running" and not g["metadata"]["game"].get("course")
                         and "soft_target" not in g["metadata"]):
@@ -427,20 +450,14 @@ class Replay:
                         policy.append(g)
                         counts.append(counts[-1] + ends[-1] - ends[0])
         selected = set()
-        first_terminal = None
         while self.games and len(result) < size:
-            choice = int(rng.integers(len(self.games)))
             picked = None
-            if len(result) < terminal_slots:
-                available = [j for j, g in enumerate(self.games) if g["metadata"]["winner"] is not None
-                             and not g["metadata"]["game"].get("course")]
-                if available:
-                    # 第一盘可能在上一次抽取后耗尽并出队，按对象跳过，不能复用旧下标。
-                    if len(available) > 1 and first_terminal is not None:
-                        available = [j for j in available if self.games[j] is not first_terminal]
-                    choice = int(rng.choice(available))
-                    first_terminal = self.games[choice]
-            elif len(result) < terminal_slots + size // 4 and policy:
+            if len(result) < len(rotation):
+                game = rotation[len(result)]
+                self.terminals.move_to_end(id(game))
+            else:
+                game = pool[int(rng.integers(len(pool)))]
+            if policy_start <= len(result) < policy_start + size // 4 and policy:
                 for _ in range(8):
                     # 同一个随机序号，按局和片段两次定位；跳过无策略的空段。
                     rank = int(rng.integers(counts[-1]))
@@ -454,17 +471,16 @@ class Replay:
                     key = (id(c), i)
                     if key not in selected:
                         selected.add(key)
-                        choice = next(j for j, item in enumerate(self.games) if item is g)
+                        game = g
                         picked = (c, i)
                         break
             # 逐行约束份额。若真实回放在采样中途耗尽，返回的短批也不能全是人工局。
-            if (self.games[choice]["metadata"]["game"].get("course")
+            if (game["metadata"]["game"].get("course")
                     and course_draws + 1 > (len(result) + 1) * course_fraction):
-                ordinary = [j for j,g in enumerate(self.games) if not g["metadata"]["game"].get("course")]
+                ordinary = [g for g in pool if not g["metadata"]["game"].get("course")]
                 if not ordinary:
                     break
-                choice = int(rng.choice(ordinary))
-            game = self.games[choice]
+                game = ordinary[int(rng.integers(len(ordinary)))]
             meta = game["metadata"]
             course = bool(meta["game"].get("course"))
             course_draws += int(course)
@@ -514,14 +530,14 @@ class Replay:
             consistency = False
             mixed = False
             horizons = ()
+            exhausted = False
             if terminal:
                 target = np.eye(3, dtype=np.float32)[
                     1 if winner == "draw" else (0 if actor == winner else 2)
                 ]
                 weight = 0.25 if course else 1.0
                 meta["terminal_draws"] = meta.get("terminal_draws", 0) + 1
-                if meta["terminal_draws"] >= (32 if course else self.terminal_reuse):
-                    self._release(choice)
+                exhausted = meta["terminal_draws"] >= (32 if course else self.terminal_reuse)
             elif soft or meta["status"] == "truncated":
                 if soft:
                     boundary = np.asarray(soft["wdl"], np.float32)
@@ -529,8 +545,7 @@ class Replay:
                     discount = self.bootstrap_gamma ** max(0, soft["ply"] - ply)
                     weight = soft["weight"] * discount
                 meta["truncated_draws"] = meta.get("truncated_draws", 0) + 1
-                if meta["truncated_draws"] >= self.truncated_reuse:
-                    self._release(choice)
+                exhausted = meta["truncated_draws"] >= self.truncated_reuse
             elif (
                 allow_soft
                 and self.consistency_weight
@@ -539,6 +554,10 @@ class Replay:
                 target, mixed, horizons = future_target
                 weight = self.consistency_weight
                 consistency = True
+            if exhausted:
+                self._release(next(j for j, g in enumerate(self.games) if g is game))
+                if pool is not self.games and (course or not terminal):
+                    pool = [g for g in pool if g is not game] or self.games
             timeline = meta["timeline"]
             index = bisect_left(timeline, ply + 2, lo=step, key=itemgetter(0))
             future = timeline[index] if index < len(timeline) else None

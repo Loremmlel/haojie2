@@ -113,6 +113,10 @@ class Trainer:
                 raise ValueError("检查点权重与配置架构不一致")
             config.width, config.layers, config.heads = arch.width, arch.layers, arch.heads
             config.validate()
+        # 老档从建局流跳跃派生独立回放流，不推进原状态。此后两个流分别保存与恢复。
+        self.replay_rng = np.random.Generator(self.rng.bit_generator.jumped())
+        if resume and "replay_rng" in saved:
+            self.replay_rng.bit_generator.state = saved["replay_rng"]
         self.value_monitor = ValueMonitor(self.directory, saved.get("value_monitor") if resume else None,
                                           value_temperature=config.value_temperature)
         self.replay = Replay(
@@ -285,7 +289,7 @@ class Trainer:
             4, cfg.batch, cfg.replay_games, cfg.workers * cfg.games_per_worker
         ):
             return []
-        batch = self.replay.batch(self.config.batch, self.rng, balance=not self.warmup_active,
+        batch = self.replay.batch(self.config.batch, self.replay_rng, balance=not self.warmup_active,
                                   course_fraction=self.course_fraction, deep_value_mix=cfg.deep_value_mix)
         # 内部确定胜招只补入策略行，不替换已抽到的终局，不获取信用或毕业计数。
         for _ in range(min(len(self.comparisons), len(batch) // 8)):
@@ -389,6 +393,7 @@ class Trainer:
             search_costs=list(self.search_costs),
             value_monitor=self.value_monitor.snapshot(),
             rng=self.rng.bit_generator.state,
+            replay_rng=self.replay_rng.bit_generator.state,
             pool=[entry.copy() for entry in self.pool.entries],
             endgames=self.endgames.copy(),
             course_starts=self.course_starts.copy(),

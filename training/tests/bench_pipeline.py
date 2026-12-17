@@ -261,7 +261,7 @@ def fixed_learning(trainer, replay, updates):
     trainer.replay = FixedReplay(games=replay)
     # 在线比较随搜索完成次序到达，不能改变冻结源学习内容或消耗预付信用。
     trainer.comparisons = deque(maxlen=0)
-    trainer.rng = np.random.default_rng(818031)
+    trainer.replay_rng = np.random.default_rng(818031)
     trainer.credit = updates * trainer.config.batch
 
 
@@ -489,7 +489,7 @@ def execute(args):
                 raise AssertionError("学习更新数量改变")
             feedback.finish(args.tasks)
             signature = records(args.tasks, buffered, exact=bool(numerical))
-            signature["learning_rng"] = trainer.rng.bit_generator.state
+            signature["learning_rng"] = trainer.replay_rng.bit_generator.state
             signature["counts"] = {
                 k: trainer.stats[k]
                 for k in (

@@ -305,6 +305,46 @@ class StorageTests(unittest.TestCase):
         single = Replay(games=[sample(GameBuffer(dict(id=3)), winner=1)])
         self.assertEqual(len(single.batch(8, np.random.default_rng(1), balance=True)), 8)
 
+    def test_terminal_rotation_limits_repeated_games_and_survives_release(self):
+        rng = np.random.default_rng(35)
+        live = sample(GameBuffer(dict(id=100)))
+        finished = [sample(GameBuffer(dict(id=i)), winner=1) for i in range(17)]
+        replay = Replay(games=[live, *finished])
+        self.assertEqual([Replay.terminal_slots(32, k) for k in (0, 1, 8, 9, 16, 17, 100)],
+                         [0, 1, 1, 2, 2, 3, 8])
+        self.assertEqual(Replay.terminal_slots(64, 16), 4)
+        replay.add(finished[0])
+        for i in range(6):
+            batch = replay.batch(32, rng, balance=True)
+            self.assertEqual([s.terminal_game for s in batch if s.terminal],
+                             [(3 * i + j) % 17 for j in range(3)])
+        # 队首耗尽时，后续席位不能错位到同局或在途局。
+        finished[1]["metadata"]["terminal_draws"] = Replay.terminal_reuse - 1
+        batch = replay.batch(32, rng, balance=True)
+        self.assertEqual([s.terminal_game for s in batch if s.terminal], [1, 2, 3])
+        self.assertNotIn(id(finished[1]), replay.terminals)
+        self.assertEqual([s.terminal_game for s in replay.batch(32, rng, balance=True)
+                          if s.terminal], [4, 5])
+        self.assertEqual(replay.bytes, sum(g["bytes"] for g in replay.games))
+
+    def test_terminal_rotation_handles_eviction_truncation_and_course(self):
+        completed = [sample(GameBuffer(dict(id=i)), winner=2) for i in range(3)]
+        live = sample(GameBuffer(dict(id=10)))
+        truncated = sample(GameBuffer(dict(id=11)))
+        truncated["metadata"].update(status="truncated", truncated_draws=31)
+        course = sample(GameBuffer(dict(id=12, course=True)), winner=1)
+        replay = Replay(capacity=5, games=[*completed, live, truncated, course])
+        self.assertEqual(list(replay.terminals), [id(g) for g in completed[1:]])
+        batch = replay.batch(32, np.random.default_rng(7), balance=True, course_fraction=.25)
+        self.assertEqual([s.terminal_game for s in batch if s.terminal and not s.course], [1])
+        self.assertNotIn(id(truncated), replay.offsets)
+        self.assertEqual(len(batch), 32)
+        self.assertLessEqual(sum(s.course for s in batch), 8)
+        self.assertFalse(any(s.terminal_game is not None for s in batch if s.course))
+        replay.max_bytes = live["bytes"]
+        replay.add(live)
+        self.assertFalse(replay.terminals)
+
     def test_cli_resume_loads_once_and_only_overrides_current_options(self):
         from training.haojie.__main__ import main
 
@@ -607,8 +647,8 @@ class StorageTests(unittest.TestCase):
         sample(terminal, 1, 1)
         replay = Replay(games=[running.data, terminal.data])
         batch = replay.batch(16, np.random.default_rng(25), balance=True)
-        self.assertTrue(all(s.terminal for s in batch[:2]))
-        self.assertTrue(all(s.slow and s.decisions for s in batch[2:6]))
+        self.assertEqual([s.terminal_game for s in batch if s.terminal], [2])
+        self.assertTrue(all(s.slow and s.decisions for s in batch[1:5]))
         with self.assertRaisesRegex(ValueError, "短展"):
             running.sample(empty_bundle(), batch[0].decisions, 1, 1, slow=False)
 
@@ -656,7 +696,17 @@ class StorageTests(unittest.TestCase):
             path = Path(tmp) / "checkpoint.pt"
             a = torch.load(path, map_location="cpu", weights_only=False)
             self.assertEqual(a["stats"]["updates"], 2)
-            self.assertEqual(a["training_version"], "v9.6")
+            self.assertEqual(a["training_version"], "v9.7")
+            self.assertEqual(a["replay_rng"], t.replay_rng.bit_generator.state)
+            old = {**a, "training_version": "v9.6"}
+            del old["replay_rng"]
+            with patch.object(torch, "load", return_value=old):
+                upgraded = Trainer(tmp, cfg, resume=True)
+            self.assertEqual(upgraded.rng.bit_generator.state, a["rng"])
+            self.assertEqual(upgraded.replay_rng.bit_generator.state,
+                             upgraded.rng.bit_generator.jumped().state)
+            equal_tree(upgraded.saved_workers, a["workers"], exact=True)
+            self.assertEqual(Trainer(tmp, cfg, resume=True).replay_rng.bit_generator.state, a["replay_rng"])
             self.assertEqual(a.pop("search_version"), "v9.6")
             # 搜索升级后丢弃不可比的旧树和监控，保留已走过的对局与首根 WDL。
             for lanes in a["workers"].values():
