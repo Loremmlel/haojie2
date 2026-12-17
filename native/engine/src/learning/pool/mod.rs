@@ -195,6 +195,8 @@ enum Take {
 #[derive(Default)]
 struct Queues {
     requests: indexmap::IndexMap<i64, VecDeque<RequestEnvelope>>,
+    // 只提示调度，不参与根版本绑定，也不把不同版本拼到同一波。
+    frozen_reuse: Option<i64>,
     wake_requests: bool,
     batching: Batching,
 }
@@ -1052,6 +1054,53 @@ mod wave_tests {
         assert_eq!(q.select(&overlap, now, deadline).0, Some((9, 8)));
         q.requests.get_mut(&1).unwrap()[0].at = now - Duration::from_millis(101);
         assert_eq!(q.select(&overlap, now, deadline).0, Some((1, 1)));
+    }
+
+    #[test]
+    fn frozen_reuse_is_limited_to_one_extra_batch_and_respects_age() {
+        let now = Instant::now();
+        let deadline = now + Duration::from_secs(1);
+        let training = batching::Plan::new(9, 64, 64, Take::Prefetch, true);
+        let eval = batching::Plan::new(9, 64, 64, Take::Wait, false);
+        let drain = batching::Plan::new(9, 64, 64, Take::Drain, true);
+        let mut q = Queues::default();
+        let mut held = Vec::new();
+        let old = now - Duration::from_millis(10);
+        let push = |q: &mut Queues, id, version, at| {
+            q.requests
+                .entry(version)
+                .or_default()
+                .push_back(queued(id, version, at));
+        };
+        push(&mut q, 0, 1, old);
+        q.take_group(&training, 1, 1, &mut held);
+        held.clear();
+        // 当前版使用主槽，穿插一次当前版推理仍可复用上次冻结小批的权重。
+        push(&mut q, 5, -1, old);
+        q.take_group(&training, 9, 1, &mut held);
+        assert_eq!(held[0].model, 9);
+        held.clear();
+        push(&mut q, 1, 1, now);
+        push(&mut q, 2, 2, old);
+        assert_eq!(q.select(&training, now, deadline).0, Some((1, 1)));
+        assert_eq!(q.select(&eval, now, deadline).0, Some((2, 1)));
+        assert_eq!(q.select(&drain, now, deadline).0, Some((2, 1)));
+        push(&mut q, 3, 2, old);
+        assert_eq!(q.select(&training, now, deadline).0, Some((2, 2)));
+        q.requests.get_mut(&2).unwrap().pop_back();
+        q.requests.get_mut(&2).unwrap()[0].at = now - Duration::from_millis(101);
+        assert_eq!(q.select(&training, now, deadline).0, Some((2, 1)));
+        q.requests.get_mut(&2).unwrap()[0].at = old;
+        q.take_group(&training, 1, 1, &mut held);
+        assert_eq!(held[0].model, 1);
+        push(&mut q, 4, 1, now);
+        assert_eq!(q.select(&training, now, deadline).0, Some((2, 1)));
+        held.clear();
+        q.take_group(&training, 2, 1, &mut held);
+        assert_eq!(q.frozen_reuse, Some(2));
+        held.clear();
+        q.take_group(&drain, 1, 1, &mut held);
+        assert_eq!(q.frozen_reuse, None);
     }
 
     #[test]

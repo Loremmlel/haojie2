@@ -8,6 +8,8 @@ const FAIR_WAIT: Duration = Duration::from_millis(200);
 const SMALL_BOARD: usize = 48;
 const MIN_SMALL: usize = 8;
 const MIN_LARGE: usize = 5;
+// 与训练端 SMALL_FROZEN_BATCH 一致。更大的冻结批借主图，不覆盖小批槽。
+const SMALL_FROZEN_BATCH: usize = 3;
 
 pub(super) struct Plan {
     published: i64,
@@ -61,7 +63,13 @@ impl Queues {
         let mut best = None;
         let mut consider = |version, count, at: Instant, wait, early: bool| {
             let age = now.saturating_duration_since(at);
-            if plan.mode != Take::Drain && !early && count < plan.threshold && age < wait {
+            // 冻结槽可提前再发一次。超龄队列、发布大批和已就绪的更大批次仍优先。
+            let reuse = plan.training
+                && version != plan.published
+                && count <= SMALL_FROZEN_BATCH
+                && self.frozen_reuse == Some(version);
+            if plan.mode != Take::Drain && !early && !reuse && count < plan.threshold && age < wait
+            {
                 wake = wake.min(at + wait);
                 return;
             }
@@ -77,6 +85,7 @@ impl Queues {
                 overdue,
                 prefer,
                 count,
+                reuse,
                 age,
             );
             if best.is_none_or(|(old, _)| rank >= old) {
@@ -142,6 +151,11 @@ impl Queues {
                     self.requests.entry(row.model).or_default().push_front(row);
                 }
             }
+        }
+        if !plan.training {
+            self.frozen_reuse = None;
+        } else if version != plan.published && count <= SMALL_FROZEN_BATCH {
+            self.frozen_reuse = (self.frozen_reuse != Some(version)).then_some(version);
         }
         for request in held {
             request.model = version;
