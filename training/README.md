@@ -1,6 +1,6 @@
 # 普通局纯自对弈训练
 
-v9.6 搜索沿用 `entity-wdl-v9.3` 的 256×6×8 主干，共 5,164,898 个参数。GPU 每次状态推理输出 WDL、66 列实体表示和 32 列记录表示。Rust 使用同版本冻结策略头展开完整命令，在搜索边界校准网络估值。训练复用已有深搜回传改进多步在途目标，真终局优先跨局抽样。新建可用 `--width 384 --layers 6 --heads 8` 切换架构，续训沿用保存的主干配置。
+v9.7 训练使用 v9.6 搜索，沿用 `entity-wdl-v9.3` 的 256×6×8 主干，共 5,164,898 个参数。GPU 每次状态推理输出 WDL、66 列实体表示和 32 列记录表示。Rust 使用同版本冻结策略头展开完整命令，在搜索边界校准网络估值。训练复用已有深搜回传改进多步在途目标，真终局按库存跨局轮转。新建可用 `--width 384 --layers 6 --heads 8` 切换架构，续训沿用保存的主干配置。
 
 ## 安装
 
@@ -22,7 +22,7 @@ Linux 对应使用 `training/.venv/bin/python`。规则库默认为 `artifacts/n
 
 ## 运行与恢复
 
-升级至 v9.6 时保存并停止旧版训练，退出旧控制台服务，按上文重建原生库，再启动新版服务。命令行和控制台启动的训练进程会独占运行目录。控制台手动继续时在取得锁后移除 `STOP`。进程退出自动释放锁，保留的 `.training.lock` 文件无需手动清理。以下命令在仓库根目录运行，新建用空目录，续训使用原目录。
+升级到 v9.7 时先保存停止，退出旧控制台服务，再启动新版服务并核对顶部版本。已有 v9.6 原生库可直接使用，旧库按上文重建。命令行和控制台启动的训练进程会独占运行目录。控制台手动继续时在取得锁后移除 `STOP`。进程退出自动释放锁，保留的 `.training.lock` 文件无需手动清理。以下命令在仓库根目录运行，新建用空目录，续训使用原目录。
 
 ```powershell
 training/.venv/Scripts/python.exe -B -m training.haojie run --directory artifacts/selfplay-v9
@@ -30,7 +30,7 @@ training/.venv/Scripts/python.exe -B -m training.haojie run --directory artifact
 training/.venv/Scripts/python.exe -B -m training.haojie web --port 8765
 ```
 
-`--resume` 保留原有有效 FP32 主权重、AdamW 步数和动量、冻结版本、在途局面、随机流与预算签。跨搜索版本或修改叶估值温度时重新累计树统计、回传和价值监控，原始诊断日志保留。同版同温恢复保留这些数据，内存回放照常重新积累。首次正常保存写入 `training_version=v9.6` 和 `search_version=v9.6`。已开始的根保留原深度，新根采用调整后的深度。`--init-weights` 用于只继承网络参数的新训练。
+`--resume` 保留原有有效 FP32 主权重、AdamW 步数和动量、冻结版本、在途局面、随机流与预算签。跨搜索版本或修改叶估值温度时重新累计树统计、回传和价值监控，原始诊断日志保留。v9.6 同温升级保留树与回传，仅重开在途诊断、清理不可比的旧目标误差，回放继续从空池积累。建局与回放使用独立随机流。首次正常保存写入 `training_version=v9.7` 和 `search_version=v9.6`。已开始的根保留原深度，新根采用调整后的深度。`--init-weights` 用于只继承网络参数的新训练。
 
 训练自动按版本和实体数合批，在同轮筛选时预取已确定的下一席，大批冻结推理复用主图桶。原有 8 线程 × 8 局配置可直接继续。在训练台“推理与评测”查看最近窗口的平均批量、冻结小批占比和同轮预取次数。调整并发时比较样本和策略位置吞吐，同时留意进程私有内存。见[v9.4.3 合批与预取对照](../docs/ai/history/INFERENCE.md#v943-实体合批与同轮预取)。
 
@@ -57,6 +57,8 @@ training/.venv/Scripts/python.exe -B -m training.haojie web --port 8765
 控制台和 `run` 共用[内存保护与异常退出](../docs/ai/TRAINING-RUNTIME.md)。32 GiB Windows 主机上，训练进程私有提交达到 24 GiB、系统可提交余量降到 4 GiB 或异常收尾超过 10 秒时，守护进程终止训练，详情见训练目录下的 `failed-memory.json`。恢复时选原目录继续，进度以最近完整的 `checkpoint.pt` 为准。
 
 `checkpoint.pt` 使用 `haojie-selfplay-training-v9`，保存 BF16 网络、FP32 主权重、AdamW 动量、随机状态、公开残局池、人工课程池、三档预算签、算力窗口、在途棋局及可继承子树。回放留在内存并按步无损压缩，容量默认 256 局和 2048 MiB。状态文件 `status.json` 的 `replay_sources` 分别记录真终局、截断局、在途局与人工课程贡献的棋局数、不同位置数、抽样次数与累计价值权重。`--seconds`、`--updates`、`--games` 可限制本次运行。
+
+查看[学习区间诊断](../docs/ai/TRAINING-WEB.md#学习区间诊断)可区分终局、在途和截断损失。`learning.jsonl` 按状态区间记录成功更新的分项均值、峰值、梯度裁剪与跨局混合，`value-monitor.jsonl` 在自然终局时提供原始预测和训练目标的误差对照。
 
 `models/` 存放已归档权重。续训、`--init-weights`、独立评测和权重平均只接受 v9。独立对手可选 easy、medium、hard、extreme 或冻结权重。自动轮次默认沿用 16 模拟，独立 `evaluate` 默认 64 模拟，比较时应统一预算。限时与截断均保留未知。
 
@@ -88,18 +90,23 @@ try {
 
 ### 固定对手、落点与价值诊断
 
-下面三项使用正式原生库，结果写标准输出。将路径替换为实际的独立副本。以同一代网络做对比，并为正式验收另留一批种子。
+前两项使用原生库和独立权重副本，固定同代网络并另留评测种子。其余探针只读日志，结果输出到终端。下面的步数示例来自[回放和校准对照](../docs/ai/history/REPLAY-CALIBRATION.md)，用于新一轮时按实际连续分支调整。
 
 ```powershell
 training/.venv/Scripts/python.exe -B -m training.tests.probe_pairs --reference reference.pt --candidates a.pt b.pt --seeds 497023 821093 --device cpu --seconds 3600
 training/.venv/Scripts/python.exe -B -m training.tests.probe_deployment --weights checkpoint.pt --games 160 --seed 110500 --epochs 8
 training/.venv/Scripts/python.exe -B -m training.tests.probe_horizons --directory artifacts/selfplay-v9 --version v9.5 --holdout-updates 300000
 training/.venv/Scripts/python.exe -B -m training.tests.probe_horizons --directory artifacts/selfplay-v9 --version v9.6
+training/.venv/Scripts/python.exe -B -m training.tests.probe_horizons --directory artifacts/selfplay-v9 --version v9.7
+training/.venv/Scripts/python.exe -B -m training.tests.probe_replay --directory artifacts/selfplay-v9 --start 374271 --end 558573
+training/.venv/Scripts/python.exe -B -m training.tests.probe_calibration --directory artifacts/selfplay-v9 --version v9.6 --holdout-updates 480000
 ```
 
 - `probe_pairs` 冻结双方，按给定实际局种逐对换边。默认 16 模拟、2 ply、叶温度 1.5，默认设备 CUDA。每份候选各限 300 秒，设 0 可不限时。单候选按完成对计分，多候选只比较共同完成的种子。没有共同对时得分留空。CPU 全预算对局可能很慢。
 - `probe_deployment` 只在 CPU 内存副本上用 FP32 进行小规模策略读出拟合。每个自对弈种子在前十个单方回合随机抽起始回合，之后取首次可比较的部署。按原策略抽两格，再从剩余合法格均匀补两格。三条独立模拟随机带各自在同牌同模式四个落点间共享。按冻结网络逐前缀贪心走到 t+2 或真终局，另记局部四次多选决策的读数。96 条命令内未到达的整组剔除。前两条带生成软目标，末一条只验收。末三分之一局面留出。全域对照用实测格先验加权均值补全，条件对照只归一四格，组合对照均分两项损失。此处无树继承和正式搜索的额外复核。`delta_q` 表示留出四格上相对冻结读出的平均估值增量，`vs_full` 是相对全域对照的逐局差，`legal_tv` 是全合法域概率变化。三者均不计为棋力。无输出权重，不覆盖检查点。
-- `probe_horizons` 分析单一连续分支的 `value-monitor.jsonl`。v9.5 默认按 30 万步切分，v9.6 默认不切分。指定切分时，两侧都须有完整标准自对弈自然终局。v9.6 未切分时，跨版本接手局的真实配对另列。分别输出用回合均值重建的对照及日志中真实抽样的配对误差。遇到同版重复局号或回退时先按原保存点分支分别分析。
+- `probe_horizons` 分析单一连续分支的 `value-monitor.jsonl`。v9.5 默认按 30 万步切分，后续版本默认不切分。指定切分时，两侧都须有完整标准自对弈自然终局。未切分时，跨版本接手局的真实配对另列。分别输出用回合均值重建的对照及日志中真实抽样的配对误差。遇到同版重复局号或回退时先按原保存点分支分别分析。
+- `probe_replay` 用自然终局和截断到达步号重放抽局，比较默认 32 行批次的重复、等待时间和单局集中程度。按实际并发设置 `--active`，默认 64。
+- `probe_calibration` 按时间留出整局，分别报告原始 V、胜分温度变换、实际深搜 Q 与多步目标代理。默认在切分处排除 64 个在途局号，可用 `--lanes` 调整。
 
 ### 流水线基准
 
