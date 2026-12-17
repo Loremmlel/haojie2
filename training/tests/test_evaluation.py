@@ -71,6 +71,7 @@ class EvaluationTests(unittest.TestCase):
                 self.assertIs(head, model._frozen_head)
                 self.assertEqual(head.version, version)
                 torch.testing.assert_close(torch.from_numpy(values), expected.cpu(), rtol=0, atol=0)
+            self.assertEqual(runner.frozen_graphs.max_graphs, 48)
             self.assertEqual(list(runner.frozen_graphs.buckets), [(5, 8, 0)])
             graph = runner.report()["graphs"]
             self.assertEqual((graph["reuse"], graph["switches"]), (2, 4))

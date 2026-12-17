@@ -1074,6 +1074,7 @@ class PipelineTests(unittest.TestCase):
             self.assertEqual(stats["frozen"]["reuse"], 3)
             self.assertEqual(ex.cache["builds"], 1)
             self.assertGreater(ex.cache["evictions"], 3)
+            self.assertEqual(ex.frozen_graphs.max_graphs, 144)
             self.assertEqual(list(ex.frozen_graphs.buckets), [(1, 8, 0)])
             # 大批借用已有图桶。只留一份缓存权重，两波都提交完再反序回填。
             first = ex.frozen_graphs

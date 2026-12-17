@@ -160,7 +160,7 @@ class Inference:
             key: dict(batches=0, requests=0)
             for key in ("published", "frozen_small", "frozen_large")
         } if training else None
-        self.frozen_capacity = 96 if training else 48
+        self.frozen_capacity = 144 if training else 48
 
     def bind_frozen_graphs(self, version, model):
         if self.frozen_graphs is None and not self.frozen_oom:
