@@ -408,10 +408,8 @@ class Compute(Inference):
         for ready in self.update_steps(batch):
             ready.synchronize()
 
-    def update_steps(self, batch):
-        started = time.perf_counter()
-        sampled = self.profile.select("training", 8, len(batch))
-        cuda = sampled and self.device.type == "cuda"
+    def batch_losses(self, batch, *, cuda=False):
+        """正式更新和离线梯度诊断共享同一次前向的各分项。"""
         with self.profile.stage("training.prepare"):
             tensors = collate_states(
                 [b.state for b in batch],
@@ -448,8 +446,6 @@ class Compute(Inference):
                 labels[:, 8].bool(),
             )
             self.model.train()
-            self.optimizer.zero_grad(set_to_none=True)
-            self.model.zero_grad(set_to_none=True)
         with self.profile.stage("training.forward_loss", cuda=cuda):
             context, values, predicted_aux = self.model.encode(*tensors)
             groups = {}
@@ -547,6 +543,19 @@ class Compute(Inference):
                 per_row = ((survival + hp) * valid).sum(-1) / valid.sum(-1).clamp_min(1)
                 unit_loss = per_row.sum() / valid.any(-1).sum().clamp_min(1)
             loss = policy_loss - POLICY_ENTROPY * policy_entropy + value_loss + 0.2 * aux_loss + 0.1 * unit_loss
+        return loss, dict(
+            policy=policy_loss, value=value_loss, auxiliary=aux_loss, terminal=true_loss,
+            bootstrap=soft_loss, consistency=consistency_loss, units=unit_loss,
+            policy_entropy=policy_entropy,
+        ), stages
+
+    def update_steps(self, batch):
+        started = time.perf_counter()
+        sampled = self.profile.select("training", 8, len(batch))
+        cuda = sampled and self.device.type == "cuda"
+        self.optimizer.zero_grad(set_to_none=True)
+        self.model.zero_grad(set_to_none=True)
+        loss, terms, stages = self.batch_losses(batch, cuda=cuda)
         if not loss.requires_grad:
             return
         self.profile.collect()
@@ -557,27 +566,14 @@ class Compute(Inference):
             norm = torch.nn.utils.clip_grad_norm_(
                 self.master.values(), GRADIENT_LIMIT, error_if_nonfinite=False
             )
-        scalars = torch.stack(
-            (
-                loss.detach(),
-                norm.detach(),
-                policy_loss.detach(),
-                value_loss.detach(),
-                aux_loss.detach(),
-                true_loss.detach(),
-                soft_loss.detach(),
-                consistency_loss.detach(),
-                unit_loss.detach(),
-                policy_entropy.detach(),
-            )
-        )
+        scalars = torch.stack([loss.detach(), norm.detach(), *(v.detach() for v in terms.values())])
         if self.device.type == "cuda":
             host = torch.empty_like(scalars, device="cpu", pin_memory=True)
             host.copy_(scalars, non_blocking=True)
             yield torch.cuda.current_stream(self.device).record_event()
         else:
             host = scalars
-        total, gradient, policy_value, value_value, aux_value, true, soft, consistency, units, entropy_value = host.tolist()
+        total, gradient, *values = host.tolist()
         if not math.isfinite(total) or not math.isfinite(gradient):
             raise FloatingPointError("非有限损失或梯度")
         with self.profile.stage("training.optimizer", cuda=cuda):
@@ -608,17 +604,7 @@ class Compute(Inference):
             self.stats["weighted_value_samples"] += sum(
                 int(b.value_weight > 0) for b in batch
             )
-            self.stats["loss"] = {
-                "policy": policy_value,
-                "policy_entropy": entropy_value,
-                "value": value_value,
-                "terminal": true,
-                "bootstrap": soft,
-                "consistency": consistency,
-                "auxiliary": aux_value,
-                "units": units,
-                "gradient_norm": gradient,
-            }
+            self.stats["loss"] = dict(zip(terms, values, strict=True), gradient_norm=gradient)
             self.learning_metrics.add(batch, self.stats["loss"])
         self.profile.collect()
         self.stats["learning_seconds"] += time.perf_counter() - started

@@ -130,7 +130,7 @@ def analyze(rows, start, end, *, version="v9.7", seed=71, lanes=64, resume_at=No
                       "纯自对弈，按完整额度不放回。非强制席用全局代理，不估计梯度或棋力。",
                 recipes=RECIPES,
                 rotation=[_rotate(games, start, end, *policy) for policy in
-                          [(128, None, 8), (128, 64, 8), (192, 64, 8), (192, 64, 6),
+                          [(128, None, 8), (128, 64, 8), (144, 64, 8), (192, 64, 8), (192, 64, 6),
                            (256, 64, 8), (256, 64, 6)]],
                 coverage={key: _coverage(full, recipe, seed) for key, recipe in RECIPES.items()})
 

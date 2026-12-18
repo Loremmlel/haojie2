@@ -413,6 +413,9 @@ class Replay:
     terminal_reuse = 128
     truncated_reuse = 32
 
+    def terminal_limit(self, game):
+        return 32 if game["metadata"]["game"].get("course") else self.terminal_reuse
+
     @staticmethod
     def terminal_slots(size, population):
         # 默认批量 32 时每 8 局给一个席位，库存增加时加快消费。给策略及普通抽样留出空间。
@@ -549,7 +552,7 @@ class Replay:
                 ]
                 weight = 0.25 if course else 1.0
                 meta["terminal_draws"] = meta.get("terminal_draws", 0) + 1
-                exhausted = meta["terminal_draws"] >= (32 if course else self.terminal_reuse)
+                exhausted = meta["terminal_draws"] >= self.terminal_limit(game)
             elif soft or meta["status"] == "truncated":
                 if soft:
                     boundary = np.asarray(soft["wdl"], np.float32)

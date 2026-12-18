@@ -15,7 +15,7 @@ from training.haojie.runtime.compute import LearningMetrics
 from training.haojie.runtime.gpu import Executor, Local
 from training.haojie.runtime.storage import GameBuffer, Replay, TrainingSample
 from training.haojie.runtime.trainer import Trainer
-from training.tests.helpers import empty_bundle, tiny_trainer_config
+from training.tests.helpers import empty_bundle, make_compute, tiny_trainer_config
 
 
 def terminal(game):
@@ -24,6 +24,22 @@ def terminal(game):
 
 
 class LearningMetricsTests(unittest.TestCase):
+    def test_gradient_probe_uses_one_dropout_draw_and_never_steps(self):
+        from training.tests.probe_gradients import gradients
+
+        engine = make_compute(width=16)
+        batch = [terminal(1), replace(terminal(2), terminal=False, consistency=True,
+                                      value_weight=.05, aux_valid=True)]
+        state = torch.get_rng_state()
+        joint, _, hard, future, policy, aux, *_ = gradients(engine, batch)
+        self.assertTrue(all(p.grad is None for p in engine.model.parameters()))
+        self.assertFalse(engine.optimizer.state)
+        self.assertTrue(min(hard, future, aux) > 0)
+        self.assertEqual(policy, 0.)
+        torch.set_rng_state(state)
+        engine.update(batch)
+        self.assertAlmostEqual(joint, engine.stats["loss"]["gradient_norm"], delta=joint * 1e-4)
+
     def test_per_step_means_peaks_and_two_scopes_of_game_counts(self):
         metrics = LearningMetrics()
         a, b = terminal(0), terminal(3)
