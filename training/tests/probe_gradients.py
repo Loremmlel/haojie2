@@ -147,16 +147,17 @@ def main():
     parser.add_argument("directory", type=Path)
     parser.add_argument("--seed", type=int, default=71)
     parser.add_argument("--batches", type=int, default=256)
+    parser.add_argument("--inventory", type=int, default=14, help="初始自然终局库存")
     parser.add_argument("--unit-weight", action="store_true", help="自然真值逐行权重为 1，复算 v9.7")
     parser.add_argument("--device", choices=["cpu", "cuda"], default="cuda")
     args = parser.parse_args()
-    if args.batches < 1:
-        parser.error("批次数必须为正")
+    if min(args.batches, args.inventory) < 1:
+        parser.error("批次数和库存必须为正")
     engine = learner(args.checkpoint, args.device, args.seed)
     games = replay_games(args.directory, args.seed)
     rows = Counter()
     samples = []
-    for batch in batches(games, args.seed, args.batches, Replay()):
+    for batch in batches(games, args.seed, args.batches, Replay(), args.inventory):
         if args.unit_weight:
             for sample in batch:
                 if sample.terminal:

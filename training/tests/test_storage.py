@@ -320,6 +320,29 @@ class StorageTests(unittest.TestCase):
         single = Replay(games=[sample(GameBuffer(dict(id=3)), winner=1)])
         self.assertEqual(len(single.batch(8, np.random.default_rng(1), balance=True)), 8)
 
+    def test_sparse_natural_results_limit_weight_without_spending_more_draws(self):
+        for size, slots, weight in [(32, 1, .25), (32, 2, .5), (32, 3, .75), (32, 4, 1.),
+                                    (32, 5, 1.), (16, 1, .5), (8, 1, 1.), (64, 1, .25)]:
+            with self.subTest(size=size, slots=slots):
+                finished = [sample(GameBuffer(dict(id=i)), winner=1) for i in range(1 + (slots - 1) * 8)]
+                live = sample(GameBuffer(dict(id=100)))
+                replay = Replay(games=[*finished, live])
+                batch = replay.batch(size, np.random.default_rng(42), balance=True)
+                self.assertEqual(len(batch), size)
+                self.assertEqual([(s.terminal_game, s.value_weight) for s in batch if s.terminal],
+                                 [(i, weight) for i in range(slots)])
+                totals = replay.contributions["terminal"]
+                self.assertEqual((totals["draws"], totals["value_weight"]), (slots, slots * weight))
+
+    def test_last_truncated_draw_falls_back_to_undiluted_terminal_pool(self):
+        finished = sample(GameBuffer(dict(id=1)), winner=1)
+        truncated = sample(GameBuffer(dict(id=2)))
+        truncated["metadata"].update(status="truncated", truncated_draws=Replay.truncated_reuse - 1)
+        replay = Replay(games=[finished, truncated])
+        batch = replay.batch(32, np.random.default_rng(1), balance=True)
+        self.assertEqual([s.value_weight for s in batch if s.terminal], [1.] * 31)
+        self.assertEqual(replay.contributions["terminal"]["value_weight"], 31.)
+
     def test_terminal_rotation_limits_repeated_games_and_survives_release(self):
         rng = np.random.default_rng(35)
         live = sample(GameBuffer(dict(id=100)))
@@ -365,6 +388,7 @@ class StorageTests(unittest.TestCase):
         self.assertEqual(list(replay.terminals), [id(g) for g in completed[1:]])
         batch = replay.batch(32, np.random.default_rng(7), balance=True, course_fraction=.25)
         self.assertEqual([s.terminal_game for s in batch if s.terminal and not s.course], [1])
+        self.assertEqual(batch[0].value_weight, 1.)
         self.assertNotIn(id(truncated), replay.offsets)
         self.assertEqual(len(batch), 32)
         self.assertLessEqual(sum(s.course for s in batch), 8)
@@ -724,7 +748,7 @@ class StorageTests(unittest.TestCase):
             path = Path(tmp) / "checkpoint.pt"
             a = torch.load(path, map_location="cpu", weights_only=False)
             self.assertEqual(a["stats"]["updates"], 2)
-            self.assertEqual(a["training_version"], "v9.7")
+            self.assertEqual(a["training_version"], "v9.8")
             self.assertEqual(a["default_inference_model_limit"], 24)
             self.assertEqual(Config.from_checkpoint(a).inference_model_limit, 16)
             self.assertEqual(json.loads((Path(tmp) / "status.json").read_bytes())["default_inference_model_limit"], 24)

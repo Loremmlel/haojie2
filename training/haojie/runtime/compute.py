@@ -32,7 +32,8 @@ class LearningMetrics:
     def __init__(self):
         self.counts = dict(steps=0, clipped=0, terminal_samples=0, terminal_games=0,
                            terminal_steps=0, single_game_steps=0)
-        self.sums = dict.fromkeys(("value", "terminal", "consistency", "bootstrap", "gradient_norm"), 0.)
+        self.sums = dict.fromkeys(("value", "terminal", "terminal_raw", "consistency", "bootstrap",
+                                   "gradient_norm", "gradient_scale"), 0.)
         self._start_interval()
 
     def _start_interval(self):
@@ -604,7 +605,12 @@ class Compute(Inference):
             self.stats["weighted_value_samples"] += sum(
                 int(b.value_weight > 0) for b in batch
             )
-            self.stats["loss"] = dict(zip(terms, values, strict=True), gradient_norm=gradient)
-            self.learning_metrics.add(batch, self.stats["loss"])
+            # 自然真值同批同权，课程期不作稀疏缩放。用主机读数还原旧口径，不再回读设备。
+            weight = next((s.value_weight for s in batch if s.terminal and not s.course and s.value_weight > 0), 1.)
+            metrics = dict(zip(terms, values, strict=True), gradient_norm=gradient)
+            metrics["terminal_raw"] = metrics["terminal"] / weight
+            metrics["gradient_scale"] = min(1., GRADIENT_LIMIT / (gradient + 1e-6))
+            self.stats["loss"] = metrics
+            self.learning_metrics.add(batch, metrics)
         self.profile.collect()
         self.stats["learning_seconds"] += time.perf_counter() - started

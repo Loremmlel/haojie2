@@ -40,24 +40,41 @@ class LearningMetricsTests(unittest.TestCase):
         engine.update(batch)
         self.assertAlmostEqual(joint, engine.stats["loss"]["gradient_norm"], delta=joint * 1e-4)
 
+    def test_sparse_weight_changes_only_the_terminal_term_and_preserves_raw_ce(self):
+        engine = make_compute(width=16)
+        with torch.no_grad():
+            engine.model.value[-1].weight.zero_()
+            engine.model.value[-1].bias.zero_()
+        hard = replace(terminal(1), value_weight=.25)
+        soft = replace(hard, terminal=False, consistency=True, value_weight=.05)
+        engine.update([hard] + [soft] * 31)
+        loss = engine.stats["loss"]
+        for field, coefficient in (("terminal_raw", 1.), ("terminal", .25), ("consistency", .05), ("value", .3)):
+            self.assertAlmostEqual(loss[field], coefficient * np.log(3), places=5)
+        self.assertEqual(loss["gradient_scale"], min(1., 1. / (loss["gradient_norm"] + 1.e-6)))
+        self.assertEqual(engine.learning_metrics.report()["interval"]["peak"]["terminal_raw"], loss["terminal_raw"])
+
     def test_per_step_means_peaks_and_two_scopes_of_game_counts(self):
         metrics = LearningMetrics()
         a, b = terminal(0), terminal(3)
         metrics.add([a, a, b, replace(b, course=True), replace(a, value_weight=0.)],
-                    dict(value=.875, terminal=.5, consistency=.25, bootstrap=.125, gradient_norm=2.))
+                    dict(value=.875, terminal=.5, terminal_raw=.5, consistency=.25, bootstrap=.125,
+                         gradient_norm=2., gradient_scale=.5))
         first = metrics.report()
-        metrics.add([a, a], dict(value=1., terminal=1., consistency=0., bootstrap=0., gradient_norm=1.))
+        metrics.add([a, a], dict(value=1., terminal=1., terminal_raw=2., consistency=0., bootstrap=0.,
+                                 gradient_norm=1., gradient_scale=1.))
         metrics.add([replace(b, terminal=False, bootstrap=True)],
-                    dict(value=.5, terminal=0., consistency=0., bootstrap=.5, gradient_norm=.5))
+                    dict(value=.5, terminal=0., terminal_raw=0., consistency=0., bootstrap=.5,
+                         gradient_norm=.5, gradient_scale=1.))
         data = metrics.report(advance=True)
         self.assertEqual(first["sum"]["value"], .875)
         self.assertEqual(first["interval"]["peak"]["value"], .875)
-        self.assertEqual(data["sum"], dict(value=2.375, terminal=1.5, consistency=.25,
-                                           bootstrap=.625, gradient_norm=3.5))
+        self.assertEqual(data["sum"], dict(value=2.375, terminal=1.5, terminal_raw=2.5, consistency=.25,
+                                           bootstrap=.625, gradient_norm=3.5, gradient_scale=2.5))
         interval = data["interval"]
         self.assertEqual(interval["mean"], {k: v / 3 for k, v in data["sum"].items()})
-        self.assertEqual(interval["peak"], dict(value=1., terminal=1., consistency=.25,
-                                                bootstrap=.5, gradient_norm=2.))
+        self.assertEqual(interval["peak"], dict(value=1., terminal=1., terminal_raw=2., consistency=.25,
+                                                bootstrap=.5, gradient_norm=2., gradient_scale=1.))
         for k, v in dict(steps=3, clipped=1, terminal_samples=5, terminal_games=3,
                          terminal_steps=2, single_game_steps=1).items():
             self.assertEqual((data[k], interval[k]), (v, v))

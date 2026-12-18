@@ -456,6 +456,7 @@ class Replay:
         policy = []
         counts = [0]
         rotation = []
+        terminal_weight = 1.
         pool = self.games
         policy_start = 0
         if balance and size >= 4:
@@ -469,13 +470,19 @@ class Replay:
                     slots = min(size, len(self.terminals))
                 rotation = list(islice(self.terminals.values(), slots))
             policy_start = len(rotation) or min(2, size // 4)
+            has_live = False
             for g in self.games:
                 if (g["metadata"]["status"] == "running" and not g["metadata"]["game"].get("course")
                         and "soft_target" not in g["metadata"]):
+                    has_live = True
                     _, ends = self.offsets[id(g)]
                     if ends[-1] > ends[0]:
                         policy.append(g)
                         counts.append(counts[-1] + ends[-1] - ends[0])
+            # 在途局可持续补批，轮转席数就是实际真值数。只有截断局时可能中途耗尽。
+            if has_live and rotation and not course_fraction:
+                # 默认批量下少于四席时，单条最多占终局项的 1/4。
+                terminal_weight = min(1., len(rotation) / min(4., size / 8))
         selected = set()
         while self.games and len(result) < size:
             picked = None
@@ -550,7 +557,7 @@ class Replay:
                 target = np.eye(3, dtype=np.float32)[
                     1 if winner == "draw" else (0 if actor == winner else 2)
                 ]
-                weight = 0.25 if course else 1.0
+                weight = 0.25 if course else terminal_weight
                 meta["terminal_draws"] = meta.get("terminal_draws", 0) + 1
                 exhausted = meta["terminal_draws"] >= self.terminal_limit(game)
             elif soft or meta["status"] == "truncated":
