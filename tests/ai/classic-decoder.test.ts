@@ -59,6 +59,50 @@ test('冲撞解码排除随机免疫后无处落脚的命令，保留有余步�
   }
 });
 
+test('小屋反应不能封死小BW最后一步，仍可放弃、另选格子或撞穿无保护的随从', () => {
+  for (const { name, job } of fixtures().filter((f) => f.name.startsWith('rush-hut-'))) {
+    const guarded = name !== 'rush-hut-open';
+    const { state, probes } = job;
+    const before = structuredClone(state);
+    let after = applyCommand(state, probes[0]);
+    if (name === 'rush-hut-queued') after = applyCommand(after, { type: 'react' });
+    assert.equal(after.transitUnitId, state.units[0].id);
+    assert.equal(decoderFrontier(observe(after), []).choices!.length === 0, guarded);
+    const tree = decoderTree(observe(state));
+    assert.ok(tree.every((f) => f.leaf || f.choices!.length > 0));
+    const leaves = tree.flatMap((f) => (f.command ? [f.command] : []));
+    assert.ok(leaves.some((c) => c.x === undefined));
+    assert.ok(leaves.some((c) => c.x === 5 && c.y === 7));
+    assert.equal(
+      leaves.some((c) => c.x === 4 && c.y === 7),
+      !guarded,
+    );
+    assert.deepEqual(state, before);
+  }
+});
+
+test('主动攻击与死亡射击策反独行侠后须保留续步，随机免疫分支也必须能走', () => {
+  for (const { name, job } of fixtures().filter((f) => f.name.startsWith('rush-convert-'))) {
+    const { state, probes } = job;
+    const before = structuredClone(state);
+    const after = applyCommand(state, probes[0]);
+    assert.equal(after.units.find((u) => u.id === probes[0].targetId)!.owner, 1);
+    const safe = name === 'rush-convert-open';
+    assert.equal(decoderFrontier(observe(after), []).choices!.length > 0, safe, name);
+    const tree = decoderTree(observe(state));
+    assert.ok(
+      tree.every((f) => f.leaf || f.choices!.length > 0),
+      name,
+    );
+    assert.equal(
+      tree.some((f) => isDeepStrictEqual(f.command, probes[0])),
+      safe,
+      name,
+    );
+    assert.deepEqual(state, before);
+  }
+});
+
 test('穿透首击遇到随机免疫后，指定来向与逐格路径都要检查后续射程和重复攻击', () => {
   for (const kind of ['3p', 9]) {
     const { job } = combatFixtures().find((f) => f.name === `piercing-after-immunity-${kind}`)!;

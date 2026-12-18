@@ -1,6 +1,7 @@
 import { CATALOG } from '../../../../src/engine/catalog';
 import { ALL_CELLS } from '../../../../src/engine/core/geometry';
-import { add, fixture } from '../../../../tests/helpers';
+import { applyCommand } from '../../../../src/engine/commands/game';
+import { add, card, fixture } from '../../../../tests/helpers';
 import type { Command, GameState, Unit } from '../../../../src/engine/types';
 
 export interface Job {
@@ -32,6 +33,52 @@ export function fixtures(): { name: string; job: Job }[] {
     u.moves = moves;
     target.hp = 30;
     push(`rush-random-immunity-${moves}`, s, u);
+  }
+  for (const variant of ['open', 'guarded', 'queued']) {
+    let state = fixture();
+    const runner = add(state, 'u12p', 1, 4, 10);
+    runner.charge = runner.readyCharge = 1;
+    runner.chargeType = 'move';
+    add(state, 12, 2, 4, 6);
+    add(state, 'u22', 2, 5, 6);
+    add(state, 24, 1, 3, 6);
+    add(state, 24, 1, 4, 5);
+    // 名刀能保护出口上的新随从，够不到留下墓地的跑得快。
+    if (variant !== 'open') add(state, 3, 2, 4, 13);
+    if (variant === 'queued') add(state, 'u22', 2, 6, 6);
+    for (let y = 9; y >= 6; y--)
+      state = applyCommand(state, { type: 'move', unitId: runner.id, x: 4, y });
+    cases.push({
+      name: `rush-hut-${variant}`,
+      job: { state, probes: [{ type: 'react', x: 4, y: 7 }, { type: 'react' }] },
+    });
+  }
+  for (const variant of ['open', 'blocked', 'death-shot', 'immunity']) {
+    let state = fixture();
+    const runner = add(state, 'u12p', 1, 4, 10);
+    runner.charge = runner.readyCharge = 1;
+    runner.chargeType = 'move';
+    const loner = add(state, 23, 2, 5, 6);
+    const shot = variant === 'death-shot';
+    const source = add(state, shot ? 2 : 26, 1, 5, 5);
+    source.effects.push({ type: 'convert', owner: 1, from: state.ply, until: state.ply + 2 });
+    if (variant === 'immunity') add(state, '17p', 2, 3, 6).hp = 30;
+    else if (variant !== 'open') add(state, 24, 1, 3, 6);
+    for (let y = 9; y >= 6; y--)
+      state = applyCommand(state, { type: 'move', unitId: runner.id, x: 4, y });
+    if (shot) {
+      const other = add(state, 1, 1, 6, 4);
+      state = applyCommand(state, {
+        type: 'cast',
+        cardId: card(state, 25),
+        mode: 'double',
+        sacrificeIds: [source.id, other.id],
+      });
+    }
+    const command: Command = shot
+      ? { type: 'react', targetId: loner.id }
+      : { type: 'attack', unitId: source.id, targetId: loner.id };
+    cases.push({ name: `rush-convert-${variant}`, job: { state, probes: [command] } });
   }
   for (const d of CATALOG.filter(
     (d) => d.spell === undefined && d.weapon === undefined && !d.aura,

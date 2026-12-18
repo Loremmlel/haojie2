@@ -116,6 +116,58 @@ pub(super) fn revivable(s: &State, record: &serde_json::Value) -> bool {
     record["kind"] != "grave" && record["revived"] != true && ply < s.ply && ply >= s.ply - 4.
 }
 
+// 小屋可能堵住唯一出口。独行侠被策反后，原本停在空地的冲撞者也会落入友方禁区。
+fn can_block_transit(s: &State, c: &Command, catalog: &Catalog) -> bool {
+    let source = match c.kind.as_str() {
+        "react" => match s.pending.first() {
+            Some(r) if r.kind == "hut-spawn" && c.x.is_some() => {
+                return crate::movement::transit(s, catalog).is_some();
+            }
+            Some(r) if r.kind == "death-shot" && c.target_id.is_some() => Some(&r.source),
+            _ => None,
+        },
+        "attack" => c.unit_id.as_deref().and_then(|id| s.unit(id)),
+        _ => None,
+    };
+    source.is_some_and(|u| s.effect(u, "convert"))
+        && s.units.iter().any(|u| u.mode == "move" && u.runner())
+        && s.units.iter().any(|u| u.has("23") && !u.silenced)
+}
+
+fn has_exit(s: &State, catalog: &Catalog) -> Result<bool, String> {
+    if s.winner.is_some_and(crate::model::Winner::terminal) {
+        return Ok(true);
+    }
+    let Some(id) = crate::movement::transit(s, catalog) else {
+        return Ok(true);
+    };
+    // 普通局后续小屋可逐个放弃。其他反应（如免费弹出）本身就是后继。
+    let mut projected;
+    let mut next = s;
+    while next.pending.first().is_some_and(|r| r.kind == "hut-spawn") {
+        projected = crate::resolution::without_presentation(|| {
+            crate::command::apply_runtime(next, &Command::new("react"), catalog)
+        })
+        .map_err(|error| format!("小屋放弃试走失败: {error:?}"))?;
+        next = &projected;
+    }
+    if !next.pending.is_empty() {
+        return Ok(true);
+    }
+    // 最后一步可能撞死新随从，也可能触发名刀或随机免疫，不能只数空格。
+    let u = next.unit(id).ok_or("冲撞来源不存在")?;
+    let mut step = Command::new("move");
+    step.unit_id = Some(id.into());
+    for at in geometry::neighbors(u.at()) {
+        step.x = Some(at.x);
+        step.y = Some(at.y);
+        if crate::ai::distribution::exact(next, &step, 64, catalog, None)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// 预检停在第一次随机效果。只对之后仍可能被拒绝的命令展开概率分支。
 pub(super) fn legal(
     s: &State,
@@ -124,8 +176,23 @@ pub(super) fn legal(
     queries: &mut Queries,
 ) -> Result<bool, String> {
     let status = options::inspect(s, crate::runtime::viewer(s), c, catalog, queries)?;
+    if status == "invalid" {
+        return Ok(false);
+    }
+    if can_block_transit(s, c, catalog) {
+        let mut result = crate::ai::distribution::Distribution::default();
+        if !crate::ai::distribution::exact(s, c, 64, catalog, Some(&mut result))? {
+            return Ok(false);
+        }
+        for outcome in result.outcomes {
+            if !has_exit(&outcome.state, catalog)? {
+                return Ok(false);
+            }
+        }
+        return Ok(true);
+    }
     if status != "uncertain" {
-        return Ok(status != "invalid");
+        return Ok(true);
     }
     let check_hits = c.kind == "attack"
         && c.unit_id

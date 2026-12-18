@@ -813,6 +813,51 @@ mod tests {
     }
 
     #[test]
+    fn hut_spawn_must_leave_a_legal_rush_step() {
+        for guarded in [false, true] {
+            let (catalog, mut s) = play_state(19);
+            let runner = place_unit(&mut s, "u12p", 1, 4., 10., "runner", &catalog);
+            runner.reserve.charge = 1.;
+            runner.reserve.ready_charge = 1.;
+            runner.reserve.charge_type = crate::model::ChargeMode::Move;
+            place_unit(&mut s, "12", 2, 4., 6., "victim", &catalog);
+            place_unit(&mut s, "u22", 2, 5., 6., "hut", &catalog);
+            place_unit(&mut s, "24", 1, 3., 6., "left", &catalog);
+            place_unit(&mut s, "24", 1, 4., 5., "up", &catalog);
+            if guarded {
+                place_unit(&mut s, "3", 2, 4., 13., "guard", &catalog);
+            }
+            let mut step = Command::new("move");
+            step.unit_id = Some("runner".into());
+            step.x = Some(4.);
+            for y in (6..=9).rev() {
+                step.y = Some(y as f64);
+                s = crate::command::apply_runtime(&s, &step, &catalog).unwrap();
+            }
+            assert_eq!(s.pending[0].kind, "hut-spawn");
+            let mut spawn = Command::new("react");
+            spawn.x = Some(4.);
+            spawn.y = Some(7.);
+            let next = crate::command::apply_runtime(&s, &spawn, &catalog).unwrap();
+            let mut after = Decoder::new(&next, &catalog).unwrap();
+            assert_eq!(
+                after.front(&next, &catalog, 0).unwrap().children.is_empty(),
+                guarded
+            );
+            let view = crate::runtime::public_view(&s, 2).unwrap();
+            let public = view.position();
+            let mut decoder = Decoder::new(public, &catalog).unwrap();
+            assert_eq!(decoder.trace(public, &catalog, &spawn).is_ok(), !guarded);
+            decoder
+                .trace(public, &catalog, &Command::new("react"))
+                .unwrap();
+            spawn.x = Some(6.);
+            spawn.y = Some(6.);
+            decoder.trace(public, &catalog, &spawn).unwrap();
+        }
+    }
+
+    #[test]
     fn rush_decoder_checks_every_random_immunity_outcome() {
         for moves in [1.0, 2.0] {
             let (catalog, mut state) = play_state(19);

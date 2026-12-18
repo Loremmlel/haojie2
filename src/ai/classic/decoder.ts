@@ -1,13 +1,44 @@
 import { commandDomain } from './parameters';
+import { classicPosition } from './options';
 import { imagined } from '../observation';
 import { distribution } from '../simulation/simulate';
 import { SUMMON_POOL } from '../../engine/catalog';
 import { applyCommand } from '../../engine/commands/game';
-import { has, piercing } from '../../engine/core/state';
+import { transitUnit } from '../../engine/commands/movement';
+import { neighbors } from '../../engine/core/geometry';
+import { has, isRunner, piercing } from '../../engine/core/state';
 import { anyTrait, hasTrait } from '../../engine/core/traits';
 import type { Step } from './parameters';
-import type { Command } from '../../engine/types';
+import type { Command, GameState } from '../../engine/types';
 import type { Observation } from '../types';
+
+/** 小屋占位或策反独行侠都可能封死仍在移动模式的冲撞者。 */
+function canBlockTransit(o: Observation, c: Command) {
+  const reaction = c.type === 'react' && o.pending[0];
+  if (reaction && reaction.kind === 'hut-spawn' && c.x !== undefined)
+    return !!transitUnit(classicPosition(o));
+  const source =
+    c.type === 'attack'
+      ? o.units.find((v) => v.id === c.unitId)
+      : reaction && reaction.kind === 'death-shot' && c.targetId && reaction.source;
+  return (
+    source &&
+    has(classicPosition(o), source, 'convert') &&
+    o.units.some((u) => u.mode === 'move' && isRunner(u)) &&
+    o.units.some((u) => hasTrait(u, 23) && !u.silenced)
+  );
+}
+
+function hasExit(next: GameState) {
+  if (next.winner || !transitUnit(next)) return true;
+  while (next.pending[0]?.kind === 'hut-spawn') next = applyCommand(next, { type: 'react' });
+  const runner = transitUnit(next);
+  if (next.pending.length || !runner) return true;
+  return neighbors(runner).some((at) => {
+    const result = distribution(next, { type: 'move', unitId: runner.id, ...at }, 64, 0);
+    return !result.sampled && result.outcomes.length > 0;
+  });
+}
 
 /** Rust 分层解码的同算法参考；各参数选择不改变实际局面。 */
 function decoder(observation: Observation) {
@@ -43,7 +74,16 @@ function decoder(observation: Observation) {
     if (depth > 256) throw new Error('命令参数深度超出规则表示');
     if (offset === steps[a].length) {
       const status = inspect(c).status;
-      if (status !== 'uncertain') return status !== 'invalid';
+      if (status === 'invalid') return false;
+      if (canBlockTransit(observation, c)) {
+        const result = distribution(imagined(observation), c, 64, 0);
+        return (
+          !result.sampled &&
+          result.outcomes.length > 0 &&
+          result.outcomes.every((o) => hasExit(o.state))
+        );
+      }
+      if (status !== 'uncertain') return true;
       // 冲撞落脚、破碎名刀的实时射程和射手的重复攻击限制，都可能在首次随机效果后才裁决。
       const u = c.type === 'attack' && observation.units.find((v) => v.id === c.unitId);
       const checkHits =
