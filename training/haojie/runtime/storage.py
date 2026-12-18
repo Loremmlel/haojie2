@@ -73,6 +73,21 @@ def _unpack_bf16_step(packed, offsets, index, shape):
     return np.frombuffer(bytearray(raw), dtype=np.uint16).reshape(shape)
 
 
+def unpack_state(chunk, i):
+    """按留存步解压状态，训练与离线验证共用相同的 BF16 和实体边界。"""
+    a, b = chunk["state_offsets"][i : i + 2]
+    c, d = chunk["record_offsets"][i : i + 2]
+    n, m = int(b - a), int(d - c)
+    return (
+        _unpack_bf16_step(chunk["states"], chunk["state_blob_offsets"], i, (n, 128)),
+        _unpack_bf16_step(chunk["records"], chunk["record_blob_offsets"], i, (m, 128)),
+        chunk["owners"][c:d],
+        _unpack_bf16_step(chunk["relations"], chunk["relation_blob_offsets"], i, (n, n, RELATION_WIDTH)),
+        chunk["state_ids"][a:b],
+        chunk["record_ids"][c:d],
+    )
+
+
 def _chunk_bytes(chunk):
     return sum(a.nbytes for a in chunk.values())
 
@@ -498,19 +513,7 @@ class Replay:
             def segment(key, offsets, index=i, chunk=chunk):
                 return chunk[key][chunk[offsets][index] : chunk[offsets][index + 1]]
 
-            n = int(chunk["state_offsets"][i + 1] - chunk["state_offsets"][i])
-            m = int(chunk["record_offsets"][i + 1] - chunk["record_offsets"][i])
-            s = _unpack_bf16_step(chunk["states"], chunk["state_blob_offsets"], i, (n, 128))
-            r = _unpack_bf16_step(chunk["records"], chunk["record_blob_offsets"], i, (m, 128))
-            g = _unpack_bf16_step(chunk["relations"], chunk["relation_blob_offsets"], i, (n, n, RELATION_WIDTH))
-            state = (
-                s,
-                r,
-                segment("owners", "record_offsets"),
-                g,
-                segment("state_ids", "state_offsets"),
-                segment("record_ids", "record_offsets"),
-            )
+            state = unpack_state(chunk, i)
             decisions = [
                 (
                     (
@@ -579,7 +582,7 @@ class Replay:
                 units = segment("units", "state_offsets")
                 rows = np.flatnonzero(units)
                 if len(rows):
-                    unit_targets = np.full((n, 2), -1., np.float32)
+                    unit_targets = np.full((len(state[0]), 2), -1., np.float32)
                     for j in rows:
                         key = int(units[j])
                         unit_targets[j] = (key in hp, hp.get(key, 0.))
