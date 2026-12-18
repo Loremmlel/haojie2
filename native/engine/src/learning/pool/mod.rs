@@ -465,7 +465,12 @@ fn worker(
                         arrays: Vec::new(),
                     })
                 }
-                result => result?,
+                result => result.map_err(|error| {
+                    format!(
+                        "训练槽 {lane}，局 {}，已执行 {} 步: {error}",
+                        slot.lane.game["id"], slot.lane.steps
+                    )
+                })?,
             };
             match advanced {
                 Advanced::Request(request, second) => {

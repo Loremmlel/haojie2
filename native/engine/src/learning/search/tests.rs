@@ -94,6 +94,7 @@ fn drive(
             .unwrap()
         {
             Progress::Done(r) => return (*r, encoded),
+            Progress::Blocked { reason, .. } => panic!("{reason}"),
             Progress::Request(r) => {
                 encoded.push(r.context);
                 use crate::learning::policy::*;

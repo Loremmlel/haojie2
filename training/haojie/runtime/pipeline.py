@@ -152,6 +152,24 @@ class Coordinator:
             elif trainer.published and not trainer.pool.entries:
                 trainer.archive()
 
+    def discard_blocked(self, record, writer):
+        trainer = self.trainer
+        stats = trainer.stats
+        game = writer.game["id"]
+        report = dict(
+            record["blocked"], lane=record["lane"], game=game, steps=record["steps"],
+            updates=stats["updates"], training_version=TRAINING_VERSION, search_version=SEARCH_VERSION,
+        )
+        filename = f"blocked-{game}-{time.time_ns()}.json"
+        try:
+            atomic_json(trainer.directory / filename, report)
+        except OSError as error:
+            filename = f"诊断写入失败，{error}"
+        stats["blocked_games"] += 1
+        stats["last_blocked"] = filename
+        print(f"局 {game} 已隔离，{report['reason']}，{filename}", flush=True)
+        trainer.replay.discard(writer.data)
+
     def consume(self, records):
         trainer, config = self.trainer, self.trainer.config
         # take_records 已复制所有数组，工作线程可以继续，终局 lane 仍由协调器负责再分配。
@@ -161,11 +179,18 @@ class Coordinator:
         for record in records:
             lane = record["lane"]
             writer = self.writers[lane]
+            blocked = "blocked" in record
             if (
                 writer.game["id"] != record["game"]["id"]
-                or record["steps"] != writer.metadata["steps"] + 1
+                or record["steps"] != writer.metadata["steps"] + (0 if blocked else 1)
             ):
                 raise RuntimeError("原生正式命令顺序与记录不一致")
+            if blocked:
+                if not record["done"] or "command" in record or "sample" in record:
+                    raise RuntimeError("空前缀报告不能包含正式命令或学习样本")
+                self.discard_blocked(record, writer)
+                ended.append(lane)
+                continue
             sample = record.get("sample")
             trainer.value_monitor.observe(writer.metadata, record)
             kind = "warmup" if writer.game.get("warmup") else "slow" if record["slow"] else "fast"
@@ -245,10 +270,11 @@ class Coordinator:
                     )
                 )
                 ended.append(lane)
-                del self.active[lane]
-                del self.writers[lane]
             elif writer.metadata["steps"] % config.chunk_commands == 0:
                 trainer.event({"type": "data", "data": writer.flush()})
+        for lane in ended:
+            del self.active[lane]
+            del self.writers[lane]
         if ended or refresh:
             self.pool.control("schedule", value=trainer.schedule())
         if ended:

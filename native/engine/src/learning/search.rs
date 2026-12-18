@@ -141,6 +141,7 @@ pub struct Reply {
 pub enum Progress {
     Request(Request),
     Done(Box<SearchResult>),
+    Blocked { context: u64, reason: String },
 }
 #[derive(Clone)]
 pub struct Supervision {
@@ -1002,7 +1003,17 @@ impl Search {
                     node.branch(branch, front.next, front.options, vec![0.], false, rng)?;
                 } else {
                     if front.next.is_empty() {
-                        return Err("合法前缀没有后继".into());
+                        let (ply, actor) = (node.info.ply, node.info.actor);
+                        let previous = self.path.last().map_or("根局面", |&(parent, edge)| {
+                            self.nodes[parent].edges[edge].key.as_str()
+                        });
+                        return Ok(Progress::Blocked {
+                            context: id,
+                            reason: format!(
+                                "合法前缀没有后继（ply={ply}，行动方={actor}，前缀={}，阶段={}/{}，上一步={previous}）",
+                                branch.prefix, front.stage, front.focus
+                            ),
+                        });
                     }
                     if node.context.is_none() {
                         node.deferred = Some(front);

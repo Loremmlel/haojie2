@@ -75,6 +75,60 @@ class PipelineTests(unittest.TestCase):
     config = Config(workers=1, games_per_worker=1, simulations=4, depth=2, slow_search_fraction=1)
     game = dict(id=0, seed=713, learner=1, opponent="self", ply_limit=200)
 
+    def test_empty_root_reports_game_and_prefix_without_fabricating_a_result(self):
+        with Environment(713) as env:
+            view = env.call("observe")
+        # 故意构造没有待决反应、却还在回合收尾的非法局面。
+        view.update(phase="play", summonSlots=-1)
+        with NativePool(vars(self.config)) as pool:
+            pool.assign(0, dict(self.game, id=37, endgame=True), opening=view)
+            with self.assertRaisesRegex(
+                RuntimeError, r"训练槽 0，局 37，已执行 0 步.*合法前缀没有后继.*前缀=0.*上一步=根局面"
+            ):
+                command(pool)
+
+    def test_blocked_training_lane_releases_replay_and_accepts_next_game(self):
+        from training.haojie.runtime.pipeline import Coordinator
+        from training.haojie.runtime.storage import GameBuffer
+        from training.tests.helpers import empty_bundle
+
+        with Environment(713) as env:
+            view = env.call("observe")
+        view.update(phase="play", summonSlots=-1)
+        game = dict(self.game, id=37, endgame=True)
+        with tempfile.TemporaryDirectory() as directory, NativePool(
+            dict(vars(self.config), training_batches=True)
+        ) as pool:
+            trainer = Trainer(directory, tiny_trainer_config(warmup=0))
+            coordinator = Coordinator(trainer, pool, time.perf_counter())
+            self.addCleanup(coordinator.checkpoint_writer.shutdown)
+            writer = GameBuffer(game)
+            writer.sample(empty_bundle(), [], 1, 1)
+            trainer.replay.add(writer.flush())
+            self.assertGreater(trainer.replay.bytes, 0)
+            coordinator.active[0] = game
+            coordinator.writers[0] = writer
+            pool.assign(0, game, opening=view)
+            with pool.take_requests(16, wait_ms=3000, published=17) as batch:
+                feedback(batch)
+            records = pool.take_records(wait_ms=3000)
+            self.assertEqual(len(records), 1)
+            with patch.object(coordinator.local, "call") as device:
+                coordinator.consume(records)
+                device.assert_called_once_with("release", lanes=[0])
+            self.assertFalse(coordinator.active)
+            self.assertFalse(coordinator.writers)
+            self.assertFalse(trainer.replay.games)
+            self.assertEqual(trainer.replay.bytes, 0)
+            self.assertEqual(trainer.stats["blocked_games"], 1)
+            for key in ("commands", "completed", "truncated", "samples"):
+                self.assertEqual(trainer.stats[key], 0)
+            report = json.loads((Path(directory) / trainer.stats["last_blocked"]).read_bytes())
+            self.assertEqual((report["game"], report["steps"], report["root"]), (37, 0, True))
+            self.assertEqual(report["observation"], view)
+            pool.assign(0, self.game)
+            self.assertEqual(command(pool)["steps"], 1)
+
     def test_deep_returns_match_audit_without_changing_play(self):
         cfg = dict(vars(self.config), deep_fraction=1., max_commands=4)
         results = []

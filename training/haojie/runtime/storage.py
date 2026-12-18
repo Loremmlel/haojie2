@@ -381,6 +381,10 @@ class Replay:
                 fattest["bytes"] -= dropped
                 self.bytes -= dropped
 
+    def discard(self, game):
+        if id(game) in self.offsets:
+            self._release(next(i for i, item in enumerate(self.games) if item is game))
+
     def _release(self, index):
         game = self.games.pop(index)
         del self.offsets[id(game)]
@@ -560,7 +564,7 @@ class Replay:
                 weight = self.consistency_weight
                 consistency = True
             if exhausted:
-                self._release(next(j for j, g in enumerate(self.games) if g is game))
+                self.discard(game)
                 if pool is not self.games and (course or not terminal):
                     pool = [g for g in pool if g is not game] or self.games
             timeline = meta["timeline"]

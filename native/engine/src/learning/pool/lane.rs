@@ -314,6 +314,21 @@ impl Lane {
             )?;
         }
         match progress {
+            Progress::Blocked { reason, .. } if evaluation || !self.config.training_batches => {
+                Err(reason)
+            }
+            Progress::Blocked { context, reason } => {
+                // 搜索没有提交命令。只交还该槽和出错节点的公开观察，不生成训练标签。
+                let observation = self.host.public_observation(context)?;
+                self.done = true;
+                Ok(Advanced::Record(Record {
+                    metadata: json!({
+                        "done": true, "game": {"id": self.game["id"]}, "steps": self.steps,
+                        "blocked": {"reason": reason, "root": context == 0, "observation": observation}
+                    }),
+                    arrays: vec![],
+                }))
+            }
             Progress::Request(request) => {
                 let second = if self.config.training_batches && !evaluation && request.boundary {
                     search.prefetch(&mut self.host, &mut self.rng)?
@@ -431,7 +446,7 @@ impl Lane {
                 && (info.ply - 8.) % 5. == 0.
                 && self.host.public_state().units.len() >= 6;
             if course || self.game["collect_endgame"] == true {
-                metadata["opening"] = self.host.public_opening()?;
+                metadata["opening"] = self.host.public_observation(0)?;
                 metadata["course_start"] = json!(course);
             }
         }

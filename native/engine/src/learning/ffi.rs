@@ -365,9 +365,9 @@ impl Host {
                "state":self.positions[&0].state})
     }
 
-    pub fn public_opening(&self) -> Result<Value, String> {
-        let root = &self.positions[&0].public;
-        runtime::observe(root.position(), root.viewer)
+    pub fn public_observation(&self, id: u64) -> Result<Value, String> {
+        let view = &self.positions.get(&id).ok_or("缺少公开局面")?.public;
+        runtime::observe(view.position(), view.viewer)
     }
 
     pub(super) fn public_state(&self) -> &State {
@@ -752,7 +752,7 @@ mod tests {
     fn extreme_teacher_uses_public_view_and_real_commands() {
         let mut host = Host::new(731).unwrap();
         let mut twin = Host::new(719).unwrap();
-        let opening = host.public_opening().unwrap();
+        let opening = host.public_observation(0).unwrap();
         twin.start_from_public(&opening).unwrap();
         let before = host.snapshot();
         let command = host.teacher_next("extreme").unwrap();
@@ -771,13 +771,13 @@ mod tests {
     #[test]
     fn public_endgame_has_independent_referee_and_no_private_fields() {
         let source = Host::new(7).unwrap();
-        let mut opening = source.public_opening().unwrap();
+        let mut opening = source.public_observation(0).unwrap();
         let mut fork = Host::new(888).unwrap();
         for key in ["seed", "rng", "events", "log"] {
             assert!(opening.get(key).is_none());
         }
         fork.start_from_public(&opening).unwrap();
-        assert_eq!(fork.public_opening().unwrap(), opening);
+        assert_eq!(fork.public_observation(0).unwrap(), opening);
         assert_eq!(fork.snapshot()["state"]["rng"], 888);
         opening["rng"] = json!(1);
         assert!(fork.start_from_public(&opening).is_err());
