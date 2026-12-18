@@ -121,8 +121,9 @@ def evaluate(engine, held):
         preds.append(p[:, 0] + .5 * p[:, 1])
     score = torch.cat(preds).cpu().numpy().astype(float)
     p = np.clip(score, 1e-8, 1-1e-8)
-    errors = np.stack(((p-y)**2, -y*np.log(p) - (1-y)*np.log1p(-p),
-                       ((p>.5) == y), np.abs(p-.5) >= .49), axis=1)
+    accuracy = np.where(y == .5, .5, (p > .5) == y)
+    errors = np.stack(((p - y)**2, -y * np.log(p) - (1 - y) * np.log1p(-p),
+                       accuracy, np.abs(p - .5) >= .49), axis=1)
     result = {}
     for name, keep in (("all", plies>0), ("opening", plies<=20), ("middle", (plies>20)&(plies<=60)),
                        ("late", plies>60)):

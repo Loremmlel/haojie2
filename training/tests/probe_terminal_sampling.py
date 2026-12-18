@@ -57,7 +57,7 @@ def _coverage(games, recipe, seed):
             for n, v in totals.items()}
 
 
-def _rotate(games, start, end, full, short, divisor):
+def _rotate(games, start, end, full, short, divisor, floor=1):
     # 批量 32，普通在途池始终有可用样本，每批至多 8 个不同终局。
     arrivals, limits = defaultdict(list), {}
     for game, row in games.items():
@@ -69,6 +69,7 @@ def _rotate(games, start, end, full, short, divisor):
     live, draws, weights = deque(), Counter(), Counter()
     delays, loads, windows = [], [], []
     single = covered = positions = 0
+    total_weight = 0.
     for step in range(start, end):
         for game in arrivals.get(step, ()):
             live.append(game)
@@ -77,10 +78,12 @@ def _rotate(games, start, end, full, short, divisor):
         count = min(8, (len(live) + divisor - 1) // divisor)
         covered += count > 0
         single += count == 1
+        denominator = max(count, floor)
+        total_weight += count / denominator
         for _ in range(count):
             game = live.popleft()
             delays.append(step - games[game]["updates"])
-            weights[game] += 1 / count
+            weights[game] += 1 / denominator
             draws[game] += 1
             if draws[game] < limits[game]:
                 live.append(game)
@@ -92,6 +95,7 @@ def _rotate(games, start, end, full, short, divisor):
             weights.clear()
     short_games = [g for g in draws if games[g]["kind"] == "endgame"]
     return dict(full=full, endgame=short or 128, cap_endgame=short is not None, games_per_slot=divisor,
+                denominator_floor=floor, terminal_mass=total_weight / (end - start),
                 draws_per_batch=len(delays) / (end - start), coverage=covered / (end - start),
                 single_rate=single / covered, pending=sum(limits[g] - draws[g] for g in live),
                 endgame_draws=sum(draws[g] for g in short_games),
@@ -131,7 +135,7 @@ def analyze(rows, start, end, *, version="v9.7", seed=71, lanes=64, resume_at=No
                 recipes=RECIPES,
                 rotation=[_rotate(games, start, end, *policy) for policy in
                           [(128, None, 8), (128, 64, 8), (144, 64, 8), (192, 64, 8), (192, 64, 6),
-                           (256, 64, 8), (256, 64, 6)]],
+                           (256, 64, 8), (256, 64, 6), (128, None, 8, 4)]],
                 coverage={key: _coverage(full, recipe, seed) for key, recipe in RECIPES.items()})
 
 

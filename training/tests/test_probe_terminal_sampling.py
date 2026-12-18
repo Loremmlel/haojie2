@@ -19,6 +19,10 @@ class TerminalSamplingTests(unittest.TestCase):
         self.assertEqual(baseline["effective_games_p50"], 2)
         self.assertEqual(baseline["largest_share_p95"], .5)
         self.assertEqual(baseline["pending"], 2 * 128 - 32)
+        sparse = report["rotation"][-1]
+        self.assertEqual((baseline["terminal_mass"], sparse["terminal_mass"]), (1., .25))
+        for key in ("pending", "draws_per_batch", "delay_p95", "effective_games_p50"):
+            self.assertEqual(sparse[key], baseline[key])
         with self.assertRaises(ValueError):
             analyze(rows, 4, 36)
 
