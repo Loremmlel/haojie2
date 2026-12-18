@@ -3,7 +3,7 @@
 import math
 import unittest
 
-from training.tests.probe_calibration import analyze, scale
+from training.tests.probe_calibration import analyze, branch, scale
 
 
 def root(ply=10, **changes):
@@ -23,6 +23,38 @@ def report(*rows):
 
 
 class CalibrationTests(unittest.TestCase):
+    def test_resume_discards_only_the_specified_failed_tail(self):
+        rows = [game(1, updates=100), game(2, updates=109), game(3, updates=119),
+                game(3, updates=102), game(2, updates=122)]
+        self.assertEqual(list(branch(rows, "v9.6", 100)), [rows[0], *rows[3:]])
+        for log, point in ((rows, None), (rows, 105), (rows[:2], 100),
+                           (rows + [game(4, updates=104)], 100), (rows + [game(1)], 100)):
+            with self.assertRaises(ValueError):
+                list(branch(log, "v9.6", point))
+
+    def test_fit_excludes_holdout_and_proxy_uses_each_future_phase(self):
+        # 20 ply 的 V 和 21 ply 的 Q 各自反向。每段只有一根，最优温度在网格两端。
+        fit = game(1, root(20, v=-.8, q=.8, version=90), root(21, v=.8, q=-.8, version=90),
+                   updates=100)
+        test = game(4, root(19, v=.8, q=.8), plies=[[19, 1, .5], [20, 1, .9], [21, 1, .9]],
+                    calibration=dict(draws=2, before=.3, after=.1))
+        opposite = game(5, root(20, v=.8), root(21, v=-.8), root(61, v=.8, q=.8),
+                        calibration=dict(draws=1, before=.3, after=.3))
+        args = dict(version="v9.6", holdout_updates=200, lanes=2)
+        data = analyze([fit, test, opposite], **args)
+        temps = data["fitted"]
+        self.assertEqual(temps, analyze([fit, test], **args)["fitted"])
+        self.assertEqual((temps["v"]["ply1_20"], temps["v"]["ply21_60"]), (6., 1.))
+        self.assertEqual((temps["q"]["ply1_20"], temps["q"]["ply21_60"]), (1., 6.))
+        late = data["holdout"]["ply61_plus"]
+        self.assertEqual(late["v_phase"], late["v_global"])
+        proxy = data["target_proxy"]["full"]["t2_vs_phase"]
+        self.assertAlmostEqual(proxy["after"], (.5 - (scale(.8, 6) + .8) / 4) ** 2)
+        actual = data["logged_calibration"]["full"]
+        self.assertEqual((actual["games"], actual["draws"]), (2, 3))
+        self.assertAlmostEqual(actual["delta"], -.1)
+        self.assertAlmostEqual(actual["se"], .1)
+
     def test_future_proxy_uses_actual_actor_and_skips_missing_plies(self):
         data = report(game(4, root(ply=3, actor=2, q=-.2),
                            plies=[[1, 1, 0.], [3, 2, .9]]))
@@ -61,6 +93,7 @@ class CalibrationTests(unittest.TestCase):
         self.assertEqual(result["holdout"]["full"]["roots"], 1)
         self.assertEqual(result["holdout"]["endgame"]["games"], 1)
         for invalid in (game(4, root()), game(5, root(), updates=299),
-                        game(5, root(), value_temperature=2), game(5, root(q=1.1))):
+                        game(5, root(), value_temperature=2), game(5, root(q=1.1)),
+                        game(5, root(), consistency_target="other")):
             with self.assertRaises(ValueError):
                 report(game(4, root()), invalid)
