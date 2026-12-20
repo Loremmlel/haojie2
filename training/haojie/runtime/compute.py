@@ -22,6 +22,8 @@ from ..native_pool import PackedInputs
 # 只对普通策略行施加轻量熵正则，根胜招和内部证明均保持原监督。
 POLICY_ENTROPY = 0.002
 GRADIENT_LIMIT = 1.0
+# 只在裁剪后保留不足十分之一、且刷新本区间峰值时查看参数分布。
+SPIKE_NORM = GRADIENT_LIMIT * 10
 # 训练发布槽最小图桶是四行。更小的跨版本请求留在等形状槽。
 SMALL_FROZEN_BATCH = 3
 
@@ -40,9 +42,10 @@ class LearningMetrics:
         self.start = self.counts.copy()
         self.subtotals = dict.fromkeys(self.sums, 0.)
         self.peaks = {}
+        self.spike = None
         self.games = set()
 
-    def add(self, batch, loss):
+    def add(self, batch, loss, *, spike=None):
         # 缺失局号仍计样本，不能据此认定整批真值都来自同一局。
         terminal = [s.terminal_game for s in batch if s.terminal and not s.course and s.value_weight > 0]
         games = set(terminal)
@@ -55,6 +58,8 @@ class LearningMetrics:
         games.discard(None)
         counts["terminal_games"] += len(games)
         self.games.update(games)
+        if spike is not None:
+            self.spike = dict(spike, loss=loss.copy(), terminal_games=sorted(games))
         for key in self.sums:
             value = loss[key]
             self.sums[key] += value
@@ -67,6 +72,8 @@ class LearningMetrics:
         interval.update(unique_games=len(self.games),
                         mean={k: v / steps for k, v in self.subtotals.items()} if steps else None,
                         peak=self.peaks.copy() if steps else None)
+        if self.spike is not None:
+            interval["gradient_spike"] = self.spike
         result = dict(self.counts, sum=self.sums.copy(), interval=interval)
         if advance:
             self._start_interval()
@@ -577,6 +584,13 @@ class Compute(Inference):
         total, gradient, *values = host.tolist()
         if not math.isfinite(total) or not math.isfinite(gradient):
             raise FloatingPointError("非有限损失或梯度")
+        # 全局裁剪是等比缩放，张量的平方范数占比不变。复用优化器已有的完成事件。
+        shares = None
+        if gradient > max(SPIKE_NORM, self.learning_metrics.peaks.get("gradient_norm", 0.)):
+            active = {k: p.grad for k, p in self.master.items() if p.grad is not None}
+            squared = torch.stack(torch._foreach_norm(list(active.values()))).square()
+            shares = torch.empty_like(squared, device="cpu", pin_memory=self.device.type == "cuda")
+            shares.copy_(squared, non_blocking=True)
         with self.profile.stage("training.optimizer", cuda=cuda):
             lr = self.scheduled_lr()
             for group in self.optimizer.param_groups:
@@ -611,6 +625,12 @@ class Compute(Inference):
             metrics["terminal_raw"] = metrics["terminal"] / weight
             metrics["gradient_scale"] = min(1., GRADIENT_LIMIT / (gradient + 1e-6))
             self.stats["loss"] = metrics
-            self.learning_metrics.add(batch, metrics)
+            spike = None
+            if shares is not None:
+                ranked = sorted(zip(active, shares.tolist(), strict=True), key=lambda pair: -pair[1])
+                mass = sum(v for _, v in ranked)
+                spike = dict(updates=self.stats["updates"], total=total,
+                             top_parameters={k: v / mass for k, v in ranked[:5]})
+            self.learning_metrics.add(batch, metrics, spike=spike)
         self.profile.collect()
         self.stats["learning_seconds"] += time.perf_counter() - started

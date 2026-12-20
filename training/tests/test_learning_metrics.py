@@ -24,6 +24,27 @@ def terminal(game):
 
 
 class LearningMetricsTests(unittest.TestCase):
+    def test_spike_uses_matching_step_instead_of_independent_interval_peaks(self):
+        engine = make_compute(width=16)
+        head = engine.model.value[-1]
+        with torch.no_grad():
+            head.weight.zero_()
+            head.bias.copy_(head.bias.new_tensor([5., 0., 0.]))
+        handle = head.bias.register_hook(lambda g: torch.full_like(g, 64.))
+        engine.update([terminal(3), terminal(0)])
+        handle.remove()
+        step = engine.stats["updates"]
+        first = engine.stats["loss"].copy()
+        engine.update([replace(terminal(4), wdl=np.array([0., 0., 1.], np.float32))])
+        report = engine.learning_metrics.report(advance=True)["interval"]
+        peak = report["gradient_spike"]
+        self.assertGreater(report["peak"]["terminal_raw"], first["terminal_raw"])
+        self.assertEqual(peak["updates"], step)
+        self.assertEqual(peak["terminal_games"], [0, 3])
+        self.assertEqual(peak["loss"], first)
+        self.assertGreater(peak["top_parameters"]["value.2.bias"], .99)
+        self.assertNotIn("gradient_spike", engine.learning_metrics.report()["interval"])
+
     def test_gradient_probe_uses_one_dropout_draw_and_never_steps(self):
         from training.tests.probe_gradients import gradients
 
