@@ -651,6 +651,43 @@ class EvaluationTests(unittest.TestCase):
             local.submit.assert_called_once()
             schedule.close()
 
+    def test_overrun_skips_busy_trigger_and_leaves_mirror_games_running(self):
+        with tempfile.TemporaryDirectory() as directory, patch("time.monotonic", return_value=0.) as clock:
+            shared, local = Mock(), Mock()
+            shared.stopping.is_set.return_value = False
+            schedule = EvaluationSchedule(directory, Config(evaluation_seconds=14400), shared)
+            self.addCleanup(schedule.close)
+            # 第 22 轮耗时 4 小时 4 分 31 秒。第二个触发点到达时仍在进行。
+            schedule.running = active = Future()
+            schedule.next_at = 28800.
+            clock.return_value = 28800.5
+            schedule.tick(local)
+            self.assertFalse(active.done())
+            self.assertEqual(schedule.next_at, 43200.)
+            active.set_result(True)
+            clock.return_value = 29071.
+            schedule.tick(local)
+            local.submit.assert_not_called()
+            self.assertEqual(schedule.round_index, 0)
+            clock.return_value = 43200.
+            schedule.tick(local)
+            local.submit.assert_called_once_with("evaluation")
+
+    def test_long_snapshot_skips_multiple_intervals_without_catchup_or_seed_change(self):
+        with tempfile.TemporaryDirectory() as directory, patch("time.monotonic", return_value=0.) as clock:
+            shared, local = Mock(), Mock()
+            shared.stopping.is_set.return_value = False
+            schedule = EvaluationSchedule(directory, Config(evaluation_seconds=10), shared)
+            self.addCleanup(schedule.close)
+            local.submit.return_value = Future()
+            clock.return_value = 10.
+            schedule.tick(local)
+            clock.return_value = 41.
+            schedule.tick(local)
+            self.assertEqual(schedule.next_at, 50.)
+            self.assertEqual(schedule.round_index, 0)
+            local.submit.assert_called_once_with("evaluation")
+
     def test_restart_waits_a_full_interval_and_preserves_seed_sequence(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory) / "evaluations"

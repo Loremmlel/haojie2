@@ -193,39 +193,36 @@ class EvaluationSchedule:
         )
 
     def tick(self, local):
-        if not self.config.evaluation_seconds or self.shared.stopping.is_set():
+        interval = self.config.evaluation_seconds
+        if not interval or self.shared.stopping.is_set():
             return
         try:
-            if self.launch is not None:
-                if not self.launch.done():
-                    return
+            if self.launch is not None and self.launch.done():
                 self.running = self.launch.result()
                 self.launch = None
-            if self.running is not None:
-                if not self.running.done():
-                    return
+            if self.running is not None and self.running.done():
                 # 轮内故障已由评测线程写入本轮状态，不能污染训练。
                 self.running = None
-            if self.snapshot is not None:
-                if self.snapshot.done():
-                    frozen = self.snapshot.result()
-                    self.snapshot = None
-                    self.launch = self.writer.submit(self.start, frozen)
-                return
+            if self.snapshot is not None and self.snapshot.done():
+                frozen = self.snapshot.result()
+                self.snapshot = None
+                self.launch = self.writer.submit(self.start, frozen)
             now = time.monotonic()
             if now < self.next_at:
                 return
-            previous = read_evaluation(self.directory)
-            if previous and previous["state"] in ("starting", "running"):
-                self.next_at = now + 5
+            busy = self.snapshot is not None or self.launch is not None or self.running is not None
+            previous = None if busy else read_evaluation(self.directory)
+            if busy or (previous and previous["state"] in ("starting", "queued", "running")):
+                # 长轮次继续完成换边，跳过已错过的触发点。结束后不能立刻补发一轮。
+                self.next_at = now + (interval - (now - self.next_at) % interval)
                 return
-            self.next_at = now + self.config.evaluation_seconds
+            self.next_at = now + interval
             self.snapshot = local.submit("evaluation")
         except Exception as error:
             from .storage import atomic_json
 
             self.snapshot = self.launch = None
-            self.next_at = time.monotonic() + self.config.evaluation_seconds
+            self.next_at = time.monotonic() + interval
             path = self.directory / "evaluations"
             path.mkdir(exist_ok=True)
             atomic_json(
