@@ -57,7 +57,7 @@ def _coverage(games, recipe, seed):
             for n, v in totals.items()}
 
 
-def _rotate(games, start, end, full, short, divisor, floor=1):
+def _rotate(games, start, end, full, short, divisor, floor=1, *, split=False):
     # 批量 32，普通在途池始终有可用样本，每批至多 8 个不同终局。
     arrivals, limits = defaultdict(list), {}
     for game, row in games.items():
@@ -66,6 +66,8 @@ def _rotate(games, start, end, full, short, divisor, floor=1):
             limits[game] = 128 if short is None else min(short, row["positions"])
         else:
             limits[game] = full
+        if split:
+            limits[game] = min(limits[game], row["positions"])
     live, draws, weights = deque(), Counter(), Counter()
     delays, loads, windows = [], [], []
     single = covered = positions = 0
@@ -75,7 +77,8 @@ def _rotate(games, start, end, full, short, divisor, floor=1):
             live.append(game)
             positions += games[game]["positions"]
         loads.append(positions)
-        count = min(8, (len(live) + divisor - 1) // divisor)
+        slots = (len(live) + divisor - 1) // divisor
+        count = min(8, len(live), slots * (2 if split else 1))
         covered += count > 0
         single += count == 1
         denominator = max(count, floor)
@@ -95,7 +98,8 @@ def _rotate(games, start, end, full, short, divisor, floor=1):
             weights.clear()
     short_games = [g for g in draws if games[g]["kind"] == "endgame"]
     return dict(full=full, endgame=short or 128, cap_endgame=short is not None, games_per_slot=divisor,
-                denominator_floor=floor, terminal_mass=total_weight / (end - start),
+                split=split, denominator_floor=floor, terminal_mass=total_weight / (end - start),
+                distinct_positions=sum(min(n, games[g]["positions"]) for g, n in draws.items()),
                 draws_per_batch=len(delays) / (end - start), coverage=covered / (end - start),
                 single_rate=single / covered, pending=sum(limits[g] - draws[g] for g in live),
                 endgame_draws=sum(draws[g] for g in short_games),
@@ -136,6 +140,8 @@ def analyze(rows, start, end, *, version="v9.7", seed=71, lanes=64, resume_at=No
                 rotation=[_rotate(games, start, end, *policy) for policy in
                           [(128, None, 8), (128, 64, 8), (144, 64, 8), (192, 64, 8), (192, 64, 6),
                            (256, 64, 8), (256, 64, 6), (128, None, 8, 4)]],
+                split_rotation=[_rotate(games, start, end, full_limit, short_limit, 8, floor, split=True)
+                                for full_limit, short_limit, floor in ((256, 256, 8), (288, 128, 8), (256, 256, 16))],
                 coverage={key: _coverage(full, recipe, seed) for key, recipe in RECIPES.items()})
 
 

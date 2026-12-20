@@ -16,17 +16,23 @@ from training.tests.probe_gradients import batches, learner, load_games, read_ga
 
 
 class Trial(Replay):
+    split_terminals = False
+
     def __init__(self, cycle, full, short, divisor):
         super().__init__()
         self.terminal_cycle = cycle
         self.full, self.short, self.divisor = full, short, divisor
 
     def terminal_limit(self, game):
-        if self.short and game["metadata"]["game"].get("endgame"):
-            return min(self.short, game["metadata"]["samples"])
+        if self.short:
+            limit = self.short if game["metadata"]["game"].get("endgame") else self.full
+            if self.divisor is None or game["metadata"]["game"].get("endgame"):
+                return min(limit, game["metadata"]["samples"])
         return self.full
 
     def terminal_slots(self, size, population):
+        if self.divisor is None:
+            return min(size // 4, population, 2 * ((population + 7) // 8))
         return min(size // 4, (population + self.divisor - 1) // self.divisor)
 
     def _position(self, game, rng):
@@ -66,7 +72,8 @@ class Trial(Replay):
         return chunks[j], index - rows[j]
 
 
-# 顺序为局内轮换、完整局上限、残局上限（0 表示沿用完整局）、每席局数、真值分母下限、初始库存。
+# 顺序为局内轮换、完整局上限、残局上限（0 表示沿用完整局）、每席局数（None 表示每八局两席）、
+# 真值分母下限和初始库存。这里固定批量 32，保留旧方案以便跨版本对照。
 TRIALS = {
     "base": ("GCLG", 128, 0, 8, 1, 14),
     "ply": ("GCLPGCPP", 128, 0, 8, 1, 14),
@@ -77,6 +84,11 @@ TRIALS = {
     "wide": ("GCLPGCPP", 256, 64, 6, 1, 20),
     "early": ("GCLGGCEG", 192, 64, 8, 1, 19),
     "floor": ("GCLG", 128, 0, 8, 4, 14),
+    "floor8": ("GCLG", 128, 0, 8, 8, 14),
+    "split": ("GCLG", 256, 256, None, 8, 14),
+    "split16": ("GCLG", 256, 256, None, 16, 14),
+    "split_budget": ("GCLG", 288, 128, None, 8, 14),
+    "split_light": ("GCLG", 288, 128, None, 16, 14),
     "budget4": ("GCLG", 144, 64, 8, 4, 14),
     "budget_ply4": ("GCLPGCPP", 144, 64, 8, 4, 14),
     "mixed4": ("GCLPGCPP", 192, 64, 8, 4, 19),
@@ -123,7 +135,7 @@ def evaluate(engine, held):
     p = np.clip(score, 1e-8, 1-1e-8)
     accuracy = np.where(y == .5, .5, (p > .5) == y)
     errors = np.stack(((p - y)**2, -y * np.log(p) - (1 - y) * np.log1p(-p),
-                       accuracy, np.abs(p - .5) >= .49), axis=1)
+                       accuracy, np.abs(p - .5) >= .49, np.abs(p - y) >= .99), axis=1)
     result = {}
     for name, keep in (("all", plies>0), ("opening", plies<=20), ("middle", (plies>20)&(plies<=60)),
                        ("late", plies>60)):
@@ -139,7 +151,8 @@ def report(metrics, ref):
         delta = values[:, 0] - ref[key][:, 0]
         se = delta.std(ddof=1) / len(delta)**.5 if len(delta)>1 else None
         summary[key] = dict(games=len(delta), brier_delta_se=se,
-                            **dict(zip(("brier", "nll", "accuracy", "saturated"), values.mean(0).tolist())))
+                            **dict(zip(("brier", "nll", "accuracy", "saturated", "wrong99"),
+                                       values.mean(0).tolist(), strict=True)))
     return summary
 
 
@@ -151,6 +164,8 @@ def run(args):
     ref = None
     for name in args.trials:
         engine = learner(args.checkpoint, args.device, args.seed)
+        engine.config.learning_rate *= args.lr_factor
+        engine.model.blocks[0].qkv_grad_limit = args.qkv_limit
         if ref is None:
             original = evaluate(engine, held)
             print(json.dumps(dict(trial="start", **report(original, original))), flush=True)
@@ -158,7 +173,8 @@ def run(args):
         replay = Trial(*settings)
         hist = Counter()
         norms, ce, strengths = [], [], []
-        for batch in batches(games, args.seed, args.batches, replay, inventory):
+        for batch in batches(games, args.seed, args.batches, replay, args.inventory or inventory,
+                             arrival=args.arrival):
             n = sum(s.terminal for s in batch)
             hist[n] += 1
             scale = n / max(n, floor)
@@ -174,7 +190,8 @@ def run(args):
         if ref is None:
             ref = metrics
         norms = np.asarray(norms)
-        print(json.dumps(dict(trial=name, rows=hist, clip=float((norms > GRADIENT_LIMIT).mean()),
+        print(json.dumps(dict(trial=name, rows=hist, lr=engine.stats["effective_lr"], qkv_limit=args.qkv_limit,
+                              clip=float((norms > GRADIENT_LIMIT).mean()),
                               mean_scale=float(np.minimum(1., GRADIENT_LIMIT / (norms + 1.e-6)).mean()),
                               terminal_mass=float(np.mean(strengths)),
                               norm95=float(np.percentile(norms, 95)), norm99=float(np.percentile(norms, 99)),
@@ -188,11 +205,17 @@ if __name__ == "__main__":
     parser.add_argument("directory", type=Path)
     parser.add_argument("--batches", type=int, default=480)
     parser.add_argument("--seed", type=int, default=71)
+    parser.add_argument("--inventory", type=int)
+    parser.add_argument("--arrival", type=int, default=59)
+    parser.add_argument("--lr-factor", type=float, default=1.)
+    parser.add_argument("--qkv-limit", type=float, help="第一层 QKV 每个样本的反向范数上限，省略时关闭")
     parser.add_argument("--device", default="cuda", choices=["cuda", "cpu"])
     parser.add_argument("--split", choices=["dev", "test"], default="dev")
     parser.add_argument("--trials", nargs="+", choices=TRIALS,
                         default=["base", "floor", "budget4", "budget_ply4"])
     args = parser.parse_args()
-    if args.batches < 1:
-        parser.error("批次数须为正")
+    if (args.batches < 1 or args.arrival < 1 or not 0 < args.lr_factor < float("inf")
+            or args.qkv_limit is not None and not 0 < args.qkv_limit < float("inf")
+            or args.inventory is not None and args.inventory < 1):
+        parser.error("批次数、到达间隔、库存和学习率倍率须为正且有限")
     run(args)

@@ -11,6 +11,16 @@ def game(number, step, kind="full", count=8):
 
 
 class TerminalSamplingTests(unittest.TestCase):
+    def test_split_respects_distinct_games_and_never_wraps_positions(self):
+        rows = [game(1, 0, count=6), game(2, 0, "endgame", count=3)]
+        report = analyze(rows, 0, 6)
+        for split in report["split_rotation"]:
+            self.assertEqual(split["distinct_positions"], 9)
+            self.assertEqual(split["endgame_repeats"], 0)
+            self.assertEqual(split["draws_per_batch"], 1.5)
+            self.assertEqual(split["single_rate"], .5)
+            self.assertEqual(split["terminal_mass"], 1.5 / split["denominator_floor"])
+
     def test_arrivals_exclude_abandoned_and_truncated_games(self):
         rows = [game(1, 3), game(2, 8), game(2, 4), game(3, 4), dict(game(4, 5), winner=None)]
         report = analyze(rows, 4, 36, resume_at=3)

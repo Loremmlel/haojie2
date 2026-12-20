@@ -395,6 +395,16 @@ class Replay:
                     ends.pop(0)
                 fattest["bytes"] -= dropped
                 self.bytes -= dropped
+                if "terminal_cap" in fattest:
+                    # 首次抽取后被裁剪时，只能继续消费剩下的未见位置。
+                    seen = fattest["metadata"].get("terminal_draws", 0)
+                    masks = self.terminal_masks.get(id(fattest))
+                    positions = self.offsets[id(fattest)][0]
+                    left = int(np.count_nonzero(masks[0])) if masks else positions[-1] - positions[0]
+                    if left:
+                        fattest["terminal_cap"] = min(fattest["terminal_cap"], seen + left)
+                    else:
+                        self.discard(fattest)
 
     def discard(self, game):
         if id(game) in self.offsets:
@@ -409,12 +419,21 @@ class Replay:
         game["chunks"].clear()
         game["bytes"] = 0
 
-    # 终局确认后，同一盘棋最多再向学习器贡献这么多个样本。
+    # 正式阶段把每个基础席位分给两盘。固定负载基准和旧版离线对照可保留原轮换。
+    split_terminals = True
     terminal_reuse = 128
     truncated_reuse = 32
 
     def terminal_limit(self, game):
-        return 32 if game["metadata"]["game"].get("course") else self.terminal_reuse
+        if game["metadata"]["game"].get("course"):
+            return 32
+        return game.get("terminal_cap", self.terminal_reuse)
+
+    def start_single_pass(self, game):
+        # 只对新完局设一次预算。已在课程阶段抽过的局依原额度收尾。
+        if not game["metadata"].get("terminal_draws"):
+            rows, _ = self.offsets[id(game)]
+            game["terminal_cap"] = min(self.terminal_reuse * 2, rows[-1] - rows[0])
 
     @staticmethod
     def terminal_slots(size, population):
@@ -460,16 +479,6 @@ class Replay:
         pool = self.games
         policy_start = 0
         if balance and size >= 4:
-            if self.terminals:
-                rest = [g for g in self.games if id(g) not in self.terminals]
-                if any(not g["metadata"]["game"].get("course") for g in rest):
-                    pool = rest
-                    slots = self.terminal_slots(size, len(self.terminals))
-                else:
-                    # 仅有终局或课程时仍能填批，耗尽前先各局取一次。
-                    slots = min(size, len(self.terminals))
-                rotation = list(islice(self.terminals.values(), slots))
-            policy_start = len(rotation) or min(2, size // 4)
             has_live = False
             for g in self.games:
                 if (g["metadata"]["status"] == "running" and not g["metadata"]["game"].get("course")
@@ -479,10 +488,26 @@ class Replay:
                     if ends[-1] > ends[0]:
                         policy.append(g)
                         counts.append(counts[-1] + ends[-1] - ends[0])
-            # 在途局可持续补批，轮转席数就是实际真值数。只有截断局时可能中途耗尽。
-            if has_live and rotation and not course_fraction:
-                # 默认批量下少于四席时，单条最多占终局项的 1/4。
-                terminal_weight = min(1., len(rotation) / min(4., size / 8))
+            if self.terminals:
+                rest = [g for g in self.games if id(g) not in self.terminals]
+                if has_live or any(not g["metadata"]["game"].get("course") for g in rest):
+                    pool = rest
+                    slots = self.terminal_slots(size, len(self.terminals))
+                else:
+                    # 仅有终局或课程时仍能填批，耗尽前先各局取一次。
+                    slots = min(size, len(self.terminals))
+                # 有在途局才保证能持续补批。默认批量下每席拆两行，每行最多占终局项 1/16。
+                mixed = has_live and not course_fraction
+                split = mixed and self.split_terminals and size >= 32
+                if split:
+                    slots = min(slots * 2, size // 4, len(self.terminals))
+                rotation = list(islice(self.terminals.values(), slots))
+                if split:
+                    for game in rotation:
+                        self.start_single_pass(game)
+                if mixed:
+                    terminal_weight = min(1., slots / (16 if split else min(4., size / 8)))
+            policy_start = len(rotation) or min(2, size // 4)
         selected = set()
         while self.games and len(result) < size:
             picked = None

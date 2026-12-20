@@ -52,7 +52,11 @@ class LearningMetricsTests(unittest.TestCase):
         batch = [terminal(1), replace(terminal(2), terminal=False, consistency=True,
                                       value_weight=.05, aux_valid=True)]
         state = torch.get_rng_state()
-        joint, _, hard, future, policy, aux, *_ = gradients(engine, batch)
+        trace = dict(norms=[], spikes=[])
+        joint, _, hard, future, policy, aux, *_ = gradients(engine, batch, trace=trace, threshold=1e-8)
+        self.assertEqual(trace["spikes"][0]["norms"]["joint"], joint)
+        self.assertEqual(trace["spikes"][0]["terminal_games"], [1])
+        self.assertGreater(sum(trace["spikes"][0]["top_parameters"].values()), 0)
         self.assertTrue(all(p.grad is None for p in engine.model.parameters()))
         self.assertFalse(engine.optimizer.state)
         self.assertTrue(min(hard, future, aux) > 0)

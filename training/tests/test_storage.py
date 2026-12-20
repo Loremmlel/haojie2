@@ -320,11 +320,13 @@ class StorageTests(unittest.TestCase):
         single = Replay(games=[sample(GameBuffer(dict(id=3)), winner=1)])
         self.assertEqual(len(single.batch(8, np.random.default_rng(1), balance=True)), 8)
 
-    def test_sparse_natural_results_limit_weight_without_spending_more_draws(self):
-        for size, slots, weight in [(32, 1, .25), (32, 2, .5), (32, 3, .75), (32, 4, 1.),
-                                    (32, 5, 1.), (16, 1, .5), (8, 1, 1.), (64, 1, .25)]:
+    def test_sparse_natural_results_limit_weight_and_reserve_distinct_games(self):
+        for size, population, slots, weight in [
+            (32, 1, 1, .0625), (32, 2, 2, .125), (32, 8, 2, .125), (32, 9, 4, .25),
+            (32, 17, 6, .375), (32, 33, 8, .5), (16, 1, 1, .5), (8, 1, 1, 1.), (64, 1, 1, .0625),
+        ]:
             with self.subTest(size=size, slots=slots):
-                finished = [sample(GameBuffer(dict(id=i)), winner=1) for i in range(1 + (slots - 1) * 8)]
+                finished = [sample(GameBuffer(dict(id=i)), winner=1) for i in range(population)]
                 live = sample(GameBuffer(dict(id=100)))
                 replay = Replay(games=[*finished, live])
                 batch = replay.batch(size, np.random.default_rng(42), balance=True)
@@ -346,7 +348,13 @@ class StorageTests(unittest.TestCase):
     def test_terminal_rotation_limits_repeated_games_and_survives_release(self):
         rng = np.random.default_rng(35)
         live = sample(GameBuffer(dict(id=100)))
-        finished = [sample(GameBuffer(dict(id=i)), winner=1) for i in range(17)]
+        finished = []
+        for i in range(17):
+            writer = GameBuffer(dict(id=i))
+            count = 3 if i == 2 else 6
+            for step in range(count):
+                sample(writer, step + 1, 1 if step + 1 == count else None)
+            finished.append(writer.data)
         replay = Replay(games=[live, *finished])
         self.assertEqual([Replay.terminal_slots(32, k) for k in (0, 1, 8, 9, 16, 17, 100)],
                          [0, 1, 1, 2, 2, 3, 8])
@@ -355,15 +363,63 @@ class StorageTests(unittest.TestCase):
         for i in range(6):
             batch = replay.batch(32, rng, balance=True)
             self.assertEqual([s.terminal_game for s in batch if s.terminal],
-                             [(3 * i + j) % 17 for j in range(3)])
+                             [(6 * i + j) % 17 for j in range(6)])
         # 队首耗尽时，后续席位不能错位到同局或在途局。
-        finished[1]["metadata"]["terminal_draws"] = Replay.terminal_reuse - 1
         batch = replay.batch(32, rng, balance=True)
-        self.assertEqual([s.terminal_game for s in batch if s.terminal], [1, 2, 3])
-        self.assertNotIn(id(finished[1]), replay.terminals)
+        self.assertEqual([s.terminal_game for s in batch if s.terminal], [2, 3, 4, 5, 6, 7])
+        self.assertNotIn(id(finished[2]), replay.terminals)
         self.assertEqual([s.terminal_game for s in replay.batch(32, rng, balance=True)
-                          if s.terminal], [4, 5])
+                          if s.terminal], [8, 9, 10, 11])
         self.assertEqual(replay.bytes, sum(g["bytes"] for g in replay.games))
+
+    def test_single_pass_tracks_unseen_rows_through_eviction(self):
+        for first_draw in (0, 1):
+            writer = GameBuffer(dict(id=9, endgame=True))
+            for i in range(2):
+                writer.sample(empty_bundle(), [], 1, i, version=i)
+                writer.transition(dict(ply=i, winner=1 if i else None, metrics=[0.] * 4))
+                writer.flush()
+            game = writer.data
+            live = sample(GameBuffer(dict(id=10)))
+            replay = Replay(games=[game, live])
+            rng = np.random.default_rng(1 if first_draw == 0 else 0)
+            self.assertEqual(replay.batch(32, rng, balance=True)[0].version, first_draw)
+            replay.max_bytes = replay.bytes - 1
+            replay.add(game)
+            if first_draw == 0:
+                self.assertEqual(replay.batch(32, rng, balance=True)[0].version, 1)
+            self.assertNotIn(id(game), replay.terminals)
+            self.assertNotIn(id(game), replay.terminal_masks)
+            self.assertEqual(replay.bytes, live["bytes"])
+
+    def test_balanced_replay_caps_long_games_and_matches_offline_sampling(self):
+        from training.tests.probe_value_ablation import Trial, TRIALS
+
+        writer = GameBuffer(dict(id=3))
+        for i in range(270):
+            writer.sample(empty_bundle(), [], 1, 1 + i // 3, version=i, decision=i % 5 == 1)
+            writer.transition(dict(ply=1 + i // 3, winner=2 if i == 269 else None, metrics=[0.] * 4))
+        game = writer.flush()
+        short = sample(GameBuffer(dict(id=4, endgame=True)), winner=1)
+        live = sample(GameBuffer(dict(id=100)))
+        recipe = TRIALS["split16"]
+        trial = Trial(*recipe[:4])
+        for archived in copy.deepcopy([live, short, game]):
+            trial.add(archived)
+        replay = Replay(games=[live, short, game])
+        rng, ref = np.random.default_rng(31), np.random.default_rng(31)
+        versions = set()
+        for step in range(256):
+            batch = replay.batch(32, rng, balance=True)
+            expected = trial.batch(32, ref, balance=True)
+            self.assertEqual([(s.terminal_game, s.version) for s in batch],
+                             [(s.terminal_game, s.version) for s in expected])
+            self.assertEqual(batch[0].value_weight, (2 if step == 0 else 1) / recipe[4])
+            versions.add(next(s.version for s in batch if s.terminal_game == 3))
+        self.assertEqual(len(versions), 256)
+        self.assertFalse(replay.terminals)
+        self.assertEqual(replay.contributions["terminal"]["positions"], 257)
+        self.assertEqual(rng.bit_generator.state, ref.bit_generator.state)
 
     def test_replay_draws_do_not_advance_game_rng(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -748,7 +804,7 @@ class StorageTests(unittest.TestCase):
             path = Path(tmp) / "checkpoint.pt"
             a = torch.load(path, map_location="cpu", weights_only=False)
             self.assertEqual(a["stats"]["updates"], 2)
-            self.assertEqual(a["training_version"], "v9.8")
+            self.assertEqual(a["training_version"], "v9.9")
             self.assertEqual(a["default_inference_model_limit"], 24)
             self.assertEqual(Config.from_checkpoint(a).inference_model_limit, 16)
             self.assertEqual(json.loads((Path(tmp) / "status.json").read_bytes())["default_inference_model_limit"], 24)

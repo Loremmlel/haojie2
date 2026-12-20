@@ -253,6 +253,7 @@ def fixed_learning(trainer, replay, updates):
 
     class FixedReplay(Replay):
         # 基准固定使用这批源位置，工作量可能超过训练回放的释放上限。
+        split_terminals = False
         terminal_reuse = truncated_reuse = updates * trainer.config.batch + 1
 
         def add(self, game):
