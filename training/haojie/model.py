@@ -33,7 +33,15 @@ class ModelConfig:
     expansion: int = 4
 
 
+def limit_qkv_gradient(gradient, limit):
+    # 按局面独立限幅，保留其余样本和残差支路的梯度。只在反向归约时用 FP32。
+    norm = torch.linalg.vector_norm(gradient, dim=(1, 2), keepdim=True, dtype=torch.float32)
+    return gradient * (limit / norm.clamp_min(limit)).to(gradient.dtype)
+
+
 class Block(nn.Module):
+    qkv_grad_limit = None
+
     def __init__(self, config):
         super().__init__()
         d = config.width
@@ -50,8 +58,12 @@ class Block(nn.Module):
 
     def forward(self, x, bias):
         b, n, d = x.shape
+        projected = self.qkv(self.norm1(x))
+        limit = self.qkv_grad_limit
+        if limit is not None and self.training and projected.requires_grad:
+            projected.register_hook(lambda g: limit_qkv_gradient(g, limit))
         q, k, v = (
-            self.qkv(self.norm1(x))
+            projected
             .view(b, n, 3, self.heads, d // self.heads)
             .permute(2, 0, 3, 1, 4)
             .unbind(0)

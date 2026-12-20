@@ -318,6 +318,8 @@ class Compute(Inference):
             for name, p in self.model.named_parameters()
         }
         self.model.bfloat16()
+        # 记录池与首层注意力在少数位置联合放大反向信号。先按样本限幅，后续仍全局裁剪。
+        self.model.blocks[0].qkv_grad_limit = .05
         self.grad_buffers = {}
         embeddings = {
             module.weight

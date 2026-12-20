@@ -15,6 +15,7 @@ from training.haojie.model import (
     collate_states,
     collate_options,
     expectation,
+    limit_qkv_gradient,
 )
 from training.haojie.native_pool import NativePool, PackedInputs
 from training.haojie.runtime.compute import Compute, validate_checkpoint_state
@@ -44,6 +45,37 @@ def graph_inputs(gen, b, n, m, *, mark_records=False):
 class ModelTests(unittest.TestCase):
     def setUp(self):
         torch.set_num_threads(1)
+
+    def test_qkv_limit_is_per_position_and_does_not_change_forward_or_state(self):
+        # 同一批的极大、正常及零梯度，包含多个实体，不能按整批或按单实体缩放。
+        for dtype in (torch.float32, torch.bfloat16):
+            g = torch.tensor([[[3.], [4.]], [[.125], [.25]], [[0.], [0.]]], dtype=dtype)
+            out = limit_qkv_gradient(g, 1.)
+            self.assertEqual(out.dtype, dtype)
+            torch.testing.assert_close(out[0].float(), torch.tensor([[.6], [.8]]), atol=.004, rtol=0.)
+            self.assertTrue(torch.equal(out[1:], g[1:]))
+        block = Network(tiny_config()).float().blocks[0]
+        baseline = copy.deepcopy(block)
+        block.qkv_grad_limit = .05
+        x = torch.randn(2, 5, block.qkv.in_features)
+        captured = []
+
+        def collect(module, inputs, output):
+            output.retain_grad()
+            captured.append(output)
+
+        block.qkv.register_forward_hook(collect)
+        out = block(x, None)
+        self.assertTrue(torch.equal(out, baseline(x, None)))
+        (out * 1000).sum().backward()
+        torch.testing.assert_close(captured[0].grad.flatten(1).norm(dim=1), torch.full((2,), .05))
+        self.assertEqual(block.state_dict().keys(), baseline.state_dict().keys())
+        block.eval()
+        block(x, None).sum().backward()
+        self.assertGreater(captured[1].grad.norm().item(), .05)
+        learner = make_compute()
+        self.assertEqual(learner.model.blocks[0].qkv_grad_limit, .05)
+        self.assertTrue(all(b.qkv_grad_limit is None for b in list(learner.model.blocks)[1:]))
 
     def test_rust_policy_matches_differentiable_model_and_frozen_versions(self):
         rng = np.random.default_rng(123)
