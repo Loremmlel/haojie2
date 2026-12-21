@@ -56,7 +56,7 @@ def select(actors):
     return selected
 
 
-def replay(folder, game):
+def replay(folder, game, *, with_ply=False):
     # 裁判独占原局种子。网络只看到经过正式公开编码的局面。
     with gzip.open(folder / game["replay"], "rb") as stream:
         moves = [json.loads(line) for line in stream]
@@ -67,7 +67,9 @@ def replay(folder, game):
             if move["step"] != i + 1 or move["actor"] != info["actor"]:
                 raise ValueError(f"复盘顺序或决策方分叉：{game['replay']} 第 {i + 1} 步")
             if i in selected:
-                yield env.encode()[1], int(info["actor"] != game["winner"]) * 2
+                # 按命令执行前的回合分段，结束回合的命令仍属于当前 ply。
+                sample = env.encode()[1], int(info["actor"] != game["winner"]) * 2
+                yield (*sample, info["ply"]) if with_ply else sample
             info = env.call("apply", command=move["command"])
             if info.get("rejected") or any(info[k] != move["after"][k] for k in ("actor", "ply", "winner")):
                 raise ValueError(f"复盘结果分叉：{game['replay']} 第 {i + 1} 步")
