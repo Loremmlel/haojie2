@@ -18,10 +18,11 @@ from training.tests.probe_gradients import batches, learner, load_games, read_ga
 class Trial(Replay):
     split_terminals = False
 
-    def __init__(self, cycle, full, short, divisor):
+    def __init__(self, cycle, full, short, divisor, *, spread=0):
         super().__init__()
         self.terminal_cycle = cycle
         self.full, self.short, self.divisor = full, short, divisor
+        self.spread = spread
 
     def terminal_limit(self, game):
         if self.short:
@@ -31,6 +32,8 @@ class Trial(Replay):
         return self.full
 
     def terminal_slots(self, size, population):
+        if self.spread:
+            return min(size // 4, population, max(2, (population + self.spread - 1) // self.spread))
         if self.divisor is None:
             return min(size // 4, population, 2 * ((population + 7) // 8))
         return min(size // 4, (population + self.divisor - 1) // self.divisor)
@@ -103,7 +106,7 @@ def validation(directory, split):
     # 每局每个 ply 取一条居中的命令，评估时先局内再逐局等权，所有方案使用完全相同的位置。
     states, labels = [], []
     for group, path in load_games(directory):
-        if group != split:
+        if group != split and not (split == "held" and group in ("dev", "test")):
             continue
         data = read_game(path)
         meta = data["metadata"]

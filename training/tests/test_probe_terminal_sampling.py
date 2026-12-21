@@ -11,6 +11,16 @@ def game(number, step, kind="full", count=8):
 
 
 class TerminalSamplingTests(unittest.TestCase):
+    def test_spread_rotates_more_games_at_fixed_supply(self):
+        rows = [game(i, 0, count=256) for i in range(17)]
+        report = analyze(rows, 0, 32)
+        four, six, eight = report["spread_rotation"]
+        self.assertEqual([r["draws_per_batch"] for r in (four, six, eight)], [5, 3, 3])
+        self.assertEqual(six["terminal_mass"], 3 / 16)
+        self.assertEqual(six["largest_share_p95"], 6 / 96)
+        self.assertEqual(six["pending"], 17 * 256 - 96)
+        self.assertEqual(report["split_rotation"][-1]["draws_per_batch"], 6)
+
     def test_split_respects_distinct_games_and_never_wraps_positions(self):
         rows = [game(1, 0, count=6), game(2, 0, "endgame", count=3)]
         report = analyze(rows, 0, 6)

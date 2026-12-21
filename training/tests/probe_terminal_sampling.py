@@ -57,7 +57,7 @@ def _coverage(games, recipe, seed):
             for n, v in totals.items()}
 
 
-def _rotate(games, start, end, full, short, divisor, floor=1, *, split=False):
+def _rotate(games, start, end, full, short, divisor, floor=1, *, split=False, spread=False):
     # 批量 32，普通在途池始终有可用样本，每批至多 8 个不同终局。
     arrivals, limits = defaultdict(list), {}
     for game, row in games.items():
@@ -78,7 +78,7 @@ def _rotate(games, start, end, full, short, divisor, floor=1, *, split=False):
             positions += games[game]["positions"]
         loads.append(positions)
         slots = (len(live) + divisor - 1) // divisor
-        count = min(8, len(live), slots * (2 if split else 1))
+        count = min(8, len(live), max(2, slots) if spread else slots * (2 if split else 1))
         covered += count > 0
         single += count == 1
         denominator = max(count, floor)
@@ -98,7 +98,7 @@ def _rotate(games, start, end, full, short, divisor, floor=1, *, split=False):
             weights.clear()
     short_games = [g for g in draws if games[g]["kind"] == "endgame"]
     return dict(full=full, endgame=short or 128, cap_endgame=short is not None, games_per_slot=divisor,
-                split=split, denominator_floor=floor, terminal_mass=total_weight / (end - start),
+                split=split, spread=spread, denominator_floor=floor, terminal_mass=total_weight / (end - start),
                 distinct_positions=sum(min(n, games[g]["positions"]) for g, n in draws.items()),
                 draws_per_batch=len(delays) / (end - start), coverage=covered / (end - start),
                 single_rate=single / covered, pending=sum(limits[g] - draws[g] for g in live),
@@ -142,6 +142,8 @@ def analyze(rows, start, end, *, version="v9.7", seed=71, lanes=64, resume_at=No
                            (256, 64, 8), (256, 64, 6), (128, None, 8, 4)]],
                 split_rotation=[_rotate(games, start, end, full_limit, short_limit, 8, floor, split=True)
                                 for full_limit, short_limit, floor in ((256, 256, 8), (288, 128, 8), (256, 256, 16))],
+                spread_rotation=[_rotate(games, start, end, 256, 256, divisor, 16, split=True, spread=True)
+                                 for divisor in (4, 6, 8)],
                 coverage={key: _coverage(full, recipe, seed) for key, recipe in RECIPES.items()})
 
 
