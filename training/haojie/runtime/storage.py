@@ -419,7 +419,7 @@ class Replay:
         game["chunks"].clear()
         game["bytes"] = 0
 
-    # 正式阶段把每个基础席位分给两盘。固定负载基准和旧版离线对照可保留原轮换。
+    # 单遍轮换只用于有在途补批的正式学习。固定负载基准和旧版对照保留原轮换。
     split_terminals = True
     terminal_reuse = 128
     truncated_reuse = 32
@@ -490,17 +490,20 @@ class Replay:
                         counts.append(counts[-1] + ends[-1] - ends[0])
             if self.terminals:
                 rest = [g for g in self.games if id(g) not in self.terminals]
-                if has_live or any(not g["metadata"]["game"].get("course") for g in rest):
-                    pool = rest
-                    slots = self.terminal_slots(size, len(self.terminals))
-                else:
-                    # 仅有终局或课程时仍能填批，耗尽前先各局取一次。
-                    slots = min(size, len(self.terminals))
-                # 有在途局才保证能持续补批。默认批量下每席拆两行，每行最多占终局项 1/16。
                 mixed = has_live and not course_fraction
                 split = mixed and self.split_terminals and size >= 32
+                population = len(self.terminals)
                 if split:
-                    slots = min(slots * 2, size // 4, len(self.terminals))
+                    # 默认批量每四局一席。小库存尽量跨两局，此后按单席递增。
+                    # 队尾接收新局和刚抽过的局，延长同局两次抽取的间隔。
+                    pool = rest
+                    slots = min(population, size // 4, max(2, (population * size + 127) // 128))
+                elif has_live or any(not g["metadata"]["game"].get("course") for g in rest):
+                    pool = rest
+                    slots = self.terminal_slots(size, population)
+                else:
+                    # 仅有终局或课程时仍能填批，耗尽前先各局取一次。
+                    slots = min(size, population)
                 rotation = list(islice(self.terminals.values(), slots))
                 if split:
                     for game in rotation:

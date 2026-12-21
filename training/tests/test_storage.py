@@ -322,8 +322,9 @@ class StorageTests(unittest.TestCase):
 
     def test_sparse_natural_results_limit_weight_and_reserve_distinct_games(self):
         for size, population, slots, weight in [
-            (32, 1, 1, .0625), (32, 2, 2, .125), (32, 8, 2, .125), (32, 9, 4, .25),
-            (32, 17, 6, .375), (32, 33, 8, .5), (16, 1, 1, .5), (8, 1, 1, 1.), (64, 1, 1, .0625),
+            (32, 1, 1, .0625), (32, 2, 2, .125), (32, 8, 2, .125), (32, 9, 3, .1875),
+            (32, 12, 3, .1875), (32, 13, 4, .25), (32, 29, 8, .5), (32, 99, 8, .5),
+            (16, 1, 1, .5), (8, 1, 1, 1.), (64, 1, 1, .0625), (64, 10, 5, .3125),
         ]:
             with self.subTest(size=size, slots=slots):
                 finished = [sample(GameBuffer(dict(id=i)), winner=1) for i in range(population)]
@@ -360,16 +361,16 @@ class StorageTests(unittest.TestCase):
                          [0, 1, 1, 2, 2, 3, 8])
         self.assertEqual(Replay.terminal_slots(64, 16), 4)
         replay.add(finished[0])
-        for i in range(6):
+        for i in range(7):
             batch = replay.batch(32, rng, balance=True)
             self.assertEqual([s.terminal_game for s in batch if s.terminal],
-                             [(6 * i + j) % 17 for j in range(6)])
+                             [(5 * i + j) % 17 for j in range(5)])
         # 队首耗尽时，后续席位不能错位到同局或在途局。
         batch = replay.batch(32, rng, balance=True)
-        self.assertEqual([s.terminal_game for s in batch if s.terminal], [2, 3, 4, 5, 6, 7])
+        self.assertEqual([s.terminal_game for s in batch if s.terminal], [1, 2, 3, 4, 5])
         self.assertNotIn(id(finished[2]), replay.terminals)
         self.assertEqual([s.terminal_game for s in replay.batch(32, rng, balance=True)
-                          if s.terminal], [8, 9, 10, 11])
+                          if s.terminal], [6, 7, 8, 9])
         self.assertEqual(replay.bytes, sum(g["bytes"] for g in replay.games))
 
     def test_single_pass_tracks_unseen_rows_through_eviction(self):
@@ -403,7 +404,7 @@ class StorageTests(unittest.TestCase):
         short = sample(GameBuffer(dict(id=4, endgame=True)), winner=1)
         live = sample(GameBuffer(dict(id=100)))
         recipe = TRIALS["split16"]
-        trial = Trial(*recipe[:4])
+        trial = Trial(*recipe[:4], spread=4)
         for archived in copy.deepcopy([live, short, game]):
             trial.add(archived)
         replay = Replay(games=[live, short, game])
@@ -419,6 +420,36 @@ class StorageTests(unittest.TestCase):
         self.assertEqual(len(versions), 256)
         self.assertFalse(replay.terminals)
         self.assertEqual(replay.contributions["terminal"]["positions"], 257)
+        self.assertEqual(rng.bit_generator.state, ref.bit_generator.state)
+
+    def test_spread_window_bounds_per_game_weight_without_new_random_draws(self):
+        from training.tests.probe_value_ablation import Trial
+
+        source = [sample(GameBuffer(dict(id=100)))]
+        for i in range(17):
+            writer = GameBuffer(dict(id=i))
+            for step in range(12):
+                writer.sample(empty_bundle(), [], 1, step + 1, version=i * 12 + step)
+                writer.transition(dict(ply=step + 1, winner=2 if step == 11 else None, metrics=[0.] * 4))
+            source.append(writer.flush())
+        probe = Trial("GCLG", 256, 256, None, spread=4)
+        for game in copy.deepcopy(source):
+            probe.add(game)
+        replay = Replay(games=source)
+        rng, ref = np.random.default_rng(20), np.random.default_rng(20)
+        counts = [0] * 17
+        seen = set()
+        for _ in range(32):
+            batch = replay.batch(32, rng, balance=True)
+            other = probe.batch(32, ref, balance=True)
+            self.assertEqual([s.version for s in batch], [s.version for s in other])
+            self.assertEqual(len({s.terminal_game for s in batch if s.terminal}), 5)
+            for row in batch[:5]:
+                self.assertEqual(row.value_weight, 5 / 16)
+                counts[row.terminal_game] += 1
+                seen.add(row.version)
+        self.assertEqual(len(seen), 160)
+        self.assertEqual((min(counts), max(counts)), (9, 10))
         self.assertEqual(rng.bit_generator.state, ref.bit_generator.state)
 
     def test_replay_draws_do_not_advance_game_rng(self):
@@ -804,7 +835,7 @@ class StorageTests(unittest.TestCase):
             path = Path(tmp) / "checkpoint.pt"
             a = torch.load(path, map_location="cpu", weights_only=False)
             self.assertEqual(a["stats"]["updates"], 2)
-            self.assertEqual(a["training_version"], "v9.9")
+            self.assertEqual(a["training_version"], "v9.10")
             self.assertEqual(a["default_inference_model_limit"], 24)
             self.assertEqual(Config.from_checkpoint(a).inference_model_limit, 16)
             self.assertEqual(json.loads((Path(tmp) / "status.json").read_bytes())["default_inference_model_limit"], 24)

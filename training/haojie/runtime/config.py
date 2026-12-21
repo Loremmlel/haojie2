@@ -24,7 +24,7 @@ def cpu_limit():
 
 
 CHECKPOINT_FORMAT = "haojie-selfplay-training-v9"
-TRAINING_VERSION = "v9.9"
+TRAINING_VERSION = "v9.10"
 DEFAULT_SAVE_SECONDS = 600
 
 
