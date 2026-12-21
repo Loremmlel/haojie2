@@ -284,12 +284,11 @@ impl Lane {
             #[cfg(feature = "search-probe")]
             if self.config.audit
                 && !evaluation
+                && !self.config.training_batches
                 && self.game["opponent"] == "self"
                 && self.game["endgame"] == true
-                && !self.game["inner_rng"].is_null()
             {
-                self.search.as_mut().unwrap().inner_rng =
-                    Some(Random::from_value(&self.game["inner_rng"])?);
+                self.search.as_mut().unwrap().configure_probe(&self.game)?;
             }
         }
         let search = self.search.as_mut().unwrap();

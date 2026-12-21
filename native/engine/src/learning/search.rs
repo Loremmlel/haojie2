@@ -1,6 +1,8 @@
 //! 公开信息上的完整命令搜索。在条件策略前缀上按需展开 Gumbel 排名。
 mod decision;
 mod deployment;
+#[cfg(feature = "search-probe")]
+mod probe;
 mod repetition;
 mod tree;
 use super::{
@@ -595,7 +597,9 @@ impl RootScenarios {
 
 pub struct Search {
     #[cfg(feature = "search-probe")]
-    pub(super) inner_rng: Option<Random>,
+    inner_rng: Option<Random>,
+    #[cfg(feature = "search-probe")]
+    probe: Option<probe::Probe>,
     warmup: bool,
     tactics: super::decoder::Tactics,
     proposals: Vec<Vec<usize>>,
@@ -643,6 +647,8 @@ impl Search {
         Self {
             #[cfg(feature = "search-probe")]
             inner_rng: None,
+            #[cfg(feature = "search-probe")]
+            probe: None,
             warmup: false,
             tactics: Default::default(),
             proposals: vec![],
@@ -1083,9 +1089,14 @@ impl Search {
                     {
                         self.review = node.review_conflict(pair, stop);
                     }
+                    let extra = self.completed.checked_sub(self.budget);
+                    #[cfg(feature = "search-probe")]
+                    let extra =
+                        extra.filter(|&n| self.probe.as_ref().is_none_or(|p| n < p.review_limit));
                     if let Some(review) = &mut self.review
                         && !review.resolved(node)
-                        && let Some(i) = review.next(self.completed - self.budget)
+                        && let Some(extra) = extra
+                        && let Some(i) = review.next(extra)
                     {
                         self.descend(host, rng, history, i)?;
                         continue;
@@ -1234,6 +1245,14 @@ impl Search {
         self.path.push((parent, choice));
         let edge = &self.nodes[parent].edges[choice];
         if parent == 0 {
+            #[cfg(feature = "search-probe")]
+            if let Some(probe) = &mut self.probe {
+                let extra = self
+                    .review
+                    .as_ref()
+                    .and(self.completed.checked_sub(self.budget));
+                probe.begin(choice, extra, &mut self.inner_rng)?;
+            }
             // 逐轮减半首次顺序走过所有根边。只配对首遍，绝不混入继承访问或晋级后的额外模拟。
             self.deployment.active = choice == self.completed
                 && self.learning
@@ -1264,7 +1283,14 @@ impl Search {
                     let seed = self
                         .deployment
                         .seed(self.path.len() - 2, rng.simulation_seed());
-                    host.transition(id, &edge.command, &edge.key, seed)?
+                    #[cfg(feature = "search-probe")]
+                    let seed = self.probe.as_mut().map_or(seed, |probe| probe.seed(seed));
+                    let sampled = host.transition(id, &edge.command, &edge.key, seed)?;
+                    #[cfg(feature = "search-probe")]
+                    if let Some(probe) = &mut self.probe {
+                        probe.observe(sampled.1);
+                    }
+                    sampled
                 }
             }
         };
@@ -1406,6 +1432,14 @@ impl Search {
             })
         } else {
             serde_json::Value::Null
+        };
+        #[cfg(feature = "search-probe")]
+        let audit = if self.audit && self.probe.is_some() {
+            let mut audit = audit;
+            audit["scenario_probe"] = true.into();
+            audit
+        } else {
+            audit
         };
         Progress::Done(Box::new(SearchResult {
             policy_quality,
