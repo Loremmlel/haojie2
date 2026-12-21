@@ -1,6 +1,6 @@
 # 普通局纯自对弈训练
 
-v9.9 训练使用 v9.6 搜索，沿用 `entity-wdl-v9.3` 的 256×6×8 主干，共 5,164,898 个参数。GPU 每次状态推理输出 WDL、66 列实体表示和 32 列记录表示。Rust 使用同版本冻结策略头展开完整命令，在搜索边界校准网络估值。训练复用已有深搜回传改进多步在途目标，真终局按库存跨局轮转并[限制稀疏真值的单行权重](../docs/ai/TRAINING.md#终局回放)。新建可用 `--width 384 --layers 6 --heads 8` 切换架构，续训沿用保存的主干配置。
+v9.10 训练使用 v9.6 搜索，沿用 `entity-wdl-v9.3` 的 256×6×8 主干，共 5,164,898 个参数。GPU 每次状态推理输出 WDL、66 列实体表示和 32 列记录表示。Rust 使用同版本冻结策略头展开完整命令，在搜索边界校准网络估值。训练复用已有深搜回传改进多步在途目标，真终局按库存跨局轮转并[限制稀疏真值的单行权重](../docs/ai/TRAINING.md#终局回放)。新建可用 `--width 384 --layers 6 --heads 8` 切换架构，续训沿用保存的主干配置。
 
 ## 安装
 
@@ -33,7 +33,7 @@ training/.venv/Scripts/python.exe -B -m training.haojie run --directory artifact
 training/.venv/Scripts/python.exe -B -m training.haojie web --port 8765
 ```
 
-`--resume` 保留原有有效 FP32 主权重、AdamW 步数和动量、冻结版本、在途局面、随机流与预算签。跨搜索版本或修改叶估值温度时重新累计树统计、回传和价值监控，原始诊断日志保留。v9.7 和 v9.8 同温升级保留树、回传和价值监控。v9.6 同温升级保留树与回传，仅重开在途诊断、清理不可比的旧目标误差。回放从空池积累，建局与回放使用独立随机流。首次正常保存写入 `training_version=v9.9` 和 `search_version=v9.6`。已开始的根保留原深度，新根采用调整后的深度。`--init-weights` 用于只继承网络参数的新训练。
+`--resume` 保留原有有效 FP32 主权重、AdamW 步数和动量、冻结版本、在途局面、随机流与预算签。跨搜索版本或修改叶估值温度时重新累计树统计、回传和价值监控，原始诊断日志保留。v9.7、v9.8 和 v9.9 同温升级保留树、回传和价值监控。v9.6 同温升级保留树与回传，仅重开在途诊断、清理不可比的旧目标误差。回放从空池积累，建局与回放使用独立随机流。首次正常保存写入 `training_version=v9.10` 和 `search_version=v9.6`。已开始的根保留原深度，新根采用调整后的深度。`--init-weights` 用于只继承网络参数的新训练。
 
 训练自动按版本和实体数合批，在同轮筛选时预取已确定的下一席，大批冻结推理复用主图桶。原有 8 线程 × 8 局配置可直接继续。在训练台“推理与评测”查看最近窗口的平均批量、冻结小批占比和同轮预取次数。调整并发时比较样本和策略位置吞吐，同时留意进程私有内存。见[v9.4.3 合批与预取对照](../docs/ai/history/INFERENCE.md#v943-实体合批与同轮预取)。
 
@@ -85,6 +85,8 @@ try {
     if ($LASTEXITCODE) { throw '诊断库构建失败' }
     $env:HAOJIE_ENGINE = Join-Path $probe.FullName 'release/haojie_native.dll'
     training/.venv/Scripts/python.exe -B -m training.tests.probe_search --directory artifacts/selfplay-v9 --noise
+    # 选择已完成的镜像轮次。下例为第 27 至 29 轮。
+    training/.venv/Scripts/python.exe -B -m training.tests.probe_search --directory artifacts/selfplay-v9 --sweep 27 29
 } finally {
     $env:HAOJIE_ENGINE = $previous
     Remove-Item -LiteralPath $probe.FullName -Recurse
@@ -93,7 +95,7 @@ try {
 
 ### 固定对手、落点与价值诊断
 
-前两项使用原生库和独立权重副本，固定同代网络并另留评测种子。其余探针只读日志，结果输出到终端。下面的步数示例来自[回放和校准对照](../docs/ai/history/REPLAY-CALIBRATION.md)，用于新一轮时按实际连续分支调整。
+对局、部署与棋谱复盘使用原生库和独立权重副本。日志统计不启动训练。下面的步数示例来自[回放和校准对照](../docs/ai/history/REPLAY-CALIBRATION.md)，用于新一轮时按实际连续分支调整。
 
 ```powershell
 training/.venv/Scripts/python.exe -B -m training.tests.probe_pairs --reference reference.pt --candidates a.pt b.pt --seeds 497023 821093 --device cpu --seconds 3600
@@ -112,6 +114,8 @@ training/.venv/Scripts/python.exe -B -m training.tests.probe_calibration --direc
 - `probe_calibration` 按时间留出整局，分别报告原始 V、胜分温度变换、实际深搜 Q 与多步目标代理。默认在切分处排除 64 个在途局号，可用 `--lanes` 调整。
 - `probe_terminal_sampling` 重放终局到达。用 `probe_value_batches` 在新目录采集冻结轨迹后，可用 `probe_gradients` 分解梯度、`probe_value_ablation` 在内存对照更新、`probe_value_head` 检验价值头。见[复现实验](../docs/ai/history/VALUE-SUPERVISION.md#复现)。
 - `probe_reversals` 核对高置信判反和搜索反向纠错。`probe_weight_average` 用同一批历史换边对比较原权重、四份均值和窗口内指数平均。见 [v9.9 对照及复现](../docs/ai/history/GRADIENT-AND-REPLAY.md)。
+- `probe_weight_average --drift` 按实际行动阶段报告各份权重与四份窗口的误差、极端置信度、判反次数及配对标准误。`probe_stability` 使用冻结轨迹和完整 AdamW 副本对照终局跨度、价值头步长和在途校准，不写回训练。见[固定棋谱与回放实验](../docs/ai/history/VALUE-DRIFT.md)。
+- `probe_deployment --ablation --rollouts 1` 对照条件监督、扩宽读出和候选交叉注意力。`--include-top` 保留原先验首选。`probe_search --sweep` 需要以当前源码单独构建上述诊断库，比较同根预算、随机场景和决赛复核。见[搜索与部署实验](../docs/ai/history/SEARCH-SAMPLING.md)。
 
 ### 流水线基准
 
