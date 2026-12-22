@@ -94,11 +94,13 @@ def fork_value(value):
 
 
 @torch.no_grad()
-def paired_returns(net, head, root, commands, tapes):
+def paired_returns(net, head, root, commands, tapes, *, on_boundary=None):
     """从同一公开根走到下一己方回合。每个情景各落点共用同序命令的模拟种子。"""
     actor, boundary = root.info["actor"], root.info["ply"] + 2
     paths = {(j, i): root.advance(c, tape[0])
              for j, tape in enumerate(tapes) for i, c in enumerate(commands)}
+    # 初始轨迹只用于离线读取部署后与边界的公开身份，不参与动作或估值计算。
+    starts = paths if on_boundary is not None else None
     scores = np.empty((len(tapes), len(commands)))
     short = np.full_like(scores, np.nan)
     decisions = np.ones_like(scores, dtype=np.int32)
@@ -110,10 +112,14 @@ def paired_returns(net, head, root, commands, tapes):
                 pending[key] = pos
             else:
                 scores[key] = 0. if winner == "draw" else (1. if winner == actor else -1.)
+                if starts is not None:
+                    on_boundary(key, starts[key], pos)
         paths = {}
         for (key, pos), (context, v, _) in zip(pending.items(), forward(net, pending.values()), strict=True):
             if pos.info["ply"] >= boundary:
                 scores[key] = perspective(fork_value(v), actor, pos.info["actor"])
+                if starts is not None:
+                    on_boundary(key, starts[key], pos)
             elif step == tapes.shape[1]:
                 return None
             else:
