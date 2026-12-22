@@ -370,6 +370,13 @@ function choices(
           owner = decisionOwner(s);
         if (step.relation === 'friend' && side !== owner) return false;
         if (step.relation === 'enemy' && side === owner) return false;
+        // 虹吸持续到断线。手工 AI 只扣敌方基地、只给己方基地回血。
+        if (
+          !t.unit &&
+          a.id.startsWith('siphon') &&
+          (step.field === 'secondId') !== (side === owner)
+        )
+          return false;
         if (c.sacrificeIds?.includes(t.id) || c.targetId === t.id) return false;
         if (
           step.field === 'sacrificeIds' &&

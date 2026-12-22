@@ -295,6 +295,13 @@ fn choices(
                 {
                     return false;
                 }
+                // 虹吸持续到断线。手工 AI 只扣敌方基地、只给己方基地回血。
+                if t.unit.is_none()
+                    && id == "siphon"
+                    && (step.field == "secondId") != (side == owner)
+                {
+                    return false;
+                }
                 if cmd
                     .sacrifice_ids
                     .as_ref()

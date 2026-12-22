@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { isDeepStrictEqual } from 'node:util';
 import {
   CATALOG,
   SYNTHESIS_RECIPES,
@@ -12,6 +13,8 @@ import {
   type GameState,
 } from '../../src/engine';
 import { targets } from '../../src/engine/core/geometry';
+import { completeFixtures } from '../../scripts/native/engine/fixtures/phases';
+import { decoderTree } from '../../src/ai/classic/decoder';
 import { hitDistance } from '../../src/ai/evaluation/spatial';
 import { analyzePayload, attackPressure, hitPackets } from '../../src/ai/evaluation/threats';
 import { imagined, observe } from '../../src/ai/observation';
@@ -28,6 +31,24 @@ import { add, card, fixture } from '../helpers';
 const levels: Difficulty[] = ['easy', 'medium', 'hard', 'extreme'];
 const options = (s: GameState, d: Difficulty) =>
   candidateGroups(imagined(observe(s)), d).flatMap((g) => g.commands);
+
+test('虹吸的基地方向只在手工 AI 候选中筛选，玩家与神经解码保留双向合法操作', () => {
+  const cases = completeFixtures().filter((f) => f.name.startsWith('complete-siphon-base-'));
+  assert.equal(cases.length, 2);
+  for (const { job } of cases) {
+    const { state, probes } = job;
+    const tree = decoderTree(observe(state));
+    for (const command of probes) {
+      assert.ok(isLegal(state, command));
+      assert.ok(tree.some((node) => node.leaf && isDeepStrictEqual(node.command, command)));
+    }
+    for (const level of levels) {
+      const links = options(state, level).filter((c) => c.secondId);
+      assert.ok(links.every((c) => c.targetId !== 'base-1' && c.secondId !== 'base-2'));
+      assert.ok(links.some((c) => c.targetId === 'base-2' || c.secondId === 'base-1'));
+    }
+  }
+});
 
 test('延迟落点评分与单目标续招等价于全量生成，零攻棋子仅在敌基地有己方标记时攻击基地', () => {
   const s = fixture();

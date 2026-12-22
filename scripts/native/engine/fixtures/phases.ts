@@ -66,6 +66,19 @@ export function completeFixtures(): { name: string; job: Job }[] {
       ]);
     }
   }
+  for (const side of [1, 2] as const) {
+    const s = fixture(),
+      y = side === 1 ? 3 : 11,
+      mage = add(s, 'u14', 1, 5, y),
+      ally = add(s, 26, 1, 4, y);
+    ally.hp = 5;
+    s.bases[side] = 20;
+    const base = `base-${side}`;
+    push(`siphon-base-${side}`, s, [
+      { type: 'skill', unitId: mage.id, targetId: base, secondId: ally.id },
+      { type: 'skill', unitId: mage.id, targetId: ally.id, secondId: base },
+    ]);
+  }
   {
     const s = fixture(),
       healer = add(s, 'u21', 1, 4, 6),
