@@ -28,6 +28,19 @@ SPIKE_NORM = GRADIENT_LIMIT * 10
 SMALL_FROZEN_BATCH = 3
 
 
+def unit_objective(errors, valid, sides, attacks):
+    """等权合并逐单位均值和单位、可攻击关系的联合均值。"""
+    base = (errors * valid).sum(-1) / valid.sum(-1).clamp_min(1)
+    # 只计有未来标签的在场来源和目标，排除友疗、基地、中立单位和反应快照。
+    sources = valid & (sides > 0)
+    hits = ((attacks != 0) & sources.unsqueeze(-1)).sum(1, dtype=torch.float32)
+    # 每条边只追加一次目标单位的真实误差，局面内归一。孤立的一条边不会独占半份梯度。
+    weights = valid + hits * (valid & (sides < 0))
+    combined = (errors * weights).sum(-1) / weights.sum(-1).clamp_min(1)
+    count = valid.any(-1).sum().clamp_min(1)
+    return (base.sum() / count + combined.sum() / count) * .5
+
+
 class LearningMetrics:
     """设备线程按完成的更新累计。只保留本次状态区间见到的终局编号。"""
 
@@ -549,9 +562,7 @@ class Compute(Inference):
                 survival = F.binary_cross_entropy_with_logits(
                     pred[..., 0], unit_labels[..., 0].clamp_min(0), reduction="none")
                 hp = F.smooth_l1_loss(pred[..., 1].sigmoid(), unit_labels[..., 1], reduction="none")
-                # 先在局面内归一，克隆军团等高密度局面不额外放大整批梯度。
-                per_row = ((survival + hp) * valid).sum(-1) / valid.sum(-1).clamp_min(1)
-                unit_loss = per_row.sum() / valid.any(-1).sum().clamp_min(1)
+                unit_loss = unit_objective(survival + hp, valid, tensors[0][..., 2], tensors[7][..., 7])
             loss = policy_loss - POLICY_ENTROPY * policy_entropy + value_loss + 0.2 * aux_loss + 0.1 * unit_loss
         return loss, dict(
             policy=policy_loss, value=value_loss, auxiliary=aux_loss, terminal=true_loss,

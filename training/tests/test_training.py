@@ -10,6 +10,7 @@ import torch
 from training.haojie.native import ACTION_FEATURES, Environment, FrozenHead
 from training.haojie.model import Network
 from training.haojie.runtime.opponents import Opponents
+from training.haojie.runtime.compute import unit_objective
 from training.haojie.runtime.config import Config
 from training.haojie.runtime.storage import TrainingSample
 from training.haojie.runtime.trainer import Trainer
@@ -20,6 +21,22 @@ from training.tests.helpers import empty_bundle, make_compute, tiny_config, tiny
 class TrainingTests(unittest.TestCase):
     def setUp(self):
         torch.set_num_threads(1)
+
+    def test_unit_objective_balances_board_and_current_attacks(self):
+        # 首行有两名攻击者，目标分别被两人和一人覆盖。次行无攻击，末行全部无标签。
+        valid = torch.tensor([[1, 1, 1, 1, 0], [1, 0, 0, 0, 0], [0]*5], dtype=torch.bool)
+        sides = torch.tensor([[1, 1, -1, -1, -1]]*3)
+        attacks = torch.zeros(3, 5, 5, dtype=torch.bfloat16)
+        attacks[0, :2, 2] = attacks[0, 0, 3] = 1
+        attacks[0, 0, 1] = attacks[0, 0, 4] = attacks[0, 3, 2] = 1
+        attacks[1:, :, :] = 1
+        error = torch.ones(3, 5, requires_grad=True)
+        loss = unit_objective(error, valid, sides, attacks)
+        self.assertEqual(float(loss.detach()), 1.)
+        loss.backward()
+        expected = torch.tensor([[1/16+1/28, 1/16+1/28, 1/16+3/28, 1/16+2/28, 0.],
+                                 [.5, 0, 0, 0, 0], [0]*5])
+        torch.testing.assert_close(error.grad, expected)
 
     def test_more_active_versions_than_slots_do_not_rebuild_networks(self):
         cfg = tiny_trainer_config(width=16, inference_model_limit=3)
