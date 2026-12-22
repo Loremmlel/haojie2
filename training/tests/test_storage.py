@@ -820,6 +820,15 @@ class StorageTests(unittest.TestCase):
         np.testing.assert_array_equal(got[[3,5]], [[1, .25], [0, 0]])
         self.assertTrue((got[[0,1,2,4,6,7]] == -1).all())
 
+    def test_conversion_counts_as_loss_for_the_original_side(self):
+        writer = GameBuffer(dict(id=4))
+        writer.sample(empty_bundle(5), [], 1, 5, unit_ids=["1:u62", "2:u45"])
+        writer.transition(dict(ply=6, metrics=[0]*4, winner=None, unit_hp={"1:u62": 1.}))
+        writer.transition(dict(ply=7, metrics=[0]*4, winner=None,
+                               unit_hp={"2:u62": 91/111, "2:u45": 1.}))
+        row = Replay(games=[writer.flush()]).batch(1, np.random.default_rng(4))[0]
+        np.testing.assert_array_equal(row.unit_targets[3:], [[0., 0.], [1., 1.]])
+
     def test_v9_checkpoint_resume_restores_fp32_and_starts_with_empty_replay(self):
         record = GameBuffer(dict(id=7)).flush()
         record["metadata"]["format"] = "entity-wdl-v8"
@@ -835,7 +844,7 @@ class StorageTests(unittest.TestCase):
             path = Path(tmp) / "checkpoint.pt"
             a = torch.load(path, map_location="cpu", weights_only=False)
             self.assertEqual(a["stats"]["updates"], 2)
-            self.assertEqual(a["training_version"], "v9.10")
+            self.assertEqual(a["training_version"], "v9.11")
             self.assertEqual(a["default_inference_model_limit"], 24)
             self.assertEqual(Config.from_checkpoint(a).inference_model_limit, 16)
             self.assertEqual(json.loads((Path(tmp) / "status.json").read_bytes())["default_inference_model_limit"], 24)

@@ -169,7 +169,7 @@ class GameBuffer:
                 raise ValueError("短展不允许写入策略标签")
             if not self.game.get("warmup"):
                 self.metadata["fast"] = self.metadata.get("fast", 0) + 1
-        # 整局共用稳定编号，死亡后同类新单位或复活新身份都不会继承旧标签。
+        # 原生键绑定阵营和棋子身份。策反易主、死亡或同类新召唤都不继承原阵营的留存标签。
         keys = self.metadata["unit_keys"]
         units = np.zeros(len(bundle[0]), np.int32)
         for row, uid in enumerate(unit_ids, 3):

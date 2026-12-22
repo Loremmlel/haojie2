@@ -18,6 +18,11 @@ use std::sync::atomic::Ordering;
 
 type LearningSample = (Info, Arc<Bundle>, Vec<Supervision>, i64);
 
+// 策反保留棋子 ID。辅助监督跟踪原阵营的留存，身份仅交给回放，不进入网络或搜索。
+fn retention_key(u: &crate::model::Unit) -> Option<String> {
+    (u.side() != 0 && u.live()).then(|| format!("{}:{}", u.owner, u.id))
+}
+
 fn policy_arrays(arrays: &mut Vec<Array>, bundle: &Bundle, labels: &[Supervision]) -> Value {
     let start = arrays.len();
     arrays.extend(Array::bundle(bundle));
@@ -370,7 +375,7 @@ impl Lane {
                 .public_state()
                 .units
                 .iter()
-                .map(|u| (u.side() != 0 && u.live()).then(|| u.id.to_string()))
+                .map(retention_key)
                 .collect::<Vec<_>>()
         });
         let key_decision = critical(self.host.public_state(), &self.host.catalog);
@@ -455,8 +460,7 @@ impl Lane {
                 .public_state()
                 .units
                 .iter()
-                .filter(|u| u.side() != 0 && u.live())
-                .map(|u| (u.id.as_str(), (u.hp / u.max_hp.max(1.)).clamp(0., 1.)))
+                .filter_map(|u| Some((retention_key(u)?, (u.hp / u.max_hp.max(1.)).clamp(0., 1.))))
                 .collect();
             metadata["info"]["unit_hp"] = json!(hp);
         }
@@ -512,6 +516,21 @@ impl Lane {
 mod tests {
     use super::*;
     use crate::learning::{ffi::TransitionOrigin, random::testing};
+
+    #[test]
+    fn retention_tracks_side_without_changing_game_identity() {
+        let (catalog, mut s) = crate::runtime::play_state(73);
+        crate::runtime::place_unit(&mut s, "5", 1, 5., 2., "u62", &catalog);
+        let unit = s.unit_mut("u62").unwrap();
+        let before = retention_key(unit).unwrap();
+        unit.hp = 91.;
+        assert_eq!(retention_key(unit).as_ref(), Some(&before));
+        unit.owner = 2;
+        assert_ne!(retention_key(unit).unwrap(), before);
+        assert_eq!(unit.id.as_str(), "u62");
+        unit.hp = 0.;
+        assert_eq!(retention_key(unit), None);
+    }
 
     #[test]
     fn early_training_redistributes_only_local_search() {
