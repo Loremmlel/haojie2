@@ -5,20 +5,88 @@ from __future__ import annotations
 import os
 from pathlib import Path
 import shutil
+import stat
 import sys
 import threading
 
 
-def atomic_copy(src: Path, dst: Path) -> None:
+def atomic_copy(src: Path | bytes, dst: Path) -> None:
     dst.parent.mkdir(parents=True, exist_ok=True)
     tmp = dst.with_name(dst.name + ".incoming")
-    with src.open("rb") as fin, tmp.open("wb") as fout:
-        shutil.copyfileobj(fin, fout, 4 * 1024 * 1024)
+    if isinstance(src, bytes):
+        tmp.write_bytes(src)
+    else:
+        with src.open("rb") as fin, tmp.open("wb") as fout:
+            shutil.copyfileobj(fin, fout, 4 * 1024 * 1024)
     os.replace(tmp, dst)
 
 
+def evaluation_files(directory: Path, synced=None, *, missing_at=None):
+    """按棋谱、账本、轮次状态、总状态的顺序交付评测记录。冻结权重和进程文件留在本机。"""
+
+    def snapshot(path):
+        try:
+            st = path.lstat()
+        except FileNotFoundError:
+            return None
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        name = path.relative_to(directory).as_posix()
+        if missing_at is not None and (missing_at / name).exists():
+            return None
+        signature = (st.st_mtime_ns, st.st_size)
+        if synced is not None and synced.get(name) == signature:
+            return None
+        source = path
+        if path.name == "status.json":
+            source = path.read_bytes()
+        elif path.name == "results.jsonl":
+            data = path.read_bytes()
+            # 每局追加一行并刷新，只备份已写完的行。
+            source = data[: data.rfind(b"\n") + 1]
+        return name, source, signature
+
+    for folder in ("evaluations", "history-evaluations"):
+        root = directory / folder
+        if root.is_symlink() or not root.is_dir():
+            continue
+        # 评测先发布棋谱，再追加账本，最后更新状态。逆序取快照，避免状态引用尚未备份的结果。
+        latest = snapshot(root / "status.json")
+        for job in sorted(root.glob("round-*")):
+            if job.is_symlink() or not job.is_dir():
+                continue
+            status = snapshot(job / "status.json")
+            results = snapshot(job / "results.jsonl")
+            for path in (job / "round.json", *job.glob("*.jsonl.gz")):
+                if entry := snapshot(path):
+                    yield entry
+            if results:
+                yield results
+            if status:
+                yield status
+        if latest:
+            yield latest
+
+
+def _copy_evaluations(src, dst, synced=None, *, missing_only=False):
+    if src == dst:
+        return False
+    changed = False
+    for name, source, signature in evaluation_files(src, synced, missing_at=dst if missing_only else None):
+        target = dst / name
+        if target.parent.is_symlink() or target.parent.parent.is_symlink():
+            raise OSError(f"评测目录不能是符号链接：{target}")
+        # 已发布的棋谱和清单不再变动，重新开训时不重复上传。
+        if isinstance(source, bytes) or not target.is_file():
+            atomic_copy(source, target)
+            changed = True
+        if synced is not None:
+            synced[name] = signature
+    return changed
+
+
 class DriveBackupMirror:
-    """将本地 NVMe 上的完整检查点、归档权重与日志异步镜像回持久目录。"""
+    """将本地 NVMe 上的检查点、归档权重、日志和评测记录异步镜像回持久目录。"""
 
     LOGS = ("status.json", "learning.jsonl", "value-monitor.jsonl")
 
@@ -52,6 +120,7 @@ class DriveBackupMirror:
             and dst_ckpt.exists()
             and dst_ckpt.stat().st_mtime_ns >= src_ckpt.stat().st_mtime_ns
         ):
+            _copy_evaluations(backup_dir, work_dir, missing_only=True)
             return True
         work_dir.mkdir(parents=True, exist_ok=True)
         src_models = backup_dir / "models"
@@ -66,6 +135,7 @@ class DriveBackupMirror:
             src_log = backup_dir / name
             if src_log.exists():
                 atomic_copy(src_log, work_dir / name)
+        _copy_evaluations(backup_dir, work_dir)
         if src_ckpt.exists():
             atomic_copy(src_ckpt, dst_ckpt)
             return True
@@ -85,7 +155,11 @@ class DriveBackupMirror:
             if not ((entry / "checkpoint.pt").is_file() or (entry / "status.json").is_file()):
                 continue
             target = work_root / entry.name
-            if not (target / "checkpoint.pt").is_file() and DriveBackupMirror.restore(entry, target):
+            if target.is_symlink():
+                continue
+            if (target / "checkpoint.pt").is_file():
+                _copy_evaluations(entry, target, missing_only=True)
+            elif DriveBackupMirror.restore(entry, target):
                 restored.append(entry.name)
         return restored
 
@@ -124,6 +198,8 @@ class DriveBackupMirror:
                     atomic_copy(ckpt, self.backup_dir / "checkpoint.pt")
                     self._synced_ckpt_mtime = mtime
                     changed = True
+            if _copy_evaluations(self.work_dir, self.backup_dir, self._synced_logs):
+                changed = True
             if changed:
                 self.sync_count += 1
             self.last_error = None
