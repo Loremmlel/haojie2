@@ -25,7 +25,7 @@ def recent_restarts(path):
 
 
 def _check_device(path, config, result):
-    # 在一次性进程内走正式恢复校验。既不创建训练池，也不将 CUDA 上下文留在控制台。
+    # 在一次性进程内走正式恢复校验，不创建训练池或将 GPU 上下文留在控制台。
     try:
         from ..runtime.memory_guard import MemoryGuard, limit_process, reason, sample
 
@@ -34,18 +34,12 @@ def _check_device(path, config, result):
         error = reason(sample(), limits.limit, limits.reserve)
         if error:
             raise RuntimeError(error)
-        import torch
+        from ..backends.pytorch import check_device
         from ..runtime.config import Config
         from ..runtime.trainer import Trainer
 
         trainer = Trainer(path, Config(**config), resume=True)
-        if not torch.cuda.is_available():
-            raise RuntimeError("CUDA 设备不可用")
-        x = torch.ones((32, 32), device="cuda", dtype=torch.bfloat16)
-        product = x @ x
-        torch.cuda.synchronize()
-        if not (product == 32).all().item():
-            raise RuntimeError("BF16 矩阵乘法结果异常")
+        check_device()
         error = reason(sample(), limits.limit, limits.reserve)
         if error:
             raise RuntimeError(error)
@@ -73,10 +67,10 @@ def probe(path, config, cancel):
             if cancelled(path, cancel):
                 return None
             if time.monotonic() >= deadline:
-                raise TimeoutError("CUDA 探测进程超时")
+                raise TimeoutError("GPU 探测进程超时")
             child.join(.2)
         if child.exitcode or not reader.poll():
-            raise RuntimeError(f"CUDA 探测进程异常退出（代码 {child.exitcode}）")
+            raise RuntimeError(f"GPU 探测进程异常退出（代码 {child.exitcode}）")
         report = reader.recv()
         if "error" in report:
             raise RuntimeError(report["error"])

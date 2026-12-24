@@ -17,8 +17,9 @@ from .settings import defaults, validate
 from . import recovery
 from ..runtime.backup import DriveBackupMirror
 from ..runtime.evaluation import read_evaluation
-from ..runtime.config import HOT_FIELDS, resume_settings
-from ..runtime.memory_guard import sample
+from ..backends import cuda, rocm
+from ..runtime.config import HOT_FIELDS, cpu_limit, resume_settings
+from ..runtime.memory_guard import host_memory_bytes, sample
 from ..runtime.presets import (
     PROFILE_CHOICES,
     detect_hardware,
@@ -57,6 +58,7 @@ class Controller:
         self.lock = threading.RLock()
         self.process = None
         self.trainer_pid = None
+        self.gpu_sampler = None
         self.reader = None
         self.name = None
         self.config = dict(self.base_defaults)
@@ -202,8 +204,8 @@ class Controller:
                 sequence=self.sequence,
                 logs=list(self.logs),
                 runs=self.runs(),
-                cpu_count=psutil.cpu_count(),
-                memory_gib=round(psutil.virtual_memory().total / 1024**3, 1),
+                cpu_count=cpu_limit(),
+                memory_gib=round(host_memory_bytes() / 1024**3, 1),
             )
         # 评测进度只在轮询时读取，不占控制锁，也不影响已下发命令的回执。
         if include_evaluation:
@@ -345,6 +347,7 @@ class Controller:
         self._start_mirror(name)
         self.process, self.name, self.config = process, name, config
         self.trainer_pid = None
+        self.gpu_sampler = None
         self.state, self.message = "starting", "正在加载训练环境和模型…"
         self.logs.append(
             datetime.now().strftime("%H:%M:%S ")
@@ -377,6 +380,12 @@ class Controller:
                     continue
                 if data.get("event") == "started":
                     self.trainer_pid = data.get("pid")
+                    driver = data.get("backend")
+                    self.gpu_sampler = {"cuda": cuda.sample_gpu, "rocm": rocm.sample_gpu}.get(driver)
+                    if driver:
+                        self.logs.append(
+                            f"计算后端 {driver} · PyTorch {data.get('torch_version')} · {data.get('graph_mode')}"
+                        )
                     initial = dict(updates=data.get("updates", 0), completed=data.get("completed", 0))
                     started = time.monotonic()
                     self.config = data["config"]
@@ -489,7 +498,7 @@ class Controller:
             if self.config["seconds"] and time.monotonic() - started + recovery.COOLDOWN >= self.config["seconds"]:
                 raise RuntimeError("剩余训练时限不足以等待设备恢复")
             with self.lock:
-                self._notice(f"检测到 CUDA 故障，{recovery.COOLDOWN} 秒后检查设备与保存点。")
+                self._notice(f"检测到 GPU 故障，{recovery.COOLDOWN} 秒后检查设备与保存点。")
             deadline = time.monotonic() + recovery.COOLDOWN
             while not recovery.cancelled(path, cancel):
                 left = deadline - time.monotonic()
@@ -499,7 +508,7 @@ class Controller:
             report = None
             if not recovery.cancelled(path, cancel):
                 with self.lock:
-                    self._notice("正在独立进程中检查保存点和 CUDA 计算。")
+                    self._notice("正在独立进程中检查保存点和 GPU 计算。")
                 report = recovery.probe(path, self.config, cancel)
             with self.lock:
                 if not report or self.closing.is_set() or recovery.cancelled(path, cancel):
@@ -508,7 +517,7 @@ class Controller:
                     recovery.record(path, "cancel", self.message)
                 else:
                     config = recovery.remaining(self.config, initial, report, time.monotonic() - started)
-                    message = (f"CUDA 探测通过，从第 {report['updates']:,} 步自动续训"
+                    message = (f"GPU 探测通过，从第 {report['updates']:,} 步自动续训"
                                f"（本小时第 {attempts + 1} 次）。")
                     # 在拉起前记账，启动失败、刷新页面或重开控制台均不会重置额度。
                     recovery.record(path, "restart", message)
@@ -538,6 +547,7 @@ class Controller:
             with self.lock:
                 process = self.process
                 trainer_pid = self.trainer_pid
+                gpu_sampler = self.gpu_sampler
                 if process is None or process.poll() is not None:
                     continue
             resources = {}
@@ -550,7 +560,7 @@ class Controller:
                 }
                 resources["cpu"] = sum(
                     p.cpu_percent() for p in self.processes.values()
-                ) / (psutil.cpu_count() or 1)
+                ) / cpu_limit()
                 if initial:
                     resources["cpu"] = None
                 resources["ram"] = (
@@ -566,22 +576,9 @@ class Controller:
             except (OSError, psutil.Error):
                 pass
             try:
-                result = subprocess.run(
-                    [
-                        "nvidia-smi",
-                        "--query-gpu=utilization.gpu,memory.used",
-                        "--format=csv,noheader,nounits",
-                        "-i",
-                        "0",
-                    ],
-                    capture_output=True,
-                    text=True,
-                    timeout=3,
-                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                )
-                gpu, used = [float(v.strip()) for v in result.stdout.strip().split(",")]
-                resources.update(gpu=gpu, vram=used / 1024)
-            except (OSError, ValueError, subprocess.TimeoutExpired):
+                if gpu_sampler is not None:
+                    resources.update(gpu_sampler())
+            except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
                 pass
             with self.lock:
                 if process is not self.process or process.poll() is not None:

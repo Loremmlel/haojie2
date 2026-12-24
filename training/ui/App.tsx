@@ -19,6 +19,7 @@ type Field = {
   hot: boolean;
 };
 type HardwareSummary = {
+  backend?: string;
   gpu_name: string | null;
   vram_gib: number;
   bf16_supported: boolean;
@@ -1020,7 +1021,11 @@ export default function App() {
                   disabled={pending}
                   onChange={(e) => edit('device', e.target.value)}
                 >
-                  <option value="cuda">CUDA</option>
+                  <option value="cuda">
+                    {schema?.hardware?.backend === 'rocm'
+                      ? 'GPU（ROCm）'
+                      : 'GPU（CUDA / ROCm 自动）'}
+                  </option>
                   <option value="cpu">CPU</option>
                 </select>
               </label>
