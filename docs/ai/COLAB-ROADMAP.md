@@ -146,6 +146,6 @@
 - **S2 批推特性**：S2 仅在深搜根（`step_limit == DEFAULT_STEP_LIMIT`）触发，且把 $k \times M$ 条推演并入同一 GPU batch（单局 `max_batch=8`、总批次数反比 `v9.6` 少 42.4%），在 L4/G4 高并发大批量下增量开销极低。
 
 - [ ] **阶段 4：上 Colab GPU 实测与长训**
-  - [ ] 修复 WSL `colab-cli` keyring 持久化并重新登录授权
-  - [ ] 先租 `L4` 跑 `HAOJIE_PROFILE=1` 短测验收图命中率、平均批量、SM 利用率与备份耗时
+  - [x] 推送 `colab` 分支至 GitHub 并补充网页端一键入口 [colab_train.ipynb](../../training/colab/colab_train.ipynb)（避开 `colab-cli` 对高端 GPU 的 30 秒 503 超时问题与高频重试风控）
+  - [ ] 先租 `L4`（或 `G4`）跑 `HAOJIE_PROFILE=1` 短测验收图命中率、平均批量、显存峰值与异步备份
   - [ ] 达标后切 `G4`（48 核 Zen 5 + 96G RTX PRO 6000）启动 28M 模型正式长训
