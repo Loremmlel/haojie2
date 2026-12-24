@@ -15,11 +15,18 @@ from .controller import Controller
 from .settings import defaults, schema
 
 # 仅放行 Google Colab 内核端口代理（google.colab.kernel.proxyPort）生成的 HTTPS 来源：
-# 覆盖 *-colab.googleusercontent.com、*.colab.googleusercontent.com、*.colab.dev 及 *.colab.research.google.com。
+# 覆盖 *-colab.googleusercontent.com / *-colab.usercontent.goog、
+# *.colab.googleusercontent.com / *.colab.usercontent.goog / *.colab.dev / *.colab.google / *.colab.research.google.com。
 COLAB_PROXY_ORIGIN = re.compile(
     r"^https://(?:"
-    r"[a-z0-9-]+-colab\.googleusercontent\.com"
-    r"|[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:colab\.googleusercontent\.com|colab\.dev|colab\.research\.google\.com)"
+    r"[a-z0-9-]+-colab\.(?:googleusercontent\.com|usercontent\.goog)"
+    r"|[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:"
+    r"colab\.googleusercontent\.com"
+    r"|colab\.usercontent\.goog"
+    r"|colab\.dev"
+    r"|colab\.google"
+    r"|colab\.research\.google\.com"
+    r")"
     r")(?::\d+)?$"
 )
 MAX_CONTROL_BODY = 65536
@@ -48,7 +55,6 @@ def _allowed_control_origin(host, origin, port, *, colab_proxy, allowed_origins=
         return True
     if not colab_proxy and not allowed_origins:
         return False
-    proxy_local_hosts = local_hosts | {"127.0.0.1", "localhost", f"[::1]:{port}", "[::1]"}
     if origin_norm is None:
         return bool(
             host_norm
@@ -62,11 +68,9 @@ def _allowed_control_origin(host, origin, port, *, colab_proxy, allowed_origins=
         origin_norm, colab_proxy=colab_proxy, allowed_origins=allowed_origins
     ):
         return False
-    proxy_host = urlsplit(origin_norm).netloc
-    return (
-        host_norm in (proxy_local_hosts | {proxy_host, f"{proxy_host}:443"})
-        or host_norm.endswith(f":{port}")
-    )
+    # Origin 为浏览器受保护请求头且已通过严格 HTTPS 代理域名白名单，
+    # 不再因反向代理内部改写 Host 头而误拒。
+    return True
 
 
 class LocalServer(ThreadingHTTPServer):
@@ -82,7 +86,7 @@ class LocalServer(ThreadingHTTPServer):
 def server(controller, port, *, colab_proxy=False, allowed_origins=()):
     trusted_origins = frozenset(_normalize_https_origin(item) for item in allowed_origins)
     frame_ancestors = (
-        "frame-ancestors 'self' https://colab.research.google.com https://*.googleusercontent.com https://*.colab.dev"
+        "frame-ancestors 'self' https://colab.research.google.com https://*.googleusercontent.com https://*.usercontent.goog https://*.colab.dev https://*.colab.google"
         if (colab_proxy or trusted_origins)
         else "frame-ancestors 'none'"
     )
@@ -217,13 +221,18 @@ def server(controller, port, *, colab_proxy=False, allowed_origins=()):
                 or not has_control_header
             ):
                 self._drain_small_body()
+                detail = "控制请求须来自本机控制台"
                 if colab_proxy or trusted_origins:
                     print(
                         f"[web-403] host={host!r} origin={origin!r} control_header={has_control_header}",
                         file=sys.stderr,
                         flush=True,
                     )
-                self.reply(403, {"error": "控制请求须来自本机控制台"})
+                    detail += (
+                        f"（host={host or '-'}, origin={origin or '-'}, "
+                        f"control={int(has_control_header)}）"
+                    )
+                self.reply(403, {"error": detail})
                 return
             try:
                 if (

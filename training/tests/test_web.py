@@ -349,11 +349,14 @@ class WebTests(unittest.TestCase):
             hyphen_colab = "https://ncxdil8nuj-496ff2e9c6d22116-8765-colab.googleusercontent.com"
             prod_colab_dev = "https://8765-gpu-l4-s-abc123-a.asia-southeast1-1.prod.colab.dev"
             prod_r_colab_dev = "https://8765-m-s-abc123-a.us-central1-0.prod.r.colab.dev"
+            prod_r_colab_ug = "https://8765-gpu-l4-s-ase1b1-1cz8gqsrevjks-b.asia-east1.prod.r.colab.usercontent.goog"
+            prod_r_colab_google = "https://8765-gpu-l4-s-ase1b1-1cz8gqsrevjks-b.asia-east1.prod.r.colab.google"
             try:
                 with urlopen(url + "/") as resp:
                     csp = resp.headers["Content-Security-Policy"]
                     self.assertIn("https://colab.research.google.com", csp)
                     self.assertIn("https://*.colab.dev", csp)
+                    self.assertIn("https://*.usercontent.goog", csp)
                 for origin, host, header, expected in (
                     (colab_origin, None, "1", 400),
                     (colab_origin, "abc123-8765.colab.googleusercontent.com", "1", 400),
@@ -361,11 +364,14 @@ class WebTests(unittest.TestCase):
                     (hyphen_colab, "ncxdil8nuj-496ff2e9c6d22116-8765-colab.googleusercontent.com", "1", 400),
                     (prod_colab_dev, "8765-gpu-l4-s-abc123-a.asia-southeast1-1.prod.colab.dev", "1", 400),
                     (prod_r_colab_dev, f"172.28.0.12:{http.server_port}", "1", 400),
+                    (prod_r_colab_ug, "gpu-l4-s-ase1b1-internal", "1", 400),
+                    (prod_r_colab_google, "gpu-l4-s-ase1b1-internal", "1", 400),
                     ("https://custom-proxy.example.test", "custom-proxy.example.test", "1", 400),
-                    (None, "8765-gpu-l4-s-abc123-a.asia-southeast1-1.prod.colab.dev", "1", 400),
+                    (None, "8765-gpu-l4-s-abc123-a.asia-southeast1-1.prod.r.colab.usercontent.goog", "1", 400),
                     (colab_origin, None, "0", 403),
                     ("http://ncxdil8nuj-8765-colab.googleusercontent.com", None, "1", 403),
                     ("https://evil-colab.dev", None, "1", 403),
+                    ("https://evil.usercontent.goog", None, "1", 403),
                     ("https://abc.colab.googleusercontent.com.evil.test", None, "1", 403),
                     ("https://untrusted.invalid", "8765-gpu-l4-s-abc123-a.asia-southeast1-1.prod.colab.dev", "1", 403),
                 ):
