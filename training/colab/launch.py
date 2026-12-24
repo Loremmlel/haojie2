@@ -7,6 +7,7 @@ from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 
@@ -301,10 +302,43 @@ def main(argv: list[str] | None = None) -> int:
     )
     if mirror is not None:
         mirror.start()
+
+    def _request_stop(proc: subprocess.Popen) -> None:
+        if proc.poll() is not None:
+            return
+        try:
+            (work_dir / "STOP").touch()
+        except OSError:
+            pass
+
+    proc = subprocess.Popen(cmd, cwd=str(REPO_ROOT), env=env)
+    previous_sigterm = None
+    if hasattr(signal, "SIGTERM"):
+        def _on_sigterm(_signum, _frame):
+            raise KeyboardInterrupt
+        previous_sigterm = signal.signal(signal.SIGTERM, _on_sigterm)
     try:
-        completed = subprocess.run(cmd, cwd=str(REPO_ROOT), env=env)
-        return completed.returncode
+        try:
+            return proc.wait()
+        except KeyboardInterrupt:
+            print(
+                "[colab-launch] 收到停止信号，已写入 STOP 等待训练进程保存完整检查点...",
+                flush=True,
+            )
+            _request_stop(proc)
+            try:
+                proc.wait(timeout=90)
+            except subprocess.TimeoutExpired:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=15)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+            return 0
     finally:
+        if previous_sigterm is not None:
+            signal.signal(signal.SIGTERM, previous_sigterm)
         if mirror is not None:
             mirror.stop()
 
