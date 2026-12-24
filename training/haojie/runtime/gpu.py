@@ -1,14 +1,15 @@
 """单进程 GPU 所有者与本地控制队列；原生线程池直接供给神经请求。"""
 
 import time
-from collections import deque
-from concurrent.futures import Future
-from queue import Queue, Empty
+from queue import Empty
 from pathlib import Path
 
 import torch
 
 from ..model import Network
+from ..backends import DeviceQueue
+from ..backends.pytorch import runtime_info
+from ..profiling import TraceWindow
 from .compute import Compute, validate_weights
 from .memory_guard import Progress, cuda_fault
 from .state_graph import StateGraphs, frozen_slot
@@ -49,6 +50,7 @@ class Executor(Compute):
             for weights in initial["weights"].values():
                 validate_weights(weights)
         self.initialize_network(config.device, initial["model"])
+        self.runtime = runtime_info(self.device)
         if initial["optimizer"] is not None:
             self.restore_optimizer(initial["optimizer"], legacy=Network.legacy_key(initial["model"]))
         if initial["torch_rng"] is not None:
@@ -192,6 +194,7 @@ class Executor(Compute):
         )
         result = {
             **self.stats,
+            **self.runtime,
             "inference_queue_requests": self.queued_requests,
             "inference_mix": {k: dict(v) for k, v in self.batch_mix.items()},
             "cuda_peak_bytes": (
@@ -321,61 +324,20 @@ class InferenceWaves:
             self.submitting = None
 
 
-class Local:
+class Local(DeviceQueue):
     """协调线程只提交直接数组引用，GPU 主线程在批次边界执行。"""
 
     def __init__(self, pool, progress=None):
-        self.pool = pool
-        self.progress = progress if progress is not None else Progress()
-        self.commands = Queue(maxsize=4)
-        self.pending = None
-        self.completed = deque()
-        self.error = None
+        super().__init__(pool, progress)
         self.updating = None
         self.learn_stream = None
         self.eval_stream = None
 
-    @property
-    def learning(self):
-        return self.pending is not None
-
-    def submit(self, op, **payload):
-        if self.error is not None:
-            raise RuntimeError("GPU 执行已停止") from self.error
-        future = Future()
-        self.commands.put((op, payload, future))
-        if self.error is not None:
-            raise RuntimeError("GPU 执行已停止") from self.error
-        self.pool.wake()
-        return future
-
-    def call(self, op, **payload):
-        return self.submit(op, **payload).result()
-
-    def learn(self, batch):
-        if self.pending is not None:
-            raise RuntimeError("上一学习批次尚未确认")
-        self.pending = self.submit("learn", batch=batch)
-
-    def collect(self, block=False):
-        if self.pending is not None and (block or self.pending.done()):
-            self.completed.append(self.pending.result())
-            self.pending = None
-
-    def publish(self, version):
-        self.call("publish", version=version)
-
     def fail(self, error):
-        self.error = error
+        super().fail(error)
         if self.updating is not None:
             # 挂起生成器持有锁页张量。先唤醒协调器提交错误记录，避免清理时再次触碰失效的 CUDA。
             _, _, future, _ = self.updating
-            future.set_exception(error)
-        while True:
-            try:
-                _, _, future = self.commands.get_nowait()
-            except Empty:
-                break
             future.set_exception(error)
 
     def execute_one(self, executor, waves=None):
@@ -538,3 +500,43 @@ class Local:
                 raise
         finally:
             self.progress.evaluating = self.progress.transfer = 0
+
+
+class TorchExecution:
+    """PyTorch 独占设备，统一服务 CUDA、ROCm 和 CPU 的推理波与学习控制。"""
+
+    def __init__(self, directory, config, initial):
+        self.executor = Executor(directory, config, initial)
+        self.trace = None
+
+    def describe(self):
+        return {**self.executor.model.description(), **self.executor.runtime}
+
+    def connect(self, pool, progress):
+        self.local = Local(pool, progress)
+        self.waves = InferenceWaves(self.executor, pool, self.local.progress)
+        self.trace = TraceWindow(self.executor.profile, self.executor.device)
+        return self.local
+
+    def step(self):
+        ex = self.executor
+        self.trace.step(ex.stats)
+        with ex.profile.stage("runtime.loop"):
+            wait_ms = 1 if self.local.updating is not None else 1000
+            self.waves.step(wait_ms if self.local.commands.empty() else 0)
+            with ex.profile.stage("runtime.control"):
+                self.local.execute_one(ex, self.waves)
+        self.trace.complete(ex.stats)
+
+    def diagnostic(self):
+        return dict(
+            learning=self.local.updating is not None,
+            graphs=self.executor.state_graphs is not None,
+            batches=self.waves.diagnostic(),
+        )
+
+    def close(self, stats):
+        if self.trace is not None:
+            self.trace.close(self.executor.stats)
+        if self.executor.profile.enabled:
+            stats["profile_gpu"] = self.executor.profile.report()

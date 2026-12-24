@@ -13,8 +13,8 @@ from dataclasses import asdict, replace
 from queue import Empty, SimpleQueue
 
 from ..native_pool import NativePool
-from ..profiling import Profile, TraceWindow
-from .gpu import Executor, Local, InferenceWaves
+from ..profiling import Profile
+from ..backends import DeviceQueue, TrainingBackend
 from .evaluation import EvaluationSchedule, HistoryEvaluationSchedule, SharedRounds
 from .storage import GameBuffer, atomic_json
 from .memory_guard import FINISHING, LOADING, SAVING, TRAINING, cuda_fault, sample
@@ -23,7 +23,7 @@ from .trainer import DEFAULT_STEP_LIMIT
 
 
 class Coordinator:
-    def __init__(self, trainer, pool, started):
+    def __init__(self, trainer, pool, started, local=None):
         self.trainer, self.pool, self.started = trainer, pool, started
         self.initial = copy.deepcopy(trainer.stats)
         self.active, self.writers = {}, {}
@@ -49,7 +49,7 @@ class Coordinator:
         self.gpu_failure = None
         self.thread_id = None
         self.profile = Profile()
-        self.local = Local(pool, getattr(trainer.memory_guard, "progress", None))
+        self.local = local if local is not None else DeviceQueue(pool, getattr(trainer.memory_guard, "progress", None))
         self.progress = self.local.progress
         self.checkpoint_writer = ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="haojie-checkpoint"
@@ -571,10 +571,14 @@ class Coordinator:
                 self.pool.wake()
 
 
-def run(trainer):
+def run(trainer, *, backend_factory=None):
+    if backend_factory is None:
+        from .gpu import TorchExecution
+
+        backend_factory = TorchExecution
     # 诊断只描述本次启动；恢复模型时不沿用上次运行的分段计数。
     for key in ("profile_gpu", "profile_native", "profile_coordinator", "model_cache", "device_load",
-                "inference_mix", "paired_requests"):
+                "inference_mix", "paired_requests", "cuda_graphs", "backend", "torch_version", "graph_mode"):
         trainer.stats.pop(key, None)
     started = time.perf_counter()
     initial = trainer.initial
@@ -597,61 +601,55 @@ def run(trainer):
         progress.phase = LOADING
         progress.transfer = 1
     try:
-        executor = Executor(trainer.directory, trainer.config, initial)
+        backend: TrainingBackend = backend_factory(trainer.directory, trainer.config, initial)
     except RuntimeError as error:
         if progress is not None and progress.cuda and cuda_fault(error):
             print(json.dumps(dict(event="device_failure", failure_kind="cuda", error=str(error))), flush=True)
         raise
     if progress is not None:
         progress.transfer = 0
-    trainer.description = executor.model.description()
-    trainer.stats["parameters"] = trainer.description["parameters"]
-    del trainer.initial, initial
-    trace = TraceWindow(executor.profile, executor.device)
-    pool = NativePool(
-        {
-            **asdict(trainer.config),
-            **trainer.schedule(),
-            "training_batches": True,
-            "simulations": trainer.simulations,
-            "step_limit": trainer.step_limit,
-        },
-        record_window=trainer.config.record_window,
-        wave_slots=trainer.config.wave_slots,
-    )
+    pool = None
+    try:
+        trainer.description = backend.describe()
+        trainer.stats["parameters"] = trainer.description["parameters"]
+        del trainer.initial, initial
+        pool = NativePool(
+            {
+                **asdict(trainer.config),
+                **trainer.schedule(),
+                "training_batches": True,
+                "simulations": trainer.simulations,
+                "step_limit": trainer.step_limit,
+            },
+            record_window=trainer.config.record_window,
+            wave_slots=trainer.config.wave_slots,
+        )
+        local = backend.connect(pool, progress)
+        coordinator = Coordinator(trainer, pool, started, local)
+    except BaseException:
+        if pool is not None:
+            pool.close()
+        backend.close(trainer.stats)
+        raise
     previous = signal.signal(
         signal.SIGINT, lambda *_: setattr(trainer, "stop_requested", True)
     )
-    coordinator = Coordinator(trainer, pool, started)
-    waves = InferenceWaves(executor, pool, coordinator.progress)
     coordinator.gpu_thread_id = threading.get_native_id()
     trainer.remote = coordinator.local
     thread = threading.Thread(target=coordinator.run, name="haojie-io")
     thread.start()
     try:
         while not coordinator.finished.is_set():
-            trace.step(executor.stats)
-            with executor.profile.stage("runtime.loop"):
-                wait_ms = 1 if coordinator.local.updating is not None else 1000
-                waves.step(wait_ms if coordinator.local.commands.empty() else 0)
-                with executor.profile.stage("runtime.control"):
-                    coordinator.local.execute_one(executor, waves)
-            trace.complete(executor.stats)
+            backend.step()
         if coordinator.error is not None:
             raise coordinator.error
-        if executor.profile.enabled:
-            trainer.stats["profile_gpu"] = executor.profile.report()
         return trainer.stats
     except BaseException as error:
         if trainer.memory_guard:
             if coordinator.progress.cuda and cuda_fault(error):
                 coordinator.progress.cuda_error = 1
             trainer.memory_guard.failed.set()
-        coordinator.gpu_failure = dict(
-            learning=coordinator.local.updating is not None,
-            graphs=executor.state_graphs is not None,
-            batches=waves.diagnostic(),
-        )
+        coordinator.gpu_failure = backend.diagnostic()
         coordinator.local.fail(error)
         trainer.stop_requested = True
         pool.wake_records()
@@ -660,6 +658,6 @@ def run(trainer):
     finally:
         thread.join()
         pool.close()
-        trace.close(executor.stats)
         del trainer.remote
         signal.signal(signal.SIGINT, previous)
+        backend.close(trainer.stats)

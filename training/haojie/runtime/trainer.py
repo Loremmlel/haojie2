@@ -434,10 +434,10 @@ class Trainer:
         replace_saved_file(path.with_suffix(".tmp"), path)
         return time.perf_counter() - started
 
-    def run(self):
+    def run(self, *, backend_factory=None):
         from .pipeline import run
 
-        return run(self)
+        return run(self, backend_factory=backend_factory)
 
     def status(self, status, start, initial, **extra):
         if status == "running" and self.memory_guard and not self.memory_guard.monitor.is_alive():

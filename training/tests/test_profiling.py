@@ -329,11 +329,9 @@ class ProfilingTests(unittest.TestCase):
             directory="unused",
         )
         # 在创建 GPU 所有者前停止，只检查运行入口的恢复清理。
-        with patch.object(
-            pipeline, "Executor", side_effect=RuntimeError("检查到此为止")
-        ):
-            with self.assertRaisesRegex(RuntimeError, "检查到此为止"):
-                pipeline.run(trainer)
+        factory = Mock(side_effect=RuntimeError("检查到此为止"))
+        with self.assertRaisesRegex(RuntimeError, "检查到此为止"):
+            pipeline.run(trainer, backend_factory=factory)
         self.assertEqual(trainer.stats, {"updates": 9})
 
 
