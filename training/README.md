@@ -6,6 +6,8 @@
 
 **从 CPU 实例开始**。在 `/mnt/workspace/haojie2` 切到 `colab` 分支，打开[魔搭环境准备笔记本](colab/modelscope.ipynb)，选现有 Python 3.11 或更高版本的内核，点击「全部运行」。它会准备 Python 3.12、Rust 和原生训练库。换到 GPU 实例后确认工作区可见，再运行一次，复用镜像的 PyTorch 并验证 BF16。最后一个单元格只打印训练台启动命令。
 
+笔记本默认从中科大或南京大学镜像下载 CPython，pip 和 uv 使用清华 PyPI 镜像，rustup、Rust 工具链与 Cargo 使用 RsProxy。可在第 1 节修改 `PYPI_INDEX` 和 `USE_RSPROXY`，无需修改系统配置。
+
 如需续训，将自己用 `export-run` 导出的交接包上传为 `/mnt/workspace/transfer.zip`，将笔记本的 `IMPORT_RUN` 改为 `True`。默认导入到 `/mnt/workspace/haojie-runs/selfplay`，保留已有存档和当前代码。训练台命令使用 `/tmp/haojie-runs` 作为实例工作目录，异步备份到 `/mnt/workspace/haojie-runs`。确认最新保存点已同步再停止实例。
 
 ### 手动准备
