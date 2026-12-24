@@ -269,6 +269,19 @@ class DriveBackupMirror:
         self.sync_once()
 
 
+MODEL_28M_PRESET = dict(
+    width=512,
+    layers=8,
+    heads=16,
+    expansion=4,
+    relation_width=64,
+    value_width=512,
+    value_heads=4,
+    aux_width=256,
+    unit_width=128,
+)
+
+
 def build_command(
     python_exe: str,
     work_dir: Path,
@@ -276,12 +289,20 @@ def build_command(
     *,
     resume: bool,
     extra: list[str],
+    model_preset: str = "28m",
 ) -> list[str]:
     cmd = [python_exe, "-B", "-u", "-m", "training.haojie", "run", "--directory", str(work_dir)]
     if resume:
         cmd.append("--resume")
-    for key, value in profile_args.items():
-        cmd.extend(["--" + key.replace("_", "-"), str(value)])
+    explicit = {token.split("=", 1)[0] for token in extra if token.startswith("--")}
+    merged = dict(profile_args)
+    # 仅在全新开训时注入固定 28M 模型架构，避免续训旧架构检查点时触发架构冲突。
+    if not resume and model_preset == "28m":
+        merged = {**MODEL_28M_PRESET, **merged}
+    for key, value in merged.items():
+        flag = "--" + key.replace("_", "-")
+        if flag not in explicit:
+            cmd.extend([flag, str(value)])
     cmd.extend(extra)
     return cmd
 
@@ -306,6 +327,12 @@ def main(argv: list[str] | None = None) -> int:
         choices=("auto", "l4", "g4", "a100"),
         default="auto",
         help="硬件档位预设",
+    )
+    parser.add_argument(
+        "--model-preset",
+        choices=("28m", "default"),
+        default="28m",
+        help="新训练默认模型规格：28m 为固定 27.24M 架构，default 沿用主线 5M",
     )
     parser.add_argument("--resume", action="store_true", help="从本地或备份目录继续")
     parser.add_argument(
@@ -332,7 +359,12 @@ def main(argv: list[str] | None = None) -> int:
 
     resume_flag = args.resume and (work_dir / "checkpoint.pt").exists()
     cmd = build_command(
-        sys.executable, work_dir, profile_args, resume=resume_flag, extra=extra
+        sys.executable,
+        work_dir,
+        profile_args,
+        resume=resume_flag,
+        extra=extra,
+        model_preset=args.model_preset,
     )
     print(
         json.dumps(

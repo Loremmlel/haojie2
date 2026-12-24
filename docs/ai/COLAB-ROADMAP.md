@@ -124,9 +124,9 @@
   - [x] Python 并发与缓存解锁：放宽并发上限至 2048、扩容 `StateGraphs`/`Weights.cache_bytes`/高内存无压缩回放（`replay_compress=0`）、窗口化历史对手池（`opponent_window`）、多槽 `InferenceWaves`（`wave_slots`）、复用锁页标签缓冲
   - [x] Colab 本地 NVMe 运行 + 异步 Drive 同步启动脚本（[launch.py](../../training/colab/launch.py)，自动识别 `L4` / `G4` / `A100` 预设）
   - [x] 本机回归验收（Rust 106/106 + clippy 0 警告、Python 236/237 通过 [本机 `2.14.0+xpu` 缺 CUDA & PyTorch 2.15 导致 1 项版本校验失败 + 5 项 CUDA 跳过]、`test:training-ui` 3/3、`deploy:check` 通过）
-- [ ] **阶段 2：固定 28M 模型（`512×8×16` + 拓宽各头）**
-  - [ ] 实现 `512×8×16` 主干 + `relations(64)` + 4 头 `live_query` + `value(512)` + `auxiliary(256)` + 2 层 `unit_future(128)`
-  - [ ] 接通 `expansion`、按 $\sqrt{d/256}$ 缩放 `qkv_grad_limit`、校准算力护栏比例、新架构检查点保存与恢复测试
+- [x] **阶段 2：固定 28M 模型（`512×8×16` + 拓宽各头）**
+  - [x] 实现 `512×8×16` 主干 + `relations(64)` + 4 头 `live_query` + `value(512)` + `auxiliary(256)` + 2 层 `unit_future(128)`（精确 `27,242,770` 参数，新格式 `entity-wdl-v9.4` / `architecture_v94`，默认头沿用 `v9.3` 零破坏）
+  - [x] 接通 `expansion`、按 $\sqrt{d/256}$ 缩放 `qkv_grad_limit`（仅 `d > 256` 放大）、校准 Rust 算力护栏比例、接入 [launch.py](../../training/colab/launch.py) 新训默认 28M 预设（`--resume` 自动跳过）并完成全套单测验收
 - [ ] **阶段 3：搜索改造 S1 + S2 与探针实证**
   - [ ] 实现 S1b 精确状态置换表碰撞率探针，先出棋谱实测数据再决定是否落地置换表合并
   - [ ] 实现 S1a 回合末 Afterstate 截断模式（含高危关键根跨回合保底）

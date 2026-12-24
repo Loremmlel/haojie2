@@ -31,6 +31,20 @@ class ModelConfig:
     layers: int = 6
     heads: int = 8
     expansion: int = 4
+    relation_width: int = 32
+    value_width: int = 128
+    value_heads: int = 1
+    aux_width: int = 64
+    unit_width: int = 0
+
+    def is_v93_heads(self):
+        return (
+            self.relation_width,
+            self.value_width,
+            self.value_heads,
+            self.aux_width,
+            self.unit_width,
+        ) == (32, 128, 1, 64, 0)
 
 
 def limit_qkv_gradient(gradient, limit):
@@ -93,47 +107,96 @@ def masked_mean(values, mask):
 
 class EntityWDLNetwork(nn.Module):
     architecture_key = "architecture_v93"
+    extended_architecture_key = "architecture_v94"
     format = "entity-wdl-v9.3"
+    extended_format = "entity-wdl-v9.4"
     additions = {
         "local_policy.modes": (2, 16),
         "local_policy.path_readout": (8,),
         "local_policy.neutral_readout": (8,),
     }
 
+    @classmethod
+    def marker_key_for(cls, config):
+        return cls.architecture_key if config.is_v93_heads() else cls.extended_architecture_key
+
+    @classmethod
+    def format_for(cls, config):
+        return cls.format if config.is_v93_heads() else cls.extended_format
+
+    @classmethod
+    def current_marker(cls, weights):
+        for key in (cls.extended_architecture_key, cls.architecture_key):
+            if key in weights:
+                return key
+        return None
+
+    @classmethod
+    def any_marker(cls, weights):
+        return cls.current_marker(weights) or cls.legacy_key(weights)
+
+    @classmethod
+    def config_from_weights(cls, weights):
+        marker = cls.any_marker(weights)
+        if marker is None:
+            raise ValueError("仅支持 v9 权重")
+        return ModelConfig(*weights[marker].tolist())
+
     def __init__(self, config=None, *, dtype=torch.bfloat16):
         super().__init__()
         self.config = config or ModelConfig()
-        d = self.config.width
-        self.register_buffer(
-            self.architecture_key, torch.tensor(list(asdict(self.config).values()))
+        c = self.config
+        d = c.width
+        if (
+            min(d, c.layers, c.heads, c.expansion, c.relation_width, c.value_width, c.value_heads, c.aux_width) < 1
+            or c.unit_width < 0
+            or d % c.heads
+            or d % c.value_heads
+        ):
+            raise ValueError("模型架构参数无效")
+        self._marker_key = self.marker_key_for(c)
+        self._format = self.format_for(c)
+        arch_values = (
+            [c.width, c.layers, c.heads, c.expansion]
+            if c.is_v93_heads()
+            else list(asdict(c).values())
         )
+        self.register_buffer(self._marker_key, torch.tensor(arch_values))
         self.state = nn.Linear(STATE_WIDTH - 2, d)
         self.roles = nn.Embedding(ROLE_COUNT, d)
         self.kinds = nn.Embedding(KIND_COUNT, d)
         self.attributes = nn.Linear(16, d, bias=False)
         self.records = nn.Sequential(nn.Linear(d, d), nn.GELU(), nn.Linear(d, d))
         self.relations = nn.Sequential(
-            nn.Linear(RELATION_WIDTH, 32),
+            nn.Linear(RELATION_WIDTH, c.relation_width),
             nn.GELU(),
-            nn.Linear(32, self.config.layers * self.config.heads),
+            nn.Linear(c.relation_width, c.layers * c.heads),
         )
         self.blocks = nn.ModuleList(
-            Block(self.config) for _ in range(self.config.layers)
+            Block(c) for _ in range(c.layers)
         )
         self.norm = nn.LayerNorm(d)
-        self.live_query = nn.Linear(d, 1, bias=False)
+        self.live_query = nn.Linear(d, c.value_heads, bias=False)
         self.value = nn.Sequential(
             OrderedDict(
                 [
-                    ("0", nn.Linear(d * 4, 128)),
+                    ("0", nn.Linear(d * 4, c.value_width)),
                     ("1", nn.GELU()),
                     ("dropout", nn.Dropout(0.1)),
-                    ("2", ScalarLinear(128, 3)),
+                    ("2", ScalarLinear(c.value_width, 3)),
                 ]
             )
         )
-        self.auxiliary = nn.Sequential(nn.Linear(d, 64), nn.GELU(), ScalarLinear(64, 4))
-        self.unit_future = ScalarLinear(d, 2)
+        self.auxiliary = nn.Sequential(
+            nn.Linear(d, c.aux_width), nn.GELU(), ScalarLinear(c.aux_width, 4)
+        )
+        self.unit_future = (
+            ScalarLinear(d, 2)
+            if c.unit_width == 0
+            else nn.Sequential(
+                nn.Linear(d, c.unit_width), nn.GELU(), ScalarLinear(c.unit_width, 2)
+            )
+        )
         p = POLICY_WIDTH
         self.projection = nn.Linear(d, p)
         self.action = ScalarLinear(ACTION_FEATURES, p)
@@ -239,10 +302,15 @@ class EntityWDLNetwork(nn.Module):
             & (states[..., 14] > 0)
         )
         hands = mask & (state_ids[..., 0] == 3)
-        # 无存活单位时用有限下界，掩码清零后读出全零向量。
-        scores = self.live_query(x).squeeze(-1).float()
-        weights = scores.masked_fill(~live, torch.finfo(scores.dtype).min).softmax(-1)
-        focused = ((weights * live).to(x.dtype)[..., None] * x).sum(1)
+        # 无存活单位时用有限下界，掩码清零后读出全零向量。多头按通道分片聚合，保持 4d 读出宽度。
+        b, n, d = x.shape
+        heads = self.config.value_heads
+        scores = self.live_query(x).float()
+        weights = scores.masked_fill(~live[..., None], torch.finfo(scores.dtype).min).softmax(dim=1)
+        focused = (
+            (weights * live[..., None]).to(x.dtype)[..., None]
+            * x.view(b, n, heads, d // heads)
+        ).sum(1).reshape(b, d)
         return torch.cat((x[:, 0], masked_mean(x, live), masked_mean(x, hands), focused), -1)
 
     def evaluate(self, *inputs):
@@ -347,7 +415,7 @@ class EntityWDLNetwork(nn.Module):
             state_width=STATE_WIDTH,
             action_features=ACTION_FEATURES,
             dtype="bfloat16",
-            format=self.format,
+            format=self._format,
         )
 
     @staticmethod
@@ -373,7 +441,11 @@ class EntityWDLNetwork(nn.Module):
         marker = cls.legacy_key(weights)
         if marker is None:
             return weights
-        if cls.architecture_key in weights or cls.additions.keys() & weights.keys():
+        if (
+            cls.architecture_key in weights
+            or cls.extended_architecture_key in weights
+            or cls.additions.keys() & weights.keys()
+        ):
             raise ValueError("v9 归档混入新版策略参数")
         result = {name: cls.migrate_tensor(name, value) for name, value in weights.items()}
         arch = result[cls.architecture_key] = result.pop(marker)
@@ -394,12 +466,13 @@ class EntityWDLNetwork(nn.Module):
     @classmethod
     def from_weights(cls, weights, device, *, frozen=False):
         weights = cls.upgrade_weights(weights, frozen=frozen)
-        if cls.architecture_key not in weights:
+        marker = cls.current_marker(weights)
+        if marker is None:
             raise ValueError("仅支持 v9 权重")
         target = torch.device(device)
         # 在 meta 设备建骨架再直接按目标设备分配，跳过无用 CPU 随机初始化且不消耗 RNG。
         with torch.device("meta"):
-            model = cls(ModelConfig(*weights[cls.architecture_key].tolist()))
+            model = cls(ModelConfig(*weights[marker].tolist()))
         model = model.to_empty(device=target)
         model._init_static_buffers(device=target, dtype=torch.bfloat16)
         model.load_state_dict(weights)

@@ -2,7 +2,7 @@
 
 import math
 from dataclasses import asdict
-from ..runtime.config import Config, HOT_FIELDS
+from ..runtime.config import ARCH_FIELDS, Config, HOT_FIELDS
 
 # 名称、分组和范围只描述可操作参数，最终组合约束由 Config 检查。
 FIELDS = [
@@ -120,9 +120,15 @@ FIELDS = [
     ("fast_step_limit", "快搜决策上限", "搜索", 1, 95, 1, "只计多选决策，不超过局部搜索决策上限"),
     ("endgame_fraction", "自产残局比例", "对局与目标", 0, 1, 0.05, "自然终局前 2–16 回合，新局独立结算，0 关闭"),
     ("course_fraction", "低血量课程上限", "对局与目标", 0, 0.5, 0.01, "限制并行与回放份额，随完整开局终局数退火，人工局不计毕业"),
-    ("width", "网络宽度", "新训练初始化", 1, 4096, 1, "须能被注意力头数整除"),
+    ("width", "网络宽度", "新训练初始化", 1, 4096, 1, "须能被注意力头数与价值池化头数整除"),
     ("layers", "编码层数", "新训练初始化", 1, 64, 1, "实体主干层数"),
     ("heads", "注意力头数", "新训练初始化", 1, 128, 1, "每层注意力头数"),
+    ("expansion", "前馈扩展倍率", "新训练初始化", 1, 16, 1, "主干 FFN 隐藏宽度相对主干宽度的倍率"),
+    ("relation_width", "关系偏置隐藏宽度", "新训练初始化", 1, 512, 16, "16 维棋盘关系投影到各层注意力偏置的隐藏宽"),
+    ("value_width", "价值头隐藏宽度", "新训练初始化", 1, 2048, 64, "价值 MLP 隐藏层宽度"),
+    ("value_heads", "价值池化头数", "新训练初始化", 1, 32, 1, "在场单位注意力池化头数，须整除网络宽度"),
+    ("aux_width", "全局辅助头宽度", "新训练初始化", 1, 1024, 32, "全局 4 维辅助预测 MLP 隐藏宽"),
+    ("unit_width", "逐单位头隐藏宽度", "新训练初始化", 0, 1024, 32, "0 沿用单层线性；正数启用两层 GELU MLP"),
     ("warmup_games", "冷启动自然终局", "新训练初始化", 1, 100000, 1, "仅裁判确定结果的棋局"),
     ("warmup_positions", "冷启动真值位置", "新训练初始化", 1, 10000000, 1, "去重后的已学真值位置"),
     ("lr_decay", "学习率阶梯衰减", "学习与对手", 0, 1, 1, "10 万步乘 1/3，30 万步乘 1/10。0 为恒定"),
@@ -266,7 +272,7 @@ FIELDS = [
     ),
     ("seed", "训练随机种子", "新训练初始化", 0, 2**32 - 1, 1, "仅新建时可调整"),
 ]
-INITIAL = {"seed", "device", "warmup", "warmup_games", "warmup_positions", "width", "layers", "heads"}
+INITIAL = {"seed", "device", "warmup", "warmup_games", "warmup_positions", *ARCH_FIELDS}
 
 
 def defaults():
@@ -315,7 +321,7 @@ def validate(values, previous=None):
             config[field["key"]] = int(value)
     if config["device"] not in ("cuda", "cpu"):
         raise ValueError("设备仅支持 cuda 或 cpu")
-    if previous and any(config[k] != previous[k] for k in INITIAL):
+    if previous and any(config[k] != previous.get(k, base[k]) for k in INITIAL):
         raise ValueError("网络架构、随机种子、设备和冷启动开关仅能在新建训练时修改")
     if config["workers"] * config["games_per_worker"] > 2048:
         raise ValueError("并行对局总数不能超过 2048")

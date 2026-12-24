@@ -736,17 +736,20 @@ class Weights:
 
     def prepare(self, version, template):
         """按目标网络的参数顺序打包一次，重复切入时只传输一段连续 BF16。"""
-        from ..model import Network
+        from ..model import ModelConfig, Network
 
         state = self.get(version)
         if version in self.packed:
             return self.packed[version]
         state = Network.upgrade_weights(state, frozen=True)
-        marker = Network.architecture_key
+        marker = Network.current_marker(state)
         params = dict(template.named_parameters())
-        if (state.keys() != params.keys() | {marker}
-                or tuple(state[marker].tolist()) != astuple(template.config)
-                or any(state[k].shape != v.shape for k, v in params.items())):
+        if (
+            marker != template._marker_key
+            or state.keys() != params.keys() | {marker}
+            or ModelConfig(*state[marker].tolist()) != template.config
+            or any(state[k].shape != v.shape for k, v in params.items())
+        ):
             raise ValueError("冻结权重与当前网络布局不符")
         flat, tensors = weight_storage(params.values(), "cpu", pinned=template.state.weight.is_cuda)
         # 各版本独占不可变存储，保留在途异步拷贝的源。归档只在内存中升级，不写回文件。

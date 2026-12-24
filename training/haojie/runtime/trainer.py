@@ -14,7 +14,14 @@ from ..native import Environment
 from ..model import Network, ModelConfig
 from .opponents import Opponents
 from .memory_guard import sample
-from .config import CHECKPOINT_FORMAT, DEFAULT_SAVE_SECONDS, SEARCH_VERSION, TRAINING_VERSION, Config
+from .config import (
+    ARCH_FIELDS,
+    CHECKPOINT_FORMAT,
+    DEFAULT_SAVE_SECONDS,
+    SEARCH_VERSION,
+    TRAINING_VERSION,
+    Config,
+)
 from .storage import CheckpointPickle, Replay, TrainingSample, atomic_json, replace_saved_file
 from .value_monitor import ValueMonitor
 
@@ -71,7 +78,7 @@ class Trainer:
             "cuda_rng": None,
         }
         if resume:
-            if any(getattr(config, k) != getattr(saved_config, k) for k in ("width", "layers", "heads")):
+            if any(getattr(config, k) != getattr(saved_config, k) for k in ARCH_FIELDS):
                 raise ValueError("续训架构必须与检查点一致")
             self.initial = {k: saved[k] for k in self.initial}
             self.saved_workers = saved["workers"]
@@ -113,13 +120,19 @@ class Trainer:
             weights = self.initial["model"]
             if not isinstance(weights, dict):
                 raise ValueError("训练初始化需要 v9 权重")
-            marker = weights.get(Network.legacy_key(weights) or Network.architecture_key)
+            marker = Network.any_marker(weights)
             if marker is None:
                 raise ValueError("训练初始化需要 v9 权重")
-            arch = ModelConfig(*marker.tolist())
-            if resume and (config.width, config.layers, config.heads) != (arch.width, arch.layers, arch.heads):
+            arch = ModelConfig(*weights[marker].tolist())
+            checked = (
+                ARCH_FIELDS
+                if marker == Network.extended_architecture_key
+                else tuple(k for k in ARCH_FIELDS if k != "expansion")
+            )
+            if resume and any(getattr(config, k) != getattr(arch, k) for k in checked):
                 raise ValueError("检查点权重与配置架构不一致")
-            config.width, config.layers, config.heads = arch.width, arch.layers, arch.heads
+            for k in checked:
+                setattr(config, k, getattr(arch, k))
             config.validate()
         # 老档从建局流跳跃派生独立回放流，不推进原状态。此后两个流分别保存与恢复。
         self.replay_rng = np.random.Generator(self.rng.bit_generator.jumped())

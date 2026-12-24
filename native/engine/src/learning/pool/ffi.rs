@@ -156,6 +156,22 @@ pub unsafe extern "C" fn hc_pool_take_slot(
     })
 }
 
+fn equivalent_cost(
+    b: usize,
+    n: usize,
+    m: usize,
+    real_b: usize,
+    width: usize,
+    layers: usize,
+    expansion: usize,
+) -> f64 {
+    // 默认 (256, 6, 4) 下严格还原 1536 与 24；主干扩容后同步校准二次注意力与记录 MLP 占比。
+    let linear_factor = 4. + 2. * expansion as f64;
+    let quad_denom = linear_factor / 2. * width as f64;
+    let rec_denom = linear_factor / 3. * layers as f64;
+    (n as f64 + (n * n) as f64 / quad_denom + m as f64 / rec_denom) * b as f64 / real_b as f64
+}
+
 fn reply_batch(
     pool: &Pool,
     slot: usize,
@@ -191,8 +207,15 @@ fn reply_batch(
     } else {
         (held.len(), desc.n, desc.m)
     };
-    let cost =
-        (n as f64 + (n * n) as f64 / 1536. + m as f64 / 24.) * b as f64 / held.len() as f64;
+    let cost = equivalent_cost(
+        b,
+        n,
+        m,
+        held.len(),
+        pool.config.width,
+        pool.config.layers,
+        pool.config.expansion,
+    );
     for (item, raw) in held.iter().zip(data.chunks_exact(stride)) {
         if item.replied {
             return Err("重复神经回应".into());
@@ -579,5 +602,12 @@ mod tests {
             unsafe { hc_pool_reply_values(&pool, 3, &head, values.as_ptr(), values.len(), false) },
             0
         );
+        // 核对算力护栏估算在默认 256×6×4 与 512×8×4 下的精确比例。
+        let default_cost = equivalent_cost(8, 32, 24, 8, 256, 6, 4);
+        let expected_default = 32. + (32. * 32.) / 1536. + 24. / 24.;
+        assert!((default_cost - expected_default).abs() < 1e-12);
+        let wide_cost = equivalent_cost(8, 32, 32, 8, 512, 8, 4);
+        let expected_wide = 32. + (32. * 32.) / 3072. + 32. / 32.;
+        assert!((wide_cost - expected_wide).abs() < 1e-12);
     }
 }

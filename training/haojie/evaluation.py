@@ -24,7 +24,7 @@ def checkpoint_weights(saved, *, frozen=False):
     if fmt != CHECKPOINT_FORMAT:
         raise ValueError(f"仅支持 v9 评测检查点格式: {fmt}")
     weights = Network.upgrade_weights(saved["model"], frozen=frozen)
-    if Network.architecture_key not in weights:
+    if Network.current_marker(weights) is None:
         raise ValueError(f"检查点格式与权重架构不符 {fmt}")
     return weights
 
@@ -33,7 +33,7 @@ def read_weights(path, *, frozen=False):
     saved = torch.load(path, map_location="cpu", weights_only=False)
     weights = (checkpoint_weights(saved, frozen=frozen) if "format" in saved
                else Network.upgrade_weights(saved, frozen=frozen))
-    if Network.architecture_key not in weights:
+    if Network.current_marker(weights) is None:
         raise ValueError("仅支持 v9 权重")
     return weights
 

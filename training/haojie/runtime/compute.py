@@ -15,6 +15,7 @@ from ..model import (
     device_for_bf16,
 )
 from ..profiling import GraphStats, Profile
+from .config import default_qkv_grad_limit
 from .state_graph import StateGraphs
 from ..native import FrozenHead, check_option_indices
 from ..native_pool import PackedInputs
@@ -140,8 +141,8 @@ def _validate_optimizer(state, expected_groups=None):
 
 
 def validate_weights(weights):
-    marker = Network.legacy_key(weights) or Network.architecture_key
-    if marker not in weights:
+    marker = Network.any_marker(weights)
+    if marker is None:
         raise ValueError("缺少 v9 网络标记")
     for name, value in weights.items():
         if name != marker and (not isinstance(value, torch.Tensor) or value.dtype != torch.bfloat16
@@ -156,7 +157,8 @@ def validate_checkpoint_state(payload):
         raise ValueError("检查点缺少 AdamW 学习状态")
     _validate_optimizer(optimizer)
     master = optimizer["master"]
-    if (set(model) != master.keys() | {Network.architecture_key}
+    marker = Network.current_marker(model)
+    if (marker is None or set(model) != master.keys() | {marker}
             or any(model[k].shape != p.shape for k, p in master.items())):
         raise ValueError("主权重与模型结构不符")
     for weights in (model, *payload["weights"].values()):
@@ -340,8 +342,20 @@ class Compute(Inference):
         torch.manual_seed(self.config.seed)
         self.device = device_for_bf16(device)
         self.model = (
-            Network(ModelConfig(self.config.width, self.config.layers, self.config.heads),
-                    dtype=torch.float32).to(self.device)
+            Network(
+                ModelConfig(
+                    self.config.width,
+                    self.config.layers,
+                    self.config.heads,
+                    self.config.expansion,
+                    self.config.relation_width,
+                    self.config.value_width,
+                    self.config.value_heads,
+                    self.config.aux_width,
+                    self.config.unit_width,
+                ),
+                dtype=torch.float32,
+            ).to(self.device)
             if weights is None
             else Network.from_weights(weights, self.device)
         )
@@ -351,7 +365,7 @@ class Compute(Inference):
         }
         self.model.bfloat16()
         # 记录池与首层注意力在少数位置联合放大反向信号。先按样本限幅，后续仍全局裁剪。
-        self.model.blocks[0].qkv_grad_limit = .05
+        self.model.blocks[0].qkv_grad_limit = default_qkv_grad_limit(self.model.config.width)
         self.grad_buffers = {}
         embeddings = {
             module.weight

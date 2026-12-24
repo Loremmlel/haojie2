@@ -52,11 +52,35 @@ HOT_FIELDS = SEARCH_FIELDS | {
 }
 
 
+ARCH_FIELDS = (
+    "width",
+    "layers",
+    "heads",
+    "expansion",
+    "relation_width",
+    "value_width",
+    "value_heads",
+    "aux_width",
+    "unit_width",
+)
+
+
+def default_qkv_grad_limit(width: int) -> float:
+    """256 维及以下沿用 0.05；更宽主干按 sqrt(width/256) 等比放宽逐样本二范数限幅。"""
+    return 0.05 if width <= 256 else 0.05 * math.sqrt(width / 256)
+
+
 @dataclass
 class Config:
     width: int = 256
     layers: int = 6
     heads: int = 8
+    expansion: int = 4
+    relation_width: int = 32
+    value_width: int = 128
+    value_heads: int = 1
+    aux_width: int = 64
+    unit_width: int = 0
     workers: int = 8
     games_per_worker: int = 8
     simulations: int = 16
@@ -136,8 +160,22 @@ class Config:
                 and not isinstance(v, int)
             ):
                 raise ValueError(f"{field.name} 需要有效的非负数")
-        if min(self.width, self.layers, self.heads) < 1 or self.width % self.heads:
-            raise ValueError("网络宽度、层数和头数须为正，宽度须能被头数整除")
+        if (
+            min(
+                self.width,
+                self.layers,
+                self.heads,
+                self.expansion,
+                self.relation_width,
+                self.value_width,
+                self.value_heads,
+                self.aux_width,
+            )
+            < 1
+            or self.width % self.heads
+            or self.width % self.value_heads
+        ):
+            raise ValueError("网络宽度、层数、头数与头部宽度须为正，宽度须能被头数与价值池化头数整除")
         if self.depth < 2:
             raise ValueError("搜索至少覆盖两个单方回合")
         if self.warmup not in (0, 1) or self.lr_decay not in (0, 1):

@@ -83,13 +83,15 @@ def execute(parser, args, guard=None):
         }
         initial = None
         if args.init_weights:
+            from dataclasses import asdict
             from .evaluation import read_weights
             from .model import Network
 
             initial = read_weights(args.init_weights)
-            for name, size in zip(("width", "layers", "heads"), initial[Network.architecture_key].tolist()):
+            arch = Network.config_from_weights(initial)
+            for name, size in asdict(arch).items():
                 if overrides.setdefault(name, size) != size:
-                    parser.error(f"--{name} 与导入权重不匹配")
+                    parser.error(f"--{name.replace('_', '-')} 与导入权重不匹配")
         trainer = Trainer(args.directory, overrides, args.resume, initial_weights=initial)
         trainer.memory_guard = guard
         if args.control_stdin:

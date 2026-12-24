@@ -109,6 +109,9 @@ struct Config {
     training_batches: bool,
     record_window: usize,
     wave_slots: usize,
+    width: usize,
+    layers: usize,
+    expansion: usize,
     workers: usize,
     games_per_worker: usize,
     simulations: AtomicUsize,
@@ -130,6 +133,9 @@ impl Config {
             training_batches: v["training_batches"] == true,
             record_window: v["record_window"].as_u64().unwrap_or(1).clamp(1, 8) as usize,
             wave_slots: v["wave_slots"].as_u64().unwrap_or(2).clamp(2, 8) as usize,
+            width: v["width"].as_u64().unwrap_or(256) as usize,
+            layers: v["layers"].as_u64().unwrap_or(6) as usize,
+            expansion: v["expansion"].as_u64().unwrap_or(4) as usize,
             workers: v["workers"].as_u64().unwrap_or(4) as usize,
             games_per_worker: v["games_per_worker"].as_u64().unwrap_or(16) as usize,
             simulations: AtomicUsize::new(v["simulations"].as_u64().unwrap_or(64) as usize),
@@ -156,6 +162,9 @@ impl Config {
             profile: std::env::var("HAOJIE_PROFILE").is_ok_and(|v| v == "1"),
         };
         if result.workers == 0
+            || result.width == 0
+            || result.layers == 0
+            || result.expansion == 0
             || result.games_per_worker == 0
             || result.depth == 0
             || !(1..DEFAULT_STEP_LIMIT).contains(&result.local_step_limit)
