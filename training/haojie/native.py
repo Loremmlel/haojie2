@@ -31,7 +31,7 @@ def kind_attributes():
 
 
 def check_state_indices(owners, entity_ids, record_ids, lengths):
-    # 掩码在嵌入和 one_hot 之后才生效，连填充行也必须可寻址。
+    # 嵌入和记录归属索引在掩码之前使用，填充行也必须可寻址。
     for ids in (entity_ids, record_ids):
         if ids.size and (
             ids[..., :2].min() < 0

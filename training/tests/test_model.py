@@ -468,6 +468,8 @@ class ModelTests(unittest.TestCase):
                     ids = torch.zeros(1, m, 3, dtype=torch.long, device=device)
                     ids[:, ::3, 0] = 4
                     owners = torch.zeros_like(ids[..., 0])
+                    if m == 32:
+                        owners[:, 1::2] = 2
                     mask = torch.full((1, m), valid, device=device)
                     expected = x
                     for keep in (mask & (ids[..., 0] == 4), mask & (ids[..., 0] != 4)):

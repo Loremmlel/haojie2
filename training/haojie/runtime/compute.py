@@ -173,7 +173,7 @@ class Inference:
         self.frozen_version = None
         self.frozen_switches = 0
         self.frozen_oom = False
-        # 训练大批共用一套桶与固定参数地址。独立评测始终按实际形状执行。
+        # 发布版和冻结版各用一套固定参数地址。独立评测始终按实际形状执行。
         self.bucket_version = None
         self.bucket_switches = 0
         # 统计每个进程实际提交的小批与请求数，避免把换权次数误作缓存未命中。
@@ -181,7 +181,7 @@ class Inference:
             key: dict(batches=0, requests=0)
             for key in ("published", "frozen_small", "frozen_large")
         } if training else None
-        self.frozen_capacity = 144 if training else 48
+        self.frozen_capacity = 192 if training else 48
 
     def bind_frozen_graphs(self, version, model):
         if self.frozen_graphs is None and not self.frozen_oom:
@@ -228,7 +228,8 @@ class Inference:
         self.profile.observe("state.attention_pairs", d.pairs)
         sampled = self.profile.select("state", 32, b)
         # 提交时固定计费形状。异步回填前可能已有新版本发布。
-        use_bucket = False
+        use_bucket = use_main = False
+        values_only = getattr(batch, "values_only", False)
         if self.batch_mix is not None:
             group = ("published" if d.version == self.published else
                      "frozen_small" if b <= SMALL_FROZEN_BATCH else "frozen_large")
@@ -236,31 +237,31 @@ class Inference:
             counts["batches"] += 1
             counts["requests"] += b
             use_bucket = group != "frozen_small" and self.state_graphs is not None
+            use_main = group == "published" and use_bucket
         result = None
         with self.profile.stage(
             "inference.state.network_submit",
             cuda=sampled and self.device.type == "cuda",
         ):
             if self.graphs_enabled and not d.graph_b:
-                (self.state_graphs.stats if use_bucket else self.frozen_stats).miss("shape")
+                (self.state_graphs.stats if use_main else self.frozen_stats).miss("shape")
             elif self.graphs_enabled:
-                if use_bucket:
+                if use_main:
                     graphs = self.state_graphs
-                    # 在途根仍绑定旧头。只改图槽内的 BF16 参数，不改变发布版本或根引用。
                     if self.bucket_version != d.version:
                         graphs.publish(model)
                         self.bucket_version = d.version
                         self.bucket_switches += 1
-                    key = d.graph_b, d.graph_n, d.graph_m
                 else:
+                    # 大批与小批共用冻结槽。小批保留精确形状，避免单行填充成四行。
                     graphs = self.bind_frozen_graphs(d.version, model)
-                    key = b, d.n, d.m
+                key = (d.graph_b, d.graph_n, d.graph_m) if use_bucket else (b, d.n, d.m)
                 if graphs is not None:
                     try:
                         result = graphs.evaluate(tensors, key, clone_context=False)
                     except torch.cuda.OutOfMemoryError:
                         # 冻结槽显存不足时回退 Eager，主槽异常仍上抛。
-                        if use_bucket:
+                        if use_main:
                             raise
                         self.frozen_graphs = graphs = None
                         self.frozen_oom = True
@@ -271,13 +272,15 @@ class Inference:
                     real_entities=d.entities, real_records=d.records, real_pairs=d.pairs
                 )
             else:
-                result = model.evaluate(*PackedInputs.expand(tensors))
-        (entities, records), values, wdl = result
+                result = model.evaluate(*PackedInputs.expand(tensors), values_only=values_only)
+        context, values, wdl = result
         with self.profile.stage("inference.state.return"):
-            # 一次连续 D2H。编码表由 Rust 按行裁掉填充，边界行不保留策略表示。
-            flat = torch.cat(
-                (values[:, None], wdl, entities.flatten(1), records.flatten(1)), dim=1
-            )
+            # 全边界批只回传价值与 WDL。已捕获的图沿用同一前向，避免再占一套图缓存。
+            parts = (values[:, None], wdl)
+            if not values_only:
+                entities, records = context
+                parts += (entities.flatten(1), records.flatten(1))
+            flat = torch.cat(parts, dim=1)
             if graphed:
                 graphs.mark_consumed()
             ready = None

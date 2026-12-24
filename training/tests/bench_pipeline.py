@@ -210,7 +210,11 @@ class Feedback:
                             raise AssertionError(
                                 f"冻结请求分岔 {key}: {saved} != {desc}"
                             )
-                        ent[:], rec[:] = a, b
+                        # 边界行可能分别出现在混合批和纯价值批，只有前四列会被消费。
+                        if len(ent) == 4 or len(a) == 4:
+                            ent[:4] = a[:4]
+                        else:
+                            ent[:], rec[:] = a, b
                 send(outputs, head, graphed)
 
             batch.reply = apply_feedback

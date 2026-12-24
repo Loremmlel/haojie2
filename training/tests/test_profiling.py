@@ -68,18 +68,18 @@ class ProfilingTests(unittest.TestCase):
         class Stub:
             def infer(self, batch, *, asynchronous):
                 def finish():
-                    batch.reply(values.copy(), None)
+                    batch.reply(values[:, :4].copy() if batch.compact else values.copy(), None)
 
                 if asynchronous:
                     return None, finish
                 finish()
 
-        def make(context):
+        def make(context, compact=False):
             row = SimpleNamespace(
                 index=0, game=0, step=1, context=context, entities=1, records=1
             )
             return SimpleNamespace(
-                rows=[row], desc=SimpleNamespace(n=1), count=1, reply=Mock()
+                rows=[row], desc=SimpleNamespace(n=1), count=1, reply=Mock(), compact=compact
             )
 
         with (
@@ -93,7 +93,7 @@ class ProfilingTests(unittest.TestCase):
             for context in (7, 8, 7):
                 values += 1
                 expected.append(values.copy())
-                _, finish = record.infer(Stub(), make(context), asynchronous=True)
+                _, finish = record.infer(Stub(), make(context, compact=context == 8), asynchronous=True)
                 finish()
             record.finish(1)
             values[:] = 3
@@ -101,12 +101,18 @@ class ProfilingTests(unittest.TestCase):
                 # 同轮预取的两条回应分批逆序到达，仍应逐位置匹配，并检查缺失的行。
                 replay = Feedback(Stub, False)
                 for context, index in ((8, 1), (7, 0), (7, 2)):
-                    batch = make(context)
+                    # 全边界行的回填可能从四列换为完整宽度，反向切换也须保留原价值。
+                    batch = make(context, compact=index == 2)
                     send = batch.reply
                     result = replay.infer(Stub(), batch, asynchronous=asynchronous)
                     if asynchronous:
                         result[1]()
-                    np.testing.assert_array_equal(send.call_args.args[0], expected[index])
+                    result_row = expected[index].copy()
+                    if context == 8:
+                        result_row[:, 4:] = values[:, 4:]
+                    if batch.compact:
+                        result_row = result_row[:, :4]
+                    np.testing.assert_array_equal(send.call_args.args[0], result_row)
                     if context == 8:
                         with self.assertRaisesRegex(AssertionError, "数量不匹配"):
                             replay.finish(1)

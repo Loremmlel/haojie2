@@ -1028,6 +1028,7 @@ class PipelineTests(unittest.TestCase):
         cfg = Config(workers=1, games_per_worker=1, device="cpu", simulations=4)
         models = [Network(tiny_config()) for _ in range(2)]
         runner = FrozenNetworks(cfg, models)
+        compact = 0
         with NativePool(cfg) as pool:
             pool.assign(0, self.game)
             for step in range(5):
@@ -1037,7 +1038,13 @@ class PipelineTests(unittest.TestCase):
                     if batch:
                         with batch:
                             self.assertEqual(batch.desc.version, step % 2)
-                            runner.infer(batch)
+                            if batch.desc.boundaries == batch.count:
+                                compact += 1
+                                with patch.object(batch, "reply", wraps=batch.reply) as reply:
+                                    runner.infer(batch)
+                                self.assertEqual(reply.call_args.args[0].shape, (batch.count, 4))
+                            else:
+                                runner.infer(batch)
                             self.assertEqual(
                                 models[step % 2]._frozen_head.version, step % 2
                             )
@@ -1047,6 +1054,7 @@ class PipelineTests(unittest.TestCase):
                         self.assertEqual(rows[0]["sample"]["version"], step % 2)
                         pool.ack_records([0])
                         break
+        self.assertGreater(compact, 0)
 
     def test_frozen_slot_oom_keeps_eager_available(self):
         from training.haojie.profiling import GraphStats
@@ -1128,9 +1136,9 @@ class PipelineTests(unittest.TestCase):
             self.assertEqual(stats["frozen"]["reuse"], 3)
             self.assertEqual(ex.cache["builds"], 1)
             self.assertGreater(ex.cache["evictions"], 3)
-            self.assertEqual(ex.frozen_graphs.max_graphs, 144)
+            self.assertEqual(ex.frozen_graphs.max_graphs, 192)
             self.assertEqual(list(ex.frozen_graphs.buckets), [(1, 8, 0)])
-            # 大批借用已有图桶。只留一份缓存权重，两波都提交完再反序回填。
+            # 冻结大批独立预热，不能覆盖主槽。两波都提交完再反序回填。
             first = ex.frozen_graphs
             big = collate_states([empty_bundle(8)] * 4, ex.device)
             ex.packed_inputs.pack.return_value = big
@@ -1145,29 +1153,35 @@ class PipelineTests(unittest.TestCase):
                         version=version, n=8, m=0, graph_b=4, graph_n=8, graph_m=0,
                         entities=32, records=0, pairs=256, boundaries=0,
                     )
-                    batch = SimpleNamespace(count=4, slot=slot, desc=desc, reply=Mock())
+                    # 同一冻结桶先用纯价值预热，再回放完整与纯价值两类请求。
+                    compact = version == 2
+                    if compact:
+                        desc.boundaries = 4
+                        ref = ref[:, :4]
+                    batch = SimpleNamespace(count=4, slot=slot, desc=desc, reply=Mock(), values_only=compact)
                     event, finish = ex.infer(batch, asynchronous=True)
                     replies.append((event, finish, batch, ref, model._frozen_head))
                 for event, finish, batch, ref, original in reversed(replies):
                     event.synchronize()
                     finish()
                     values, head, padded = batch.reply.call_args.args
-                    self.assertTrue(padded)
+                    self.assertEqual(padded, versions != (2, 4) or batch.slot == 1)
                     self.assertIs(head, original)
                     self.assertEqual(head.version, batch.desc.version)
                     np.testing.assert_array_equal(values, ref.cpu().numpy())
             self.assertEqual(ex.published, 4)
-            self.assertEqual(ex.bucket_version, 1)
+            self.assertEqual(ex.bucket_version, 4)
+            self.assertEqual(ex.bucket_switches, 1)
             self.assertEqual(ex.report()["inference_mix"], {
                 "published": {"batches": 5, "requests": 11},
                 "frozen_small": {"batches": 5, "requests": 5},
                 "frozen_large": {"batches": 4, "requests": 16},
             })
             self.assertEqual(ex.state_graphs.captures, 1)
-            self.assertEqual(ex.frozen_version, 3)
-            self.assertIs(ex.bind_frozen_graphs(3, ex.inference_model(3)), first)
-            self.assertEqual(ex.frozen_switches, 4)
-            self.assertEqual(ex.report()["cuda_graphs"]["frozen"]["batches"], 5)
+            self.assertEqual(ex.frozen_version, 1)
+            self.assertIs(ex.bind_frozen_graphs(1, ex.inference_model(1)), first)
+            self.assertEqual(ex.frozen_switches, 8)
+            self.assertEqual(ex.report()["cuda_graphs"]["frozen"]["batches"], 9)
 
     def test_gpu_failure_records_original_error_without_checkpoint(self):
         from training.haojie.runtime.gpu import Executor
