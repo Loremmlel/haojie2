@@ -1262,15 +1262,25 @@ mod wave_tests {
         // 3 ms 时仅 12 条，高并发模式继续等待凑大批量，不再按 2 ms 抢跑碎片批。
         assert!(q.select(&prefetch, now, deadline).0.is_none());
         assert!(q.select(&idle, now, deadline).0.is_none());
-        // 空闲等满 6 ms 后可放行；预取等满 12 ms 或攒够 48 条立即放行。
+        // 空闲等满 16 ms 后可放行；预取等满 24 ms 或攒够 48 条立即放行。
+        assert!(
+            q.select(&idle, now + Duration::from_millis(10), deadline)
+                .0
+                .is_none()
+        );
         assert_eq!(
-            q.select(&idle, now + Duration::from_millis(4), deadline).0,
+            q.select(&idle, now + Duration::from_millis(14), deadline).0,
             Some((9, 12))
         );
         assert!(
-            q.select(&prefetch, now + Duration::from_millis(4), deadline)
+            q.select(&prefetch, now + Duration::from_millis(14), deadline)
                 .0
                 .is_none()
+        );
+        assert_eq!(
+            q.select(&prefetch, now + Duration::from_millis(22), deadline)
+                .0,
+            Some((9, 12))
         );
         for i in 12..48 {
             q.requests
@@ -1352,14 +1362,15 @@ mod wave_tests {
             packing::GRAPH_MAX_N + 8
         );
 
-        // 4) 高并发模式下，当 published 已有工作且冻结仅 2 条时，不因 frozen_reuse 抢跑碎片批。
-        let now = start + Duration::from_millis(50);
+        // 4) 高并发模式下，即使 published 刚清空（size < 8）且存在 frozen_reuse，
+        // 1~3 条冻结小批也不在 0ms/6ms/16ms 抢跑，持续攒满 60 ms 才放行。
+        let now = start + Duration::from_millis(100);
         let deadline = now + Duration::from_secs(1);
         let mut q2 = Queues {
             frozen_reuse: Some(5),
             ..Default::default()
         };
-        for id in 0..10u64 {
+        for id in 0..3u64 {
             q2.requests
                 .entry(9)
                 .or_default()
@@ -1369,16 +1380,31 @@ mod wave_tests {
             q2.requests
                 .entry(5)
                 .or_default()
-                .push_back(queued(id, 5, now - Duration::from_millis(5)));
+                .push_back(queued(id, 5, now - Duration::from_millis(20)));
         }
         assert!(q2.select(&plan, now, deadline).0.is_none());
-        // 等满 36 ms 后冻结批才放行，不会饿死。
+        // 到 60 ms 时冻结小批放行，不会饿死；若此时 published 尚不足 8 条则不会抢占冻结批。
+        let mut q2_only_frozen = Queues {
+            frozen_reuse: Some(5),
+            ..Default::default()
+        };
+        for id in 10..12u64 {
+            q2_only_frozen
+                .requests
+                .entry(5)
+                .or_default()
+                .push_back(queued(id, 5, now - Duration::from_millis(20)));
+        }
+        assert!(q2_only_frozen.select(&plan, now, deadline).0.is_none());
         assert_eq!(
-            q2.select(&plan, now + Duration::from_millis(32), deadline).0,
-            Some((9, 10))
+            q2_only_frozen
+                .select(&plan, now + Duration::from_millis(41), deadline)
+                .0,
+            Some((5, 2))
         );
 
-        // 5) 冻结批（>=4 条）熬满 24 ms 时，若发布版已有 16+ 条则同步触发发布版先行，避免小冻结批反超。
+        // 5) 冻结批 4~11 条等待 40 ms，期间不提前把仅 18 条的 published 截断放走；
+        // 冻结批攒够 12 条后按 16 ms 常规窗口及时放行。
         let mut q3 = Queues::default();
         for id in 0..18u64 {
             q3.requests
@@ -1390,8 +1416,20 @@ mod wave_tests {
             q3.requests
                 .entry(5)
                 .or_default()
-                .push_back(queued(id, 5, now - Duration::from_millis(25)));
+                .push_back(queued(id, 5, now - Duration::from_millis(30)));
         }
-        assert_eq!(q3.select(&plan, now, deadline).0, Some((9, 18)));
+        assert!(q3.select(&plan, now, deadline).0.is_none());
+        assert_eq!(
+            q3.select(&plan, now + Duration::from_millis(11), deadline).0,
+            Some((5, 5))
+        );
+        for id in 23..30u64 {
+            q3.requests
+                .entry(5)
+                .or_default()
+                .push_back(queued(id, 5, now - Duration::from_millis(1)));
+        }
+        // 已达 12 条且队首 30 ms >= 16 ms，立刻放行该冻结大批。
+        assert_eq!(q3.select(&plan, now, deadline).0, Some((5, 12)));
     }
 }

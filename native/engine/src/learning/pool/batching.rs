@@ -3,11 +3,12 @@ use super::{Queues, RequestEnvelope, Take, packing};
 use std::time::{Duration, Instant};
 
 const BATCH_WAIT: Duration = Duration::from_millis(2);
-const BATCH_WAIT_HIGH: Duration = Duration::from_millis(6);
-const PREFETCH_WAIT_HIGH: Duration = Duration::from_millis(12);
-const FROZEN_WAIT_HIGH: Duration = Duration::from_millis(24);
+const BATCH_WAIT_HIGH: Duration = Duration::from_millis(16);
+const PREFETCH_WAIT_HIGH: Duration = Duration::from_millis(24);
+const FROZEN_WAIT_HIGH: Duration = Duration::from_millis(40);
 const SINGLE_WAIT: Duration = Duration::from_millis(8);
-const SINGLE_WAIT_HIGH: Duration = Duration::from_millis(36);
+const SINGLE_WAIT_HIGH: Duration = Duration::from_millis(60);
+const READY_FROZEN_HIGH: usize = 12;
 const FAIR_WAIT: Duration = Duration::from_millis(200);
 const SMALL_BOARD: usize = 48;
 const MIN_SMALL: usize = 8;
@@ -95,16 +96,17 @@ impl Queues {
         } else {
             SINGLE_WAIT
         };
-        let early_min = if plan.high_batch { 16 } else { 8 };
+        let early_min = if plan.high_batch { 32 } else { 8 };
         let mut consider = |version, count, at: Instant, wait, early: bool| {
             let age = now.saturating_duration_since(at);
-            // 冻结槽可提前再发一次；高并发模式下若当前版已有足够工作，让冻结小批继续攒大。
+            // 冻结小槽复用在低并发主线（<=64）保留；高并发下有多历史版本且已有独立冻结分桶槽，
+            // 禁用 0ms 连续复发，避免 published 刚清空瞬间连刷 1~3 条冻结碎片批。
             let reuse = plan.training
+                && !plan.high_batch
                 && version != plan.published
                 && count <= SMALL_FROZEN_BATCH
-                && self.frozen_reuse == Some(version)
-                && !(plan.high_batch && size >= 8);
-            let min_ready = if version == plan.published {
+                && self.frozen_reuse == Some(version);
+            let min_ready = if plan.high_batch {
                 ready_threshold
             } else {
                 plan.threshold
@@ -136,12 +138,12 @@ impl Queues {
             if version == -1 || version == plan.published {
                 continue;
             }
-            // 只在还有可重叠工作时延长冻结队列的等待，高并发下允许攒出更大的冻结批减少碎片与换权。
-            let busy = plan.mode == Take::Prefetch || size >= 8;
+            // 高并发多版本下不因 published 瞬时清空（size < 8）就把冻结小批等待窗口骤降到短窗口，
+            // 防止 1~3 条冻结小批趁空窗连发；仅在已攒够 12 条成批时按常规批量窗口放行。
             let wait = if plan.high_batch {
-                if busy && q.len() <= SMALL_FROZEN_BATCH {
+                if q.len() <= SMALL_FROZEN_BATCH {
                     single_wait
-                } else if busy {
+                } else if q.len() < READY_FROZEN_HIGH {
                     FROZEN_WAIT_HIGH
                 } else {
                     BATCH_WAIT_HIGH
@@ -152,10 +154,7 @@ impl Queues {
                 BATCH_WAIT
             };
             let at = q[0].at;
-            // 高并发下冻结批在达到自身等待窗口（24ms / 36ms）时同步允许发布版提前放行，
-            // 避免 4~15 条的冻结小批在 24ms 抢在已有 16+ 条的发布版之前发出。
-            let release_wait = if plan.high_batch { wait } else { single_wait };
-            release_current |= q.len() >= plan.threshold || now >= at + release_wait;
+            release_current |= q.len() >= plan.threshold || now >= at + single_wait;
             consider(version, q.len(), at, wait, false);
         }
         if let Some((count, at)) = current {
