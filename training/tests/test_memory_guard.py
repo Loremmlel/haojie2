@@ -83,7 +83,7 @@ class MemoryGuardTests(unittest.TestCase):
             "with MemoryGuard(root, timeout=.4) as guard:\n"
             "    p = guard.progress\n"
             "    p.phase, p.cuda, p.inference, p.waves = TRAINING, 1, 1, 7\n"
-            "    time.sleep(4)\n", "CUDA 任务长时间无进展")
+            "    time.sleep(4)\n", "GPU 任务长时间无进展")
         self.assertEqual(report["failure_kind"], "cuda_stall")
         self.assertEqual(report["progress"]["waves"], 7)
 
@@ -111,6 +111,10 @@ class MemoryGuardTests(unittest.TestCase):
         self.assertEqual(heartbeat.check(p, 1800), "stall")
 
     def test_only_known_device_errors_are_recoverable(self):
+        for message in ("HIP error: an illegal memory access was encountered", "hipErrorIllegalAddress"):
+            self.assertTrue(cuda_fault(RuntimeError(message)))
+        for message in ("HIP out of memory", "HIP error: device-side assert triggered"):
+            self.assertFalse(cuda_fault(RuntimeError(message)))
         for message in ("the launch timed out and was terminated", "an illegal memory access was encountered",
                         "unspecified launch failure", "context is destroyed"):
             self.assertTrue(cuda_fault(RuntimeError("CUDA error: " + message)))

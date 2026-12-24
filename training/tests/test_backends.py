@@ -1,0 +1,143 @@
+"""训练后端选择、跨框架控制队列与容器资源边界。"""
+
+import os
+from pathlib import Path
+from queue import Empty
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+import torch
+
+from training.haojie.backends import DeviceQueue, cuda, pytorch, rocm
+from training.haojie.runtime import memory_guard, presets
+from training.haojie.runtime.config import Config
+from training.haojie.runtime.pipeline import Coordinator
+from training.haojie.runtime.trainer import Trainer
+from training.haojie.web.settings import validate
+
+
+class BackendTests(unittest.TestCase):
+    def test_amd_detection_does_not_use_the_cuda_graph_or_high_memory_nvidia_preset(self):
+        props = SimpleNamespace(name="AMD Instinct MI300X", total_memory=192 << 30,
+                                gcnArchName="gfx942:sramecc+:xnack-")
+        with (
+            patch.dict(os.environ, HAOJIE_BACKEND="auto", HAOJIE_CUDA_GRAPH="1"),
+            patch.object(torch, "__version__", "2.12.0+rocm7.2.3"),
+            patch.object(torch.version, "hip", "7.2.3"),
+            patch.object(torch.cuda, "is_available", return_value=True),
+            patch.object(torch.cuda, "current_device", return_value=0),
+            patch.object(torch.cuda, "get_device_properties", return_value=props),
+            patch.object(torch.cuda, "is_bf16_supported", return_value=True),
+            patch.object(presets, "cpu_limit", return_value=23),
+            patch.object(presets, "system_ram_gib", return_value=200),
+        ):
+            hw = presets.detect_hardware()
+            self.assertEqual(hw.backend, "rocm")
+            self.assertEqual(pytorch.runtime_info(torch.device("cuda"))["graph_mode"], "eager")
+            catalog = presets.preset_catalog(hw)
+            self.assertEqual(catalog["recommended_preset"], "mi300x")
+            self.assertEqual(catalog["hardware"]["backend"], "rocm")
+            props.gcnArchName = "gfx900"
+            self.assertFalse(presets.detect_hardware().bf16_supported)
+            with patch.dict(os.environ, HAOJIE_BACKEND="cuda"):
+                with self.assertRaisesRegex(RuntimeError, "不匹配"):
+                    pytorch.accelerator()
+
+    def test_host_presets_do_not_override_architecture_or_search(self):
+        for hw, expected, limits in (
+            (presets.HardwareInfo("NVIDIA A10", 22.5, True, 8, 32), "a10", (6, 24, 128, 64, 2)),
+            (presets.HardwareInfo("AMD Instinct MI300X", 192, True, 23, 200, "rocm"),
+             "mi300x", (20, 24, 256, 128, 3)),
+        ):
+            with self.subTest(profile=expected):
+                profile, cfg = presets.select_profile(hw, include_session_defaults=False)
+                self.assertEqual(profile, expected)
+                self.assertEqual(set(cfg), set(presets.HARDWARE_PRESET_FIELDS))
+                self.assertEqual(tuple(cfg[k] for k in (
+                    "workers", "games_per_worker", "inference_batch", "batch", "wave_slots"
+                )), limits)
+                validate({**presets.MODEL_28M_PRESET, **presets.SEARCH_COLAB_PRESET, **cfg})
+        self.assertEqual(presets.infer_profile_name(
+            presets.HardwareInfo("AMD Instinct MI300X", 192, True, 48, 200, "rocm")
+        ), "mi300x")
+
+    def test_cuda_policy_uses_pool_only_with_the_legacy_native_allocator(self):
+        with (
+            patch.dict(os.environ, HAOJIE_BACKEND="auto", HAOJIE_CUDA_GRAPH="1",
+                       TORCH_CUBLAS_WORKSPACE_CACHE="0"),
+            patch.object(torch.version, "hip", None),
+            patch.object(torch.cuda, "get_allocator_backend", return_value="native"),
+        ):
+            device = torch.device("cuda")
+            self.assertIs(pytorch.accelerator(), cuda)
+            for version in ("2.12.0+cu130", "2.13.0", "2.14.1"):
+                with patch.object(torch, "__version__", version):
+                    self.assertEqual(pytorch.graph_mode(device), "cuda-graph-compat")
+            with patch.object(torch, "__version__", "2.14.0"), patch.object(
+                torch.cuda, "get_allocator_backend", return_value="cudaMallocAsync"
+            ):
+                self.assertEqual(pytorch.graph_mode(device), "eager")
+            with patch.object(torch, "__version__", "2.15.0+cu132"):
+                self.assertEqual(pytorch.graph_mode(device), "cuda-graph")
+            with patch.object(torch, "__version__", "2.11.1"):
+                with self.assertRaisesRegex(RuntimeError, "2.12"):
+                    pytorch.torch_version()
+            with patch.dict(os.environ, HAOJIE_BACKEND="rocm"):
+                with self.assertRaisesRegex(RuntimeError, "不匹配"):
+                    pytorch.accelerator()
+
+    def test_rocm_sampler_converts_bytes_to_gib(self):
+        with tempfile.TemporaryDirectory() as root:
+            busy = Path(root) / "gpu_busy_percent"
+            busy.write_text("64\n")
+            busy.with_name("mem_info_vram_used").write_text(str(5 << 30))
+            with patch.object(Path, "glob", return_value=[busy]):
+                self.assertEqual(rocm.sample_gpu(), dict(gpu=64, vram=5))
+
+    def test_container_quota_is_shared_by_presets_and_memory_guard(self):
+        with (
+            patch.object(memory_guard.sys, "platform", "linux"),
+            patch.object(memory_guard.psutil, "virtual_memory", return_value=SimpleNamespace(total=512 << 30)),
+            patch.object(Path, "read_text", return_value=str(32 << 30)),
+        ):
+            self.assertEqual(presets.system_ram_gib(), 32)
+            self.assertEqual(memory_guard.MemoryGuard(".").limit, 24 << 30)
+
+    def test_backend_factory_serves_the_coordinator_without_a_torch_executor(self):
+        class TestExecution:
+            def describe(self):
+                return {"parameters": 17}
+
+            def connect(self, pool, progress):
+                self.queue = DeviceQueue(pool, progress)
+                return self.queue
+
+            def step(self):
+                try:
+                    op, _, future = self.queue.commands.get(timeout=0.05)
+                except Empty:
+                    return
+                future.set_result(op)
+
+            def diagnostic(self):
+                return {}
+
+            def close(self, stats):
+                self.closed = True
+
+        def run_control(coordinator):
+            try:
+                coordinator.trainer.stats["reply"] = coordinator.local.submit("stats").result(5)
+            except Exception as error:
+                coordinator.error = error
+            finally:
+                coordinator.finished.set()
+
+        backend = TestExecution()
+        with tempfile.TemporaryDirectory() as folder, patch.object(Coordinator, "run", run_control):
+            trainer = Trainer(folder, Config(device="cpu", workers=1, games_per_worker=1))
+            stats = trainer.run(backend_factory=lambda *_: backend)
+        self.assertTrue(backend.closed)
+        self.assertEqual((stats["parameters"], stats["reply"]), (17, "stats"))

@@ -13,13 +13,21 @@ def cpu_limit():
         else (os.cpu_count() or 1)
     )
     # 容器配额优先于宿主逻辑核心数。
-    path = Path("/sys/fs/cgroup/cpu.max")
-    if path.exists():
-        quota, period = path.read_text().split()[:2]
+    group = Path("/sys/fs/cgroup")
+    if not group.exists():
+        return affinity
+    try:
+        if (group / "cpu.max").exists():
+            quota, period = (group / "cpu.max").read_text().split()[:2]
+        else:
+            quota = (group / "cpu/cpu.cfs_quota_us").read_text()
+            period = (group / "cpu/cpu.cfs_period_us").read_text()
         if quota != "max":
-            affinity = min(
-                affinity, max(1, (int(quota) + int(period) - 1) // int(period))
-            )
+            quota, period = int(quota), int(period)
+            if quota > 0 and period > 0:
+                affinity = min(affinity, (quota + period - 1) // period)
+    except (OSError, ValueError):
+        pass
     return affinity
 
 

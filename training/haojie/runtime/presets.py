@@ -7,9 +7,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from pathlib import Path
+import re
 
 from .config import cpu_limit
+from .memory_guard import host_memory_bytes
 
 
 @dataclass(frozen=True)
@@ -19,6 +20,7 @@ class HardwareInfo:
     bf16_supported: bool
     vcpus: int
     ram_gib: float
+    backend: str = "cuda"
 
 
 # 硬件运行预设只覆写并发、推理批、图槽与内存缓存参数，
@@ -79,6 +81,16 @@ PROFILE_SPECS = (
         summary="72W 功耗墙实测平衡档 · 224 局双缓冲 + 双图槽",
     ),
     dict(
+        id="a10",
+        label="NVIDIA A10 (24G)",
+        summary="600 GB/s · 8 核主机建议 144 局，双缓冲，推理批上限 128",
+    ),
+    dict(
+        id="mi300x",
+        label="AMD Instinct MI300X (192G)",
+        summary="5.3 TB/s · 23 核主机建议 480 局，3 槽异步，推理批上限 256",
+    ),
+    dict(
         id="rtx4090",
         label="RTX 4090 (24G)",
         summary="1,008 GB/s 消费旗舰 · 3 槽并发按核数伸缩",
@@ -115,18 +127,7 @@ PROFILE_CHOICES = ("auto",) + PROFILE_NAMES
 
 
 def system_ram_gib() -> float:
-    try:
-        import psutil
-
-        return psutil.virtual_memory().total / (1024**3)
-    except Exception:
-        pass
-    meminfo = Path("/proc/meminfo")
-    if meminfo.exists():
-        for line in meminfo.read_text(encoding="utf-8").splitlines():
-            if line.startswith("MemTotal:"):
-                return int(line.split()[1]) / (1024**2)
-    return 16.0
+    return host_memory_bytes() / (1024**3)
 
 
 def detect_hardware(*, allow_missing: bool = False) -> HardwareInfo:
@@ -134,28 +135,34 @@ def detect_hardware(*, allow_missing: bool = False) -> HardwareInfo:
     ram_gib = system_ram_gib()
     try:
         import torch
+        from ..backends.pytorch import accelerator, torch_version
     except Exception:
         if allow_missing:
-            return HardwareInfo("", 0.0, False, vcpus, ram_gib)
+            return HardwareInfo("", 0.0, False, vcpus, ram_gib, "cpu")
         raise
     if not torch.cuda.is_available():
         if allow_missing:
-            return HardwareInfo("", 0.0, False, vcpus, ram_gib)
-        raise RuntimeError(
-            "未检测到可用 CUDA GPU；请选择支持硬件原生 BF16 的 CUDA 设备。"
-        )
-    props = torch.cuda.get_device_properties(0)
+            return HardwareInfo("", 0.0, False, vcpus, ram_gib, "cpu")
+        raise RuntimeError("未检测到可用 GPU，请检查 CUDA 或 ROCm 镜像及设备分配。")
+    torch_version()
+    driver = accelerator()
+    props = torch.cuda.get_device_properties(torch.cuda.current_device())
     return HardwareInfo(
         gpu_name=props.name,
         vram_gib=props.total_memory / (1024**3),
-        bf16_supported=bool(torch.cuda.is_bf16_supported(including_emulation=False)),
+        bf16_supported=bool(driver.supports_bf16(torch)),
         vcpus=vcpus,
         ram_gib=ram_gib,
+        backend=driver.NAME,
     )
 
 
 def infer_profile_name(hw: HardwareInfo) -> str:
     upper = (hw.gpu_name or "").upper()
+    if "MI300X" in upper or (hw.backend == "rocm" and "GFX942" in upper and hw.vram_gib >= 170):
+        return "mi300x"
+    if re.search(r"\bA10G?\b", upper):
+        return "a10"
     if "PRO 6000" in upper or (
         hw.vram_gib >= 85.0
         and hw.vcpus >= 32
@@ -236,6 +243,44 @@ def hardware_preset(
             weights_cache_mib=1024,
             replay_games=384,
             replay_mib=6144,
+            replay_compress=0,
+            opponent_window=4,
+        )
+    elif resolved == "a10":
+        # 8 核留两个给设备提交与协调，24 GB 显存避免大桶和过多冻结版本同时驻留。
+        workers = max(1, min(8, vcpus - 2))
+        base = dict(
+            workers=workers,
+            games_per_worker=24,
+            inference_batch=128,
+            batch=64,
+            wave_slots=2,
+            record_window=4,
+            max_graphs=192,
+            frozen_capacity=160,
+            inference_model_limit=32,
+            weights_cache_mib=2048,
+            replay_games=384,
+            replay_mib=8192,
+            replay_compress=0,
+            opponent_window=4,
+        )
+    elif resolved == "mi300x":
+        # 以 23 核宿主的搜索供给为限。原生单批上限 256，适度增加在途波隐藏传输。
+        workers = max(1, min(32, vcpus - 3))
+        base = dict(
+            workers=workers,
+            games_per_worker=24,
+            inference_batch=256,
+            batch=128,
+            wave_slots=3,
+            record_window=6,
+            max_graphs=320,
+            frozen_capacity=320,
+            inference_model_limit=64,
+            weights_cache_mib=16384,
+            replay_games=1024,
+            replay_mib=49152,
             replay_compress=0,
             opponent_window=4,
         )
@@ -402,7 +447,7 @@ def select_profile(
     if not hw.bf16_supported:
         raise RuntimeError(
             f"当前 GPU ({hw.gpu_name or '无'}) 不支持硬件原生 BF16（例如 T4）；"
-            "请切换到支持原生 BF16 的显卡（如 L4 / A100 / G4 / RTX 30~50 系）。"
+            "请切换到支持原生 BF16 的显卡（如 A10 / MI300X / L4 / A100）。"
         )
     resolved = infer_profile_name(hw) if profile == "auto" else profile.lower()
     base = hardware_preset(resolved, hw, clamp_to_host=True)
@@ -433,6 +478,7 @@ def preset_catalog(hw: HardwareInfo | None = None) -> dict:
     return dict(
         hardware=dict(
             gpu_name=hw.gpu_name or None,
+            backend=hw.backend,
             vram_gib=round(hw.vram_gib, 1),
             bf16_supported=hw.bf16_supported,
             vcpus=hw.vcpus,

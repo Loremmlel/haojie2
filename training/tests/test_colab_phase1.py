@@ -398,6 +398,8 @@ class Phase1ColabTests(unittest.TestCase):
         self.assertIn("--workers", cmd_adapt)
         self.assertIn("--inference-batch", cmd_adapt)
         self.assertNotIn("--width", cmd_adapt)
+        self.assertNotIn("--afterstate-turn", cmd_adapt)
+        self.assertNotIn("--horizon-depth", cmd_adapt)
         cmd_keep = colab_launch.build_command(
             "python", Path("/tmp/w"), a100_args, resume=True, extra=[], keep_saved_hardware=True
         )

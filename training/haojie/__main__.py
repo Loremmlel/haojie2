@@ -1,6 +1,7 @@
 """普通局训练命令行。"""
 
 import argparse
+import os
 from dataclasses import fields
 from pathlib import Path
 
@@ -111,7 +112,14 @@ def main():
         default="colab",
         help="搭配 --colab-preset 使用的默认搜索模式",
     )
+    for command in (run, evaluate, evaluation_round, web):
+        command.add_argument(
+            "--backend", choices=("auto", "cuda", "rocm"),
+            help="GPU 后端默认随 PyTorch 构建选择，显式指定时检查匹配性，不写入检查点",
+        )
     args = parser.parse_args()
+    if getattr(args, "backend", None):
+        os.environ["HAOJIE_BACKEND"] = args.backend
     if args.command == "run":
         from .runtime.memory_guard import MemoryGuard, training_writer
 
@@ -228,11 +236,11 @@ if __name__ == "__main__":
         main()
     except RuntimeError as error:
         message = str(error).lower()
-        if sys.argv[1:2] != ["run"] or "cuda" not in message or "illegal memory access" not in message:
+        from .runtime.memory_guard import cuda_fault
+        if (sys.argv[1:2] != ["run"] or not cuda_fault(error)
+                or not ("illegal memory access" in message or "hiperrorillegaladdress" in message)):
             raise
-        # 设备非法访存后 CUDA 上下文已失效。训练线程与保存任务已收尾，
-        # 仅在命令行进程跳过会再次调用 CUDA 的锁页分配器析构。
-        import os
+        # 设备非法访存后上下文已失效。仅在命令行训练进程跳过锁页分配器析构。
         import traceback
 
         traceback.print_exc()

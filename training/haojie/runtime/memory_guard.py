@@ -16,6 +16,20 @@ GIB = 1 << 30
 LOADING, TRAINING, SAVING, FINISHING = range(1, 5)
 
 
+def host_memory_bytes():
+    """容器内 psutil 可能返回整台宿主机内存，预设和守护进程共用实际配额。"""
+    total = psutil.virtual_memory().total
+    if sys.platform == "linux":
+        for name in ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"):
+            try:
+                limit = int(Path(name).read_text(encoding="ascii"))
+            except (OSError, ValueError):
+                continue
+            if limit > 0:
+                total = min(total, limit)
+    return total
+
+
 @contextmanager
 def training_writer(directory, *, clear_stop=False):
     """进程退出时操作系统释放锁。保留锁文件，避免两个写者锁住不同的文件。"""
@@ -40,15 +54,17 @@ def training_writer(directory, *, clear_stop=False):
 
 
 def cuda_fault(error):
-    # 仅接受 CUDA 明确报告的设备/上下文故障，避免误重试显存不足、越界断言或规则错误。
+    # CUDA 与 HIP 共用现有恢复协议。显存不足、越界断言和规则错误不触发重试。
     if not isinstance(error, RuntimeError):
         return False
     text = str(error).lower()
-    return "cuda" in text and any(token in text for token in (
+    return ("cuda" in text or "hip error" in text or "hiperror" in text) and any(token in text for token in (
         "the launch timed out", "unspecified launch failure", "an illegal memory access",
         "device has been lost", "device is lost", "driver shutting down",
         "context is destroyed", "context has been destroyed", "cuda error: unknown error",
         "cuda_error_launch_timeout", "cuda_error_launch_failed", "cuda_error_context_is_destroyed",
+        "hiperrorillegaladdress", "hiperrorlaunchfailure", "hiperrorlaunchtimeout",
+        "hiperrorcontextisdestroyed", "hip error: illegal memory access",
     ))
 
 
@@ -193,7 +209,7 @@ def _watch(directory, connection, failed, limit, reserve, grace, progress, timeo
         elif not error:
             kind = heartbeat.check(progress, now)
             if kind:
-                error = "CUDA 任务长时间无进展" if kind == "cuda_stall" else "训练长时间无进展"
+                error = "GPU 任务长时间无进展" if kind == "cuda_stall" else "训练长时间无进展"
         if error:
             report = dict(error=error, pid=parent.pid, time=time.time(), memory=memory,
                           failure_kind=kind, progress={k: getattr(progress, k) for k, _ in progress._fields_},
@@ -218,7 +234,9 @@ def _watch(directory, connection, failed, limit, reserve, grace, progress, timeo
 class MemoryGuard:
     def __init__(self, directory, *, limit=None, reserve=None, grace=10, timeout=180):
         self.directory = Path(directory)
-        ram = round(psutil.virtual_memory().total / GIB) * GIB
+        ram = host_memory_bytes()
+        if sys.platform == "win32":
+            ram = round(ram / GIB) * GIB
         self.limit = limit if limit is not None else ram * 3 // 4
         self.reserve = reserve if reserve is not None else min(4 * GIB, ram // 8)
         self.grace = grace

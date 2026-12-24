@@ -48,7 +48,7 @@ def build_command(
         if (resume and keep_saved_hardware)
         else dict(profile_args)
     )
-    if search_mode == "colab":
+    if not resume and search_mode == "colab":
         merged = {**SEARCH_COLAB_PRESET, **merged}
     # 仅在全新开训时注入固定 28M 模型架构，避免续训旧架构检查点时触发架构冲突。
     if not resume and model_preset == "28m":
@@ -63,6 +63,8 @@ def build_command(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="浩劫多显卡高并发启动器")
+    parser.add_argument("--backend", choices=("auto", "cuda", "rocm"),
+                        help="校验 PyTorch GPU 后端，默认按镜像自动识别")
     parser.add_argument("--run-name", default="colab-run", help="运行目录名")
     parser.add_argument(
         "--work-root",
@@ -92,7 +94,7 @@ def main(argv: list[str] | None = None) -> int:
         "--search-mode",
         choices=("colab", "classic"),
         default="colab",
-        help="搜索模式：colab 启用 S1a 回合末 Afterstate + S2 3-ply 批推，classic 沿用主线 v9.6",
+        help="新建时 colab 启用 S1a + S2，classic 沿用主线 v9.6，续训保留保存点搜索参数",
     )
     parser.add_argument("--resume", action="store_true", help="从本地或备份目录继续")
     parser.add_argument(
@@ -113,6 +115,8 @@ def main(argv: list[str] | None = None) -> int:
     if extra and extra[0] == "--":
         extra = extra[1:]
 
+    if args.backend:
+        os.environ["HAOJIE_BACKEND"] = args.backend
     hw = detect_hardware()
     profile_name, profile_args = select_profile(hw, args.profile)
     work_dir = args.work_root / args.run_name
@@ -122,12 +126,13 @@ def main(argv: list[str] | None = None) -> int:
         restored = DriveBackupMirror.restore(backup_dir, work_dir)
         print(f"[colab-launch] 从备份恢复状态：{restored} ({backup_dir} -> {work_dir})", flush=True)
 
-    resume_flag = args.resume and (work_dir / "checkpoint.pt").exists()
+    if args.resume and not args.dry_run and not (work_dir / "checkpoint.pt").is_file():
+        parser.error("续训目录缺少 checkpoint.pt，请核对工作目录和备份")
     cmd = build_command(
         sys.executable,
         work_dir,
         profile_args,
-        resume=resume_flag,
+        resume=args.resume,
         extra=extra,
         model_preset=args.model_preset,
         search_mode=args.search_mode,
