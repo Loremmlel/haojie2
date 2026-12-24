@@ -157,7 +157,7 @@ pub unsafe extern "C" fn hc_pool_take_slot(
 }
 
 /// # Safety
-/// 输出矩阵按 [B, 4+66×N+32×M] 连续存放，head 为推理版本的存活只读句柄。
+/// 输出矩阵按 [B, 4+66×N+32×M] 连续存放，全边界批也可用 [B, 4]。head 必须是存活的只读句柄。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hc_pool_reply_states(
     pool: *const Pool,
@@ -171,7 +171,12 @@ pub unsafe extern "C" fn hc_pool_reply_states(
         let head = &unsafe { input(head, 1)? }[0];
         let mut held = pool.request_batch(slot)?.lock().unwrap();
         let desc = super::packing::Batch::describe(&held)?;
-        let stride = 4 + desc.n * ENTITY_WIDTH + desc.m * WIDTH;
+        // 只信任槽内请求的边界标记，混合批仍要求完整策略上下文。
+        let stride = if desc.boundaries == held.len() && len == 4 * held.len() {
+            4
+        } else {
+            4 + desc.n * ENTITY_WIDTH + desc.m * WIDTH
+        };
         if desc.version != head.version
             || len != stride * held.len()
             || (graphed && desc.graph_b == 0)

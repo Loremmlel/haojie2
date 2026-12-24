@@ -98,31 +98,41 @@ class PackedInputs:
 
     @staticmethod
     def expand(tensors, out=None):
-        # 稀疏下标按原批次的 N×N 跨度排列。宽度相同才可直接写入静态图输入。
         if len(tensors) == 8:
             return tensors
-        geometry, index, features = tensors[7:]
+        geometry, index, features = tensors[7:10]
+        n = geometry.shape[1]
         if out is None:
             out = geometry.new_empty((*geometry.shape[:-1], RELATION_WIDTH))
-        out[..., :8].copy_(geometry)
-        out[..., 8:].zero_()
+        elif n != out.shape[1]:
+            # 保留原始下标供冷启动和显存不足时使用，跨宽度写图槽用 Rust 预先算好的下标。
+            width, index = tensors[10]
+            if width != out.shape[1]:
+                raise ValueError("关系下标与图桶宽度不符")
+        region = out if n == out.shape[1] else out[:, :n, :n]
+        region[..., :8].copy_(geometry)
+        region[..., 8:].zero_()
         if index.numel():
             out.view(-1, RELATION_WIDTH)[:, 8:].index_copy_(0, index, features)
         return tensors[:7] + (out,)
 
     def pack(self, batch, *, compact=False):
-        tensors = self._pack(batch)
-        links = batch.desc.links
+        desc = batch.desc
+        padded = compact and desc.graph_b > 0 and desc.graph_n != desc.n and batch.owner().graph_indices
+        tensors = self._pack(batch, padded)
+        links = desc.links
         rows = tensors[:8] + (tensors[8][:links], tensors[9][:links])
+        if padded:
+            rows += ((desc.graph_n, tensors[10][:links]),)
         return rows if compact else self.expand(rows)
 
-    def _pack(self, batch):
+    def _pack(self, batch, padded):
         import torch
 
         b, d, slot = batch.count, batch.desc, batch.slot
         n, m = d.n, d.m
         links = 1 << max(0, d.links - 1).bit_length() if d.links else 0
-        key = b, n, m, links
+        key = b, n, m, links, padded
         pool = batch.owner()
         cached = self.views[slot].get(key)
         if cached is not None:
@@ -144,6 +154,8 @@ class PackedInputs:
                 (ids, (links,)),
                 (bf, (links, RELATION_WIDTH - 8)),
             )
+            if padded:
+                layout += ((ids, (links,)),)
             size, spans = 0, []
             for dtype, shape in layout:
                 count = math.prod(shape)
@@ -196,6 +208,7 @@ class StateBatch:
                 pool.handle, slot, C.byref(self.desc), rows, count
             )
         )
+        self.values_only = pool.compact_values and self.desc.boundaries == count
 
     def owner(self):
         if self.pool is None:
@@ -213,7 +226,9 @@ class StateBatch:
         if (
             values.dtype != np.float32
             or not values.flags.c_contiguous
-            or values.shape != self.shape
+            or (values.shape != self.shape and not (
+                self.values_only and values.shape == (self.count, 4)
+            ))
         ):
             raise ValueError("推理回复须为连续 FP32 矩阵")
         pool.check(
@@ -293,6 +308,8 @@ class NativePool:
                 raise RuntimeError(f"原生搜索版本不匹配，请重建 {SEARCH_VERSION} 原生库")
             if values.get("training_batches") and not status.get("training_batches"):
                 raise RuntimeError("当前原生库不支持训练合批与同轮预取，请重建原生库")
+            self.compact_values = status.get("compact_values", False)
+            self.graph_indices = status.get("graph_indices", False)
         except BaseException:
             self.close()
             raise

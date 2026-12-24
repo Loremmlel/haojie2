@@ -24,12 +24,15 @@ impl Buffer {
         Ok(unsafe { std::slice::from_raw_parts_mut(self.data.cast::<T>().add(offset), stride) })
     }
 }
+fn bf16_bits(v: f32) -> u16 {
+    let bits = v.to_bits();
+    (bits.wrapping_add(0x7fff + ((bits >> 16) & 1)) >> 16) as u16
+}
 fn bf16(src: &[f32], dst: &mut [u16]) {
     let (dst, padding) = dst.split_at_mut(src.len());
     padding.fill(0);
     for (&v, out) in src.iter().zip(dst) {
-        let bits = v.to_bits();
-        *out = (bits.wrapping_add(0x7fff + ((bits >> 16) & 1)) >> 16) as u16;
+        *out = bf16_bits(v);
     }
 }
 fn ids(src: &[i32], dst: &mut [i64]) {
@@ -43,23 +46,26 @@ const GEOMETRY: usize = 8;
 const LINKS: usize = RELATION_WIDTH - GEOMETRY;
 pub(super) struct Relations {
     geometry: Vec<u16>,
-    links: Vec<(usize, [u16; LINKS])>,
+    links: Vec<(u32, u32, [u16; LINKS])>,
 }
 // 几何稠密，但指向关系通常只占实体对的百分之一。每个非空对只发送一次，保留叠层值。
 pub(super) fn relations(b: &super::Bundle) -> Relations {
+    let n = b.relation_shape[0];
     let pairs = b.relations.as_chunks::<RELATION_WIDTH>().0;
-    let mut geometry = vec![0; pairs.len() * GEOMETRY];
-    let mut links = Vec::new();
-    for (i, (src, dst)) in pairs
-        .iter()
-        .zip(geometry.as_chunks_mut::<GEOMETRY>().0)
-        .enumerate()
-    {
-        bf16(&src[..GEOMETRY], dst);
-        if src[GEOMETRY..].iter().any(|&x| x != 0.) {
-            let mut values = [0; LINKS];
-            bf16(&src[GEOMETRY..], &mut values);
-            links.push((i, values));
+    let mut geometry = Vec::with_capacity(pairs.len() * GEOMETRY);
+    let mut links = Vec::with_capacity(n * 2);
+    for (i, src) in pairs.iter().enumerate() {
+        let geom: &[f32; GEOMETRY] = src[..GEOMETRY].try_into().unwrap();
+        geometry.extend_from_slice(&geom.map(bf16_bits));
+        let tail: &[f32; LINKS] = src[GEOMETRY..].try_into().unwrap();
+        // 掩去符号位再按位 OR：+0.0 / -0.0 均为 0，任意非零值/NaN 均非零，与 x != 0.0 完全等价。
+        let nonzero = tail
+            .iter()
+            .fold(0u32, |acc, &x| acc | (x.to_bits() & 0x7fff_ffff));
+        if nonzero != 0 {
+            let row = (i / n) as u32;
+            let col = (i - row as usize * n) as u32;
+            links.push((row, col, tail.map(bf16_bits)));
         }
     }
     Relations { geometry, links }
@@ -201,7 +207,7 @@ fn valid_ids(ids: &[i32]) -> bool {
 }
 
 /// # Safety
-/// buffers 指向十段互不重叠且独占的已初始化缓冲区。
+/// buffers 指向十段互不重叠且独占的已初始化缓冲区，可另附图桶下标缓冲区。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hc_pool_pack(
     pool: *const Pool,
@@ -213,15 +219,23 @@ pub unsafe extern "C" fn hc_pool_pack(
         let requests = pool.request_batch(slot)?.lock().unwrap();
         let batch = Batch::describe(&requests)?;
         let (n, m) = (batch.n, batch.m);
-        if len != 10 {
+        if !matches!(len, 10 | 11) {
             return Err("拼批缓冲段数错误".into());
         }
         let out = unsafe { output(buffers, len)? };
         let (out, sparse) = out.split_at_mut(8);
         let (indices, values) = sparse.split_at_mut(1);
+        let (values, graph) = values.split_at_mut(1);
         let indices = indices[0].row::<i64>(0, batch.links)?;
         let values = values[0].row::<u16>(0, batch.links * LINKS)?;
-        let mut links = indices.iter_mut().zip(values.as_chunks_mut::<LINKS>().0);
+        let mut graph = graph
+            .first_mut()
+            .map(|buf| buf.row::<i64>(0, batch.links))
+            .transpose()?;
+        let mut links = indices
+            .iter_mut()
+            .zip(values.as_chunks_mut::<LINKS>().0)
+            .enumerate();
         for (i, item) in requests.iter().enumerate() {
             let bundle = &item.request.bundle;
             let size = bundle.states.len() / 128;
@@ -241,9 +255,14 @@ pub unsafe extern "C" fn hc_pool_pack(
                 ids(categories, out[id_buf].row::<i64>(i, max * 3)?);
             }
             ids(&bundle.owners, out[4].row::<i64>(i, m)?);
-            for &(index, features) in &item.relations.links {
-                let (offset, row) = links.next().ok_or("指向关系过多")?;
-                *offset = ((i * n + index / size) * n + index % size) as i64;
+            for &(row_idx, col_idx, features) in &item.relations.links {
+                let (j, (offset, row)) = links.next().ok_or("指向关系过多")?;
+                let index =
+                    |stride| ((i * stride + row_idx as usize) * stride + col_idx as usize) as i64;
+                *offset = index(n);
+                if let Some(dest) = graph.as_deref_mut() {
+                    dest[j] = index(batch.graph_n);
+                }
                 row.copy_from_slice(&features);
             }
             let stride = n * GEOMETRY;
@@ -344,5 +363,24 @@ mod tests {
             unsafe { input(buffers[1].data.cast::<u8>(), n) }.unwrap()[0],
             1
         );
+        // 伪造短回复不能绕过混合批里的非边界行，也不能部分消费请求。
+        let head =
+            crate::learning::policy::Head::new(7, &vec![0.; crate::learning::policy::WEIGHTS])
+                .unwrap();
+        let values = [0.; 8];
+        assert_eq!(
+            unsafe {
+                super::super::ffi::hc_pool_reply_states(
+                    &pool,
+                    1,
+                    &head,
+                    values.as_ptr(),
+                    values.len(),
+                    false,
+                )
+            },
+            0
+        );
+        assert!(pool.requests[1].lock().unwrap().iter().all(|r| !r.replied));
     }
 }

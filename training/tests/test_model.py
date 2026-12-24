@@ -560,7 +560,7 @@ class ModelTests(unittest.TestCase):
                 torch.testing.assert_close(got_aux, ref_aux, atol=1e-2, rtol=1e-2)
                 torch.testing.assert_close(got_ctx[0], ref_ctx[0], atol=1e-2, rtol=1e-2)
                 torch.testing.assert_close(got_ctx[1], ref_ctx[1], atol=1e-2, rtol=1e-2)
-                # 相同实体宽度直接写图缓冲，跨宽度退回稠密复制。后一波空索引清掉前一波关系。
+                # 对照原下标、图桶下标和稠密复制。后一波空索引必须清掉前一波关系。
                 dense = tensors[7]
                 for stride in (11, None):
                     indices = torch.arange(0, b*n*n, stride, device=device) if stride else torch.empty(
@@ -571,6 +571,11 @@ class ModelTests(unittest.TestCase):
                     expected = graphs.evaluate(PackedInputs.expand(sparse), bucket)
                     actual = graphs.evaluate(sparse, bucket)
                     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+                    if n != bucket[1]:
+                        bn = bucket[1]
+                        offsets = (indices // (n * n) * bn + indices // n % n) * bn + indices % n
+                        direct = graphs.evaluate(sparse + ((bn, offsets),), bucket)
+                        torch.testing.assert_close(direct, expected, rtol=0, atol=0)
             self.assertEqual(len(graphs.buckets), 2)
             evicted = graph_inputs(gen, 16, 32, 32, mark_records=True)
             self.assertIsNone(graphs.evaluate(evicted, (16, 32, 32)))
@@ -864,7 +869,8 @@ class ModelTests(unittest.TestCase):
         packer = PackedInputs(torch.device("cpu"), 2)
         gpu = PackedInputs(torch.device("cuda"), 2) if torch.cuda.is_available() else None
         head = FrozenHead(6, net.policy_weights())
-        view = public_board(1, [1], [(1, 9, 2, 3, {"attacked": ["u1"]}), (2, 1, 4, 3, {})])
+        # 35 个实体按 40 打包，跨宽度直接写入 48 的图桶。
+        view = public_board(1, [1] * 30, [(1, 9, 2, 3, {"attacked": ["u1"]}), (2, 1, 4, 3, {})])
         view["siphons"] = [dict(id="s", sourceId="u0", owner=1, fromId="u1", toId="base-1")]
         with NativePool(cfg) as pool:
             states = []
@@ -885,6 +891,16 @@ class ModelTests(unittest.TestCase):
                     self.assertEqual(batch.desc.roots, batch.count)
                     self.assertEqual(batch.desc.graph_b, 4)
                     self.assertEqual(batch.desc.links, 3 if 1 in lanes else 0)
+                    if 1 in lanes:
+                        self.assertEqual((batch.desc.n, batch.desc.graph_n), (40, 48))
+                        sparse = packer.pack(batch, compact=True)
+                        self.assertEqual(sparse[10][0], 48)
+                        expected = PackedInputs.expand(sparse)[7]
+                        out = expected.new_full((batch.count, 48, 48, 16), -1)
+                        PackedInputs.expand(sparse, out)
+                        torch.testing.assert_close(out[:, :40, :40], expected, rtol=0, atol=0)
+                        self.assertTrue((out[:, 40:] == -1).all())
+                        self.assertTrue((out[:, :, 40:] == -1).all())
                     if gpu is not None:
                         packed = gpu.pack(batch)
                         torch.cuda.synchronize()
@@ -904,6 +920,8 @@ class ModelTests(unittest.TestCase):
                             np.zeros(batch.shape, np.float32),
                             FrozenHead(9, net.policy_weights()),
                         )
+                    with self.assertRaisesRegex(ValueError, "连续 FP32"):
+                        batch.reply(np.zeros((batch.count, 4), np.float32), head)
                     batch.reply(np.zeros(batch.shape, np.float32), head)
 
     def test_host_rejects_cross_request_indices_before_device_upload(self):

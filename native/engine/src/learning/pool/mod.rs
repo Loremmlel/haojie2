@@ -733,6 +733,7 @@ impl Pool {
                     "pending_records":groups.iter().map(|g|g["pending_records"].as_u64().unwrap()).sum::<u64>(),
                     "requests_taken":self.shared.requests_taken.load(Ordering::Relaxed),
                     "training_batches":self.config.training_batches,
+                    "compact_values":true,"graph_indices":true,
                     "paired_requests":self.shared.paired_requests.load(Ordering::Relaxed),
                     "queue_seconds":self.shared.queue_nanoseconds.load(Ordering::Relaxed) as f64 / 1e9,
                     "profile":{"enabled":self.config.profile,"batching":batching,

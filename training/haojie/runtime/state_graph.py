@@ -172,7 +172,7 @@ class StateGraphs:
             inputs[5][:b, :n],
         ]
         srcs = [tensors[0], tensors[1], tensors[5]]
-        if len(tensors) == 10 and n == bn:
+        if len(tensors) > 8 and (n == bn or (len(tensors) == 11 and tensors[10][0] == bn)):
             PackedInputs.expand(tensors, inputs[7][:b])
         else:
             dsts.append(inputs[7][:b, :n, :n])
