@@ -10,6 +10,7 @@ import zipfile
 import numpy as np
 import torch
 
+from .runtime.backup import evaluation_files
 from .runtime.config import Config
 
 
@@ -62,6 +63,11 @@ def export_run(directory, output):
             for item in saved["pool"]:
                 name = f"models/model-{item['version']:08d}.pt"
                 archive.write(directory / name, "run/" + name)
+            for name, record, _ in evaluation_files(directory):
+                if isinstance(record, bytes):
+                    archive.writestr("run/" + name, record)
+                else:
+                    archive.write(record, "run/" + name)
             for path in source:
                 archive.write(
                     path,

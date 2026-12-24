@@ -10,9 +10,9 @@
 
 笔记本默认从中科大或南京大学镜像下载 CPython，pip 和 uv 使用清华 PyPI 镜像，rustup、Rust 工具链与 Cargo 使用 RsProxy。可在第 1 节修改 `PYPI_INDEX` 和 `USE_RSPROXY`，无需修改系统配置。
 
-如需续训，先在 Colab 正常停止并等同步完成。从 Google Drive 的 `haojie/runs/` 下载单个完整训练目录的 ZIP，或使用 `export-run` 导出的交接包。将文件上传为 `/mnt/workspace/transfer.zip`，设置 `IMPORT_RUN = True`，运行笔记本第 1、4 节。Drive 目录按 `checkpoint.pt` 定位，同目录的状态、历史模型和两份训练日志一同导入。交接包额外核对 `transfer.json` 的步数与模型清单。
+如需续训，先在 Colab 正常停止并等同步完成。从 Google Drive 的 `haojie/runs/` 下载单个完整训练目录的 ZIP，或使用 `export-run` 导出的交接包。将文件上传为 `/mnt/workspace/transfer.zip`，设置 `IMPORT_RUN = True`，运行笔记本第 1、4 节。Drive 目录按 `checkpoint.pt` 定位，同目录的状态、历史模型和两份训练日志一同导入。交接包额外核对 `transfer.json` 的步数与模型清单。两种来源都保留已有的手工 AI 棋谱和两类评测结果，兼容没有评测记录的旧包。
 
-默认导入到 `/mnt/workspace/haojie-runs/selfplay`，保留已有存档和当前代码。训练台命令使用 `/tmp/haojie-runs` 作为实例工作目录，异步备份到 `/mnt/workspace/haojie-runs`。确认最新保存点已同步再停止实例。
+默认导入到 `/mnt/workspace/haojie-runs/selfplay`，保留已有存档和当前代码。训练台命令使用 `/tmp/haojie-runs` 作为实例工作目录，异步备份到 `/mnt/workspace/haojie-runs`。换实例后，启动训练台会自动恢复检查点和[评测记录](../docs/ai/TRAINING-WEB.md#定时对弈与磁盘写入)，无需重新导入。关闭实例前先正常停训，等检查点和评测同步完成。
 
 ### 手动准备
 

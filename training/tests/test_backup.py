@@ -1,10 +1,14 @@
 """跨实例恢复手工 AI 棋谱和历史模型评测，不启动训练。"""
 
 import gzip
+import json
 from pathlib import Path
+import re
+import shutil
 import tempfile
 import unittest
 from unittest.mock import patch
+import zipfile
 
 from training.haojie.runtime.backup import DriveBackupMirror, atomic_copy
 from training.haojie.runtime.evaluation import read_evaluation, round_results
@@ -113,3 +117,35 @@ class EvaluationBackupTests(unittest.TestCase):
         self.assertTrue(self.mirror.sync_once())
         self.assertIsNone(self.mirror.last_error)
         self.check_records(self.backup)
+
+    def test_modelscope_imports_export_and_drive_zip(self):
+        import torch
+        from training.haojie.runtime.config import CHECKPOINT_FORMAT
+        from training.haojie.transfer import export_run
+
+        torch.save(dict(format=CHECKPOINT_FORMAT, config={}, stats=dict(updates=5, commands=8),
+                        pool=[], published=4), self.work / "checkpoint.pt")
+        (self.work / "status.json").write_bytes(b'{"updates":5}')
+        handoff = self.root / "handoff.zip"
+        export_run(self.work, handoff)
+        self.mirror.sync_once()
+        drive = self.root / "drive.zip"
+        with zipfile.ZipFile(drive, "w") as bundle:
+            for path in self.backup.rglob("*"):
+                if path.is_file():
+                    bundle.write(path, "runs/selfplay/" + path.relative_to(self.backup).as_posix())
+            bundle.writestr("runs/selfplay/evaluations/round-11/process.json", b"local")
+            bundle.writestr("runs/selfplay/evaluations/round-11/../unexpected.jsonl.gz", b"bad")
+
+        notebook = Path(__file__).resolve().parents[1] / "colab/modelscope.ipynb"
+        cells = json.loads(notebook.read_text(encoding="utf-8"))["cells"]
+        code = "".join(next(cell["source"] for cell in cells if cell["id"] == "transfer"))
+        for archive in (handoff, drive):
+            with self.subTest(archive=archive.name):
+                scope = dict(Path=Path, json=json, re=re, shutil=shutil, tempfile=tempfile,
+                             zipfile=zipfile, IMPORT_RUN=True, RUN_NAME=archive.stem,
+                             BACKUP=self.root / "imports", ARCHIVE=archive)
+                exec(code, scope)
+                run = scope["BACKUP"] / archive.stem
+                self.check_records(run)
+                self.assertFalse((run / "evaluations/unexpected.jsonl.gz").exists())
