@@ -7,6 +7,7 @@ from itertools import chain
 import torch
 from torch.nn import functional as F
 
+from ..backends.pytorch import runtime_info
 from ..model import (
     ModelConfig,
     Network,
@@ -168,8 +169,11 @@ def validate_checkpoint_state(payload):
 class Inference:
     """一次整批编码，按行回传 WDL、实体和记录投影。调用者管理借用槽。"""
 
-    def init_graphs(self, *, training=False):
-        self.graphs_enabled = StateGraphs.enabled(self.device)
+    def init_graphs(self, model=None, *, training=False):
+        # 共享评测线程只读模型元数据，不切换当前 GPU 或另建设备上下文。
+        device = next(model.parameters()).device if model is not None else self.device
+        self.runtime = runtime_info(device, model.config if model is not None else None)
+        self.graphs_enabled = self.runtime["graph_mode"] != "eager"
         self.state_graphs = self.frozen_graphs = self.frozen_bucket_graphs = None
         self.frozen_stats = GraphStats()
         self.frozen_bucket_stats = GraphStats()

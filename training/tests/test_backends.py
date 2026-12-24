@@ -19,7 +19,7 @@ from training.haojie.web.settings import validate
 
 
 class BackendTests(unittest.TestCase):
-    def test_amd_detection_does_not_use_the_cuda_graph_or_high_memory_nvidia_preset(self):
+    def test_amd_detection_selects_its_own_backend_and_hardware_preset(self):
         props = SimpleNamespace(name="AMD Instinct MI300X", total_memory=192 << 30,
                                 gcnArchName="gfx942:sramecc+:xnack-")
         with (
@@ -35,7 +35,7 @@ class BackendTests(unittest.TestCase):
         ):
             hw = presets.detect_hardware()
             self.assertEqual(hw.backend, "rocm")
-            self.assertEqual(pytorch.runtime_info(torch.device("cuda"))["graph_mode"], "eager")
+            self.assertIs(pytorch.accelerator(), rocm)
             catalog = presets.preset_catalog(hw)
             self.assertEqual(catalog["recommended_preset"], "mi300x")
             self.assertEqual(catalog["hardware"]["backend"], "rocm")

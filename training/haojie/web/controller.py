@@ -386,6 +386,8 @@ class Controller:
                         self.logs.append(
                             f"计算后端 {driver} · PyTorch {data.get('torch_version')} · {data.get('graph_mode')}"
                         )
+                        if data.get("graph_fallback"):
+                            self.logs.append(f"已回退 Eager · {data['graph_fallback']}")
                     initial = dict(updates=data.get("updates", 0), completed=data.get("completed", 0))
                     started = time.monotonic()
                     self.config = data["config"]

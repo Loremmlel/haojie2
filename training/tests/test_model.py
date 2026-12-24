@@ -617,7 +617,7 @@ class ModelTests(unittest.TestCase):
         if graphs is None:
             self.skipTest("当前后端使用 Eager")
         from training.haojie.backends.pytorch import torch_version
-        self.assertEqual(graphs._workspace is not None, torch_version() < (2, 15))
+        self.assertEqual(graphs._workspace is not None, not torch.version.hip and torch_version() < (2, 15))
         gen = torch.Generator(device=device).manual_seed(88)
 
         def bucket_key(tensors):
@@ -687,7 +687,7 @@ class ModelTests(unittest.TestCase):
                 torch.testing.assert_close(got[0][1], ref_ctx[1], atol=1e-2, rtol=1e-2)
 
     def test_cudagraph_reset_does_not_free_sibling_workspace(self):
-        if not torch.cuda.is_available():
+        if torch.version.hip or not torch.cuda.is_available():
             self.skipTest("需要 CUDA 环境复现 PyTorch CUDAGraph 工作区释放问题")
         from training.haojie.backends.cuda import WorkspacePool
         from training.haojie.backends.pytorch import graph_mode

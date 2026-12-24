@@ -8,7 +8,6 @@ import torch
 
 from ..model import Network
 from ..backends import DeviceQueue
-from ..backends.pytorch import runtime_info
 from ..profiling import TraceWindow
 from .compute import Compute, validate_weights
 from .memory_guard import Progress, cuda_fault
@@ -50,7 +49,6 @@ class Executor(Compute):
             for weights in initial["weights"].values():
                 validate_weights(weights)
         self.initialize_network(config.device, initial["model"])
-        self.runtime = runtime_info(self.device)
         if initial["optimizer"] is not None:
             self.restore_optimizer(initial["optimizer"], legacy=Network.legacy_key(initial["model"]))
         if initial["torch_rng"] is not None:
@@ -71,7 +69,7 @@ class Executor(Compute):
             cache_bytes=config.weights_cache_mib * 1024**2,
             resident=self.inference_models,
         )
-        self.init_graphs(training=True)
+        self.init_graphs(self.model, training=True)
         if initial["optimizer"] is None:
             self.publish(self.published)
         # 续训时发布版可能落后于学习器，图槽从实际发布权重初始化。

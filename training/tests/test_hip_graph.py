@@ -1,13 +1,83 @@
 """HIP 图的启动验收与失败回退。"""
 
+from dataclasses import asdict
+import json
+import os
+import subprocess
+import sys
 import unittest
+from unittest.mock import patch
 
 import torch
 
-from training.haojie.backends import hip_probe
-from training.haojie.model import Network
+from training.haojie.backends import hip_probe, pytorch, rocm
+from training.haojie.model import ModelConfig, Network
+from training.haojie.runtime.presets import MODEL_28M_PRESET
 from training.haojie.runtime.state_graph import StateGraphs
 from training.tests.helpers import tiny_config
+
+
+class StartupTests(unittest.TestCase):
+    def setUp(self):
+        self.device = torch.device("cuda:1")
+        self.config = ModelConfig(**MODEL_28M_PRESET)
+        self.enterContext(patch.dict(os.environ, HAOJIE_BACKEND="auto", HAOJIE_HIP_GRAPH="1",
+                                     HAOJIE_CUDA_GRAPH="1"))
+        self.enterContext(patch.object(torch, "__version__", "2.12.0+rocm7.2.3"))
+        self.enterContext(patch.object(torch.version, "hip", "7.2.3"))
+        self.run_probe = self.enterContext(patch.object(subprocess, "run"))
+        rocm._probe.cache_clear()
+        self.addCleanup(rocm._probe.cache_clear)
+
+    def test_probe_once_per_build_device_and_network(self):
+        self.run_probe.return_value = subprocess.CompletedProcess([], 0, "HIP_GRAPH_OK\n", "")
+        result = pytorch.runtime_info(self.device, self.config)
+        self.assertEqual((result["backend"], result["graph_mode"], result["graph_probe"]),
+                         ("rocm", "hip-graph", "passed"))
+        self.assertEqual(pytorch.graph_mode(self.device, ModelConfig(**MODEL_28M_PRESET)), "hip-graph")
+        self.run_probe.assert_called_once()
+        command = self.run_probe.call_args.args[0]
+        self.assertEqual(command[:-1], [sys.executable, "-B", "-m", hip_probe.__name__])
+        self.assertEqual(json.loads(command[-1]), dict(
+            index=1, torch="2.12.0+rocm7.2.3", hip="7.2.3", model=asdict(self.config),
+        ))
+        self.assertEqual(pytorch.graph_mode(torch.device("cuda:0"), self.config), "hip-graph")
+        self.assertEqual(pytorch.graph_mode(self.device, tiny_config()), "hip-graph")
+        with patch.object(torch, "__version__", "2.15.0"):
+            self.assertEqual(pytorch.graph_mode(self.device, self.config), "hip-graph")
+        self.assertEqual(self.run_probe.call_count, 4)
+
+    def test_failed_validation_stays_eager_for_all_slots(self):
+        for response, message in (
+            (subprocess.CompletedProcess([], -11, "HIP_GRAPH_OK\n", ""), "-11"),
+            (subprocess.CompletedProcess([], 1, "", "Traceback\nRuntimeError: 输出不一致"), "输出不一致"),
+            (subprocess.CompletedProcess([], 0, "NOT_HIP_GRAPH_OK\n", ""), "成功标记"),
+            (subprocess.TimeoutExpired("probe", 90), "90 秒"),
+            (OSError("无法执行"), "无法执行"),
+        ):
+            with self.subTest(message=message):
+                rocm._probe.cache_clear()
+                self.run_probe.reset_mock()
+                self.run_probe.side_effect = [response]
+                result = pytorch.runtime_info(self.device, self.config)
+                self.assertEqual((result["graph_mode"], result["graph_probe"]), ("eager", "failed"))
+                self.assertIn(message, result["graph_fallback"])
+                self.assertEqual(pytorch.graph_mode(self.device, self.config), "eager")
+                self.run_probe.assert_called_once()
+
+    def test_opt_out_cpu_and_missing_config_skip_probe(self):
+        for key in ("HAOJIE_HIP_GRAPH", "HAOJIE_CUDA_GRAPH"):
+            with patch.dict(os.environ, {key: "0"}):
+                self.assertEqual(pytorch.runtime_info(self.device, self.config)["graph_probe"], "disabled")
+        self.assertEqual(pytorch.graph_mode(torch.device("cpu"), self.config), "eager")
+        self.assertEqual(pytorch.graph_mode(self.device), "eager")
+        self.run_probe.assert_not_called()
+
+    def test_child_rejects_different_build_before_device_initialization(self):
+        with patch.object(torch.cuda, "set_device") as select:
+            with self.assertRaisesRegex(RuntimeError, "不一致"):
+                hip_probe.main(dict(hip="7.2.3", torch="2.13.0"))
+            select.assert_not_called()
 
 
 class ReplayTests(unittest.TestCase):

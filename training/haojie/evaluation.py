@@ -208,13 +208,14 @@ class FrozenNetworks(Inference):
         self.profile = Profile()
         self.stats = Counter()
         self.models = [model.eval() for model in models]
-        self.init_graphs()
+        self.init_graphs(self.models[0] if self.models else None)
 
     def inference_model(self, version):
         return self.models[version]
 
     def report(self):
         return dict(
+            **self.runtime,
             batches=self.stats["inference_batches"],
             encodes=self.stats["inference_roots"] + self.stats["inference_values"],
             inference_seconds=self.stats["inference_seconds"],

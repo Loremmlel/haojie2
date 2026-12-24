@@ -42,18 +42,21 @@ def device_for_bf16(name):
     return device
 
 
-def graph_mode(device):
-    if device.type != "cuda" or os.environ.get("HAOJIE_CUDA_GRAPH") == "0":
-        return "eager"
-    return accelerator().graph_mode(torch, torch_version())
+def runtime_info(device, config=None):
+    info = dict(backend="cpu", torch_version=str(torch.__version__), graph_mode="eager")
+    if device.type == "cuda":
+        driver = accelerator()
+        version = torch_version()
+        info["backend"] = driver.NAME
+        if driver.NAME == "rocm":
+            info.update(hip_version=torch.version.hip, **driver.graph_policy(torch, device, config))
+        elif os.environ.get("HAOJIE_CUDA_GRAPH") != "0":
+            info["graph_mode"] = driver.graph_mode(torch, version)
+    return info
 
 
-def runtime_info(device):
-    return dict(
-        backend=accelerator().NAME if device.type == "cuda" else "cpu",
-        torch_version=str(torch.__version__),
-        graph_mode=graph_mode(device),
-    )
+def graph_mode(device, config=None):
+    return runtime_info(device, config)["graph_mode"]
 
 
 def check_device():

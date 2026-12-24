@@ -33,20 +33,16 @@ def frozen_slot(model, *, initialized):
 class StateGraphs:
     """同一槽内的图共用固定参数地址，切换权重不需要重新捕获。"""
 
-    @staticmethod
-    def enabled(device):
-        return graph_mode(device) != "eager"
-
     @classmethod
     def create(cls, model, device, *, max_graphs=72):
-        if not cls.enabled(device):
+        if graph_mode(device, model.config) == "eager":
             return None
         return cls(model, max_graphs=max_graphs)
 
     @torch.inference_mode()
     def __init__(self, model, *, max_graphs=72, _hip_probe=False):
         # 只有隔离的探测进程需要在验收前创建候选图，避免递归启动探测。
-        mode = "hip-graph" if _hip_probe else graph_mode(next(model.parameters()).device)
+        mode = "hip-graph" if _hip_probe else graph_mode(next(model.parameters()).device, model.config)
         if mode == "eager":
             raise ValueError("当前设备或配置未启用图回放")
         self.model = frozen_slot(model, initialized=True)
