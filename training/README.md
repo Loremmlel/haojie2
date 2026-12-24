@@ -1,16 +1,52 @@
 # 普通局纯自对弈训练
 
-v9.11 训练使用 v9.6 搜索，沿用 `entity-wdl-v9.3` 的 256×6×8 主干，共 5,164,898 个参数。GPU 每次状态推理输出 WDL、66 列实体表示和 32 列记录表示。Rust 使用同版本冻结策略头展开完整命令，在搜索边界校准网络估值。训练复用已有深搜回传改进多步在途目标，真终局按库存跨局轮转并[限制稀疏真值的单行权重](../docs/ai/TRAINING.md#终局回放)。v9.11 使用新的阵营留存标签和修复虹吸后的手工对手，升级时重建原生库。新建可用 `--width 384 --layers 6 --heads 8` 切换架构，续训沿用保存的主干配置。
+普通局使用 v9.11 训练、v9.6 搜索和 v9 检查点。通用入口默认 256×6×8、5,164,898 个参数。多显卡启动器默认使用 `28m` 预设，即 `entity-wdl-v9.4` 的 512×8×16 主干，共 **27,242,770 个参数**。新建时默认启用回合末估值和三回合批量推演。续训沿用保存点的模型和搜索配置。
+
+## 魔搭 A10 和 MI300X
+
+在所选 GPU 镜像的终端中进入源码根目录。建议直接使用镜像提供的 Python 3.12 环境。先确认安装了 [rustup](https://rustup.rs/) 和系统链接器，再执行以下命令。仓库的 `rust-toolchain.toml` 会选择 Rust 版本。
+
+```bash
+python -c "import torch; print(torch.__version__, torch.version.cuda, torch.version.hip, torch.cuda.get_device_name())"
+python -m pip install -r training/requirements.txt
+cargo build --locked --release --lib --manifest-path native/engine/Cargo.toml --target-dir artifacts/native-target
+python -B training/colab/launch.py --work-root ./runs --profile auto --dry-run
+```
+
+支持 PyTorch 2.12 及以上。A10 可复用 CUDA 13.0 的 PyTorch 2.13 镜像，MI300X 可复用 ROCm 7.2.3 的 PyTorch 2.12 镜像。驱动和 PyTorch 构建应匹配。启动器从当前运行环境独立判断后端和并发预设。以下为按计算能力、显存带宽与可用 CPU 配额设置的起测值，尚待对应实卡测试。
+
+| 预设     | 宿主资源                       | 搜索线程 × 每线程局数 | 推理上限 | 学习批量 | 在途槽 | 回放 / 权重缓存 |
+| -------- | ------------------------------ | --------------------- | -------- | -------- | ------ | --------------- |
+| `a10`    | 8 核、32 GB RAM、24 GB 显存    | 6 × 24                | 128      | 64       | 2      | 8 / 2 GiB       |
+| `mi300x` | 23 核、200 GB RAM、192 GB 显存 | 20 × 24               | 256      | 128      | 3      | 48 / 16 GiB     |
+
+[A10](https://www.nvidia.com/en-us/data-center/products/a10-gpu/) 的显存带宽为 600 GB/s。8 核主机预留两核给设备提交与协调，限制大图和主机回放容量。[MI300X](https://www.amd.com/content/dam/amd/en/documents/instinct-tech-docs/data-sheets/amd-instinct-mi300x-data-sheet.pdf) 的峰值带宽为 5.3 TB/s。23 核主机预留三核，推理批上限取当前原生分桶上限 256。实际线程数随容器配额缩减。比较预设时，等冷启动结束后同时查看策略位置/秒、深搜/分钟、平均批量、整卡占用和进程内存。
+
+只开训练台时运行下面一行。在平台提供的私有端口转发中打开本机 8765 端口，选择新建或继续训练。若 HTTPS 代理改写来源，可用 `--allowed-origin` 传入该实例的精确 HTTPS 来源。
+
+```bash
+python -B -m training.haojie web --root ./runs --colab-preset auto --backend auto --port 8765
+```
+
+命令行直训可用下列入口。先在独立目录限时验证模型、学习和保存，再按需选择新建或继续。把 `./runs` 换成实例上实际持久化的目录。切换机器前正常保存并停止，带齐整个运行目录，包含 `checkpoint.pt`、`status.json` 和 `models/`。
+
+```bash
+python -B training/colab/launch.py --work-root ./runs --run-name probe --profile auto -- --seconds 120
+python -B training/colab/launch.py --work-root ./runs --run-name selfplay --profile auto
+python -B training/colab/launch.py --work-root ./runs --run-name selfplay --profile auto --resume -- --clear-stop
+```
+
+手动选择资源档用 `--profile a10` 或 `--profile mi300x`。指定 `--backend cuda` 或 `--backend rocm` 可校验镜像，默认自动识别。保存点中的 `device=cuda` 是 PyTorch 通用 GPU 设备名，[HIP 版 PyTorch 也使用此设备名](https://docs.pytorch.org/docs/2.12/notes/hip.html)。实际后端、框架版本和图策略见启动日志与 `status.json` 的 `backend`、`torch_version`、`graph_mode`。旧版 CUDA 使用独立工作区，ROCm 使用 Eager 与异步 HIP 流。详见[执行后端](../docs/ai/TRAINING-RUNTIME.md#执行后端)。
 
 ## 安装
 
-在仓库根目录执行。需要 Python 3.12、PyTorch 2.15 或更高的 2.x 版本、rustup 和平台链接器，Rust 工具链由 [rust-toolchain.toml](../rust-toolchain.toml) 指定。安装依赖后，正式训练不需要 Node、V8、C++ 宿主或 LibTorch 开发包。
+在仓库根目录执行。需要 Python 3.12、PyTorch 2.12 及以上、rustup 和平台链接器，Rust 工具链由 [rust-toolchain.toml](../rust-toolchain.toml) 指定。安装依赖后，正式训练不需要 Node、V8、C++ 宿主或 LibTorch 开发包。
 
-本机 Windows + RTX 3060 Laptop 已验证 `2.15.0+cu132`。已有虚拟环境可跳过第一行，更新依赖并重建原生库。其他设备按[官方安装说明](https://pytorch.org/get-started/locally/)选择与驱动匹配的包。
+本机 Windows + RTX 3060 Laptop 已验证 PyTorch 2.12、2.13、2.14 和 2.15。下例使用 CUDA 13.0 软件源。已有可用 GPU 环境可跳过前两行，其他设备按[官方安装说明](https://pytorch.org/get-started/locally/)选择与驱动匹配的包。
 
 ```powershell
 python -B -m venv training/.venv
-training/.venv/Scripts/python.exe -B -m pip install torch==2.15.0+cu132 --index-url https://download.pytorch.org/whl/cu132
+training/.venv/Scripts/python.exe -B -m pip install "torch>=2.12" --index-url https://download.pytorch.org/whl/cu130
 training/.venv/Scripts/python.exe -B -m pip install -r training/requirements.txt
 cargo build --locked --release --lib --manifest-path native/engine/Cargo.toml --target-dir artifacts/native-target
 ```
@@ -35,7 +71,7 @@ training/.venv/Scripts/python.exe -B -m training.haojie web --port 8765
 
 `--resume` 保留原有有效 FP32 主权重、AdamW 步数和动量、冻结版本、在途局面、随机流与预算签。跨搜索版本或修改叶估值温度时重新累计树统计、回传和价值监控，原始诊断日志保留。v9.7 至 v9.10 同温升级保留树、回传和价值监控。v9.6 同温升级保留树与回传，仅重开在途诊断、清理不可比的旧目标误差。回放从空池积累，建局与回放使用独立随机流。首次正常保存写入 `training_version=v9.11` 和 `search_version=v9.6`。已开始的根保留原深度，新根采用调整后的深度。`--init-weights` 用于只继承网络参数的新训练。
 
-训练自动按版本和实体数合批，在同轮筛选时预取已确定的下一席，大批冻结推理复用主图桶。原有 8 线程 × 8 局配置可直接继续。在训练台“推理与评测”查看最近窗口的平均批量、冻结小批占比和同轮预取次数。调整并发时比较样本和策略位置吞吐，同时留意进程私有内存。见[v9.4.3 合批与预取对照](../docs/ai/history/INFERENCE.md#v943-实体合批与同轮预取)。
+训练自动按版本和实体数合批，在同轮筛选时预取已确定的下一席。原有 8 线程 × 8 局配置可直接继续。在训练台“推理与评测”查看最近窗口的平均批量、冻结小批占比和同轮预取次数。调整并发时比较样本和策略位置吞吐，同时留意进程私有内存。见[v9.4.3 合批与预取对照](../docs/ai/history/INFERENCE.md#v943-实体合批与同轮预取)。
 
 采样温度 `--temperature 1` 控制自对弈探索，评测固定为 0。叶估值温度 `--value-temperature 1.5` 用于正式搜索和评测，范围 1–2，设为 1 关闭校准。深搜回传混合比例 `--deep-value-mix 0.75` 可热调，0 仅关闭 Q 混合，多步监督仍生效。缺少训练版本标记的旧配置若为 0.5，首次升级时按原默认值迁到 0.75，其他自定义值保留。要保留 0.5，可在控制台明确指定或用 `--deep-value-mix 0.5` 覆盖，新版保存后按实值恢复。详见[搜索与价值目标](../docs/ai/TRAINING.md#奖励与截断)。
 
@@ -55,7 +91,7 @@ training/.venv/Scripts/python.exe -B -m training.haojie web --port 8765
 
 用 `export-run` 导出的交接包按同一保存点生成 `run/status.json` 和历史模型清单，解压后可在控制台选择该训练。旧包缺少状态文件时先用命令行 `--resume` 运行并正常保存。`average-weights` 仅选取保存点对手池列出的历史模型，忽略其他分支留在磁盘上的归档。
 
-默认每 600 秒写入一次检查点。旧训练目录原默认的 3600 秒在继续时自动迁移。通过训练台启动的 CUDA 训练支持[无人值守恢复](../docs/ai/TRAINING-WEB.md)。明确的 CUDA 故障或设备任务卡死后，控制服务等待 60 秒，在独立进程中检查保存点和 GPU，通过后自动续训。每个目录一小时内最多两次，可在控制台取消。关闭浏览器不影响恢复，须保持控制服务运行。单独调用 `run` 只负责保护退出。
+默认每 600 秒写入一次检查点。旧训练目录原默认的 3600 秒在继续时自动迁移。通过训练台启动的 CUDA 和 ROCm 训练支持[无人值守恢复](../docs/ai/TRAINING-WEB.md)。明确的 GPU 故障或设备任务卡死后，控制服务等待 60 秒，在独立进程中检查保存点和 GPU，通过后自动续训。每个目录一小时内最多两次，可在控制台取消。关闭浏览器不影响恢复，须保持控制服务运行。单独调用 `run` 只负责保护退出。
 
 控制台和 `run` 共用[内存保护与异常退出](../docs/ai/TRAINING-RUNTIME.md)。32 GiB Windows 主机上，训练进程私有提交达到 24 GiB、系统可提交余量降到 4 GiB 或异常收尾超过 10 秒时，守护进程终止训练，详情见训练目录下的 `failed-memory.json`。恢复时选原目录继续，进度以最近完整的 `checkpoint.pt` 为准。
 
@@ -150,4 +186,4 @@ foreach ($budget in 16,4) {
 
 使用 `--execute --feedback <文件>` 可运行单组，`--save-numerics <文件>` 与 `--compare-numerics <文件>` 分别记录、核对确定性 CUDA 下的正式命令、监督、随机状态、网络与完整优化器状态。普通吞吐使用正常的 CUDA 算子。独立剖析可在真实检查点副本上设置 `HAOJIE_PROFILE=1`、`HAOJIE_TRACE=<trace.json>` 后运行限时续训。
 
-学习步使用 Eager，活跃发布版推理默认自动分桶，历史对手与旧发布根共用独立的 1～3 条小批量图缓存。总计见 `cuda_graphs.state`，冻结槽明细见 `cuda_graphs.frozen`。训练用 Python 桥与原生库须匹配，批量 ABI 改动后需要重新构建原生库。详见[状态图](../docs/ai/TRAINING-RUNTIME.md#状态图)与[冻结推理与评测实测](../docs/ai/history/INFERENCE.md)。
+学习步使用 Eager。CUDA 图模式下，发布版推理自动分桶。高显存预设对冻结版本使用独立图桶，统计见 `cuda_graphs.frozen_bucket`。ROCm 在异步流上直接推理。训练用 Python 桥与原生库须匹配，批量 ABI 改动后需要重新构建原生库。详见[状态图](../docs/ai/TRAINING-RUNTIME.md#状态图)与[冻结推理与评测实测](../docs/ai/history/INFERENCE.md)。

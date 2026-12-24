@@ -4,7 +4,7 @@
 
 ## 继续已有训练
 
-本机沿用 Python 3.12，CUDA Graph 至少需要 PyTorch 2.15。旧环境按[安装说明](../../training/README.md#安装)升级，保持 `TORCH_CUBLAS_WORKSPACE_CACHE` 未设置。
+本分支使用 Python 3.12、PyTorch 2.12 及以上。CUDA 后端在 PyTorch 2.12～2.14 上使用独立工作区，2.15 起使用默认图路径。ROCm 按镜像自动选择 HIP 流与 Eager 执行。保持 `TORCH_CUBLAS_WORKSPACE_CACHE` 未设置。多显卡入口默认使用 27,242,770 参数的 `28m` 预设，见[魔搭 A10 和 MI300X](../../training/README.md#魔搭-a10-和-mi300x)。下文的 256 宽与 64 局对应通用入口。
 
 1. 保存停止后退出旧控制服务。从 v9.10 或更早版本升级，更新 Python 代码并按[安装说明](../../training/README.md#安装)重建原生库。重启训练台并确认顶部为 v9.11。刷新浏览器仍会连到旧进程。
 2. 日常续训在训练台确认版本，选择原目录继续。命令行使用 [`--resume`](../../training/README.md#运行与恢复)。`--init-weights` 用于只继承权重的新训练。
