@@ -179,6 +179,8 @@ class Executor(Compute):
         # 下一批再按根版本切换，发布时可能仍有旧根排队。
         if self.bucket_version == version:
             self.bucket_version = None
+        if self.frozen_bucket_version == version:
+            self.frozen_bucket_version = None
         self.prune_models()
 
     def report(self, *, include_learning=False, advance_interval=False):
@@ -210,8 +212,9 @@ class Executor(Compute):
         if self.state_graphs is not None:
             frozen = self.frozen_stats
             result["cuda_graphs"] = dict(
-                state=self.state_graphs.stats.report(frozen),
+                state=self.state_graphs.stats.report(self.frozen_bucket_stats, frozen),
                 bucket_switches=self.bucket_switches,
+                frozen_bucket_switches=self.frozen_bucket_switches,
             )
             result["cuda_graphs"]["frozen"] = dict(**frozen.report(), switches=self.frozen_switches)
         if self.profile.enabled:

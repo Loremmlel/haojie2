@@ -1280,4 +1280,56 @@ mod wave_tests {
         }
         assert_eq!(q.select(&prefetch, now, deadline).0, Some((9, 48)));
     }
+
+    #[test]
+    fn high_batch_mode_splits_by_entities_and_records_and_coalesces_frozen() {
+        let start = Instant::now();
+        let plan = batching::Plan::new(9, 128, 224, Take::Wait, true);
+        let mut q = Queues::default();
+        // 混合 18 条中盘（N=40, M=40）和 14 条重记录残局（N=40, M=220）：
+        // 旧规则只看 N<=48 拆不开，新规则应按 M<=128 拆成两批并保序归还另一侧。
+        for id in 0..32u64 {
+            let heavy = id >= 18;
+            let key = if id % 2 == 0 { -1 } else { 9 };
+            let mut item = queued(id, key, start + Duration::from_micros(id));
+            let bundle = Arc::get_mut(&mut item.request.bundle).unwrap();
+            bundle.relation_shape[0] = 40;
+            bundle.owners = vec![0; if heavy { 220 } else { 40 }].into();
+            q.requests.entry(key).or_default().push_back(item);
+        }
+        let mut held = vec![];
+        q.take_group(&plan, 9, 32, &mut held);
+        assert_eq!(held.len(), 18);
+        assert!(held.iter().all(|r| r.request.bundle.owners.len() == 40));
+        // 归还的 14 条重记录残局仍保持原未绑定(-1)与已绑定(9)归属，不会提前绑定新版本。
+        let remaining: usize = q.requests.values().map(VecDeque::len).sum();
+        assert_eq!(remaining, 14);
+        assert!(q.requests.get(&-1).is_some_and(|v| !v.is_empty()));
+
+        // 高并发模式下，当 published 已有工作且冻结仅 2 条时，不因 frozen_reuse 抢跑碎片批。
+        let now = start + Duration::from_millis(50);
+        let deadline = now + Duration::from_secs(1);
+        let mut q2 = Queues {
+            frozen_reuse: Some(5),
+            ..Default::default()
+        };
+        for id in 0..10u64 {
+            q2.requests
+                .entry(9)
+                .or_default()
+                .push_back(queued(id, 9, now - Duration::from_millis(2)));
+        }
+        for id in 10..12u64 {
+            q2.requests
+                .entry(5)
+                .or_default()
+                .push_back(queued(id, 5, now - Duration::from_millis(5)));
+        }
+        assert!(q2.select(&plan, now, deadline).0.is_none());
+        // 等满 36 ms 后冻结批才放行，不会饿死。
+        assert_eq!(
+            q2.select(&plan, now + Duration::from_millis(32), deadline).0,
+            Some((9, 10))
+        );
+    }
 }

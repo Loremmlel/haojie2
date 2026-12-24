@@ -130,7 +130,7 @@ impl Batch {
         }
         batch.n = batch.n.next_multiple_of(8);
         batch.m = batch.m.next_multiple_of(8);
-        batch.graph_b = [4, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256]
+        batch.graph_b = [4, 8, 12, 16, 24, 32, 48, 64, 80, 96, 112, 128, 192, 256]
             .into_iter()
             .find(|&v| v >= items.len())
             .unwrap_or(0);
@@ -139,7 +139,7 @@ impl Batch {
         } else {
             batch.n.next_multiple_of(16)
         };
-        batch.graph_m = [0, 16, 32, 64, 128, 192, 256, 384, 512]
+        batch.graph_m = [0, 16, 32, 64, 96, 128, 192, 256, 320, 384, 512]
             .into_iter()
             .find(|&v| v >= batch.m)
             .unwrap_or(0);
@@ -379,8 +379,16 @@ mod tests {
                 })
                 .collect()
         };
-        for (count, expected) in [(64, 64), (65, 96), (97, 128), (129, 192), (193, 256), (257, 0)]
-        {
+        for (count, expected) in [
+            (64, 64),
+            (65, 80),
+            (81, 96),
+            (97, 112),
+            (113, 128),
+            (129, 192),
+            (193, 256),
+            (257, 0),
+        ] {
             let desc = Batch::describe(&make(count)).unwrap();
             assert_eq!(desc.graph_b, expected);
         }

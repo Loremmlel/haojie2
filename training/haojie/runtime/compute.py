@@ -170,11 +170,16 @@ class Inference:
 
     def init_graphs(self, *, training=False):
         self.graphs_enabled = StateGraphs.enabled(self.device)
-        self.state_graphs = self.frozen_graphs = None
+        self.state_graphs = self.frozen_graphs = self.frozen_bucket_graphs = None
         self.frozen_stats = GraphStats()
+        self.frozen_bucket_stats = GraphStats()
         self.frozen_version = None
         self.frozen_switches = 0
         self.frozen_oom = False
+        # 高显存档（max_graphs >= 128）为 frozen_large 分配独立图槽，避免与 published 乒乓换权。
+        self.frozen_bucket_version = None
+        self.frozen_bucket_switches = 0
+        self.frozen_bucket_oom = False
         # 训练大批共用一套桶与固定参数地址。独立评测始终按实际形状执行。
         self.bucket_version = None
         self.bucket_switches = 0
@@ -186,6 +191,26 @@ class Inference:
         self.frozen_capacity = (
             getattr(self.config, "frozen_capacity", 144) if training else 48
         )
+
+    def bind_frozen_bucket_graphs(self, version, model):
+        if self.frozen_bucket_graphs is None and not self.frozen_bucket_oom:
+            try:
+                capacity = max(64, int(getattr(self.config, "max_graphs", 72)) // 2)
+                self.frozen_bucket_graphs = StateGraphs(model, max_graphs=capacity)
+                self.frozen_bucket_graphs.stats = self.frozen_bucket_stats
+                self.frozen_bucket_version = version
+                self.frozen_bucket_switches += 1
+            except torch.cuda.OutOfMemoryError:
+                self.frozen_bucket_oom = True
+        if self.frozen_bucket_graphs is None:
+            return None
+        if model.config != self.frozen_bucket_graphs.model.config:
+            return None
+        if version != self.frozen_bucket_version:
+            self.frozen_bucket_graphs.publish(model)
+            self.frozen_bucket_version = version
+            self.frozen_bucket_switches += 1
+        return self.frozen_bucket_graphs
 
     def bind_frozen_graphs(self, version, model):
         if self.frozen_graphs is None and not self.frozen_oom:
@@ -236,6 +261,7 @@ class Inference:
         sampled = self.profile.select("state", 32, b)
         # 提交时固定计费形状。异步回填前可能已有新版本发布。
         use_bucket = False
+        group = None
         if self.batch_mix is not None:
             group = ("published" if d.version == self.published else
                      "frozen_small" if b <= SMALL_FROZEN_BATCH else "frozen_large")
@@ -251,13 +277,22 @@ class Inference:
             if self.graphs_enabled and not d.graph_b:
                 (self.state_graphs.stats if use_bucket else self.frozen_stats).miss("shape")
             elif self.graphs_enabled:
+                dedicated_frozen = False
                 if use_bucket:
-                    graphs = self.state_graphs
-                    # 在途根仍绑定旧头。只改图槽内的 BF16 参数，不改变发布版本或根引用。
-                    if self.bucket_version != d.version:
-                        graphs.publish(model)
-                        self.bucket_version = d.version
-                        self.bucket_switches += 1
+                    graphs = None
+                    if (
+                        group == "frozen_large"
+                        and getattr(self.config, "max_graphs", 72) >= 128
+                    ):
+                        graphs = self.bind_frozen_bucket_graphs(d.version, model)
+                        dedicated_frozen = graphs is not None
+                    if graphs is None:
+                        graphs = self.state_graphs
+                        # 在途根仍绑定旧头。只改图槽内的 BF16 参数，不改变发布版本或根引用。
+                        if self.bucket_version != d.version:
+                            graphs.publish(model)
+                            self.bucket_version = d.version
+                            self.bucket_switches += 1
                     key = d.graph_b, d.graph_n, d.graph_m
                 else:
                     graphs = self.bind_frozen_graphs(d.version, model)
@@ -266,12 +301,17 @@ class Inference:
                     try:
                         result = graphs.evaluate(tensors, key, clone_context=False)
                     except torch.cuda.OutOfMemoryError:
-                        # 冻结槽显存不足时回退 Eager，主槽异常仍上抛。
-                        if use_bucket:
+                        # 冻结槽显存不足时回退，主槽异常仍上抛。
+                        if dedicated_frozen:
+                            self.frozen_bucket_graphs = graphs = None
+                            self.frozen_bucket_oom = True
+                            self.frozen_bucket_stats.miss("frozen_oom")
+                        elif use_bucket:
                             raise
-                        self.frozen_graphs = graphs = None
-                        self.frozen_oom = True
-                        self.frozen_stats.miss("frozen_oom")
+                        else:
+                            self.frozen_graphs = graphs = None
+                            self.frozen_oom = True
+                            self.frozen_stats.miss("frozen_oom")
             graphed = result is not None
             values_only = d.boundaries == b and hasattr(batch, "reply_values")
             if graphed:

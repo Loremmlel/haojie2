@@ -172,11 +172,11 @@ class StateGraphs:
             inputs[5][:b, :n],
         ]
         srcs = [tensors[0], tensors[1], tensors[5]]
-        if len(tensors) == 10 and n == bn:
+        if len(tensors) == 10:
             PackedInputs.expand(tensors, inputs[7][:b])
         else:
             dsts.append(inputs[7][:b, :n, :n])
-            srcs.append(PackedInputs.expand(tensors)[7])
+            srcs.append(tensors[7])
         if m:
             if b < bb or m < bm:
                 inputs[3].fill_(False)

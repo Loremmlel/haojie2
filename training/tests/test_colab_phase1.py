@@ -100,6 +100,126 @@ class Phase1ColabTests(unittest.TestCase):
         torch.testing.assert_close(val_fast, val_full)
         torch.testing.assert_close(wdl_fast, wdl_full)
 
+    def test_pool_records_scatter_and_compact_expand_with_wider_stride(self):
+        # 校验新 pool_records（scatter_）与原 one_hot + cat 归约逐位一致。
+        net = Network(ModelConfig(width=32, layers=1, heads=4), dtype=torch.bfloat16).eval()
+        torch.manual_seed(17)
+        b, n, m, d = 3, 12, 20, 32
+        x = torch.randn((b, n, d), dtype=torch.bfloat16)
+        local = torch.randn((b, m, d), dtype=torch.bfloat16)
+        record_mask = torch.rand((b, m)) > 0.35
+        owners = torch.randint(0, n, (b, m), dtype=torch.long)
+        record_ids = torch.zeros((b, m, 3), dtype=torch.long)
+        record_ids[..., 0] = torch.where(torch.rand((b, m)) > 0.5, 4, 5)
+        actual = net.pool_records(x, local, record_mask, owners, record_ids)
+        grave = record_ids[..., 0] == 4
+        one_hot = torch.nn.functional.one_hot(owners, n).to(local.dtype)
+        weights = torch.cat(
+            (one_hot * (record_mask & grave)[..., None], one_hot * (record_mask & ~grave)[..., None]),
+            dim=2,
+        ).transpose(1, 2)
+        counts = weights.float().sum(-1, keepdim=True).clamp_min_(1).sqrt_().to(x.dtype)
+        expected = x + (torch.bmm(weights, local) / counts).unflatten(1, (2, n))[:, 0] + (
+            torch.bmm(weights, local) / counts
+        ).unflatten(1, (2, n))[:, 1]
+        torch.testing.assert_close(actual, expected, atol=0.0, rtol=0.0)
+
+        # 校验 PackedInputs.expand 在目标图桶宽度 bn > n 时直接映射稀疏边，无偏差。
+        b2, n2, bn2 = 2, 8, 16
+        geometry = torch.randn((b2, n2, n2, 8), dtype=torch.bfloat16)
+        coords = [(0, 1, 5), (0, 7, 2), (1, 0, 0), (1, 6, 7)]
+        index = torch.tensor([(bi * n2 + ri) * n2 + ci for bi, ri, ci in coords], dtype=torch.long)
+        features = torch.randn((len(coords), RELATION_WIDTH - 8), dtype=torch.bfloat16)
+        dummy = (None,) * 7 + (geometry, index, features)
+        ref = PackedInputs.expand(dummy)[7]
+        out = torch.full((b2, bn2, bn2, RELATION_WIDTH), 99.0, dtype=torch.bfloat16)
+        PackedInputs.expand(dummy, out)
+        torch.testing.assert_close(out[:, :n2, :n2], ref, atol=0.0, rtol=0.0)
+
+    def test_dual_state_graph_slot_eliminates_published_frozen_pingpong(self):
+        from training.haojie.runtime.compute import Inference
+
+        class FakeSlot:
+            def __init__(self, model, max_graphs=64):
+                self.model = model
+                self.max_graphs = max_graphs
+                self.stats = None
+                self.publishes = 0
+                self.evals = 0
+
+            def publish(self, model):
+                self.publishes += 1
+
+            def evaluate(self, tensors, key, *, clone_context=True):
+                self.evals += 1
+                b, n, m = key
+                return (
+                    (torch.zeros((b, n, 66)), torch.zeros((b, m, 32))),
+                    torch.zeros((b,)),
+                    torch.zeros((b, 3)),
+                )
+
+            def mark_consumed(self):
+                pass
+
+        class DummyModel:
+            def __init__(self, cfg):
+                self.config = cfg
+                self._frozen_head = SimpleNamespace(version=None)
+
+            def policy_weights(self):
+                return np.zeros(1, dtype=np.float32)
+
+        class DummyInference(Inference):
+            def __init__(self):
+                self.device = torch.device("cpu")
+                self.config = SimpleNamespace(
+                    max_graphs=256, frozen_capacity=192, inference_batch=128, wave_slots=2
+                )
+                self.published = 10
+                self.stats = {
+                    "inference_roots": 0,
+                    "inference_values": 0,
+                    "inference_batches": 0,
+                    "inference_seconds": 0.0,
+                }
+                from training.haojie.profiling import Profile
+                self.profile = Profile()
+                self.init_graphs(training=True)
+                self.graphs_enabled = True
+                self.models = {10: DummyModel("cfg"), 8: DummyModel("cfg")}
+                for ver, m in self.models.items():
+                    m._frozen_head = SimpleNamespace(version=ver)
+                self.state_graphs = FakeSlot(self.models[10], max_graphs=256)
+                from training.haojie.profiling import GraphStats
+                self.state_graphs.stats = GraphStats()
+                self.bucket_version = 10
+                self.packed_inputs = SimpleNamespace(pack=lambda batch, compact=False: (None,) * 8)
+                self.outputs = [None, None]
+
+            def inference_model(self, version):
+                return self.models[version]
+
+        from unittest.mock import patch
+        inf = DummyInference()
+        with patch("training.haojie.runtime.compute.StateGraphs", FakeSlot):
+            for ver in (10, 8, 10, 8, 10, 8):
+                batch = SimpleNamespace(
+                    slot=0,
+                    count=16,
+                    desc=SimpleNamespace(
+                        version=ver, n=16, m=0, graph_b=16, graph_n=16, graph_m=0,
+                        roots=16, boundaries=0, entities=128, records=0, pairs=1024, links=0,
+                    ),
+                    reply=lambda arr, head, graphed: None,
+                )
+                inf.infer(batch, asynchronous=False)
+        # published(10) 与 frozen_large(8) 交替 6 次，主图槽换权应始终为 0，冻结大槽仅初始化 1 次。
+        self.assertEqual(inf.bucket_switches, 0)
+        self.assertEqual(inf.frozen_bucket_switches, 1)
+        self.assertEqual(inf.state_graphs.evals, 3)
+        self.assertEqual(inf.frozen_bucket_graphs.evals, 3)
+
     def test_multi_slot_inference_waves_and_native_pool(self):
         cfg = Config(device="cpu", workers=1, games_per_worker=1, wave_slots=4, record_window=6)
         cfg.validate()

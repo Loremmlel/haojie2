@@ -275,20 +275,19 @@ class EntityWDLNetwork(nn.Module):
         # 标准拼批的全空记录轴长度为零。外部填充的 CPU 批次也可直接判空。
         if record_mask.device.type == "cpu" and not record_mask.any():
             return x + local[:, :0].sum() if torch.is_grad_enabled() else x
+        b, n = x.shape[:2]
+        m = local.shape[1]
         grave = record_ids[..., 0] == 4
-        n = x.shape[1]
-        # 用稠密归约矩阵走单次 TensorCore bmm 替代 scatter_add_：
-        # 既消除大量墓地集中归约到全局槽 0 的原子锁拥堵，又保持确定性与精确计数。
-        one_hot = F.one_hot(owners, n).to(local.dtype)
-        weights = torch.cat(
-            (
-                one_hot * (record_mask & grave)[..., None],
-                one_hot * (record_mask & ~grave)[..., None],
-            ),
-            dim=2,
-        ).transpose(1, 2)
+        # 直接在 BF16 权重矩阵中按 (墓地/普通) × 归属实体写入稀疏掩码，避免分配 int64 one_hot 与双份拼接张量；
+        # 归约仍走单次 TensorCore bmm，计数在 FP32 寄存器内累加，与原式逐位等价。
+        slot_idx = owners + (~grave).to(owners.dtype) * n
+        weights = local.new_zeros((b, 2 * n, m))
+        weights.scatter_(1, slot_idx.unsqueeze(1), record_mask.to(local.dtype).unsqueeze(1))
         counts = (
-            weights.float().sum(-1, keepdim=True).clamp_min_(1).sqrt_().to(x.dtype)
+            weights.sum(-1, keepdim=True, dtype=torch.float32)
+            .clamp_min_(1)
+            .sqrt_()
+            .to(x.dtype)
         )
         pooled = (torch.bmm(weights, local) / counts).unflatten(1, (2, n))
         return x + pooled[:, 0] + pooled[:, 1]

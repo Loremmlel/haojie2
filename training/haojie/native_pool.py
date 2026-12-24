@@ -98,16 +98,30 @@ class PackedInputs:
 
     @staticmethod
     def expand(tensors, out=None):
-        # 稀疏下标按原批次的 N×N 跨度排列。宽度相同才可直接写入静态图输入。
+        # 稀疏下标按原批次的 N×N 跨度排列；目标槽宽度 bn >= n 时直接映射写入，免去临时整块拷贝。
         if len(tensors) == 8:
             return tensors
         geometry, index, features = tensors[7:]
+        n = geometry.shape[1]
         if out is None:
             out = geometry.new_empty((*geometry.shape[:-1], RELATION_WIDTH))
-        out[..., :8].copy_(geometry)
-        out[..., 8:].zero_()
-        if index.numel():
-            out.view(-1, RELATION_WIDTH)[:, 8:].index_copy_(0, index, features)
+        bn = out.shape[1]
+        if n == bn:
+            out[..., :8].copy_(geometry)
+            out[..., 8:].zero_()
+            if index.numel():
+                out.view(-1, RELATION_WIDTH)[:, 8:].index_copy_(0, index, features)
+        else:
+            out[:, :n, :n, :8].copy_(geometry)
+            out[:, :n, :n, 8:].zero_()
+            if index.numel():
+                nn = n * n
+                bi = index // nn
+                rem = index - bi * nn
+                ri = rem // n
+                ci = rem - ri * n
+                dst_index = (bi * bn + ri) * bn + ci
+                out.view(-1, RELATION_WIDTH)[:, 8:].index_copy_(0, dst_index, features)
         return tensors[:7] + (out,)
 
     def pack(self, batch, *, compact=False):
