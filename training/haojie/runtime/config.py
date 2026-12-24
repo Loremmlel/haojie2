@@ -76,6 +76,13 @@ class Config:
     batch: int = 32
     inference_batch: int = 64
     inference_model_limit: int = 24
+    wave_slots: int = 2
+    record_window: int = 2
+    max_graphs: int = 72
+    frozen_capacity: int = 144
+    weights_cache_mib: int = 256
+    replay_compress: int = 1
+    opponent_window: int = 0
     sample_reuse: float = 2
     publish_updates: int = 128
     history_games: int = 64
@@ -135,6 +142,16 @@ class Config:
             raise ValueError("搜索至少覆盖两个单方回合")
         if self.warmup not in (0, 1) or self.lr_decay not in (0, 1):
             raise ValueError("warmup 和 lr_decay 使用 1 开启或 0 关闭")
+        if self.replay_compress not in (0, 1):
+            raise ValueError("replay_compress 使用 1 开启压缩或 0 关闭")
+        if not 2 <= self.wave_slots <= 8:
+            raise ValueError("wave_slots 须在 2 到 8 内")
+        if not 1 <= self.record_window <= 8:
+            raise ValueError("record_window 须在 1 到 8 内")
+        if self.weights_cache_mib < 16:
+            raise ValueError("weights_cache_mib 至少为 16")
+        if self.opponent_window > 64:
+            raise ValueError("opponent_window 至多为 64")
         if self.consistency_weight > 0.2:
             raise ValueError("一致性系数须在 0 到 0.2 内")
         if self.deep_value_mix > 1:
@@ -168,6 +185,8 @@ class Config:
             "batch",
             "inference_batch",
             "inference_model_limit",
+            "max_graphs",
+            "frozen_capacity",
             "publish_updates",
             "history_games",
             "history_updates",

@@ -79,6 +79,7 @@ class Coordinator:
             self.writers[lane] = GameBuffer(
                 game,
                 restored["buffer"] if restored else None,
+                compress=bool(self.trainer.config.replay_compress),
             )
             opening = None
             if restored is None and game.get("course"):
@@ -512,7 +513,10 @@ class Coordinator:
                     if batch:
                         self.local.learn(batch)
                 with self.profile.stage("coordinator.receive_records"):
-                    records = self.pool.take_records(wait_ms=100)
+                    records = self.pool.take_records(
+                        max_records=max(64, config.workers * config.record_window * 2),
+                        wait_ms=100,
+                    )
                 if records:
                     with self.profile.stage("coordinator.record_io"):
                         self.consume(records)
@@ -612,7 +616,8 @@ def run(trainer):
             "simulations": trainer.simulations,
             "step_limit": trainer.step_limit,
         },
-        record_window=2,
+        record_window=trainer.config.record_window,
+        wave_slots=trainer.config.wave_slots,
     )
     previous = signal.signal(
         signal.SIGINT, lambda *_: setattr(trainer, "stop_requested", True)

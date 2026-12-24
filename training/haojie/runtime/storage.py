@@ -60,7 +60,13 @@ def bf16_bits(array):
     return torch.from_numpy(array).to(torch.bfloat16).view(torch.uint16).numpy()
 
 
-def _pack_bf16_steps(arrays):
+def _pack_bf16_steps(arrays, *, compress=True):
+    if not compress:
+        # 高内存环境下跳过 zlib，直接按步连续存放 BF16 位模式，抽样零拷贝切片。
+        pieces = [bf16_bits(a).ravel() for a in arrays]
+        offsets = np.cumsum([0] + [p.size for p in pieces], dtype=np.int64)
+        packed = np.concatenate(pieces) if pieces else np.empty(0, dtype=np.uint16)
+        return packed, offsets
     # 局部记录与关系矩阵含大量零值，按步无损压缩可缩小约 7 倍，抽样时只解单步。
     blobs = [zlib.compress(bf16_bits(a).ravel(), 1) for a in arrays]
     offsets = np.cumsum([0] + [len(b) for b in blobs], dtype=np.int64)
@@ -69,6 +75,8 @@ def _pack_bf16_steps(arrays):
 
 
 def _unpack_bf16_step(packed, offsets, index, shape):
+    if packed.dtype == np.uint16:
+        return packed[offsets[index] : offsets[index + 1]].reshape(shape)
     raw = zlib.decompress(packed[offsets[index] : offsets[index + 1]])
     return np.frombuffer(bytearray(raw), dtype=np.uint16).reshape(shape)
 
@@ -126,8 +134,9 @@ class TrainingSample:
 class GameBuffer:
     format = "entity-wdl-v9"
 
-    def __init__(self, game, previous=None):
+    def __init__(self, game, previous=None, *, compress=True):
         self.game = game
+        self.compress = bool(compress)
         self.samples = []
         self.data = (
             previous
@@ -206,9 +215,9 @@ class GameBuffer:
             options, targets, weights = (
                 zip(*all_decisions) if all_decisions else ((), (), ())
             )
-            packed_states, state_blob_offsets = _pack_bf16_steps(states)
-            packed_records, record_blob_offsets = _pack_bf16_steps(records)
-            packed_relations, relation_blob_offsets = _pack_bf16_steps(relations)
+            packed_states, state_blob_offsets = _pack_bf16_steps(states, compress=self.compress)
+            packed_records, record_blob_offsets = _pack_bf16_steps(records, compress=self.compress)
+            packed_relations, relation_blob_offsets = _pack_bf16_steps(relations, compress=self.compress)
             chunk = dict(
                 states=packed_states,
                 state_blob_offsets=state_blob_offsets,

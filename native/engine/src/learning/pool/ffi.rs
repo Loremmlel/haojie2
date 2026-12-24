@@ -156,6 +156,83 @@ pub unsafe extern "C" fn hc_pool_take_slot(
     })
 }
 
+fn reply_batch(
+    pool: &Pool,
+    slot: usize,
+    head: *const Arc<Head>,
+    data: *const f32,
+    len: usize,
+    graphed: bool,
+    values_only: bool,
+) -> Result<i32, String> {
+    let head = &unsafe { input(head, 1)? }[0];
+    let mut held = pool.request_batch(slot)?.lock().unwrap();
+    let desc = super::packing::Batch::describe(&held)?;
+    let stride = if values_only {
+        if desc.boundaries != held.len() {
+            return Err("纯价值回应仅适用于全边界批次".into());
+        }
+        4
+    } else {
+        4 + desc.n * ENTITY_WIDTH + desc.m * WIDTH
+    };
+    if desc.version != head.version
+        || len != stride * held.len()
+        || (graphed && desc.graph_b == 0)
+    {
+        return Err("冻结头版本或推理矩阵尺寸错误".into());
+    }
+    let data = unsafe { input(data, len)? };
+    let mut work: Vec<Vec<(usize, u64, Reply)>> =
+        (0..pool.senders.len()).map(|_| Vec::new()).collect();
+    // 以等效实体数记录实际执行形状；前馈与投影为主，另计二次注意力和局部记录 MLP。
+    let (b, n, m) = if graphed {
+        (desc.graph_b, desc.graph_n, desc.graph_m)
+    } else {
+        (held.len(), desc.n, desc.m)
+    };
+    let cost =
+        (n as f64 + (n * n) as f64 / 1536. + m as f64 / 24.) * b as f64 / held.len() as f64;
+    for (item, raw) in held.iter().zip(data.chunks_exact(stride)) {
+        if item.replied {
+            return Err("重复神经回应".into());
+        }
+        let context = if item.request.boundary {
+            Context::new(head.clone(), &[], &[])?
+        } else {
+            let entities = item.request.bundle.states.len() / 128;
+            let m = item.request.bundle.owners.len();
+            let (tokens, records) = raw[4..].split_at(desc.n * ENTITY_WIDTH);
+            Context::new(
+                head.clone(),
+                &tokens[..entities * ENTITY_WIDTH],
+                &records[..m * WIDTH],
+            )?
+        };
+        let (worker, local) = pool.destination(item.lane)?;
+        work[worker].push((
+            local,
+            item.id,
+            Reply {
+                values: raw[..4].try_into().unwrap(),
+                cost,
+                context,
+            },
+        ));
+    }
+    for (sender, replies) in pool.senders.iter().zip(work) {
+        if !replies.is_empty() {
+            sender
+                .send(Control::Replies(replies))
+                .map_err(|_| "原生线程已经退出")?;
+        }
+    }
+    for item in &mut *held {
+        item.replied = true;
+    }
+    Ok(1)
+}
+
 /// # Safety
 /// 输出矩阵按 [B, 4+66×N+32×M] 连续存放，head 为推理版本的存活只读句柄。
 #[unsafe(no_mangle)]
@@ -168,65 +245,23 @@ pub unsafe extern "C" fn hc_pool_reply_states(
     graphed: bool,
 ) -> i32 {
     checked(unsafe { pool_ref(pool) }, 0, |pool| {
-        let head = &unsafe { input(head, 1)? }[0];
-        let mut held = pool.request_batch(slot)?.lock().unwrap();
-        let desc = super::packing::Batch::describe(&held)?;
-        let stride = 4 + desc.n * ENTITY_WIDTH + desc.m * WIDTH;
-        if desc.version != head.version
-            || len != stride * held.len()
-            || (graphed && desc.graph_b == 0)
-        {
-            return Err("冻结头版本或推理矩阵尺寸错误".into());
-        }
-        let data = unsafe { input(data, len)? };
-        let mut work: Vec<Vec<(usize, u64, Reply)>> =
-            (0..pool.senders.len()).map(|_| Vec::new()).collect();
-        // 以等效实体数记录实际执行形状；前馈与投影为主，另计二次注意力和局部记录 MLP。
-        let (b, n, m) = if graphed {
-            (desc.graph_b, desc.graph_n, desc.graph_m)
-        } else {
-            (held.len(), desc.n, desc.m)
-        };
-        let cost =
-            (n as f64 + (n * n) as f64 / 1536. + m as f64 / 24.) * b as f64 / held.len() as f64;
-        for (item, raw) in held.iter().zip(data.chunks_exact(stride)) {
-            if item.replied {
-                return Err("重复神经回应".into());
-            }
-            let context = if item.request.boundary {
-                Context::new(head.clone(), &[], &[])?
-            } else {
-                let entities = item.request.bundle.states.len() / 128;
-                let m = item.request.bundle.owners.len();
-                let (tokens, records) = raw[4..].split_at(desc.n * ENTITY_WIDTH);
-                Context::new(
-                    head.clone(),
-                    &tokens[..entities * ENTITY_WIDTH],
-                    &records[..m * WIDTH],
-                )?
-            };
-            let (worker, local) = pool.destination(item.lane)?;
-            work[worker].push((
-                local,
-                item.id,
-                Reply {
-                    values: raw[..4].try_into().unwrap(),
-                    cost,
-                    context,
-                },
-            ));
-        }
-        for (sender, replies) in pool.senders.iter().zip(work) {
-            if !replies.is_empty() {
-                sender
-                    .send(Control::Replies(replies))
-                    .map_err(|_| "原生线程已经退出")?;
-            }
-        }
-        for item in &mut *held {
-            item.replied = true;
-        }
-        Ok(1)
+        reply_batch(pool, slot, head, data, len, graphed, false)
+    })
+}
+
+/// # Safety
+/// 输出矩阵按 [B, 4] 连续存放，仅用于全部为边界估值请求的批次。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hc_pool_reply_values(
+    pool: *const Pool,
+    slot: usize,
+    head: *const Arc<Head>,
+    data: *const f32,
+    len: usize,
+    graphed: bool,
+) -> i32 {
+    checked(unsafe { pool_ref(pool) }, 0, |pool| {
+        reply_batch(pool, slot, head, data, len, graphed, true)
     })
 }
 
@@ -489,5 +524,60 @@ mod tests {
                 break;
             }
         }
+    }
+
+    #[test]
+    fn wave_slots_and_boundary_value_only_reply_work_as_configured() {
+        use crate::learning::{ffi::Host, pool::RequestEnvelope, search::Request};
+        let pool = Pool::new(json!({"workers":1,"games_per_worker":1,"wave_slots":4,"record_window":6})).unwrap();
+        assert_eq!(pool.config.wave_slots, 4);
+        assert_eq!(pool.config.record_window, 6);
+        assert_eq!(unsafe { hc_pool_release_requests(&pool, 3) }, 1);
+        assert_eq!(unsafe { hc_pool_release_requests(&pool, 4) }, 0);
+        let mut host = Host::new(713).unwrap();
+        let (_, bundle) = host.encode_typed(0).unwrap();
+        let head = Head::new(5, &vec![0.0; crate::learning::policy::WEIGHTS]).unwrap();
+        let values = [0.25f32, 0.5, 0.25, 0.25];
+        // 全边界批接受 [B, 4] 纯价值回应。
+        pool.requests[2].lock().unwrap().push(RequestEnvelope {
+            id: 1,
+            lane: 0,
+            game_id: 0,
+            step: 0,
+            model: 5,
+            at: Instant::now(),
+            replied: false,
+            relations: super::super::packing::relations(&bundle),
+            request: Request {
+                context: 1,
+                boundary: true,
+                bundle: bundle.clone(),
+            },
+        });
+        assert_eq!(
+            unsafe { hc_pool_reply_values(&pool, 2, &head, values.as_ptr(), values.len(), false) },
+            1
+        );
+        assert_eq!(unsafe { hc_pool_release_requests(&pool, 2) }, 1);
+        // 含非边界请求时拒绝纯价值回应。
+        pool.requests[3].lock().unwrap().push(RequestEnvelope {
+            id: 2,
+            lane: 0,
+            game_id: 0,
+            step: 0,
+            model: 5,
+            at: Instant::now(),
+            replied: false,
+            relations: super::super::packing::relations(&bundle),
+            request: Request {
+                context: 0,
+                boundary: false,
+                bundle,
+            },
+        });
+        assert_eq!(
+            unsafe { hc_pool_reply_values(&pool, 3, &head, values.as_ptr(), values.len(), false) },
+            0
+        );
     }
 }

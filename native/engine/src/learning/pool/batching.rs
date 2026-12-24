@@ -27,10 +27,12 @@ impl Plan {
         training: bool,
     ) -> Self {
         let threshold = maximum.min(live.div_ceil(2));
+        // 推理批量不超过 64 时沿用 32 上限；大批量高并发场景按配置放开，避免过早放出小批。
+        let cap = if maximum <= 64 { 32 } else { maximum };
         Self {
             published,
             threshold: if training {
-                threshold.min(32)
+                threshold.min(cap)
             } else {
                 threshold
             },

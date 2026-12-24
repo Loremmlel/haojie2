@@ -4,6 +4,8 @@
 class Opponents:
     def __init__(self, entries=None):
         self.entries = entries or []
+        self._window = []
+        self._window_left = 0
 
     def add(self, version, games):
         if not any(e["version"] == version for e in self.entries):
@@ -22,6 +24,28 @@ class Opponents:
         else:
             choices = self.entries[-8:]
         return choices[int(rng.integers(len(choices)))]["version"]
+
+    def choose_windowed(self, rng, window, *, rotate_games=64):
+        """按窗口集中激活少数历史版本，降低高并发下历史推理版本碎片化。"""
+        if not self.entries:
+            return None
+        if window <= 0 or len(self.entries) <= window:
+            return self.choose(rng)
+        if not self._window or self._window_left <= 0:
+            picked = []
+            seen = set()
+            # 沿用原 40/40/20 分布抽满一个活跃窗口；重复抽中时补采避免卡死。
+            for _ in range(window * 4):
+                version = self.choose(rng)
+                if version not in seen:
+                    seen.add(version)
+                    picked.append(version)
+                    if len(picked) == window:
+                        break
+            self._window = picked
+            self._window_left = max(window, int(rotate_games))
+        self._window_left -= 1
+        return self._window[int(rng.integers(len(self._window)))]
 
     def anchors(self):
         # 不足一个历史窗口时沿用近期组；此后保留首版，其余位置随归档移动。

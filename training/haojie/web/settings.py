@@ -36,11 +36,65 @@ FIELDS = [
         "设备上的冻结权重槽数。超出后复用槽位，频繁换入时可在线调高",
     ),
     (
+        "wave_slots",
+        "异步推理波槽数",
+        "并发与资源",
+        2,
+        8,
+        1,
+        "GPU 推理在途槽位数；高并发大卡建议 3–4",
+    ),
+    (
+        "record_window",
+        "每局未确认记录窗口",
+        "并发与资源",
+        1,
+        8,
+        1,
+        "允许单局提前推进的命令数；高核数环境建议 4–8",
+    ),
+    (
+        "max_graphs",
+        "主状态图缓存上限",
+        "并发与资源",
+        1,
+        1024,
+        16,
+        "发布与大批量 CUDA Graph 桶 LRU 上限",
+    ),
+    (
+        "frozen_capacity",
+        "冻结小批图缓存上限",
+        "并发与资源",
+        1,
+        1024,
+        16,
+        "小批量冻结模型 CUDA Graph 缓存上限",
+    ),
+    (
+        "weights_cache_mib",
+        "历史权重 CPU 缓存 · MiB",
+        "并发与资源",
+        16,
+        65536,
+        256,
+        "常驻主机内存的历史归档权重缓存上限",
+    ),
+    (
+        "replay_compress",
+        "回放压缩开关",
+        "并发与资源",
+        0,
+        1,
+        1,
+        "1 使用 zlib 省内存；0 关闭压缩以释放高内存主机 CPU",
+    ),
+    (
         "replay_mib",
         "回放内存 · MiB",
         "并发与资源",
         1,
-        65536,
+        131072,
         256,
         "回放张量预算，超限淘汰旧局",
     ),
@@ -49,7 +103,7 @@ FIELDS = [
         "回放局数上限",
         "并发与资源",
         1,
-        4096,
+        8192,
         1,
         "与内存预算共同限制回放窗口",
     ),
@@ -125,6 +179,15 @@ FIELDS = [
         1,
         0.05,
         "其余对局由当前模型自对弈",
+    ),
+    (
+        "opponent_window",
+        "历史对手并发窗口",
+        "学习与对手",
+        0,
+        64,
+        1,
+        "0 为逐局随机抽全池；正数按窗口集中激活少数历史版本以提升合批率",
     ),
     (
         "max_ply",
@@ -254,7 +317,7 @@ def validate(values, previous=None):
         raise ValueError("设备仅支持 cuda 或 cpu")
     if previous and any(config[k] != previous[k] for k in INITIAL):
         raise ValueError("网络架构、随机种子、设备和冷启动开关仅能在新建训练时修改")
-    if config["workers"] * config["games_per_worker"] > 1024:
-        raise ValueError("并行对局总数不能超过 1024")
+    if config["workers"] * config["games_per_worker"] > 2048:
+        raise ValueError("并行对局总数不能超过 2048")
     Config(**config).validate()
     return config

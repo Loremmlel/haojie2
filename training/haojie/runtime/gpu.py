@@ -66,13 +66,18 @@ class Executor(Compute):
             self.models,
             initial["weights"],
             initial["history"],
+            cache_bytes=config.weights_cache_mib * 1024**2,
             resident=self.inference_models,
         )
         self.init_graphs(training=True)
         if initial["optimizer"] is None:
             self.publish(self.published)
         # 续训时发布版可能落后于学习器，图槽从实际发布权重初始化。
-        self.state_graphs = StateGraphs.create(self.inference_model(self.published), self.device)
+        self.state_graphs = StateGraphs.create(
+            self.inference_model(self.published),
+            self.device,
+            max_graphs=config.max_graphs,
+        )
         if self.state_graphs is not None:
             self.bucket_version = self.published
         self.queued_requests = initial["stats"].get("inference_queue_requests", 0)
@@ -236,11 +241,14 @@ class Executor(Compute):
 
 
 class InferenceWaves:
-    """两个借用槽共享同一推理流。D2H 完成后原槽才能复用。"""
+    """多槽异步推理流水线，共享同一推理流。D2H 完成后原槽才能复用。"""
 
-    def __init__(self, executor, pool, progress=None):
+    def __init__(self, executor, pool, progress=None, *, slots=None):
         self.executor, self.pool = executor, pool
         self.progress = progress if progress is not None else Progress()
+        configured = getattr(getattr(executor, "config", None), "wave_slots", 2)
+        default_slots = configured if isinstance(configured, int) else 2
+        self.slots = max(2, int(slots if slots is not None else default_slots))
         self.pending = {}
         self.submitting = None
 
@@ -278,9 +286,9 @@ class InferenceWaves:
         for slot, (event, *_) in list(self.pending.items()):
             if event is None or event.query():
                 self.finish(slot)
-        if len(self.pending) == 2:
+        if len(self.pending) == self.slots:
             self.finish(next(iter(self.pending)))
-        slot = int(0 in self.pending)
+        slot = next(i for i in range(self.slots) if i not in self.pending)
         ex = self.executor
         batch = self.pool.take_requests(
             ex.config.inference_batch,

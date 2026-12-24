@@ -108,6 +108,7 @@ impl Schedule {
 struct Config {
     training_batches: bool,
     record_window: usize,
+    wave_slots: usize,
     workers: usize,
     games_per_worker: usize,
     simulations: AtomicUsize,
@@ -127,7 +128,8 @@ impl Config {
     fn read(v: &Value) -> Result<Self, String> {
         let result = Self {
             training_batches: v["training_batches"] == true,
-            record_window: v["record_window"].as_u64().unwrap_or(1).clamp(1, 2) as usize,
+            record_window: v["record_window"].as_u64().unwrap_or(1).clamp(1, 8) as usize,
+            wave_slots: v["wave_slots"].as_u64().unwrap_or(2).clamp(2, 8) as usize,
             workers: v["workers"].as_u64().unwrap_or(4) as usize,
             games_per_worker: v["games_per_worker"].as_u64().unwrap_or(16) as usize,
             simulations: AtomicUsize::new(v["simulations"].as_u64().unwrap_or(64) as usize),
@@ -541,7 +543,7 @@ pub struct Pool {
     shared: Arc<Shared>,
     senders: Vec<mpsc::Sender<Control>>,
     threads: Vec<JoinHandle<()>>,
-    requests: [Mutex<Vec<RequestEnvelope>>; 2],
+    requests: Box<[Mutex<Vec<RequestEnvelope>>]>,
     records: Mutex<RecordBatch>,
     response: Mutex<Vec<u8>>,
 }
@@ -577,12 +579,13 @@ impl Pool {
                     .map_err(|e| e.to_string())?,
             );
         }
+        let wave_slots = config.wave_slots;
         Ok(Self {
             config,
             shared,
             senders,
             threads,
-            requests: Default::default(),
+            requests: (0..wave_slots).map(|_| Mutex::new(Vec::new())).collect(),
             records: Mutex::new(RecordBatch::default()),
             response: Mutex::new(vec![]),
         })
@@ -733,6 +736,7 @@ impl Pool {
                     "pending_records":groups.iter().map(|g|g["pending_records"].as_u64().unwrap()).sum::<u64>(),
                     "requests_taken":self.shared.requests_taken.load(Ordering::Relaxed),
                     "training_batches":self.config.training_batches,
+                    "wave_slots":self.config.wave_slots,
                     "paired_requests":self.shared.paired_requests.load(Ordering::Relaxed),
                     "queue_seconds":self.shared.queue_nanoseconds.load(Ordering::Relaxed) as f64 / 1e9,
                     "profile":{"enabled":self.config.profile,"batching":batching,

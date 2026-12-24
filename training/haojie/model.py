@@ -254,6 +254,12 @@ class EntityWDLNetwork(nn.Module):
             probabilities,
         )
 
+    def evaluate_values(self, *inputs):
+        """全边界叶节点只计算 WDL 与期望价值，跳过策略上下文投影。"""
+        _, logits, _ = self.encode(*inputs, auxiliary=False)
+        probabilities = logits.float().softmax(-1)
+        return probabilities[:, 0] - probabilities[:, 2], probabilities
+
     def policy_context(self, context, inputs, *, spatial=True):
         x, records = context
         extra = self.local_policy

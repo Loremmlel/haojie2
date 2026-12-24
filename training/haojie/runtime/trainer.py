@@ -245,7 +245,7 @@ class Trainer:
         endgame = bool(not course and not self.warmup_active and self.endgames
                        and self.rng.random() < self.config.endgame_fraction)
         version = (
-            self.pool.choose(self.rng)
+            self.pool.choose_windowed(self.rng, self.config.opponent_window)
             if not course and not endgame and self.rng.random() < self.config.history_fraction
             else None
         )

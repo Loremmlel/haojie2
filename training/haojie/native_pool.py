@@ -83,18 +83,18 @@ class Buffer(C.Structure):
 class PackedInputs:
     """每槽预分配一段连续内存。槽在 D2H 完成后交还，前一次 H2D 同样已完成。"""
 
-    def __init__(self, device, capacity=64):
+    def __init__(self, device, capacity=64, slots=2):
         import torch
 
         self.device = device
         self.pinned = device.type == "cuda"
         self.host = [
             torch.zeros(capacity * 65536, dtype=torch.uint8, pin_memory=self.pinned)
-            for _ in range(2)
+            for _ in range(slots)
         ]
         self.layout = {}
-        self.device_slots = [None, None]
-        self.views = [{}, {}]
+        self.device_slots = [None] * slots
+        self.views = [{} for _ in range(slots)]
 
     @staticmethod
     def expand(tensors, out=None):
@@ -227,6 +227,29 @@ class StateBatch:
             )
         )
 
+    def reply_values(self, values, head, graphed=False):
+        pool = self.owner()
+        if head.version != self.desc.version:
+            raise ValueError("策略版本与请求不符")
+        if self.desc.boundaries != self.count:
+            raise ValueError("纯价值回应仅适用于全边界批次")
+        if (
+            values.dtype != np.float32
+            or not values.flags.c_contiguous
+            or values.shape != (self.count, 4)
+        ):
+            raise ValueError("纯价值回复须为连续 [B, 4] FP32 矩阵")
+        pool.check(
+            pool.lib.hc_pool_reply_values(
+                pool.handle,
+                self.slot,
+                head.handle,
+                values.ctypes.data,
+                values.size,
+                graphed,
+            )
+        )
+
     def __enter__(self):
         return self
 
@@ -237,10 +260,10 @@ class StateBatch:
 
 
 class NativePool:
-    def __init__(self, config, audit=False, *, record_window=1):
+    def __init__(self, config, audit=False, *, record_window=1, wave_slots=2):
         self.lib = library()
         self.lock = threading.Lock()
-        self._rows = [None, None]
+        self._rows = [None] * wave_slots
         signatures = {
             "new": ([C.c_char_p, C.c_size_t], C.c_void_p),
             "control": ([C.c_void_p, C.c_char_p, C.c_size_t], C.c_void_p),
@@ -267,6 +290,10 @@ class NativePool:
                 [C.c_void_p, C.c_size_t, C.c_void_p, C.c_void_p, C.c_size_t, C.c_bool],
                 C.c_int32,
             ),
+            "reply_values": (
+                [C.c_void_p, C.c_size_t, C.c_void_p, C.c_void_p, C.c_size_t, C.c_bool],
+                C.c_int32,
+            ),
             "release_requests": ([C.c_void_p, C.c_size_t], C.c_int32),
             "take_records": ([C.c_void_p, C.c_size_t, C.c_uint64], C.c_size_t),
             "records_meta": ([C.c_void_p], C.c_void_p),
@@ -282,7 +309,7 @@ class NativePool:
             function = getattr(self.lib, "hc_pool_" + name)
             function.argtypes, function.restype = args, result
         values = asdict(config) if not isinstance(config, dict) else dict(config)
-        values.update(audit=audit, record_window=record_window)
+        values.update(audit=audit, record_window=record_window, wave_slots=wave_slots)
         data = json.dumps(values, separators=(",", ":")).encode()
         self.handle = self.lib.hc_pool_new(data, len(data))
         if not self.handle:

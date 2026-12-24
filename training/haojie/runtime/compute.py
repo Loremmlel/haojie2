@@ -181,7 +181,9 @@ class Inference:
             key: dict(batches=0, requests=0)
             for key in ("published", "frozen_small", "frozen_large")
         } if training else None
-        self.frozen_capacity = 144 if training else 48
+        self.frozen_capacity = (
+            getattr(self.config, "frozen_capacity", 144) if training else 48
+        )
 
     def bind_frozen_graphs(self, version, model):
         if self.frozen_graphs is None and not self.frozen_oom:
@@ -218,8 +220,11 @@ class Inference:
                     d.version, model.policy_weights()
                 )
         if not hasattr(self, "packed_inputs"):
-            self.packed_inputs = PackedInputs(self.device, self.config.inference_batch)
-            self.outputs = [None, None]
+            slots = getattr(self.config, "wave_slots", 2)
+            self.packed_inputs = PackedInputs(
+                self.device, self.config.inference_batch, slots=slots
+            )
+            self.outputs = [None] * slots
         with self.profile.stage("inference.state.native_pack"):
             tensors = self.packed_inputs.pack(batch, compact=self.graphs_enabled)
         self.profile.observe("state.batch", b)
@@ -266,17 +271,28 @@ class Inference:
                         self.frozen_oom = True
                         self.frozen_stats.miss("frozen_oom")
             graphed = result is not None
+            values_only = d.boundaries == b and hasattr(batch, "reply_values")
             if graphed:
                 graphs.stats.add_shape(
                     real_entities=d.entities, real_records=d.records, real_pairs=d.pairs
                 )
+                (entities, records), values, wdl = result
+            elif values_only:
+                entities = records = None
+                values, wdl = model.evaluate_values(*PackedInputs.expand(tensors))
             else:
-                result = model.evaluate(*PackedInputs.expand(tensors))
-        (entities, records), values, wdl = result
+                (entities, records), values, wdl = model.evaluate(
+                    *PackedInputs.expand(tensors)
+                )
         with self.profile.stage("inference.state.return"):
-            # 一次连续 D2H。编码表由 Rust 按行裁掉填充，边界行不保留策略表示。
-            flat = torch.cat(
-                (values[:, None], wdl, entities.flatten(1), records.flatten(1)), dim=1
+            # 全边界叶节点批次只回传 [B, 4] 价值与 WDL，省去无用的策略上下文 D2H 拷贝。
+            flat = (
+                torch.cat((values[:, None], wdl), dim=1)
+                if values_only
+                else torch.cat(
+                    (values[:, None], wdl, entities.flatten(1), records.flatten(1)),
+                    dim=1,
+                )
             )
             if graphed:
                 graphs.mark_consumed()
@@ -301,7 +317,10 @@ class Inference:
 
         def finish():
             # 只按本次实际提交的图桶或原批尺寸计费，回填时不重新判断发布版本。
-            batch.reply(array, head, graphed and use_bucket)
+            if values_only:
+                batch.reply_values(array, head, graphed and use_bucket)
+            else:
+                batch.reply(array, head, graphed and use_bucket)
 
         if asynchronous:
             return ready, finish
@@ -442,8 +461,13 @@ class Compute(Inference):
                 scope="training.prepare.states",
             )
             pinned = self.device.type == "cuda"
-            # WDL、价值权重、辅助目标与有效位一次上传，CPU 路径复用同一布局。
-            host = torch.empty((len(batch), 12), dtype=torch.float32, pin_memory=pinned)
+            # WDL、价值权重、辅助目标与有效位复用锁页缓冲一次上传，减少每步锁页分配。
+            labels_buf = getattr(self, "_labels_host", None)
+            if labels_buf is None or labels_buf.shape[0] < len(batch) or labels_buf.is_pinned() != pinned:
+                labels_buf = self._labels_host = torch.empty(
+                    (len(batch), 12), dtype=torch.float32, pin_memory=pinned
+                )
+            host = labels_buf[: len(batch)]
             host_rows = host.numpy()
             for i, sample in enumerate(batch):
                 host_rows[i, :3] = sample.wdl
@@ -456,7 +480,15 @@ class Compute(Inference):
             labels = host.to(self.device, non_blocking=pinned)
             unit_labels = None
             if any(s.unit_targets is not None for s in batch):
-                unit_host = torch.full((*tensors[0].shape[:2], 2), -1., pin_memory=pinned)
+                unit_shape = (*tensors[0].shape[:2], 2)
+                unit_need = unit_shape[0] * unit_shape[1] * 2
+                unit_buf = getattr(self, "_unit_host", None)
+                if unit_buf is None or unit_buf.numel() < unit_need or unit_buf.is_pinned() != pinned:
+                    unit_buf = self._unit_host = torch.empty(
+                        unit_need, dtype=torch.float32, pin_memory=pinned
+                    )
+                unit_host = unit_buf[:unit_need].view(unit_shape)
+                unit_host.fill_(-1.0)
                 rows = unit_host.numpy()
                 for i, sample in enumerate(batch):
                     if sample.unit_targets is not None:

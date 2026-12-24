@@ -120,7 +120,7 @@ impl Batch {
         }
         batch.n = batch.n.next_multiple_of(8);
         batch.m = batch.m.next_multiple_of(8);
-        batch.graph_b = [4, 8, 12, 16, 24, 32, 48, 64]
+        batch.graph_b = [4, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256]
             .into_iter()
             .find(|&v| v >= items.len())
             .unwrap_or(0);
@@ -344,5 +344,51 @@ mod tests {
             unsafe { input(buffers[1].data.cast::<u8>(), n) }.unwrap()[0],
             1
         );
+    }
+
+    #[test]
+    fn large_graph_batch_buckets_and_plan_thresholds_scale_beyond_64() {
+        let mut host = Host::new(713).unwrap();
+        let (_, bundle) = host.encode_typed(0).unwrap();
+        let make = |count| -> Vec<RequestEnvelope> {
+            (0..count)
+                .map(|id| RequestEnvelope {
+                    id: id as u64,
+                    lane: 0,
+                    game_id: 0,
+                    step: 0,
+                    model: 3,
+                    at: Instant::now(),
+                    replied: false,
+                    relations: relations(&bundle),
+                    request: Request {
+                        context: id as u64,
+                        boundary: true,
+                        bundle: bundle.clone(),
+                    },
+                })
+                .collect()
+        };
+        for (count, expected) in [(64, 64), (65, 96), (97, 128), (129, 192), (193, 256), (257, 0)]
+        {
+            let desc = Batch::describe(&make(count)).unwrap();
+            assert_eq!(desc.graph_b, expected);
+        }
+        let small = super::super::batching::Plan::new(
+            1,
+            64,
+            128,
+            super::super::Take::Wait,
+            true,
+        );
+        assert_eq!(small.threshold, 32);
+        let large = super::super::batching::Plan::new(
+            1,
+            256,
+            640,
+            super::super::Take::Wait,
+            true,
+        );
+        assert_eq!(large.threshold, 256);
     }
 }
