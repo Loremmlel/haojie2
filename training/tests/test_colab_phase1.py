@@ -308,6 +308,63 @@ class Phase1ColabTests(unittest.TestCase):
         self.assertEqual(args["weights_cache_mib"], 16384)
         self.assertEqual(args["replay_compress"], 0)
 
+        # 验证全部 9 套硬件预设识别、参数合法性与主机内存封顶。
+        from training.haojie.runtime.presets import (
+            HARDWARE_PRESET_FIELDS,
+            PROFILE_NAMES,
+            infer_profile_name,
+            preset_catalog,
+        )
+
+        samples = [
+            (colab_launch.HardwareInfo("NVIDIA GeForce RTX 3060 Laptop GPU", 6.0, True, 8, 16.0), "home-6g"),
+            (colab_launch.HardwareInfo("NVIDIA GeForce RTX 4070 Ti", 12.0, True, 16, 32.0), "home-12g"),
+            (colab_launch.HardwareInfo("NVIDIA L4", 22.5, True, 12, 53.0), "l4"),
+            (colab_launch.HardwareInfo("NVIDIA GeForce RTX 4090", 24.0, True, 16, 64.0), "rtx4090"),
+            (colab_launch.HardwareInfo("NVIDIA GeForce RTX 5090", 32.0, True, 24, 96.0), "rtx5090"),
+            (colab_launch.HardwareInfo("NVIDIA A100-SXM4-40GB", 40.0, True, 12, 83.5), "a100"),
+            (colab_launch.HardwareInfo("NVIDIA A100-SXM4-80GB", 80.0, True, 24, 160.0), "a100-80g"),
+            (colab_launch.HardwareInfo("NVIDIA L40S", 48.0, True, 24, 128.0), "a100-80g"),
+            (colab_launch.HardwareInfo("NVIDIA H100 80GB HBM3", 80.0, True, 32, 200.0), "h100"),
+            (colab_launch.HardwareInfo("NVIDIA RTX PRO 6000 Blackwell Server Edition", 95.6, True, 48, 176.9), "g4"),
+        ]
+        for hw_item, expected in samples:
+            self.assertEqual(infer_profile_name(hw_item), expected)
+            resolved, cfg_item = colab_launch.select_profile(hw_item, "auto")
+            self.assertEqual(resolved, expected)
+            validate(cfg_item)
+
+        # 低内存主机强选旗舰档时自动回退回放压缩并封顶内存预算。
+        low_ram = colab_launch.HardwareInfo("NVIDIA H100 80GB HBM3", 80.0, True, 8, 16.0)
+        _, clamped = colab_launch.select_profile(low_ram, "h100")
+        self.assertEqual(clamped["replay_compress"], 1)
+        self.assertLessEqual(clamped["replay_mib"], int(16 * 1024 * 0.35))
+        validate(clamped)
+
+        # 无 CUDA 环境也能安全生成完整预设目录，且不误标推荐档位。
+        no_gpu = colab_launch.HardwareInfo("", 0.0, False, 8, 32.0)
+        cat = preset_catalog(no_gpu)
+        self.assertIsNone(cat["recommended_preset"])
+        self.assertEqual(tuple(p["id"] for p in cat["presets"]), PROFILE_NAMES)
+        self.assertEqual(tuple(cat["hardware_fields"]), HARDWARE_PRESET_FIELDS)
+
+        # 续训时默认注入当前硬件并发参数；传入 keep_saved_hardware=True 时保留检查点原并发。
+        _, a100_args = colab_launch.select_profile(
+            colab_launch.HardwareInfo("NVIDIA A100-SXM4-40GB", 40.0, True, 12, 83.5), "auto"
+        )
+        cmd_adapt = colab_launch.build_command(
+            "python", Path("/tmp/w"), a100_args, resume=True, extra=[]
+        )
+        self.assertIn("--workers", cmd_adapt)
+        self.assertIn("--inference-batch", cmd_adapt)
+        self.assertNotIn("--width", cmd_adapt)
+        cmd_keep = colab_launch.build_command(
+            "python", Path("/tmp/w"), a100_args, resume=True, extra=[], keep_saved_hardware=True
+        )
+        self.assertNotIn("--workers", cmd_keep)
+        self.assertNotIn("--inference-batch", cmd_keep)
+        self.assertIn("--save-seconds", cmd_keep)
+
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp) / "work"
             backup = Path(tmp) / "backup"

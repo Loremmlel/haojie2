@@ -18,7 +18,30 @@ type Field = {
   initial: boolean;
   hot: boolean;
 };
-type Schema = { defaults: Config; fields: Field[]; training_version: string };
+type HardwareSummary = {
+  gpu_name: string | null;
+  vram_gib: number;
+  bf16_supported: boolean;
+  vcpus: number;
+  ram_gib: number;
+};
+type HardwarePreset = {
+  id: string;
+  label: string;
+  summary: string;
+  recommended: boolean;
+  config: Config;
+};
+type Schema = {
+  defaults: Config;
+  fields: Field[];
+  training_version: string;
+  hardware?: HardwareSummary;
+  hardware_fields?: string[];
+  recommended_preset?: string | null;
+  presets?: HardwarePreset[];
+  auto_adapt_hardware?: boolean;
+};
 type Snapshot = {
   run: string | null;
   state: string;
@@ -117,12 +140,17 @@ export default function App() {
   const [smoothing, setSmoothing] = useState(60);
   const [raw, setRaw] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(true);
+  const [selectedPreset, setSelectedPreset] = useState('');
+  const [autoAdapt, setAutoAdapt] = useState(false);
+  const [autoAppliedOnly, setAutoAppliedOnly] = useState(false);
   const [sharedCursor, setSharedCursor] = useState<{
     chart: string;
     value: number;
   } | null>(null);
   const latest = useRef<Snapshot | undefined>(undefined);
   const initialized = useRef(false);
+  const adaptInitialized = useRef(false);
+  const lastAutoAdapted = useRef('');
   const drawerToggleRef = useRef<HTMLButtonElement>(null);
 
   const accept = (data: Snapshot, defaults = schema?.defaults) => {
@@ -142,11 +170,14 @@ export default function App() {
     if (previous && (!sameRun || (!previous.running && data.running))) {
       setCreating(!data.run);
       setEdits({});
+      setAutoAppliedOnly(false);
+      lastAutoAdapted.current = '';
       setName(freshName());
       setDrawerOpen(!data.running);
     } else if (data.running && data.revision !== previous?.revision) {
       // 只丢弃已由训练确认的值，其他字段继续跟随当前服务配置。
       setCreating(false);
+      setAutoAppliedOnly(false);
       setEdits((old) => pendingEdits(old, data.config));
     }
     setState(data);
@@ -228,6 +259,22 @@ export default function App() {
   }, [edits, creating, name, state?.run, state?.session]);
 
   useEffect(() => {
+    if (!schema || adaptInitialized.current) return;
+    adaptInitialized.current = true;
+    const initialPreset = schema.recommended_preset || schema.presets?.[0]?.id || '';
+    if (initialPreset) setSelectedPreset(initialPreset);
+    let initialAdapt = Boolean(schema.auto_adapt_hardware);
+    try {
+      const stored = localStorage.getItem('haojie-auto-adapt-hardware');
+      if (stored === '1') initialAdapt = true;
+      else if (stored === '0') initialAdapt = false;
+    } catch {
+      /* 本地存储不可用时沿用服务端默认策略。 */
+    }
+    setAutoAdapt(initialAdapt);
+  }, [schema]);
+
+  useEffect(() => {
     if (!drawerOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && state?.running) {
@@ -244,6 +291,7 @@ export default function App() {
     busy || ['starting', 'stopping', 'restarting', 'updating'].includes(state?.state || '');
   const baseline = (creating ? schema?.defaults : state?.config) ?? {};
   const edit = (key: string, value: number | string) => {
+    setAutoAppliedOnly(false);
     setEdits((old) => {
       const next = { ...old };
       if (baseline[key] === value) delete next[key];
@@ -251,9 +299,76 @@ export default function App() {
       return next;
     });
   };
+  const applyPreset = (
+    presetId: string,
+    options?: { automatic?: boolean; baseOverride?: Config },
+  ) => {
+    const preset = schema?.presets?.find((item) => item.id === presetId);
+    if (!preset) return;
+    const automatic = Boolean(options?.automatic);
+    const base = options?.baseOverride ?? baseline;
+    const keys = schema?.hardware_fields?.length
+      ? schema.hardware_fields
+      : Object.keys(preset.config);
+    setSelectedPreset(preset.id);
+    setAutoAppliedOnly(automatic);
+    setEdits((old) => {
+      const next = automatic ? {} : { ...old };
+      for (const key of keys) {
+        if (!Object.hasOwn(base, key) || !Object.hasOwn(preset.config, key)) continue;
+        const target = preset.config[key];
+        if (base[key] === target) delete next[key];
+        else next[key] = { base: base[key], value: target };
+      }
+      return next;
+    });
+  };
+  const recommendedPreset = useMemo(
+    () => schema?.presets?.find((item) => item.id === schema.recommended_preset) ?? null,
+    [schema],
+  );
+  const activePreset = useMemo(
+    () =>
+      schema?.presets?.find((item) => item.id === selectedPreset) ??
+      recommendedPreset ??
+      schema?.presets?.[0] ??
+      null,
+    [schema, selectedPreset, recommendedPreset],
+  );
   const changedKeys = Object.keys(edits).filter((k) => edits[k].value !== baseline[k]);
   const changes = Object.fromEntries(changedKeys.map((k) => [k, edits[k].value]));
   const draft: Config = { ...baseline, ...changes };
+  const hwMismatchCount = useMemo(() => {
+    if (!recommendedPreset || !schema?.hardware_fields?.length) return 0;
+    return schema.hardware_fields.filter(
+      (k) => Object.hasOwn(draft, k) && draft[k] !== recommendedPreset.config[k],
+    ).length;
+  }, [recommendedPreset, schema, draft]);
+  const savedHwMismatchCount = useMemo(() => {
+    if (!recommendedPreset || !schema?.hardware_fields?.length || !state?.config) return 0;
+    return schema.hardware_fields.filter(
+      (k) => Object.hasOwn(state.config, k) && state.config[k] !== recommendedPreset.config[k],
+    ).length;
+  }, [recommendedPreset, schema, state?.config]);
+
+  useEffect(() => {
+    if (!autoAdapt || !recommendedPreset || creating || !state?.run || state.running) return;
+    const signature = `${state.session}:${state.run}:${state.revision}`;
+    if (lastAutoAdapted.current === signature) return;
+    lastAutoAdapted.current = signature;
+    if (Object.keys(edits).length > 0) return;
+    applyPreset(recommendedPreset.id, { automatic: true, baseOverride: state.config });
+  }, [
+    autoAdapt,
+    recommendedPreset,
+    creating,
+    state?.session,
+    state?.run,
+    state?.revision,
+    state?.running,
+    state?.config,
+    edits,
+  ]);
   const conflict = changedKeys.find((k) => edits[k].base !== baseline[k]);
   const warning = conflict
     ? `${schema?.fields.find((f) => f.key === conflict)?.label ?? conflict}已在其他页面或恢复时变更，请重新填写或撤销修改。`
@@ -302,7 +417,10 @@ export default function App() {
       if (action === 'stop') {
         setDrawerOpen(true);
       } else {
-        if (action !== 'apply') setEdits({});
+        if (action !== 'apply') {
+          setEdits({});
+          setAutoAppliedOnly(false);
+        }
         setCreating(false);
         if (action === 'start' || action === 'resume') setDrawerOpen(false);
       }
@@ -407,16 +525,23 @@ export default function App() {
             value={creating ? '' : state?.run || ''}
             disabled={!connected || pending || state?.running}
             onChange={(e) => {
-              if (changed) {
+              if (changed && !autoAppliedOnly) {
                 setError('有未应用的参数修改，请先应用或撤销修改再切换训练。');
                 return;
               }
               if (!e.target.value) {
                 setCreating(true);
                 setEdits({});
+                setAutoAppliedOnly(false);
+                lastAutoAdapted.current = '';
                 setName(freshName());
                 setDrawerOpen(true);
-              } else void act('select', e.target.value);
+              } else {
+                setEdits({});
+                setAutoAppliedOnly(false);
+                lastAutoAdapted.current = '';
+                void act('select', e.target.value);
+              }
             }}
           >
             <option value="">新建训练</option>
@@ -436,6 +561,9 @@ export default function App() {
             · BF16
           </span>
           <small>
+            {schema?.hardware?.gpu_name
+              ? `${schema.hardware.gpu_name.replace(/^NVIDIA\s+/i, '')} ${schema.hardware.vram_gib}G · `
+              : ''}
             {state?.cpu_count || '—'} 核 / {state?.memory_gib || '—'} GiB
           </small>
         </div>
@@ -771,6 +899,96 @@ export default function App() {
               {draft.workers || '—'} 线程 <b>×</b> {draft.games_per_worker || '—'} 局 / 线程
             </div>
           </div>
+          {schema?.presets && schema.presets.length > 0 && (
+            <section className="preset-card" aria-label="硬件预设与跨卡切换">
+              <div className="preset-head">
+                <strong>硬件预设</strong>
+                <span>
+                  {schema.hardware?.gpu_name
+                    ? `${schema.hardware.gpu_name.replace(/^NVIDIA\s+/i, '')} · ${schema.hardware.vram_gib}G · ${schema.hardware.vcpus}核`
+                    : `${schema.hardware?.vcpus ?? state?.cpu_count ?? '—'} 核 · 未检出 BF16 GPU`}
+                </span>
+              </div>
+              <div className="preset-controls">
+                <select
+                  id="hardware-preset-select"
+                  aria-label="选择硬件预设"
+                  value={activePreset?.id || ''}
+                  disabled={pending}
+                  onChange={(e) => setSelectedPreset(e.target.value)}
+                >
+                  {schema.presets.map((preset) => (
+                    <option key={preset.id} value={preset.id}>
+                      {preset.label}
+                      {preset.recommended ? '（当前推荐）' : ''}
+                    </option>
+                  ))}
+                </select>
+                <button
+                  className="button ghost preset-apply"
+                  type="button"
+                  disabled={pending || !activePreset}
+                  onClick={() => activePreset && applyPreset(activePreset.id)}
+                >
+                  套用预设
+                </button>
+              </div>
+              {activePreset && <p className="preset-summary">{activePreset.summary}</p>}
+              {recommendedPreset && (
+                <label className="preset-auto-toggle">
+                  <input
+                    id="auto-adapt-hardware"
+                    type="checkbox"
+                    checked={autoAdapt}
+                    disabled={pending}
+                    onChange={(e) => {
+                      const next = e.target.checked;
+                      setAutoAdapt(next);
+                      try {
+                        localStorage.setItem('haojie-auto-adapt-hardware', next ? '1' : '0');
+                      } catch {
+                        /* 忽略存储失败。 */
+                      }
+                      if (next && !creating && state?.run && !state.running) {
+                        lastAutoAdapted.current = `${state.session}:${state.run}:${state.revision}`;
+                        applyPreset(recommendedPreset.id, {
+                          automatic: true,
+                          baseOverride: state.config,
+                        });
+                      }
+                    }}
+                  />
+                  <span>换卡续训时自动按当前硬件适配并发与显存参数</span>
+                </label>
+              )}
+              {!creating && !state?.running && recommendedPreset && (
+                <>
+                  {autoAppliedOnly && changed && hwMismatchCount === 0 && (
+                    <div className="preset-banner ok">
+                      已按当前硬件（{recommendedPreset.label}）预填 {changedKeys.length}{' '}
+                      项运行参数，点「继续训练」即可生效。
+                    </div>
+                  )}
+                  {hwMismatchCount > 0 && savedHwMismatchCount > 0 && (
+                    <div className="preset-banner warn">
+                      <span>
+                        与当前推荐档位（{recommendedPreset.label}）有 {hwMismatchCount}{' '}
+                        项硬件参数不同。
+                      </span>
+                      <button
+                        className="button ghost preset-adapt-btn"
+                        type="button"
+                        disabled={pending}
+                        onClick={() => applyPreset(recommendedPreset.id)}
+                      >
+                        一键适配
+                      </button>
+                    </div>
+                  )}
+                </>
+              )}
+            </section>
+          )}
           <form
             id="parameters"
             noValidate
@@ -856,6 +1074,7 @@ export default function App() {
                 disabled={pending || !schema || !changed}
                 onClick={() => {
                   setEdits({});
+                  setAutoAppliedOnly(false);
                   setError('');
                 }}
               >

@@ -5,6 +5,7 @@ from dataclasses import fields
 from pathlib import Path
 
 from .runtime.config import Config
+from .runtime.presets import PROFILE_CHOICES
 
 
 def main():
@@ -18,6 +19,12 @@ def main():
     start.add_argument("--resume", action="store_true")
     start.add_argument(
         "--init-weights", type=Path, help="在新目录只导入网络权重，优化器与进度从零开始"
+    )
+    run.add_argument(
+        "--hardware-preset",
+        choices=PROFILE_CHOICES,
+        default=None,
+        help="启动或续训时按实时检测到的 CPU/GPU 动态覆盖并发、批处理与内存缓存参数（显式同类参数优先）",
     )
     for field in fields(Config):
         run.add_argument(
@@ -83,9 +90,14 @@ def main():
     )
     web.add_argument(
         "--colab-preset",
-        choices=("none", "auto", "l4", "g4", "a100"),
+        choices=("none", *PROFILE_CHOICES),
         default="none",
-        help="按 Colab 显卡档位预填新建训练表单的默认参数",
+        help="按显卡档位预填新建训练默认参数，并启用续训时按当前硬件自动适配",
+    )
+    web.add_argument(
+        "--auto-hardware",
+        action="store_true",
+        help="控制台每次续训时默认按当前 CPU/GPU 推荐档位自动适配硬件并发参数",
     )
     web.add_argument(
         "--model-preset",
@@ -122,6 +134,20 @@ def execute(parser, args, guard=None):
             for field in fields(Config)
             if (value := getattr(args, field.name)) is not None
         }
+        if args.hardware_preset:
+            from .runtime.presets import detect_hardware, select_profile
+
+            hw = detect_hardware()
+            profile_name, preset_values = select_profile(
+                hw, args.hardware_preset, include_session_defaults=False
+            )
+            for key, value in preset_values.items():
+                overrides.setdefault(key, value)
+            print(
+                f"已按当前硬件实时适配运行参数：{profile_name} "
+                f"({hw.gpu_name}, {hw.vram_gib:.1f} GiB, {hw.vcpus} vCPU, {hw.ram_gib:.1f} GiB RAM)",
+                flush=True,
+            )
         initial = None
         if args.init_weights:
             from dataclasses import asdict
@@ -157,7 +183,7 @@ def execute(parser, args, guard=None):
 
         overrides = None
         if args.colab_preset != "none":
-            from ..colab.launch import (
+            from .runtime.presets import (
                 MODEL_28M_PRESET,
                 SEARCH_COLAB_PRESET,
                 detect_hardware,
@@ -172,7 +198,7 @@ def execute(parser, args, guard=None):
             if args.model_preset == "28m":
                 overrides = {**MODEL_28M_PRESET, **overrides}
             print(
-                f"已加载 Colab WebUI 默认预设：{profile_name} / {args.model_preset} / {args.search_mode}",
+                f"已加载硬件预设默认配置：{profile_name} / {args.model_preset} / {args.search_mode}",
                 flush=True,
             )
         serve(
@@ -183,6 +209,7 @@ def execute(parser, args, guard=None):
             backup_root=args.backup_root,
             backup_interval=args.backup_interval,
             default_overrides=overrides,
+            auto_adapt_hardware=bool(args.auto_hardware or args.colab_preset != "none"),
         )
     elif args.command == "evaluate-round":
         from .evaluation import evaluate_round

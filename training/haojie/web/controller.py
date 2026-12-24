@@ -19,6 +19,13 @@ from ..runtime.backup import DriveBackupMirror
 from ..runtime.evaluation import read_evaluation
 from ..runtime.config import HOT_FIELDS, resume_settings
 from ..runtime.memory_guard import sample
+from ..runtime.presets import (
+    PROFILE_CHOICES,
+    detect_hardware,
+    hardware_preset,
+    infer_profile_name,
+    preset_catalog,
+)
 
 
 class Controller:
@@ -29,11 +36,17 @@ class Controller:
         default_overrides=None,
         backup_root=None,
         backup_interval=30.0,
+        auto_adapt_hardware=False,
+        hardware_detector=None,
     ):
         self.root = Path(root).resolve()
         self.root.mkdir(parents=True, exist_ok=True)
         self.backup_root = Path(backup_root).resolve() if backup_root else None
         self.backup_interval = max(5.0, float(backup_interval))
+        self.auto_adapt_hardware = bool(auto_adapt_hardware)
+        self._hardware_detector = hardware_detector or (
+            lambda: detect_hardware(allow_missing=True)
+        )
         self._mirror = None
         self._mirror_name = None
         if self.backup_root is not None:
@@ -68,6 +81,23 @@ class Controller:
 
     def default_config(self):
         return dict(self.base_defaults)
+
+    def preset_catalog(self):
+        return preset_catalog(self._hardware_detector())
+
+    def _resolve_hardware_overrides(self, hardware_preset_name):
+        if not hardware_preset_name:
+            return {}
+        if hardware_preset_name not in PROFILE_CHOICES:
+            raise ValueError(f"不支持的硬件预设：{hardware_preset_name}")
+        hw = self._hardware_detector()
+        if hardware_preset_name == "auto":
+            if not hw.bf16_supported:
+                return {}
+            resolved = infer_profile_name(hw)
+        else:
+            resolved = hardware_preset_name
+        return hardware_preset(resolved, hw, clamp_to_host=True)
 
     def _detach_mirror(self):
         mirror = self._mirror
@@ -182,7 +212,16 @@ class Controller:
             result["history_evaluation"] = read_evaluation(path, "history-evaluations") if path else None
         return result
 
-    def control(self, action, name=None, config=None, revision=None, session=None, since=0):
+    def control(
+        self,
+        action,
+        name=None,
+        config=None,
+        revision=None,
+        session=None,
+        since=0,
+        hardware_preset=None,
+    ):
         with self.lock:
             if (revision, session) != (self.revision, self.session):
                 raise ValueError("运行状态已在其他页面改变，请刷新状态后重试")
@@ -219,10 +258,12 @@ class Controller:
                 name = self.name if resume else name
                 if resume and not name:
                     raise ValueError("先选择需要继续的训练")
+                hw_overrides = self._resolve_hardware_overrides(hardware_preset)
+                merged_config = {**hw_overrides, **(config or {})}
                 values = (
-                    validate(config or {}, self.config)
+                    validate(merged_config, self.config)
                     if resume
-                    else validate({**self.base_defaults, **(config or {})})
+                    else validate({**self.base_defaults, **merged_config})
                 )
                 path = self.directory(name)
                 if resume:

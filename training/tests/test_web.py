@@ -563,6 +563,124 @@ class WebTests(unittest.TestCase):
                 thread.join()
                 control.close()
 
+    def test_schema_presets_and_dynamic_hardware_switch_on_resume(self):
+        from training.haojie.runtime.presets import HardwareInfo, PROFILE_NAMES
+
+        a100_hw = HardwareInfo("NVIDIA A100-SXM4-40GB", 40.0, True, 12, 83.5)
+        with tempfile.TemporaryDirectory() as tmp, patch.object(Controller, "_sample_loop"):
+            control = Controller(
+                tmp,
+                auto_adapt_hardware=True,
+                hardware_detector=lambda: a100_hw,
+            )
+            http = server(control, 0)
+            thread = threading.Thread(target=http.serve_forever)
+            thread.start()
+            try:
+                with urlopen(f"http://127.0.0.1:{http.server_port}/api/schema") as resp:
+                    schema_data = json.load(resp)
+                self.assertTrue(schema_data["auto_adapt_hardware"])
+                self.assertEqual(schema_data["recommended_preset"], "a100")
+                self.assertEqual(schema_data["hardware"]["gpu_name"], "NVIDIA A100-SXM4-40GB")
+                self.assertEqual(tuple(p["id"] for p in schema_data["presets"]), PROFILE_NAMES)
+
+                # 模拟一份原先在 L4 上跑的 28M 存档，现在切到 A100 上续训并动态适配硬件参数。
+                run_dir = control.directory("cross-gpu")
+                run_dir.mkdir()
+                (run_dir / "checkpoint.pt").write_bytes(b"ckpt")
+                saved_cfg = {
+                    **defaults(),
+                    "width": 512,
+                    "layers": 8,
+                    "heads": 16,
+                    "workers": 8,
+                    "games_per_worker": 28,
+                    "inference_batch": 128,
+                    "wave_slots": 2,
+                    "learning_rate": 0.00015,
+                    "afterstate_turn": 1,
+                    "horizon_depth": 3,
+                }
+                (run_dir / "status.json").write_text(
+                    json.dumps({"config": saved_cfg, "updates": 500}), encoding="utf-8"
+                )
+                control.control(
+                    "select", name="cross-gpu", revision=control.revision, session=control.session
+                )
+                self.assertEqual(control.config["workers"], 8)
+                self.assertEqual(control.config["inference_batch"], 128)
+
+                with patch("subprocess.Popen") as launch, patch.object(Controller, "_read"):
+                    control.control(
+                        "resume",
+                        config={"workers": 9},
+                        hardware_preset="auto",
+                        revision=control.revision,
+                        session=control.session,
+                    )
+                    control.reader.join()
+                # 实时按 A100 切换硬件并发参数，但保留用户手改的 workers=9 及旧档架构、学习率与搜索配置。
+                self.assertEqual(control.config["workers"], 9)
+                self.assertEqual(control.config["inference_batch"], 256)
+                self.assertEqual(control.config["wave_slots"], 3)
+                self.assertEqual(control.config["width"], 512)
+                self.assertEqual(control.config["learning_rate"], 0.00015)
+                self.assertEqual(control.config["afterstate_turn"], 1)
+                self.assertEqual(control.config["horizon_depth"], 3)
+                self.assertIn("--resume", launch.call_args.args[0])
+                control.process = None
+            finally:
+                http.shutdown()
+                http.server_close()
+                thread.join()
+                control.close()
+
+    def test_cli_run_hardware_preset_overrides_and_explicit_priority(self):
+        import argparse
+        from training.haojie.__main__ import execute
+        from training.haojie.runtime.presets import HardwareInfo
+
+        hw = HardwareInfo("NVIDIA GeForce RTX 4090", 24.0, True, 16, 64.0)
+        captured = {}
+
+        class FakeTrainer:
+            def __init__(self, directory, overrides, resume, initial_weights=None):
+                captured["directory"] = directory
+                captured["overrides"] = dict(overrides)
+                captured["resume"] = resume
+                self.memory_guard = None
+                self.control_input = None
+
+            def run(self):
+                captured["ran"] = True
+
+        ns = argparse.Namespace(
+            command="run",
+            directory="dummy-dir",
+            resume=True,
+            init_weights=None,
+            control_stdin=False,
+            clear_stop=False,
+            hardware_preset="auto",
+            **{f.name: None for f in __import__("dataclasses").fields(Config)},
+        )
+        ns.workers = 12
+        with (
+            patch("training.haojie.runtime.trainer.Trainer", FakeTrainer),
+            patch("training.haojie.runtime.presets.detect_hardware", return_value=hw),
+        ):
+            execute(argparse.ArgumentParser(), ns)
+
+        self.assertTrue(captured.get("ran"))
+        self.assertTrue(captured["resume"])
+        # 显式传入的 --workers 12 优先于 rtx4090 预设默认值 14；其余硬件参数自动按 RTX 4090 填充。
+        self.assertEqual(captured["overrides"]["workers"], 12)
+        self.assertEqual(captured["overrides"]["inference_batch"], 192)
+        self.assertEqual(captured["overrides"]["wave_slots"], 3)
+        # --hardware-preset 严格只覆写硬件并发参数，不触碰模型架构与保存周期。
+        self.assertNotIn("width", captured["overrides"])
+        self.assertNotIn("save_seconds", captured["overrides"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -11,6 +11,7 @@ import sys
 from urllib.parse import urlsplit, parse_qs
 
 from ..runtime.config import TRAINING_VERSION
+from ..runtime.presets import preset_catalog
 from .controller import Controller
 from .settings import defaults, schema
 
@@ -193,12 +194,21 @@ def server(controller, port, *, colab_proxy=False, allowed_origins=()):
                         if hasattr(controller, "default_config")
                         else defaults()
                     )
+                    catalog = (
+                        controller.preset_catalog()
+                        if hasattr(controller, "preset_catalog")
+                        else preset_catalog()
+                    )
                     self.reply(
                         200,
                         dict(
                             defaults=schema_defaults,
                             training_version=TRAINING_VERSION,
                             fields=schema(),
+                            auto_adapt_hardware=bool(
+                                getattr(controller, "auto_adapt_hardware", False)
+                            ),
+                            **catalog,
                         ),
                     )
                 else:
@@ -260,12 +270,14 @@ def serve(
     backup_root=None,
     backup_interval=30.0,
     default_overrides=None,
+    auto_adapt_hardware=False,
 ):
     controller = Controller(
         root,
         default_overrides=default_overrides,
         backup_root=backup_root,
         backup_interval=backup_interval,
+        auto_adapt_hardware=auto_adapt_hardware,
     )
     http = server(
         controller,
