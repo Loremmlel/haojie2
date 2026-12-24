@@ -110,9 +110,9 @@ impl Node {
         } else {
             0.
         };
-        // 两组沿用通用根评分，继续组使用晋级动作的实测 Q。
-        let log_odds =
-            ROOT_PRIOR_SCALE * prior + ROOT_Q_SCALE * (end.stats.q(0.) - action.stats.q(0.));
+        // 两组沿用通用根评分，继续组使用晋级动作的实测 Q（含 S2 长视野融合）。
+        let log_odds = ROOT_PRIOR_SCALE * prior
+            + ROOT_Q_SCALE * (end.effective_q(0.) - action.effective_q(0.));
         let winning = self.value.unwrap() > 0.;
         let winner = if self.lost(stop) {
             play

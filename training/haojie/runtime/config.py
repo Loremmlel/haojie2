@@ -97,6 +97,10 @@ class Config:
     endgame_fraction: float = 0.2
     course_fraction: float = 0.25
     depth: int = 2
+    afterstate_turn: int = 0
+    horizon_depth: int = 0
+    horizon_candidates: int = 4
+    horizon_scenarios: int = 2
     batch: int = 32
     inference_batch: int = 64
     inference_model_limit: int = 24
@@ -178,6 +182,14 @@ class Config:
             raise ValueError("网络宽度、层数、头数与头部宽度须为正，宽度须能被头数与价值池化头数整除")
         if self.depth < 2:
             raise ValueError("搜索至少覆盖两个单方回合")
+        if self.afterstate_turn not in (0, 1):
+            raise ValueError("afterstate_turn 使用 1 开启或 0 关闭")
+        if self.horizon_depth not in (0,) and not 2 <= self.horizon_depth <= 16:
+            raise ValueError("horizon_depth 须为 0 或在 2 到 16 内")
+        if not 2 <= self.horizon_candidates <= 16:
+            raise ValueError("horizon_candidates 须在 2 到 16 内")
+        if not 1 <= self.horizon_scenarios <= 8:
+            raise ValueError("horizon_scenarios 须在 1 到 8 内")
         if self.warmup not in (0, 1) or self.lr_decay not in (0, 1):
             raise ValueError("warmup 和 lr_decay 使用 1 开启或 0 关闭")
         if self.replay_compress not in (0, 1):

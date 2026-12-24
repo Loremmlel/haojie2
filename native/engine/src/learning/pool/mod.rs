@@ -116,6 +116,10 @@ struct Config {
     games_per_worker: usize,
     simulations: AtomicUsize,
     depth: usize,
+    afterstate_turn: bool,
+    horizon_depth: usize,
+    horizon_candidates: usize,
+    horizon_scenarios: usize,
     step_limit: AtomicUsize,
     schedule: Mutex<Schedule>,
     local_step_limit: usize,
@@ -140,6 +144,11 @@ impl Config {
             games_per_worker: v["games_per_worker"].as_u64().unwrap_or(16) as usize,
             simulations: AtomicUsize::new(v["simulations"].as_u64().unwrap_or(64) as usize),
             depth: v["depth"].as_u64().unwrap_or(2) as usize,
+            afterstate_turn: v["afterstate_turn"].as_u64().unwrap_or(0) != 0
+                || v["afterstate_turn"].as_bool().unwrap_or(false),
+            horizon_depth: v["horizon_depth"].as_u64().unwrap_or(0) as usize,
+            horizon_candidates: v["horizon_candidates"].as_u64().unwrap_or(4).clamp(2, 16) as usize,
+            horizon_scenarios: v["horizon_scenarios"].as_u64().unwrap_or(2).clamp(1, 8) as usize,
             schedule: Mutex::new(Schedule::read(&json!({
                 "slow_search_fraction": v.get("slow_search_fraction").unwrap_or(&json!(0.25)),
                 "deep_fraction": v.get("deep_fraction").unwrap_or(&json!(0.015625)),
@@ -292,9 +301,40 @@ enum Control {
     Busy(mpsc::Sender<()>),
     Stop,
 }
+enum Waiting {
+    Pair([Option<u64>; 2]),
+    Batch(Vec<Option<u64>>),
+}
+impl Waiting {
+    fn empty() -> Self {
+        Self::Pair([None, None])
+    }
+    fn position(&self, id: u64) -> Option<usize> {
+        match self {
+            Self::Pair(arr) => arr.iter().position(|&v| v == Some(id)),
+            Self::Batch(vec) => vec.iter().position(|&v| v == Some(id)),
+        }
+    }
+    fn clear(&mut self, index: usize) {
+        match self {
+            Self::Pair(arr) => arr[index] = None,
+            Self::Batch(vec) => vec[index] = None,
+        }
+    }
+    fn count(&self) -> usize {
+        match self {
+            Self::Pair(arr) => arr.iter().flatten().count(),
+            Self::Batch(vec) => vec.iter().flatten().count(),
+        }
+    }
+    fn is_empty(&self) -> bool {
+        self.count() == 0
+    }
+}
+
 struct Slot {
     lane: Lane,
-    waiting: [Option<u64>; 2],
+    waiting: Waiting,
     record_pending: usize,
 }
 
@@ -372,7 +412,7 @@ fn worker(
                             Lane::new(&value, config.clone()).map(|lane| {
                                 slots[local] = Some(Slot {
                                     lane,
-                                    waiting: [None, None],
+                                    waiting: Waiting::empty(),
                                     record_pending: 0,
                                 });
                                 shared.active_lanes.fetch_add(1, Ordering::Relaxed);
@@ -387,12 +427,11 @@ fn worker(
                             let slot = slots[local].as_mut().ok_or("回应对应的lane已结束")?;
                             let index = slot
                                 .waiting
-                                .iter()
-                                .position(|&v| v == Some(id))
+                                .position(id)
                                 .ok_or("神经请求回应编号不匹配")?;
                             slot.lane.reply(index, value);
-                            slot.waiting[index] = None;
-                            if slot.waiting == [None, None] {
+                            slot.waiting.clear(index);
+                            if slot.waiting.is_empty() {
                                 ready.push_back(local);
                             }
                         }
@@ -412,11 +451,7 @@ fn worker(
                         }
                     }
                     Control::Inspect(snapshot, answer) => {
-                        let waiting = slots
-                            .iter()
-                            .flatten()
-                            .flat_map(|s| s.waiting.iter().flatten())
-                            .count();
+                        let waiting: usize = slots.iter().flatten().map(|s| s.waiting.count()).sum();
                         let records: usize = slots.iter().flatten().map(|s| s.record_pending).sum();
                         let value = if snapshot {
                             if !paused || waiting != 0 || records != 0 {
@@ -487,10 +522,11 @@ fn worker(
                 Advanced::Request(request, second) => {
                     let model = slot.lane.model();
                     let game_id = slot.lane.game["id"].as_u64().unwrap_or(0);
+                    let mut pair = [None, None];
                     // 稀疏关系打包在队列锁之外，同一根的两行一次交付。
                     let mut envelope = |index, request: Request| {
                         let id = shared.sequence.fetch_add(1, Ordering::Relaxed);
-                        slot.waiting[index] = Some(id);
+                        pair[index] = Some(id);
                         RequestEnvelope {
                             id,
                             lane,
@@ -505,6 +541,7 @@ fn worker(
                     };
                     let first = envelope(0, request);
                     let other = second.map(|r| envelope(1, r));
+                    slot.waiting = Waiting::Pair(pair);
                     let mut queues = shared.queues.lock().unwrap();
                     let queue = queues.requests.entry(model).or_default();
                     queue.push_back(first);
@@ -512,6 +549,33 @@ fn worker(
                         queue.push_back(row);
                         shared.paired_requests.fetch_add(1, Ordering::Relaxed);
                     }
+                    drop(queues);
+                    shared.changed.notify_one();
+                }
+                Advanced::Batch(requests) => {
+                    let model = slot.lane.model();
+                    let game_id = slot.lane.game["id"].as_u64().unwrap_or(0);
+                    let mut ids = Vec::with_capacity(requests.len());
+                    let mut envelopes = Vec::with_capacity(requests.len());
+                    for request in requests {
+                        let id = shared.sequence.fetch_add(1, Ordering::Relaxed);
+                        ids.push(Some(id));
+                        envelopes.push(RequestEnvelope {
+                            id,
+                            lane,
+                            game_id,
+                            model,
+                            step: slot.lane.steps,
+                            relations: packing::relations(&request.bundle),
+                            request,
+                            at: Instant::now(),
+                            replied: false,
+                        });
+                    }
+                    slot.waiting = Waiting::Batch(ids);
+                    let mut queues = shared.queues.lock().unwrap();
+                    let queue = queues.requests.entry(model).or_default();
+                    queue.extend(envelopes);
                     drop(queues);
                     shared.changed.notify_one();
                 }

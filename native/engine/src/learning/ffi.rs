@@ -573,6 +573,45 @@ impl Host {
         self.transition(id, command, Some(seed))
             .map_err(|error| error.text(self, id, command, "模拟"))
     }
+    /// 仅用于 S1b 审计探针：返回 (去流水号摘要, 去ID且实体/手牌排序后的规范局面摘要)。
+    pub(super) fn canonical_board_digests(&self, id: u64) -> Result<(u64, u64), String> {
+        let pos = self.positions.get(&id).ok_or("unknown position")?;
+        let state = pos.public.position();
+        let viewer = runtime::viewer(state);
+        let serial_free = crate::canonical::digest(&crate::canonical::PublicKey {
+            state,
+            viewer,
+            serial: 0,
+        });
+        let mut view = runtime::observe(state, viewer)?;
+        if let Some(obj) = view.as_object_mut() {
+            obj.insert("serial".into(), json!(0));
+            for list_key in ["units", "hazards", "siphons", "iceMarks"] {
+                if let Some(arr) = obj.get_mut(list_key).and_then(Value::as_array_mut) {
+                    for item in arr.iter_mut() {
+                        if let Some(map) = item.as_object_mut() {
+                            map.remove("id");
+                        }
+                    }
+                    arr.sort_by_cached_key(crate::canonical::bytes);
+                }
+            }
+            if let Some(hands) = obj.get_mut("hands").and_then(Value::as_object_mut) {
+                for hand in hands.values_mut() {
+                    if let Some(arr) = hand.as_array_mut() {
+                        for card in arr.iter_mut() {
+                            if let Some(map) = card.as_object_mut() {
+                                map.remove("id");
+                            }
+                        }
+                        arr.sort_by_cached_key(crate::canonical::bytes);
+                    }
+                }
+            }
+        }
+        let canon_sorted = crate::canonical::digest(&view);
+        Ok((serial_free, canon_sorted))
+    }
     pub fn apply(&mut self, command: &Command) -> Result<Info, String> {
         self.transition(0, command, None)
             .map_err(|error| error.text(self, 0, command, "提交"))

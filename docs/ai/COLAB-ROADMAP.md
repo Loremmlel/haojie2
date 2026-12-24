@@ -127,11 +127,24 @@
 - [x] **阶段 2：固定 28M 模型（`512×8×16` + 拓宽各头）**
   - [x] 实现 `512×8×16` 主干 + `relations(64)` + 4 头 `live_query` + `value(512)` + `auxiliary(256)` + 2 层 `unit_future(128)`（精确 `27,242,770` 参数，新格式 `entity-wdl-v9.4` / `architecture_v94`，默认头沿用 `v9.3` 零破坏）
   - [x] 接通 `expansion`、按 $\sqrt{d/256}$ 缩放 `qkv_grad_limit`（仅 `d > 256` 放大）、校准 Rust 算力护栏比例、接入 [launch.py](../../training/colab/launch.py) 新训默认 28M 预设（`--resume` 自动跳过）并完成全套单测验收
-- [ ] **阶段 3：搜索改造 S1 + S2 与探针实证**
-  - [ ] 实现 S1b 精确状态置换表碰撞率探针，先出棋谱实测数据再决定是否落地置换表合并
-  - [ ] 实现 S1a 回合末 Afterstate 截断模式（含高危关键根跨回合保底）
-  - [ ] 实现 S2 Top-$k$ + CRN 配对抽牌 + 批处理 0-搜索策略贪心长视野（3–4 ply）
-  - [ ] 固定算力预算下与主线 `v9.6` 做换边对战与 Q 误差/方差对照
+- [x] **阶段 3：搜索改造 S1 + S2 与探针实证**
+  - [x] 实现 S1b 精确状态置换表碰撞率探针（[probe_transpositions.py](../../training/tests/probe_transpositions.py) + `audit.transpositions`），在 15 组开/中/残盘共 120 个深搜根（16 模拟）上完成实测
+  - [x] 实现 S1a 回合末 Afterstate 截断模式（`afterstate_turn=1`，普通根 `depth=1` 停在己方 `End Turn` 后，高危 `critical` 根保底 `depth=2`）
+  - [x] 实现 S2 Top-$k$ + CRN 配对随机带 + 批处理 0-搜索策略贪心长视野（[horizon.rs](../../native/engine/src/learning/search/horizon.rs)，48 步防踱步熔断、按 `TransitionOrigin::Retained` 精确保护宿主持久节点，接入 `--search-mode colab|classic`）
+  - [x] 本机全量回归验收（Rust 108/108 + `clippy` 0 警告、Python 140 项全绿 [2 项无 CUDA 跳过]、`test:training-ui` 3/3、`deploy:check` 通过）
+  - *(注：固定预算下与主线 `v9.6` 的换边棋力对战与 Q 误差对照须使用有效训练权重，安排在阶段 4 Colab GPU 跑出模型后执行。)*
+
+### 阶段 3 实证基线（2026-12-24，15 组局面 × 120 根 × 16 模拟，CPU 参照）
+
+| 模式 | 视野 | 每命令编码 (`encodes/cmd`) | 等效算力 (`cost/cmd`) | 推理总批次 (`batches`) | 最大单批 | 耗时 (s) | 现有 `StateKey` 命中率 | 去 ID 规范棋盘额外命中率（边界） |
+| :--- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `v9.6` 基线 | 2-ply | 213.22 | 6,573.1 | 25,601 | 1 | 82.68 | 1.57% | 0.20% (0.00%) |
+| **S1a Afterstate** | 1-ply（高危 2-ply） | **109.66** (-48.6%) | **3,398.9** (-48.3%) | **13,174** (-48.5%) | 1 | **40.58** (2.04×) | 2.38% | 0.42% (0.04%) |
+| **S1a + S2 批推** | **3-ply**（CRN 双场景） | 233.55 (+9.5%) | 7,252.7 (+10.3%) | **14,754** (-42.4%) | **8** | **61.72** (1.34×) | 2.31% | 0.32% (0.03%) |
+
+- **S1b 数据驱动决策**：浩劫不同单位的攻击、技能、标记与实时部署行交互极强，去掉 `serial` 和实体 ID 排序后的额外规范碰撞率仅 **0.20%–0.42%**（边界节点仅 **0.00%–0.04%**）。因此**不在生产热路径增加额外规范棋盘缓存**，仅保留 `audit.transpositions` 诊断字段，零额外复杂度与零误复用风险。
+- **S2 批推特性**：S2 仅在深搜根（`step_limit == DEFAULT_STEP_LIMIT`）触发，且把 $k \times M$ 条推演并入同一 GPU batch（单局 `max_batch=8`、总批次数反比 `v9.6` 少 42.4%），在 L4/G4 高并发大批量下增量开销极低。
+
 - [ ] **阶段 4：上 Colab GPU 实测与长训**
   - [ ] 修复 WSL `colab-cli` keyring 持久化并重新登录授权
   - [ ] 先租 `L4` 跑 `HAOJIE_PROFILE=1` 短测验收图命中率、平均批量、SM 利用率与备份耗时

@@ -39,6 +39,7 @@ fn policy_arrays(arrays: &mut Vec<Array>, bundle: &Bundle, labels: &[Supervision
 
 pub enum Advanced {
     Request(Request, Option<Request>),
+    Batch(Vec<Request>),
     Record(Record),
 }
 
@@ -93,6 +94,7 @@ pub struct Lane {
     tree: Tree,
     search: Option<Search>,
     answers: [Option<Reply>; 2],
+    batch_answers: Vec<Option<Reply>>,
     prefetched: Option<(u64, bool)>,
     repetitions: Repetitions,
     config: Arc<Config>,
@@ -154,6 +156,7 @@ impl Lane {
             .map_err(|e| e.to_string())?,
             search: None,
             answers: [None, None],
+            batch_answers: Vec::new(),
             prefetched: None,
             repetitions: serde_json::from_value(
                 restored
@@ -180,6 +183,10 @@ impl Lane {
     }
 
     pub fn reply(&mut self, index: usize, answer: Reply) {
+        if !self.batch_answers.is_empty() {
+            self.batch_answers[index] = Some(answer);
+            return;
+        }
         if index == 0 {
             self.root_version = Some(answer.context.head.version);
         }
@@ -259,33 +266,49 @@ impl Lane {
                     configured
                 }
             });
-            self.search = Some(
-                Search::new(
-                    simulations,
-                    *self.root_depth.get_or_insert(self.config.depth),
-                    *self.root_temperature.get_or_insert_with(|| {
-                        if evaluation {
-                            0.
-                        } else {
-                            self.config.temperature.load()
-                        }
-                    }),
-                    self.config.audit,
-                )
-                .with_step_limit(step_limit)
-                .with_value_temperature(if warmup_game {
-                    1.
-                } else {
-                    self.config.value_temperature
-                })
-                .with_warmup(warmup_game)
-                .with_policy(slow && !evaluation)
-                .with_learning(
-                    !evaluation
-                        && (self.game["opponent"] == "self"
-                            || self.game["learner"] == self.info.actor as u64),
-                ),
+            let is_critical = critical(self.host.public_state(), &self.host.catalog);
+            let target_depth = if self.config.afterstate_turn && !is_critical {
+                1
+            } else {
+                self.config.depth
+            };
+            let depth = *self.root_depth.get_or_insert(target_depth);
+            let mut search = Search::new(
+                simulations,
+                depth,
+                *self.root_temperature.get_or_insert_with(|| {
+                    if evaluation {
+                        0.
+                    } else {
+                        self.config.temperature.load()
+                    }
+                }),
+                self.config.audit,
+            )
+            .with_step_limit(step_limit)
+            .with_value_temperature(if warmup_game {
+                1.
+            } else {
+                self.config.value_temperature
+            })
+            .with_warmup(warmup_game)
+            .with_policy(slow && !evaluation)
+            .with_learning(
+                !evaluation
+                    && (self.game["opponent"] == "self"
+                        || self.game["learner"] == self.info.actor as u64),
             );
+            if self.config.horizon_depth > depth
+                && step_limit == DEFAULT_STEP_LIMIT
+                && !warmup_game
+            {
+                search = search.with_horizon(
+                    self.config.horizon_depth,
+                    self.config.horizon_candidates,
+                    self.config.horizon_scenarios,
+                );
+            }
+            self.search = Some(search);
             #[cfg(feature = "search-probe")]
             if self.config.audit
                 && !evaluation
@@ -297,13 +320,27 @@ impl Lane {
             }
         }
         let search = self.search.as_mut().unwrap();
-        let mut progress = search.advance(
-            &mut self.host,
-            &mut self.rng,
-            self.answers[0].take(),
-            &self.tree,
-            &self.repetitions,
-        )?;
+        let mut progress = if !self.batch_answers.is_empty() {
+            let replies: Vec<Reply> = std::mem::take(&mut self.batch_answers)
+                .into_iter()
+                .map(|r| r.ok_or_else(|| "长视野批回应缺失".to_string()))
+                .collect::<Result<_, _>>()?;
+            search.advance_batch(
+                &mut self.host,
+                &mut self.rng,
+                replies,
+                &self.tree,
+                &self.repetitions,
+            )?
+        } else {
+            search.advance(
+                &mut self.host,
+                &mut self.rng,
+                self.answers[0].take(),
+                &self.tree,
+                &self.repetitions,
+            )?
+        };
         if let Some(expected) = self.prefetched.take() {
             // 同一局两行可以被分入不同批次，返回顺序与消费顺序无关。
             if !matches!(&progress, Progress::Request(r) if (r.context, r.boundary) == expected) {
@@ -341,6 +378,10 @@ impl Lane {
                 };
                 self.prefetched = second.as_ref().map(|r| (r.context, r.boundary));
                 Ok(Advanced::Request(request, second))
+            }
+            Progress::Batch(requests) => {
+                self.batch_answers = (0..requests.len()).map(|_| None).collect();
+                Ok(Advanced::Batch(requests))
             }
             Progress::Done(result) => {
                 let mut result = *result;

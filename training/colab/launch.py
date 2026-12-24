@@ -282,6 +282,14 @@ MODEL_28M_PRESET = dict(
 )
 
 
+SEARCH_COLAB_PRESET = dict(
+    afterstate_turn=1,
+    horizon_depth=3,
+    horizon_candidates=4,
+    horizon_scenarios=2,
+)
+
+
 def build_command(
     python_exe: str,
     work_dir: Path,
@@ -290,12 +298,15 @@ def build_command(
     resume: bool,
     extra: list[str],
     model_preset: str = "28m",
+    search_mode: str = "colab",
 ) -> list[str]:
     cmd = [python_exe, "-B", "-u", "-m", "training.haojie", "run", "--directory", str(work_dir)]
     if resume:
         cmd.append("--resume")
     explicit = {token.split("=", 1)[0] for token in extra if token.startswith("--")}
     merged = dict(profile_args)
+    if search_mode == "colab":
+        merged = {**SEARCH_COLAB_PRESET, **merged}
     # 仅在全新开训时注入固定 28M 模型架构，避免续训旧架构检查点时触发架构冲突。
     if not resume and model_preset == "28m":
         merged = {**MODEL_28M_PRESET, **merged}
@@ -334,6 +345,12 @@ def main(argv: list[str] | None = None) -> int:
         default="28m",
         help="新训练默认模型规格：28m 为固定 27.24M 架构，default 沿用主线 5M",
     )
+    parser.add_argument(
+        "--search-mode",
+        choices=("colab", "classic"),
+        default="colab",
+        help="搜索模式：colab 启用 S1a 回合末 Afterstate + S2 3-ply 批推，classic 沿用主线 v9.6",
+    )
     parser.add_argument("--resume", action="store_true", help="从本地或备份目录继续")
     parser.add_argument(
         "--backup-interval",
@@ -365,6 +382,7 @@ def main(argv: list[str] | None = None) -> int:
         resume=resume_flag,
         extra=extra,
         model_preset=args.model_preset,
+        search_mode=args.search_mode,
     )
     print(
         json.dumps(

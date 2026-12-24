@@ -1,6 +1,7 @@
 //! 公开信息上的完整命令搜索。在条件策略前缀上按需展开 Gumbel 排名。
 mod decision;
 mod deployment;
+mod horizon;
 #[cfg(feature = "search-probe")]
 mod probe;
 mod repetition;
@@ -73,6 +74,9 @@ pub(crate) trait Environment {
     fn retain_child(&mut self, parent: u64, command: &str, child: u64);
     fn discard_sample(&mut self, id: u64);
     fn repetition(&self, id: u64) -> Result<u128, String>;
+    fn canonical_board_digests(&self, _id: u64) -> Result<(u64, u64), String> {
+        Ok((0, 0))
+    }
 }
 impl Environment for Host {
     fn known_choice(&mut self, id: u64) -> Result<bool, String> {
@@ -128,6 +132,9 @@ impl Environment for Host {
     fn repetition(&self, id: u64) -> Result<u128, String> {
         self.repetition_key(id)
     }
+    fn canonical_board_digests(&self, id: u64) -> Result<(u64, u64), String> {
+        Host::canonical_board_digests(self, id)
+    }
 }
 #[derive(Clone)]
 pub struct Request {
@@ -142,6 +149,7 @@ pub struct Reply {
 }
 pub enum Progress {
     Request(Request),
+    Batch(Vec<Request>),
     Done(Box<SearchResult>),
     Blocked { context: u64, reason: String },
 }
@@ -195,10 +203,19 @@ struct Edge {
     key: String,
     paths: Vec<Branch>,
     stats: Stats,
+    horizon_q: Option<f64>,
     repeats: bool,
     cached: Option<Child>,
 }
 impl Edge {
+    fn effective_q(&self, fallback: f64) -> f64 {
+        let base = self.stats.q(fallback);
+        match self.horizon_q {
+            Some(h) if self.stats.visits > 0 => 0.5 * base + 0.5 * h,
+            Some(h) => h,
+            None => base,
+        }
+    }
     fn outcome(&self, actor: usize) -> Option<f64> {
         match self.cached {
             Some(Child::Terminal {
@@ -234,8 +251,8 @@ impl Edge {
             }
             temperature.mul_add(first - logp, ROOT_PRIOR_SCALE * logp)
         };
-        let rank =
-            prior_score + ROOT_Q_SCALE * self.stats.q(completion) - self.repeat_penalty(winning);
+        let rank = prior_score + ROOT_Q_SCALE * self.effective_q(completion)
+            - self.repeat_penalty(winning);
         if rank.is_finite() {
             rank
         } else {
@@ -401,7 +418,7 @@ impl Node {
         }
         // 先归一化已访问先验，避免用访问数直接除以极小质量时溢出。
         let mean: f64 = visited()
-            .map(|e| (e.prior() / mass) * e.stats.q(value))
+            .map(|e| (e.prior() / mass) * e.effective_q(value))
             .sum();
         let visits = visited().map(|e| e.stats.visits).sum::<u64>() as f64;
         (value + visits * mean) / (1. + visits)
@@ -424,7 +441,7 @@ impl Node {
             let gain = match result {
                 Some(-1.) => -1.,
                 outcome => (ROOT_Q_SCALE
-                    * (outcome.unwrap_or_else(|| edge.stats.q(completion)) - completion))
+                    * (outcome.unwrap_or_else(|| edge.effective_q(completion)) - completion))
                     .exp_m1(),
             };
             for path in &edge.paths {
@@ -595,6 +612,18 @@ impl RootScenarios {
     }
 }
 
+#[derive(Default)]
+struct TranspositionAudit {
+    edge_cache_hits: usize,
+    graph_hits: usize,
+    graph_misses: usize,
+    serial_free_extra_hits: usize,
+    canon_board_extra_hits: usize,
+    canon_boundary_extra_hits: usize,
+    seen_serial_free: HashSet<u64>,
+    seen_canon_board: HashSet<u64>,
+}
+
 pub struct Search {
     #[cfg(feature = "search-probe")]
     inner_rng: Option<Random>,
@@ -612,6 +641,9 @@ pub struct Search {
     step_limit: usize,
     temperature: f64,
     value_temperature: f64,
+    horizon_cfg: horizon::HorizonConfig,
+    horizon: Option<horizon::HorizonRunner>,
+    horizon_audit: Option<serde_json::Value>,
     nodes: Vec<Node>,
     graph: HashMap<std::rc::Rc<StateKey>, usize>,
     node: usize,
@@ -640,6 +672,7 @@ pub struct Search {
     cycles: usize,
     boundaries: usize,
     cutoffs: usize,
+    transpositions: TranspositionAudit,
     audit: bool,
 }
 impl Search {
@@ -657,10 +690,13 @@ impl Search {
             budget: budget.max(1),
             policy: true,
             learning: true,
-            ply_depth: depth.max(2),
+            ply_depth: depth.max(1),
             step_limit: DEFAULT_STEP_LIMIT,
             temperature,
             value_temperature: 1.,
+            horizon_cfg: horizon::HorizonConfig::default(),
+            horizon: None,
+            horizon_audit: None,
             nodes: vec![],
             graph: HashMap::new(),
             node: 0,
@@ -689,8 +725,17 @@ impl Search {
             cycles: 0,
             boundaries: 0,
             cutoffs: 0,
+            transpositions: TranspositionAudit::default(),
             audit,
         }
+    }
+    pub fn with_horizon(mut self, depth: usize, candidates: usize, scenarios: usize) -> Self {
+        self.horizon_cfg = horizon::HorizonConfig {
+            depth,
+            candidates: candidates.max(2),
+            scenarios: scenarios.max(1),
+        };
+        self
     }
     pub fn with_step_limit(mut self, limit: usize) -> Self {
         self.step_limit = limit.max(1);
@@ -773,6 +818,11 @@ impl Search {
         let noise = self.temperature > 0.;
         if self.nodes.is_empty() {
             let info = host.info(0)?;
+            if self.audit {
+                let (sf, cb) = host.canonical_board_digests(0)?;
+                self.transpositions.seen_serial_free.insert(sf);
+                self.transpositions.seen_canon_board.insert(cb);
+            }
             self.graph.insert(info.key.clone(), 0);
             self.nodes.push(Node::new(info, noise, rng));
         }
@@ -1001,6 +1051,7 @@ impl Search {
                             key,
                             paths: vec![branch],
                             stats,
+                            horizon_q: None,
                             repeats: false,
                             cached: None,
                         });
@@ -1081,11 +1132,15 @@ impl Search {
                     .flatten()
                     .filter(|&i| !node.lost(i));
                 if let Some(pair) = plan.finalists() {
-                    // 正常筛选已用完原预算。仅完整深搜的两名决赛者有分歧时追加一次复核。
+                    // 正常筛选已用完原预算。仅完整深搜的两名决赛者有分歧时追加一次复核；
+                    // S1a 单回合模式下若双方边均已确定性缓存，则跳过冗余复核。
+                    let stochastic_or_deep = self.ply_depth >= 2
+                        || pair.iter().any(|&i| node.edges[i].cached.is_none());
                     if self.completed == self.budget
                         && self.step_limit == DEFAULT_STEP_LIMIT
                         && self.budget >= 16
                         && !self.warmup
+                        && stochastic_or_deep
                     {
                         self.review = node.review_conflict(pair, stop);
                     }
@@ -1111,31 +1166,53 @@ impl Search {
                 }) {
                     Some(i) => i,
                     None => {
-                        // 只在浅展冷启动鼓励探索确定的基地扣血，提供收官机会，不修改价值目标。
-                        let mut winner = node.stop.as_ref().map_or(plan.winner(), |d| d.winner);
-                        // 决赛后才证明两边都输时，回看更早被淘汰、尚未判负的边。
-                        if node.lost(winner) {
-                            winner = best(node.edges.len(), |i| {
-                                node.root_rank(i, completion, self.temperature, winning)
-                            });
-                        }
-                        let i = if self.warmup
-                            && self.tactics.damage > 0.
-                            && !node.lost(0)
-                            && node.root_rank(winner, completion, self.temperature, winning)
-                                != f64::INFINITY
-                            && rng.random() < 0.5
+                        // S2：对 S1a 选出的 Top-k 根候选执行批量 0-搜索策略贪心长视野推演。
+                        if self.horizon.is_none()
+                            && self.horizon_audit.is_none()
+                            && self.horizon_cfg.depth > self.ply_depth
+                            && self.step_limit == DEFAULT_STEP_LIMIT
+                            && !self.warmup
+                            && self.tactics.win.is_none()
                         {
-                            0
-                        } else {
-                            winner
-                        };
-                        let supervision = if self.learning && self.policy {
-                            node.targets(completion, &self.deployment)
-                        } else {
-                            vec![]
-                        };
-                        return Ok(self.finish(i, supervision, past, reuse));
+                            let mut ranked: Vec<usize> = (0..node.edges.len())
+                                .filter(|&i| !node.lost(i))
+                                .collect();
+                            if ranked.len() >= 2 {
+                                ranked.sort_by(|&a, &b| {
+                                    node.root_rank(b, completion, 0., winning)
+                                        .total_cmp(&node.root_rank(a, completion, 0., winning))
+                                });
+                                ranked.truncate(self.horizon_cfg.candidates);
+                                let candidates: Vec<_> = ranked
+                                    .into_iter()
+                                    .map(|i| {
+                                        let e = &node.edges[i];
+                                        (i, e.stats.q(completion), e.command.clone(), e.key.clone())
+                                    })
+                                    .collect();
+                                let root_actor = node.info.actor;
+                                let root_ply = node.info.ply;
+                                let mut runner = horizon::HorizonRunner::start(
+                                    self.horizon_cfg,
+                                    root_actor,
+                                    root_ply,
+                                    self.value_temperature,
+                                    candidates,
+                                    host,
+                                    rng,
+                                )?;
+                                match runner.step(host, rng, vec![])? {
+                                    Some(progress) => {
+                                        self.horizon = Some(runner);
+                                        return Ok(progress);
+                                    }
+                                    None => {
+                                        return Ok(self.complete_horizon(runner, past, reuse, rng));
+                                    }
+                                }
+                            }
+                        }
+                        return Ok(self.select_and_finish(past, reuse, rng));
                     }
                 }
             } else {
@@ -1341,15 +1418,35 @@ impl Search {
             return Ok(());
         }
         if let Some(Child::Node(n)) = self.nodes[parent].edges[choice].cached {
+            if self.audit {
+                self.transpositions.edge_cache_hits += 1;
+            }
             self.node = n;
             return Ok(());
         }
         let child = if let Some(&n) = self.graph.get(&next.key) {
+            if self.audit {
+                self.transpositions.graph_hits += 1;
+            }
             if fresh && next.id != self.nodes[n].info.id {
                 host.discard_sample(next.id);
             }
             n
         } else {
+            if self.audit {
+                self.transpositions.graph_misses += 1;
+                let (sf, cb) = host.canonical_board_digests(next.id)?;
+                if !self.transpositions.seen_serial_free.insert(sf) {
+                    self.transpositions.serial_free_extra_hits += 1;
+                }
+                if !self.transpositions.seen_canon_board.insert(cb) {
+                    self.transpositions.canon_board_extra_hits += 1;
+                    let is_horizon = next.ply >= self.nodes[0].info.ply + self.ply_depth as f64;
+                    if is_horizon {
+                        self.transpositions.canon_boundary_extra_hits += 1;
+                    }
+                }
+            }
             let n = self.nodes.len();
             self.graph.insert(next.key.clone(), n);
             let noise = self.temperature > 0.;
@@ -1390,6 +1487,98 @@ impl Search {
         Ok(())
     }
 
+    pub fn advance_batch(
+        &mut self,
+        host: &mut impl Environment,
+        rng: &mut Random,
+        replies: Vec<Reply>,
+        past: &Tree,
+        _history: &Repetitions,
+    ) -> Result<Progress, String> {
+        let _scope = super::timing::scope(super::timing::Phase::Search);
+        let mut runner = self.horizon.take().ok_or("未处于长视野批推演阶段")?;
+        let reuse = past.version == self.version
+            && past.root == self.nodes[0].key
+            && past.budget == self.budget_key();
+        match runner.step(host, rng, replies)? {
+            Some(progress) => {
+                self.horizon = Some(runner);
+                Ok(progress)
+            }
+            None => Ok(self.complete_horizon(runner, past, reuse, rng)),
+        }
+    }
+
+    fn complete_horizon(
+        &mut self,
+        runner: horizon::HorizonRunner,
+        past: &Tree,
+        reuse: bool,
+        rng: &mut Random,
+    ) -> Progress {
+        self.encodes += runner.encodes;
+        self.cost += runner.cost;
+        for (edge_idx, q) in runner.results() {
+            self.nodes[0].edges[edge_idx].horizon_q = Some(q);
+        }
+        if self.audit {
+            self.horizon_audit = Some(runner.audit());
+        }
+        let node = &mut self.nodes[0];
+        if let Some(stop_dec) = &node.stop {
+            let (end, play) = (stop_dec.stop, stop_dec.play);
+            node.stop = Some(node.stop_decision(end, play, self.temperature));
+        }
+        self.select_and_finish(past, reuse, rng)
+    }
+
+    fn select_and_finish(&mut self, past: &Tree, reuse: bool, rng: &mut Random) -> Progress {
+        let node = &self.nodes[0];
+        let completion = node.mixed_value();
+        let winning = node.value.unwrap() > 0.;
+        let plan = self.plan.as_ref().unwrap();
+        let mut winner = if node.edges.iter().any(|e| e.horizon_q.is_some()) {
+            if let Some(d) = &node.stop {
+                let top_other = best(node.edges.len(), |i| {
+                    if i == d.stop {
+                        f64::NEG_INFINITY
+                    } else {
+                        node.root_rank(i, completion, self.temperature, winning)
+                    }
+                });
+                node.stop_decision(d.stop, top_other, self.temperature).winner
+            } else {
+                best(node.edges.len(), |i| {
+                    node.root_rank(i, completion, self.temperature, winning)
+                })
+            }
+        } else {
+            node.stop.as_ref().map_or(plan.winner(), |d| d.winner)
+        };
+        // 决赛后才证明两边都输时，回看更早被淘汰、尚未判负的边。
+        if node.lost(winner) {
+            winner = best(node.edges.len(), |i| {
+                node.root_rank(i, completion, self.temperature, winning)
+            });
+        }
+        let i = if self.warmup
+            && self.tactics.damage > 0.
+            && !node.lost(0)
+            && node.root_rank(winner, completion, self.temperature, winning) != f64::INFINITY
+            && rng.random() < 0.5
+        {
+            0
+        } else {
+            winner
+        };
+        let supervision = if self.learning && self.policy {
+            node.targets(completion, &self.deployment)
+        } else {
+            vec![]
+        };
+        self.finish(i, supervision, past, reuse)
+    }
+
     fn finish(
         &mut self,
         choice: usize,
@@ -1424,10 +1613,19 @@ impl Search {
                 "review":self.review.as_ref().map(|r| r.audit(root)),
                 "boundaries": self.boundaries, "cutoffs": self.cutoffs, "cycles": self.cycles,
                 "inherited": self.inherited, "inherited_edges": self.inherited_edges,
+                "transpositions": {
+                    "edge_cache_hits": self.transpositions.edge_cache_hits,
+                    "graph_hits": self.transpositions.graph_hits,
+                    "graph_misses": self.transpositions.graph_misses,
+                    "serial_free_extra_hits": self.transpositions.serial_free_extra_hits,
+                    "canon_board_extra_hits": self.transpositions.canon_board_extra_hits,
+                    "canon_boundary_extra_hits": self.transpositions.canon_boundary_extra_hits,
+                },
+                "horizon": self.horizon_audit,
                 "edges": root.edges.iter().map(|e| serde_json::json!({
                 "command": e.command, "prior": e.prior(), "visits": e.stats.visits,
                 "outcome": e.outcome(root.info.actor),
-                    "total": e.stats.total, "repeat": e.repeats
+                    "total": e.stats.total, "horizon_q": e.horizon_q, "repeat": e.repeats
                 })).collect::<Vec<_>>()
             })
         } else {

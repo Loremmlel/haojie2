@@ -87,27 +87,45 @@ fn drive(
 ) -> (SearchResult, Vec<u64>) {
     let mut rng = testing();
     let mut reply = None;
+    let mut batch_replies: Option<Vec<Reply>> = None;
     let mut encoded = vec![];
+    let make_reply = || {
+        use crate::learning::policy::*;
+        Reply {
+            values: [0.75, 0., 0., 0.],
+            cost: 1.,
+            context: Context::new(
+                Head::new(1, &vec![0.; WEIGHTS]).unwrap(),
+                &[0.; ENTITY_WIDTH],
+                &[],
+            )
+            .unwrap(),
+        }
+    };
     loop {
-        match search
-            .advance(env, &mut rng, reply.take(), past, history)
-            .unwrap()
-        {
+        let progress = if let Some(replies) = batch_replies.take() {
+            search
+                .advance_batch(env, &mut rng, replies, past, history)
+                .unwrap()
+        } else {
+            search
+                .advance(env, &mut rng, reply.take(), past, history)
+                .unwrap()
+        };
+        match progress {
             Progress::Done(r) => return (*r, encoded),
             Progress::Blocked { reason, .. } => panic!("{reason}"),
             Progress::Request(r) => {
                 encoded.push(r.context);
-                use crate::learning::policy::*;
-                reply = Some(Reply {
-                    values: [0.75, 0., 0., 0.],
-                    cost: 1.,
-                    context: Context::new(
-                        Head::new(1, &vec![0.; WEIGHTS]).unwrap(),
-                        &[0.; ENTITY_WIDTH],
-                        &[],
-                    )
-                    .unwrap(),
-                });
+                reply = Some(make_reply());
+            }
+            Progress::Batch(reqs) => {
+                let mut out = Vec::with_capacity(reqs.len());
+                for r in reqs {
+                    encoded.push(r.context);
+                    out.push(make_reply());
+                }
+                batch_replies = Some(out);
             }
         }
     }
@@ -317,6 +335,7 @@ fn completed_q_preserves_unseen_mass_and_skips_unchanged_ancestors() {
                 total: q,
                 child: None,
             },
+            horizon_q: None,
         });
     }
     let rows = n.targets(0., &Default::default());
@@ -369,6 +388,7 @@ fn mixed_value_weights_aliases_and_preserves_unvisited_conditional_mass() {
                 total,
                 child: None,
             },
+            horizon_q: None,
             repeats: true,
             cached: None,
         });
@@ -539,6 +559,7 @@ fn deep_prefix_races_and_conditional_targets_survive_linear_underflow() {
                 total: 0.5,
                 child: None,
             },
+            horizon_q: None,
             repeats: false,
             cached: None,
         });
@@ -559,6 +580,7 @@ fn aliases_rank_by_joint_log_mass_at_zero_temperature_and_never_sort_nan_first()
         command: Command::new("end"),
         key: String::new(),
         stats: Stats::default(),
+        horizon_q: None,
         cached: None,
         repeats: false,
         paths: scores
@@ -819,6 +841,7 @@ fn advantageous_root_penalizes_repeated_successor_and_fpu_uses_visited_prior() {
                 total: 0.1,
                 child: None,
             },
+            horizon_q: None,
         });
     }
     assert!(n.edges[0].rank(0.8, 0., true) < n.edges[1].rank(0.8, 0., true));
@@ -879,6 +902,7 @@ fn stop_compares_raw_group_priors_without_relabeling_moves() {
                 total: 0.,
                 child: None,
             },
+            horizon_q: None,
         });
     }
     n.agenda = vec![Branch {
@@ -973,6 +997,7 @@ fn paired_charge_uses_the_same_prior_and_q_as_plain_deployment() {
                 total: 0.,
                 child: None,
             },
+            horizon_q: None,
         });
     }
     for tried in [0, 2] {
@@ -1047,6 +1072,7 @@ fn spell_points_keep_their_full_prior_gap_at_zero_temperature() {
                 total: if i == 1 { 0.06 } else { 0. },
                 child: None,
             },
+            horizon_q: None,
         });
     }
     for temp in [0., 1.] {
@@ -1107,6 +1133,7 @@ fn losing_stop_cannot_reserve_review_or_distort_the_completion() {
                 total: if i == 0 { -1. } else { 0.25 },
                 child: None,
             },
+            horizon_q: None,
             repeats: false,
             cached: (i == 0).then_some(Child::Terminal {
                 actor: 2,
@@ -1187,6 +1214,7 @@ fn dead_prefix_cannot_resurrect_from_roundoff_or_erase_a_rare_survivor() {
             command: Command::new("move"),
             key: String::new(),
             stats: Stats::default(),
+            horizon_q: None,
             repeats: false,
             paths: vec![Branch {
                 prefix: 42,
@@ -1206,4 +1234,234 @@ fn dead_prefix_cannot_resurrect_from_roundoff_or_erase_a_rare_survivor() {
         assert_eq!(&*label.target, &[0., 1.]);
         assert!(label.kl.is_finite() && label.tv.is_finite());
     }
+}
+
+#[test]
+fn afterstate_depth_one_stops_at_next_ply_and_audits_transpositions() {
+    struct CanonEnv {
+        line: Line,
+        live: HashMap<u64, u64>,
+        next: u64,
+    }
+    impl Environment for CanonEnv {
+        fn info(&self, id: u64) -> Result<Info, String> {
+            let label = self.live[&id];
+            let mut info = self.line.info(label)?;
+            info.id = id;
+            Ok(info)
+        }
+        fn encode(&mut self, id: u64) -> Result<Arc<Bundle>, String> {
+            self.line.encode(self.live[&id])
+        }
+        fn decode(&mut self, id: u64, p: usize) -> Result<Front, String> {
+            self.line.decode(self.live[&id], p)
+        }
+        fn transition(
+            &mut self,
+            id: u64,
+            c: &Command,
+            _: &str,
+            _: u32,
+        ) -> Result<(Info, TransitionOrigin), String> {
+            let child = self.next;
+            self.next += 1;
+            // 两条不同的首步命令走完到达不同 StateKey，但均处于下一 ply 边界且规范棋盘哈希相同。
+            let choice = c.x.unwrap_or(1.) as u64;
+            let label = if self.live[&id] == 0 {
+                10 + choice
+            } else {
+                self.live[&id] + 1
+            };
+            self.live.insert(child, label);
+            Ok((self.info(child)?, TransitionOrigin::Deterministic))
+        }
+        fn retain_child(&mut self, _: u64, _: &str, _: u64) {}
+        fn discard_sample(&mut self, id: u64) {
+            self.live.remove(&id);
+        }
+        fn repetition(&self, id: u64) -> Result<u128, String> {
+            Ok(u128::from(self.live[&id]))
+        }
+        fn canonical_board_digests(&self, id: u64) -> Result<(u64, u64), String> {
+            let label = self.live[&id];
+            if label >= 10 {
+                Ok((777, 888))
+            } else {
+                Ok((label, label))
+            }
+        }
+    }
+    let mut env = CanonEnv {
+        line: Line {
+            width: 2,
+            ply_every: 10,
+            cycle: false,
+            start: 0,
+        },
+        live: HashMap::from([(0, 0)]),
+        next: 1,
+    };
+    let (res, encoded) = drive(
+        &mut Search::new(4, 1, 0., true),
+        &mut env,
+        &Tree::default(),
+        &Repetitions::default(),
+    );
+    // depth=1 在进入 ply=2 时即刻截断，仅编码根和两条边界节点。
+    assert_eq!(res.audit["boundaries"], 4);
+    assert_eq!(res.audit["max_depth"], 1);
+    assert_eq!(encoded.len(), 3);
+    let tp = &res.audit["transpositions"];
+    assert_eq!(tp["graph_misses"], 2);
+    assert_eq!(tp["serial_free_extra_hits"], 1);
+    assert_eq!(tp["canon_board_extra_hits"], 1);
+    assert_eq!(tp["canon_boundary_extra_hits"], 1);
+    assert!(tp["edge_cache_hits"].as_u64().unwrap() >= 2);
+}
+
+#[test]
+fn horizon_runner_batches_top_k_with_crn_seeds_and_blends_q() {
+    struct HorizonEnv {
+        line: Line,
+        live: HashMap<u64, (u64, f64)>,
+        retained: HashMap<(u64, String), u64>,
+        next: u64,
+        stochastic_seeds: HashMap<u64, Vec<u32>>,
+    }
+    impl Environment for HorizonEnv {
+        fn info(&self, id: u64) -> Result<Info, String> {
+            let (label, ply) = self.live[&id];
+            Ok(Info {
+                id,
+                reaction: false,
+                ply,
+                actor: if (ply as u64) % 2 == 1 { 1 } else { 2 },
+                winner: None,
+                metrics: [0.; 4],
+                key: StateKey::synthetic(label),
+            })
+        }
+        fn encode(&mut self, id: u64) -> Result<Arc<Bundle>, String> {
+            self.line.encode(self.live[&id].0)
+        }
+        fn decode(&mut self, id: u64, p: usize) -> Result<Front, String> {
+            self.line.decode(self.live[&id].0, p)
+        }
+        fn transition(
+            &mut self,
+            id: u64,
+            c: &Command,
+            key: &str,
+            seed: u32,
+        ) -> Result<(Info, TransitionOrigin), String> {
+            if let Some(&child) = self.retained.get(&(id, key.to_owned())) {
+                // 模拟 Host 中保留了旧树子节点，绝不能被 HorizonRunner 误删。
+                return Ok((self.info(child)?, TransitionOrigin::Retained));
+            }
+            let (label, ply) = self.live[&id];
+            let child = self.next;
+            self.next += 1;
+            let choice = c.x.unwrap_or(1.) as u64;
+            let next_label = label * 10 + choice;
+            let next_ply = ply + 1.;
+            self.live.insert(child, (next_label, next_ply));
+            let origin = if ply >= 2. {
+                self.stochastic_seeds.entry(id).or_default().push(seed);
+                TransitionOrigin::Stochastic
+            } else {
+                TransitionOrigin::Deterministic
+            };
+            Ok((self.info(child)?, origin))
+        }
+        fn retain_child(&mut self, parent: u64, key: &str, child: u64) {
+            self.retained.insert((parent, key.to_owned()), child);
+        }
+        fn discard_sample(&mut self, id: u64) {
+            assert!(
+                !self.retained.values().any(|&v| v == id),
+                "不得释放 Host 已保留的节点 {id}"
+            );
+            if id != 0 {
+                self.live.remove(&id);
+            }
+        }
+        fn repetition(&self, id: u64) -> Result<u128, String> {
+            Ok(u128::from(self.live[&id].0))
+        }
+    }
+    let mut env = HorizonEnv {
+        line: Line {
+            width: 2,
+            ply_every: 1,
+            cycle: false,
+            start: 0,
+        },
+        live: HashMap::from([(0, (0, 1.)), (999, (99, 2.))]),
+        retained: HashMap::from([((0, r#"{"kind":"end","x":1.0}"#.to_owned()), 999)]),
+        next: 1,
+        stochastic_seeds: HashMap::new(),
+    };
+    let mut rng = testing();
+    let mut search = Search::new(4, 1, 0., true).with_horizon(3, 2, 2);
+    let mut reply = None;
+    let mut batch_replies: Option<Vec<Reply>> = None;
+    let mut max_batch = 0usize;
+    let make_reply = |v: f32| {
+        use crate::learning::policy::*;
+        Reply {
+            values: [v, 0., 0., 0.],
+            cost: 1.,
+            context: Context::new(
+                Head::new(1, &vec![0.; WEIGHTS]).unwrap(),
+                &[0.; ENTITY_WIDTH],
+                &[],
+            )
+            .unwrap(),
+        }
+    };
+    let result = loop {
+        let progress = if let Some(replies) = batch_replies.take() {
+            search
+                .advance_batch(&mut env, &mut rng, replies, &Tree::default(), &Repetitions::default())
+                .unwrap()
+        } else {
+            search
+                .advance(&mut env, &mut rng, reply.take(), &Tree::default(), &Repetitions::default())
+                .unwrap()
+        };
+        match progress {
+            Progress::Done(r) => break *r,
+            Progress::Blocked { reason, .. } => panic!("{reason}"),
+            Progress::Request(_) => reply = Some(make_reply(0.2)),
+            Progress::Batch(reqs) => {
+                max_batch = max_batch.max(reqs.len());
+                // 所有 2*2=4 条长视野推演并批发出；给两条候选不同叶值验证融合。
+                let out = reqs
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, r)| make_reply(if r.boundary { if idx < 2 { -0.4 } else { 0.8 } } else { 0.1 }))
+                    .collect();
+                batch_replies = Some(out);
+            }
+        }
+    };
+    assert_eq!(max_batch, 4);
+    assert!(result.audit["horizon"].is_object());
+    assert_eq!(result.audit["horizon"]["depth"], 3);
+    assert_eq!(
+        result.audit["horizon"]["candidates"].as_array().unwrap().len(),
+        2
+    );
+    let q_after = result.audit["horizon"]["q_after"].as_array().unwrap();
+    assert_eq!(q_after.len(), 2);
+    assert_ne!(q_after[0], q_after[1]);
+    assert_eq!(result.audit["horizon"]["scenarios"], 2);
+    assert!(result.audit["horizon"]["encodes"].as_u64().unwrap() >= 4);
+    let edges = result.audit["edges"].as_array().unwrap();
+    assert!(edges.iter().all(|e| e["horizon_q"].is_f64()));
+    // 验证同一场景对不同候选复用完全一致的随机带种子（CRN）。
+    let mut seed_lists: Vec<Vec<u32>> = env.stochastic_seeds.into_values().collect();
+    assert!(seed_lists.len() >= 2);
+    seed_lists.sort();
+    assert!(seed_lists.windows(2).any(|w| w[0] == w[1]));
 }
