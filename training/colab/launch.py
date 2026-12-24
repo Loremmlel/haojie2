@@ -123,17 +123,19 @@ def select_profile(hw: HardwareInfo, profile: str = "auto") -> tuple[str, dict]:
             opponent_window=4,
         )
     else:
-        workers = max(1, min(10, hw.vcpus - 2 if hw.vcpus >= 4 else hw.vcpus))
-        games_per_worker = max(8, (192 + workers - 1) // workers)
+        # Colab L4 宿主机 12 vCPU 对应 6 个物理核：8 个工作线程给 GPU/协调线程留足核余量，
+        # 搭配 2 槽双缓冲与 128 推理上限，防止中后期小批碎片与超大 B=256 图桶占满显存。
+        workers = max(1, min(8, hw.vcpus - 4 if hw.vcpus >= 10 else max(1, hw.vcpus - 2)))
+        games_per_worker = max(8, (224 + workers - 1) // workers)
         base = dict(
             workers=workers,
             games_per_worker=games_per_worker,
-            inference_batch=256,
+            inference_batch=128,
             batch=64,
-            wave_slots=3,
+            wave_slots=2,
             record_window=4,
             max_graphs=192,
-            frozen_capacity=256,
+            frozen_capacity=192,
             inference_model_limit=48,
             weights_cache_mib=4096,
             replay_games=512,

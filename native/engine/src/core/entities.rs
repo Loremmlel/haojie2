@@ -1,7 +1,7 @@
 //! 有序数组保存规则顺序；数字槽定位当前实体，布局在分支间共享，历史快照不占槽。
 use crate::model::{State, Unit};
 use rustc_hash::FxHashMap as HashMap;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -19,9 +19,24 @@ struct Layout {
     ids: Rc<HashMap<Rc<str>, EntityHandle>>,
     count: Option<(usize, usize)>,
 }
-#[derive(Clone, Default)]
-pub struct EntityIndex(RefCell<Rc<Layout>>);
+#[derive(Default)]
+pub struct EntityIndex {
+    layout: RefCell<Rc<Layout>>,
+    // 不可变 PublicPosition 封板后，同步过的表项未命中即确定不存在，免去 O(N) 全表回退扫描。
+    sealed: Cell<bool>,
+}
+impl Clone for EntityIndex {
+    fn clone(&self) -> Self {
+        Self {
+            layout: self.layout.clone(),
+            sealed: Cell::new(false),
+        }
+    }
+}
 impl EntityIndex {
+    pub(crate) fn seal(&self) {
+        self.sealed.set(true);
+    }
     fn current<'a>(s: &'a State, slot: &Slot) -> Option<&'a Unit> {
         if !slot.active {
             return None;
@@ -35,10 +50,10 @@ impl EntityIndex {
     }
     fn sync(&self, s: &State, force: bool) {
         let count = (s.units.len(), s.landmarks().len());
-        if !force && self.0.borrow().count == Some(count) {
+        if !force && self.layout.borrow().count == Some(count) {
             return;
         }
-        let mut binding = self.0.borrow_mut();
+        let mut binding = self.layout.borrow_mut();
         let layout = Rc::make_mut(&mut binding);
         // 与 TS 相同：只在新增身份时复制身份表；已有槽保留字符串，更新位置而非重新生成。
         // 保留槽的拥有型容量；active 对应 TS 新布局中的可用槽，旧分支先由 Rc 分离。
@@ -73,7 +88,7 @@ impl EntityIndex {
     pub fn handle(&self, s: &State, id: &str) -> Option<EntityHandle> {
         self.sync(s, false);
         let locate = || {
-            let t = self.0.borrow();
+            let t = self.layout.borrow();
             t.ids
                 .get(id)
                 .copied()
@@ -81,6 +96,9 @@ impl EntityIndex {
         };
         if let Some(h) = locate() {
             return Some(h);
+        }
+        if self.sealed.get() {
+            return None;
         }
         // 不存在的目标（包括基地与已经死亡的来源）不是索引失效，不能反复重建整张布局。
         // 同长度替换确实引入了该 ID 时才重建，保留时钟及兼容入口的可观察语义。
@@ -93,7 +111,7 @@ impl EntityIndex {
     pub fn at<'a>(&self, s: &'a State, h: EntityHandle) -> Option<&'a Unit> {
         self.sync(s, false);
         let locate = || {
-            let t = self.0.borrow();
+            let t = self.layout.borrow();
             t.slots.get(h.0).and_then(|slot| Self::current(s, slot))
         };
         if let Some(u) = locate() {
@@ -104,7 +122,7 @@ impl EntityIndex {
     }
     pub fn location(&self, s: &State, h: EntityHandle) -> Option<(bool, usize)> {
         self.at(s, h)?;
-        let t = self.0.borrow();
+        let t = self.layout.borrow();
         let slot = &t.slots[h.0];
         Some((slot.landmark, slot.index))
     }

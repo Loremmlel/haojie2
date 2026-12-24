@@ -34,7 +34,7 @@
 - **`A100` / `H100` 避坑**：同样只配 12 核老 Xeon / Sapphire Rapids，每 CU 换得的 CPU 核数与 FP32 算力大幅倒挂，易出现“高价显卡等 12 核 CPU 喂数据”。
 - **`T4` 排除**：无硬件原生 BF16，无法通过 `device_for_bf16('cuda')`。
 - **双档自适应**：
-  - **`L4` 档（开发调试、剖析验收、搜索消融主力）**：~1.9 CU/hr，24 GB 显存 / 12 vCPU / 53 GB 内存，推荐 `workers=10`，并发 128–256 局，`inference_batch=128`。
+  - **`L4` 档（开发调试、剖析验收、搜索消融主力）**：~1.9–2.7 CU/hr，24 GB 显存 / 12 vCPU（6 物理核）/ 53 GB 内存，推荐 `workers=8`，并发 224 局（`8×28`），`inference_batch=128`，`wave_slots=2`。
   - **`G4` 档（正式高并发长训主力）**：~8.7 CU/hr，96 GB GDDR7 / 48 核 Zen 5 / ~177 GB DDR5，推荐 `workers=36–42`，并发 512–1024 局，`inference_batch=256`，关闭回放 `zlib` 压缩直接吃大内存。注意 Blackwell `sm_120` 需配 CUDA 12.8+ 对应的 PyTorch 2.15+ wheel。
 
 ---
@@ -153,5 +153,5 @@
     - CUDA Graph 复用率 **`94.47%`**（49 图、`eviction=0`、`recapture=0`），多槽重叠率 **`76.5%`**
     - 平均推理批量 **`79.8–90.9`**（较主线 `8.57` 提升 9–10×），首版发布后 `frozen_small = 0%`（`frozen_large` 均批 `81.9`）
     - 吞吐 **`459–475 命令/秒`**（约 2 万次 `batch=64` 更新/小时），S1a + S2 3-ply 深搜算力占比 `41%–46%` 低于 55% 护栏
-    - 10 核 Rust 线程仅忙 24%，L4 GPU 100% 满载且 `inference_batch=128` 已有 64.4% 顶满，据此已将 L4 档默认 `inference_batch` 调优至 `256`
+    - 实盘进入中后期大盘面后，12 vCPU（6 物理核）与 `wave_slots=3` / `inference_batch=256` 出现平均批量塌陷（降至 `10.32`）、Rust CPU 瓶颈（71%）与大桶 CUDA Graph 显存膨胀（13.96 GiB）；据此已完成 Rust 热路径零规则改动优化（中后期自对弈请求吞吐 +30.3%、`decoder` 耗时 -28.6%、高并发合批窗口防碎片）并将 L4 预设回调为 `workers=8, games_per_worker=28, inference_batch=128, wave_slots=2, frozen_capacity=192`
   - [ ] 启动 L4 / G4 28M 正式长训，并在训出有效权重后补跑 S1a+S2 与主线 `v9.6` 的固定预算换边棋力对战

@@ -14,10 +14,8 @@ use super::{
 use crate::model::Command;
 use indexmap::IndexMap;
 pub(crate) use repetition::{DeathProjection, Repetitions, repetition_key};
-use std::{
-    collections::{HashMap, HashSet},
-    sync::Arc,
-};
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
+use std::sync::Arc;
 pub(crate) use tree::Tree;
 use tree::{Halving, Stats};
 
@@ -433,8 +431,8 @@ impl Node {
             return vec![];
         }
         let mut masses: IndexMap<usize, Vec<f64>> = IndexMap::new();
-        let mut eliminated = HashMap::<usize, usize>::new();
-        let mut log_reach = HashMap::new();
+        let mut eliminated = HashMap::<usize, usize>::default();
+        let mut log_reach = HashMap::default();
         // 所有合法命令以混合完成值为基线，只回投实测叶相对基线的增量。
         for edge in &self.edges {
             let result = edge.outcome(self.info.actor);
@@ -698,11 +696,11 @@ impl Search {
             horizon: None,
             horizon_audit: None,
             nodes: vec![],
-            graph: HashMap::new(),
+            graph: HashMap::default(),
             node: 0,
             path: vec![],
             decisions: 0,
-            seen: HashSet::new(),
+            seen: HashSet::default(),
             pending: None,
             prepared: None,
             prefetched: None,

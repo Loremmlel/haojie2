@@ -1,12 +1,96 @@
 //! 仅为合法候选预留比较机会。路径被切断不表示敌人必然失去其他进攻方式。
 use super::Decoder;
-use crate::geometry::{attack_path, cell_iter, distance, find_target};
+use crate::geometry::{base_id, cell_iter, distance, find_target, inside};
 use crate::model::{Catalog, Point, State, Unit};
 
 struct Line<'a> {
     source: &'a Unit,
     range: f64,
     cells: Vec<Point>,
+    // 针对该敌方攻击源预建的阻挡格引用计数，支持内层原地试放/移走，免去 State::fork。
+    blocker_counts: [u8; 117],
+}
+
+#[inline]
+fn cell_index(p: Point) -> usize {
+    (p.y as usize - 1) * 9 + p.x as usize - 1
+}
+
+#[inline]
+fn adjust_footprint(counts: &mut [u8; 117], at: Point, size: f64, delta: i8) {
+    let span = size as usize;
+    for dy in 0..span {
+        for dx in 0..span {
+            let p = Point {
+                x: at.x + dx as f64,
+                y: at.y + dy as f64,
+            };
+            if inside(p) {
+                let c = &mut counts[cell_index(p)];
+                *c = if delta > 0 {
+                    c.saturating_add(1)
+                } else {
+                    c.saturating_sub(1)
+                };
+            }
+        }
+    }
+}
+
+/// 仅判定敌方单位 source 在给定阻挡计数网格下是否仍能于 range 步内到达己方基地 base_cell。
+fn has_attack_path_to_base(
+    source: &Unit,
+    base_cell: usize,
+    limit: f64,
+    counts: &[u8; 117],
+) -> bool {
+    let mut visited = [false; 117];
+    let mut depth = [0u8; 117];
+    let mut queue = [0usize; 117];
+    let mut tail = 0usize;
+    for p in cell_iter(source, source.at()) {
+        if !inside(p) {
+            continue;
+        }
+        let cell = cell_index(p);
+        if cell == base_cell {
+            return true;
+        }
+        if !visited[cell] {
+            visited[cell] = true;
+            queue[tail] = cell;
+            tail += 1;
+        }
+    }
+    let mut head = 0usize;
+    while head < tail {
+        let cell = queue[head];
+        head += 1;
+        let d = depth[cell];
+        if f64::from(d) >= limit {
+            continue;
+        }
+        let x = cell % 9;
+        let y = cell / 9;
+        let neighbors = [
+            (y + 1 < 13).then_some(cell + 9),
+            (y > 0).then_some(cell.wrapping_sub(9)),
+            (x > 0).then_some(cell.wrapping_sub(1)),
+            (x + 1 < 9).then_some(cell + 1),
+        ];
+        for next in neighbors.into_iter().flatten() {
+            if next == base_cell {
+                return true;
+            }
+            if !visited[next] && counts[next] == 0 {
+                visited[next] = true;
+                depth[next] = d + 1;
+                queue[tail] = next;
+                tail += 1;
+            }
+        }
+    }
+    false
 }
 
 impl Decoder {
@@ -16,10 +100,11 @@ impl Decoder {
         catalog: &Catalog,
     ) -> Result<Vec<Vec<usize>>, String> {
         let actor = s.active;
-        let base_id = format!("base-{actor}");
-        let Some(base) = find_target(s, &base_id) else {
+        let base_key = base_id(actor);
+        let Some(base) = find_target(s, base_key) else {
             return Ok(vec![]);
         };
+        let base_cell = cell_index(base.at);
         let mut lines = vec![];
         for u in &s.units {
             if u.side() != 3 - actor || !u.live() || u.piercing() {
@@ -28,7 +113,7 @@ impl Decoder {
             let linked = s
                 .siphons
                 .iter()
-                .any(|v| v.source_id == u.id && v.from_id == base_id);
+                .any(|v| v.source_id == u.id && v.from_id == base_key);
             let stats = self.queries.attributes(s, u, catalog);
             // 下一手仍处于冰冻或眩晕的单位不能直接开火。持续虹吸不受操作锁限制。
             let disabled = u.effects.iter().any(|e| {
@@ -40,13 +125,23 @@ impl Decoder {
             {
                 continue;
             }
-            if let Some(cells) = attack_path(s, u, &base, stats.range, None, false)
+            if let Some(cells) = self
+                .queries
+                .attacks
+                .path(s, u, &base, stats.range, None, false)
                 && cells.len() > 2
             {
+                let mut blocker_counts = [0u8; 117];
+                for v in s.pieces() {
+                    if v.id != u.id && v.id != base.id && v.side() != u.owner {
+                        adjust_footprint(&mut blocker_counts, v.at(), v.size, 1);
+                    }
+                }
                 lines.push(Line {
                     source: u,
                     range: stats.range,
                     cells,
+                    blocker_counts,
                 });
             }
         }
@@ -98,8 +193,12 @@ impl Decoder {
                     continue;
                 };
                 let points = self.front(s, catalog, action)?;
-                let mut projected = None;
-                'found: for line in &lines {
+                'found: for line in &mut lines {
+                    let mover_blocks = mover.is_some_and(|m| {
+                        m.id != line.source.id
+                            && m.id != base.id
+                            && m.side() != line.source.owner
+                    });
                     for p in line.cells[1..line.cells.len() - 1].iter().rev() {
                         for (idx, cmd) in points.commands.iter().enumerate() {
                             let Some((x, y)) = cmd.x.zip(cmd.y) else {
@@ -110,33 +209,31 @@ impl Decoder {
                             {
                                 continue;
                             }
-                            // 只投影占位，用规则引擎的寻路排除能绕行的假阻挡。
-                            let board = projected.get_or_insert_with(|| {
-                                let mut view = s.fork();
-                                if deploy {
-                                    let mut ghost = crate::resolution::template(
-                                        s,
-                                        &crate::preparation::card(s, src).unwrap().kind.key_ref(),
-                                        actor,
-                                        Point { x, y },
-                                        "block-preview",
-                                        catalog,
-                                    );
-                                    ghost.size = size;
-                                    view.units.push(ghost);
+                            let target_at = Point { x, y };
+                            if let Some(m) = mover {
+                                if mover_blocks {
+                                    adjust_footprint(&mut line.blocker_counts, m.at(), size, -1);
+                                    adjust_footprint(&mut line.blocker_counts, target_at, size, 1);
                                 }
-                                view
-                            });
-                            let u = if let Some(m) = mover {
-                                board.unit_mut(&m.id).unwrap()
                             } else {
-                                board.units.last_mut().unwrap()
-                            };
-                            u.x = x;
-                            u.y = y;
-                            if attack_path(board, line.source, &base, line.range, None, false)
-                                .is_none()
-                            {
+                                // 新部署实体归属 actor（或中立 0），均异于 line.source.owner（3 - actor）。
+                                adjust_footprint(&mut line.blocker_counts, target_at, size, 1);
+                            }
+                            let blocked = !has_attack_path_to_base(
+                                line.source,
+                                base_cell,
+                                line.range,
+                                &line.blocker_counts,
+                            );
+                            if let Some(m) = mover {
+                                if mover_blocks {
+                                    adjust_footprint(&mut line.blocker_counts, target_at, size, -1);
+                                    adjust_footprint(&mut line.blocker_counts, m.at(), size, 1);
+                                }
+                            } else {
+                                adjust_footprint(&mut line.blocker_counts, target_at, size, -1);
+                            }
+                            if blocked {
                                 paths.push(vec![source, action, points.children[idx]]);
                                 if paths.len() == 2 {
                                     return Ok(paths);

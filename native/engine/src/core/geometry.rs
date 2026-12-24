@@ -170,6 +170,13 @@ pub fn find_target(s: &State, id: &str) -> Option<Target> {
         unit: None,
     })
 }
+pub(crate) fn base_id(owner: usize) -> &'static str {
+    match owner {
+        1 => "base-1",
+        2 => "base-2",
+        _ => "",
+    }
+}
 pub fn base_point(owner: usize) -> Point {
     Point {
         x: 5.0,
@@ -190,16 +197,31 @@ pub fn direction_sensitive(u: &Unit, t: &Target) -> bool {
             || (u.has("u20") && !u.silenced)
             || t.unit.as_ref().is_some_and(|v| v.has("24") && !v.silenced))
 }
+pub(crate) fn top_unit_target(
+    s: &State,
+    u: &Unit,
+    at: Point,
+    owner: usize,
+    id: &str,
+    catalog: &Catalog,
+) -> bool {
+    let over = if inside(at) && s.units.len() < u16::MAX as usize {
+        let idx = s.units.placement().0.top[index(at)];
+        (idx != u16::MAX).then(|| &s.units[idx as usize])
+    } else {
+        s.units.iter().find(|v| covers(v, at))
+    };
+    if catalog.by_kind(&u.kind).landmark.is_some() {
+        over.is_none_or(|v| v.side() != owner)
+    } else {
+        over.is_some_and(|v| v.id == id)
+    }
+}
 pub fn top_target(s: &State, t: &Target, catalog: &Catalog) -> bool {
     let Some(u) = &t.unit else {
         return true;
     };
-    let over = s.units.iter().find(|v| covers(v, t.at));
-    if catalog.by_kind(&u.kind).landmark.is_some() {
-        over.is_none_or(|v| v.side() != t.owner)
-    } else {
-        over.is_some_and(|v| v.id == t.id)
-    }
+    top_unit_target(s, u, t.at, t.owner, &t.id, catalog)
 }
 fn index(p: Point) -> usize {
     (p.y as usize - 1) * 9 + p.x as usize - 1
@@ -227,18 +249,25 @@ impl PointAttackQuery {
     }
     pub fn for_source(s: &State, u: &Unit, limit: f64, pierce: bool) -> Self {
         let mut blocked = [false; 117];
-        let mut reached = [false; 117];
-        let mut depth = [-1_i16; 117];
-        let mut queue = [0_usize; 117];
-        for v in s.pieces().filter(|_| !pierce) {
-            if v.id != u.id && v.side() != u.owner {
-                for p in cell_iter(v, v.at()) {
-                    if inside(p) {
-                        blocked[index(p)] = true;
+        if !pierce {
+            for v in s.pieces() {
+                if v.id != u.id && v.side() != u.owner {
+                    for p in cell_iter(v, v.at()) {
+                        if inside(p) {
+                            blocked[index(p)] = true;
+                        }
                     }
                 }
             }
         }
+        Self::from_blocked(&blocked, u, limit)
+    }
+    /// 复用按阵营预建好的敌方阻挡场；调用方须确保 u 自身未误入阻挡格。
+    pub(crate) fn from_blocked(blocked_base: &[bool; 117], u: &Unit, limit: f64) -> Self {
+        let mut blocked = *blocked_base;
+        let mut reached = [false; 117];
+        let mut depth = [-1_i16; 117];
+        let mut queue = [0_usize; 117];
         let enemy_base = index(base_point(3 - u.owner));
         blocked[enemy_base] = true;
         let mut tail = 0;
@@ -644,7 +673,9 @@ impl AttackQuery {
             }
             AttackTarget::Unit(target)
         } else {
-            if t.id != format!("base-{}", t.owner)
+            let expected = base_id(t.owner);
+            if expected.is_empty()
+                || t.id != expected
                 || t.at != base_point(t.owner)
                 || s.entities.handle(s, &t.id).is_some()
             {
@@ -794,7 +825,7 @@ fn attack_search(
             blocked[index(p)] = false;
         }
     }
-    if t.id != format!("base-{}", 3 - u.owner) {
+    if t.id != base_id(3 - u.owner) {
         blocked[index(base_point(3 - u.owner))] = true;
     }
     let directional = all_routes || wanted.is_some();
@@ -1035,6 +1066,8 @@ struct Board {
     friends: [Vec<usize>; 3],
     loners: [Vec<usize>; 3],
     rows: [u16; 3],
+    counts: [i32; 14],
+    top: [u16; 117],
     sages: Vec<usize>,
     banner_changes: bool,
 }
@@ -1048,8 +1081,15 @@ impl PlacementQuery {
     pub fn banner_changes(&self) -> bool {
         self.0.banner_changes
     }
+    pub(crate) fn rows_mask(&self) -> [u16; 3] {
+        self.0.rows
+    }
+    pub(crate) fn row_counts(&self) -> &[i32; 14] {
+        &self.0.counts
+    }
     pub(crate) fn build(units: &[Unit]) -> Self {
         let mut counts = [0i32; 14];
+        let mut top = [u16::MAX; 117];
         let mut q = Board {
             banner_changes: false,
             sages: vec![],
@@ -1058,6 +1098,8 @@ impl PlacementQuery {
             friends: Default::default(),
             loners: Default::default(),
             rows: Default::default(),
+            counts,
+            top,
         };
         for (i, u) in units.iter().enumerate() {
             if u.has("sage") && !u.silenced {
@@ -1068,6 +1110,16 @@ impl PlacementQuery {
             let mask = Bitboard::footprint(u, u.at());
             q.occupied.0 |= mask.0;
             q.pieces.push(mask);
+            if i < u16::MAX as usize {
+                for p in cell_iter(u, u.at()) {
+                    if inside(p) {
+                        let cell = index(p);
+                        if top[cell] == u16::MAX {
+                            top[cell] = i as u16;
+                        }
+                    }
+                }
+            }
             let side = u.side();
             if side == 1 || side == 2 {
                 for dy in 0..u.size as usize {
@@ -1089,6 +1141,8 @@ impl PlacementQuery {
                 q.rows[2] |= 1 << y;
             }
         }
+        q.counts = counts;
+        q.top = top;
         Self(std::rc::Rc::new(q))
     }
     pub fn can_place(&self, s: &State, u: &Unit, at: Point, catalog: &Catalog) -> bool {
@@ -1161,14 +1215,25 @@ fn placement(
                 && v.size == 1.0)
     };
     let area = Bitboard::footprint(u, at);
-    if query.occupied.intersects(area)
-        && query
+    if query.occupied.intersects(area) {
+        if u.size == 1.0
+            && !u.kind.is("u25")
+            && s.units.len() < u16::MAX as usize
+            && {
+                let idx = query.top[index(at)];
+                idx != u16::MAX && s.units[idx as usize].id != u.id
+            }
+        {
+            return false;
+        }
+        if query
             .pieces
             .iter()
             .enumerate()
             .any(|(i, mask)| mask.intersects(area) && overlapping(&s.units[i]))
-    {
-        return false;
+        {
+            return false;
+        }
     }
     let isolated = |v: &Unit| {
         v.id != u.id

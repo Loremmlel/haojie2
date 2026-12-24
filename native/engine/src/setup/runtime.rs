@@ -62,6 +62,7 @@ pub fn public_view(s: &State, viewer: usize) -> Result<PublicPosition, String> {
         regular_summons: s.regular_summons,
         extra: Default::default(),
     };
+    position.entities.seal();
     Ok(PublicPosition { position, viewer })
 }
 

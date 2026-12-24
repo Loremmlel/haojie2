@@ -198,7 +198,41 @@ pub fn prepare_end(s: &State, catalog: &Catalog) -> Result<Vec<crate::model::Car
             catalog,
         );
         let places = places.get_or_init(|| PlacementQuery::new(s));
-        if all_cells().any(|p| places.can_deploy(s, &ghost, p, catalog)) {
+        let rows = places.rows_mask()[s.active];
+        let row_filter =
+            !ghost.has("u27") && catalog.by_kind(&ghost.kind).landmark.is_none() && s.landmarks().is_empty();
+        let found = if s.active == 2 {
+            (1..=13).rev().any(|y| {
+                (!row_filter || ghost.size > 1.0 || rows & (1 << y) != 0)
+                    && (1..=9).any(|x| {
+                        places.can_deploy(
+                            s,
+                            &ghost,
+                            Point {
+                                x: x as f64,
+                                y: y as f64,
+                            },
+                            catalog,
+                        )
+                    })
+            })
+        } else {
+            (1..=13).any(|y| {
+                (!row_filter || ghost.size > 1.0 || rows & (1 << y) != 0)
+                    && (1..=9).any(|x| {
+                        places.can_deploy(
+                            s,
+                            &ghost,
+                            Point {
+                                x: x as f64,
+                                y: y as f64,
+                            },
+                            catalog,
+                        )
+                    })
+            })
+        };
+        if found {
             return Err(Failure::InvalidOwned(format!(
                 "请先部署{}，随从不能储存。",
                 catalog[&k].name
@@ -206,6 +240,20 @@ pub fn prepare_end(s: &State, catalog: &Catalog) -> Result<Vec<crate::model::Car
         }
     }
     Ok(discarded)
+}
+/// 保守判定结束回合是否不含任何可能触发随机结算或失效分支的持续效果。
+pub fn end_is_deterministic(s: &State) -> bool {
+    s.siphons.is_empty()
+        && s.hazards.is_empty()
+        && s.ice_marks.is_empty()
+        && !s.units.iter().chain(s.landmarks()).any(|u| {
+            u.has("firelord")
+                || u.has("s4")
+                || u.extra.contains_key("expiresAt")
+                || u.effects.iter().any(|e| {
+                    (e.kind == "burn" || e.kind == "freeze") && s.active_effect(e, Some(u))
+                })
+        })
 }
 pub fn end(s: &mut State, catalog: &Catalog, ctx: &mut Resolution) -> Result<(), Failure> {
     for c in prepare_end(s, catalog)? {

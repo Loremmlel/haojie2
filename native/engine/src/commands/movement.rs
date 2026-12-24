@@ -363,13 +363,89 @@ pub fn move_contains(
         check_step(s, source, to, catalog, Some(query))?;
         return Ok(!source.runner);
     }
+    let straight = u.has("13") && !u.silenced;
+    if !crate::geometry::inside(to) || to == u.at() {
+        return Err(Failure::Invalid(INVALID_MOVE));
+    }
+    if straight {
+        if distance(u.at(), to) != 3.0 || (u.x != to.x && u.y != to.y) {
+            return Err(Failure::Invalid(INVALID_MOVE));
+        }
+    } else {
+        if source.limit < 1.0 || !query.can_place(s, u, to, catalog) {
+            return Err(Failure::Invalid(INVALID_MOVE));
+        }
+        if distance(u.at(), to) == 1.0 {
+            return Ok(true);
+        }
+    }
     let field = source.field.get_or_init(|| {
-        crate::geometry::MovementField::new(u, source.limit, u.has("13") && !u.silenced, |at| {
+        crate::geometry::MovementField::new(u, source.limit, straight, |at| {
             query.can_place(s, u, at, catalog)
         })
     });
     ensure(field.has(to), INVALID_MOVE)?;
     Ok(true)
+}
+/// 按原棋盘行主序枚举移动可达点，只扫描可能可达的包围盒或四邻格。
+pub fn move_points(
+    s: &State,
+    source: &MoveSource,
+    catalog: &Catalog,
+    query: &crate::geometry::PlacementQuery,
+) -> Result<Vec<(Point, bool)>, Failure> {
+    let u = &source.unit;
+    let mut points = Vec::new();
+    if source.runner || u.size > 1.0 {
+        let ux = u.x;
+        let uy = u.y;
+        // 严格保持 (y, x) 行主序：上、左、右、下。
+        for at in [
+            Point { x: ux, y: uy - 1.0 },
+            Point { x: ux - 1.0, y: uy },
+            Point { x: ux + 1.0, y: uy },
+            Point { x: ux, y: uy + 1.0 },
+        ] {
+            if !crate::geometry::inside(at) {
+                continue;
+            }
+            match check_step(s, source, at, catalog, Some(query)) {
+                Ok(()) => points.push((at, !source.runner)),
+                Err(Failure::Invalid(_) | Failure::InvalidOwned(_)) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        return Ok(points);
+    }
+    let straight = u.has("13") && !u.silenced;
+    if !straight && source.limit < 1.0 {
+        return Ok(points);
+    }
+    let field = source.field.get_or_init(|| {
+        crate::geometry::MovementField::new(u, source.limit, straight, |at| {
+            query.can_place(s, u, at, catalog)
+        })
+    });
+    let radius = if straight {
+        3
+    } else {
+        source.limit.floor().clamp(0.0, 22.0) as i32
+    };
+    let ux = u.x as i32;
+    let uy = u.y as i32;
+    for y in (uy - radius).max(1)..=(uy + radius).min(13) {
+        let rem = radius - (y - uy).abs();
+        for x in (ux - rem).max(1)..=(ux + rem).min(9) {
+            let at = Point {
+                x: x as f64,
+                y: y as f64,
+            };
+            if field.has(at) {
+                points.push((at, true));
+            }
+        }
+    }
+    Ok(points)
 }
 pub fn prepare_move(s: &State, c: &Command, catalog: &Catalog) -> Result<Prepared, Failure> {
     let u = actor(s, c, catalog)?.fork();

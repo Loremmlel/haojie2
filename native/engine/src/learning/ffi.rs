@@ -7,13 +7,13 @@ use crate::{
     model::{Catalog, Command, State},
     runtime,
 };
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::{Value, json};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::{
     cell::{OnceCell, RefCell},
-    collections::BTreeMap,
     panic::{AssertUnwindSafe, catch_unwind},
-    rc::Rc,
+    rc::{Rc, Weak},
     sync::Arc,
 };
 
@@ -34,15 +34,70 @@ impl crate::canonical::Sink for Digest {
     }
 }
 
+/// 按原始 Sink::put 分片边界缓存未变动的阵亡表，避免每个搜索节点重走数百条 JSON BTreeMap。
+#[derive(Default)]
+struct ChunkedDeaths {
+    source: Weak<Vec<Rc<Value>>>,
+    bytes: Vec<u8>,
+    lens: Vec<u32>,
+}
+struct ChunkRecorder<'a> {
+    bytes: &'a mut Vec<u8>,
+    lens: &'a mut Vec<u32>,
+}
+impl crate::canonical::Sink for ChunkRecorder<'_> {
+    fn put(&mut self, data: &[u8]) {
+        self.bytes.extend_from_slice(data);
+        self.lens.push(data.len() as u32);
+    }
+}
+impl ChunkedDeaths {
+    fn get(&mut self, deaths: &Rc<Vec<Rc<Value>>>) -> &Self {
+        if self
+            .source
+            .upgrade()
+            .is_none_or(|prev| !Rc::ptr_eq(&prev, deaths))
+        {
+            use crate::canonical::Canonical;
+            self.bytes.clear();
+            self.lens.clear();
+            let mut rec = ChunkRecorder {
+                bytes: &mut self.bytes,
+                lens: &mut self.lens,
+            };
+            deaths.write(&mut rec);
+            self.source = Rc::downgrade(deaths);
+        }
+        self
+    }
+}
+impl crate::canonical::Canonical for ChunkedDeaths {
+    fn write(&self, out: &mut dyn crate::canonical::Sink) {
+        let mut offset = 0usize;
+        for &len in &self.lens {
+            let end = offset + len as usize;
+            out.put(&self.bytes[offset..end]);
+            offset = end;
+        }
+    }
+}
+
 pub struct StateKey {
     pub(crate) short: u128,
     view: Rc<runtime::PublicPosition>,
 }
 impl StateKey {
+    #[cfg(test)]
     fn public(view: &Rc<runtime::PublicPosition>) -> Rc<Self> {
-        use crate::canonical::Canonical;
+        Self::public_with_cache(view, &mut ChunkedDeaths::default())
+    }
+    fn public_with_cache(
+        view: &Rc<runtime::PublicPosition>,
+        cache: &mut ChunkedDeaths,
+    ) -> Rc<Self> {
         let mut digest = Digest::default();
-        view.position().write(&mut digest);
+        let pos = view.position();
+        pos.write_with_deaths(&mut digest, cache.get(&pos.deaths));
         Rc::new(Self {
             short: u128::from(digest.fields.finish()) << 64 | u128::from(digest.chain),
             view: view.clone(),
@@ -125,7 +180,7 @@ struct Position {
     encoding: Option<encoding::Compact>,
     bundle: Option<Arc<Bundle>>,
     decoder: super::decoder::Decoder,
-    children: BTreeMap<String, u64>,
+    children: FxHashMap<String, u64>,
 }
 impl Position {
     fn new(state: State) -> Result<Self, String> {
@@ -140,7 +195,7 @@ impl Position {
             encoding: None,
             bundle: None,
             decoder: Default::default(),
-            children: BTreeMap::new(),
+            children: FxHashMap::default(),
         })
     }
 
@@ -167,8 +222,9 @@ impl Position {
 pub struct Host {
     pub(super) catalog: Catalog,
     kinds: encoding::KindIds,
-    positions: BTreeMap<u64, Position>,
+    positions: FxHashMap<u64, Position>,
     deaths: RefCell<super::search::DeathProjection>,
+    public_deaths: RefCell<ChunkedDeaths>,
     next: u64,
     tensor: Vec<f32>,
     response: Vec<u8>,
@@ -205,11 +261,14 @@ impl Host {
     pub fn new(seed: u32) -> Result<Self, String> {
         let catalog = crate::catalog::embedded()?;
         let state = runtime::create(seed, false, &catalog)?;
+        let mut positions = FxHashMap::default();
+        positions.insert(0, Position::new(state)?);
         Ok(Self {
             kinds: encoding::kind_ids(&catalog),
             catalog,
-            positions: BTreeMap::from([(0, Position::new(state)?)]),
+            positions,
             deaths: RefCell::default(),
+            public_deaths: RefCell::default(),
             next: 1,
             tensor: vec![],
             response: vec![],
@@ -241,7 +300,12 @@ impl Host {
                     actor: runtime::viewer(s),
                     ply: s.ply,
                     winner,
-                    key: timing::measure(Phase::StateKey, || StateKey::public(&position.public)),
+                    key: timing::measure(Phase::StateKey, || {
+                        StateKey::public_with_cache(
+                            &position.public,
+                            &mut self.public_deaths.borrow_mut(),
+                        )
+                    }),
                     metrics: [
                         (s.bases[1] - s.bases[2]) / 40.,
                         (count[0] - count[1]) / 4.,
@@ -332,31 +396,35 @@ impl Host {
     fn decode_front(&mut self, id: u64, prefix: usize, search: bool) -> Result<Front, String> {
         let _scope = timing::scope(Phase::HostDecode);
         let p = self.positions.get_mut(&id).ok_or("unknown position")?;
-        let view = &p.public;
-        let front = timing::measure(Phase::Decoder, || {
-            p.decoder.front(view.position(), &self.catalog, prefix)
+        let expanded = timing::measure(Phase::Decoder, || {
+            p.decoder.expand(p.public.position(), &self.catalog, prefix)
         })?;
-        if front.command.is_some() || (search && front.children.len() == 1) {
+        if expanded.command.is_some() || (search && expanded.children.len() == 1) {
             return Ok(Front {
-                command: front.command,
-                next: front.children,
+                command: expanded.command.cloned(),
+                next: expanded.children.to_vec(),
                 options: Arc::default(),
-                stage: front.stage,
-                focus: front.focus,
+                stage: expanded.stage,
+                focus: expanded.focus,
             });
         }
+        let next = expanded.children.to_vec();
+        let stage = expanded.stage;
+        let focus = expanded.focus;
+        // 若尚未编码先补建编码表（仅需可变借用 queries，之后再借用已展开的解码节点零克隆编码）。
         p.encoding(&self.catalog, &self.kinds)?;
+        let expanded = p.decoder.expand(p.public.position(), &self.catalog, prefix)?;
         let options = p
             .encoding
             .as_ref()
             .unwrap()
-            .options(&self.catalog, &p.public, &front)?;
+            .options_expanded(&self.catalog, &p.public, &expanded)?;
         Ok(Front {
             command: None,
-            next: front.children,
+            next,
             options: options.into(),
-            stage: front.stage,
-            focus: front.focus,
+            stage,
+            focus,
         })
     }
 
@@ -457,26 +525,30 @@ impl Host {
         if seed.is_none() && id != 0 {
             return Err(TransitionError::Rule("only root can commit".into()));
         }
-        let expected = if seed.is_none() {
+        let expected = if seed.is_none() && !position.children.is_empty() {
             let key =
                 serde_json::to_string(command).map_err(|e| TransitionError::Rule(e.to_string()))?;
             position.children.get(&key).copied()
         } else {
             None
         };
-        let source = if let Some(seed) = seed {
-            let mut public = position.public.position().fork();
+        let result = if let Some(seed) = seed {
+            let mut public = timing::measure(Phase::StateFork, || position.public.position().fork());
             public.rng = Some(seed).into();
             public.seed = Some(seed).into();
-            public
-        } else {
-            timing::measure(Phase::StateFork, || position.state.fork())
-        };
-        let result = timing::measure(Phase::RuleApply, || {
-            crate::resolution::without_presentation(|| {
-                crate::command::apply_runtime(&source, command, &self.catalog)
+            timing::measure(Phase::RuleApply, || {
+                crate::resolution::without_presentation(|| {
+                    crate::command::apply_runtime(&public, command, &self.catalog)
+                })
             })
-        });
+        } else {
+            // apply_runtime 保持输入不可变，正式提交无需先复制一整份状态。
+            timing::measure(Phase::RuleApply, || {
+                crate::resolution::without_presentation(|| {
+                    crate::command::apply_runtime(&position.state, command, &self.catalog)
+                })
+            })
+        };
         let mut next = match result {
             Ok(next) => next,
             Err(crate::model::Failure::Invalid(message)) => {
@@ -515,7 +587,7 @@ impl Host {
                 std::mem::swap(&mut root.decoder, &mut cached.decoder);
                 root.children = cached.children;
             }
-            let mut keep = std::collections::HashSet::new();
+            let mut keep = FxHashSet::default();
             let mut work = vec![0];
             while let Some(id) = work.pop() {
                 if keep.insert(id)
@@ -544,7 +616,9 @@ impl Host {
         seed: u32,
     ) -> Result<(Info, TransitionOrigin), String> {
         let children = &self.positions.get(&id).ok_or("unknown position")?.children;
-        if let Some(child) = children.get(key) {
+        if !key.is_empty()
+            && let Some(child) = children.get(key)
+        {
             return Ok((self.info_typed(*child)?, TransitionOrigin::Retained));
         }
         let (result, random) = crate::chance::track_draws(|| self.sample(id, command, seed));
@@ -1179,5 +1253,37 @@ mod tests {
         assert_eq!(host.snapshot()["state"]["rng"], original["state"]["rng"]);
         host.restore(&original).unwrap();
         assert!(host.positions[&0].encoding.is_none());
+    }
+
+    #[test]
+    fn chunked_deaths_cache_matches_uncached_state_key_bit_for_bit() {
+        use crate::canonical::Canonical;
+        let (_, mut state) = runtime::play_state(31);
+        state.deaths = Rc::new(
+            (0..32)
+                .map(|i| {
+                    Rc::new(json!({
+                        "id": format!("d{i}"),
+                        "owner": 1 + (i % 2),
+                        "kind": "1",
+                        "ply": i,
+                        "revived": i % 3 == 0,
+                    }))
+                })
+                .collect(),
+        );
+        let mut cache = ChunkedDeaths::default();
+        for round in 0..3 {
+            let view = Rc::new(runtime::public_view(&state, 1).unwrap());
+            let mut raw_digest = Digest::default();
+            view.position().write(&mut raw_digest);
+            let raw_short =
+                u128::from(raw_digest.fields.finish()) << 64 | u128::from(raw_digest.chain);
+            let cached_key = StateKey::public_with_cache(&view, &mut cache);
+            assert_eq!(cached_key.short, raw_short, "round {round} 摘要必须逐比特一致");
+            if round == 1 {
+                Rc::make_mut(&mut state.deaths).push(Rc::new(json!({"id": "extra", "ply": 99})));
+            }
+        }
     }
 }

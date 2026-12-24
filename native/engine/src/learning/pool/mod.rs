@@ -1245,4 +1245,39 @@ mod wave_tests {
             1
         );
     }
+
+    #[test]
+    fn high_batch_mode_waits_for_larger_batches_before_releasing_prefetch() {
+        let now = Instant::now();
+        let deadline = now + Duration::from_secs(1);
+        let prefetch = batching::Plan::new(9, 128, 224, Take::Prefetch, true);
+        let idle = batching::Plan::new(9, 128, 224, Take::Wait, true);
+        let mut q = Queues::default();
+        for i in 0..12 {
+            q.requests
+                .entry(-1)
+                .or_default()
+                .push_back(queued(i, -1, now - Duration::from_millis(3)));
+        }
+        // 3 ms 时仅 12 条，高并发模式继续等待凑大批量，不再按 2 ms 抢跑碎片批。
+        assert!(q.select(&prefetch, now, deadline).0.is_none());
+        assert!(q.select(&idle, now, deadline).0.is_none());
+        // 空闲等满 6 ms 后可放行；预取等满 12 ms 或攒够 48 条立即放行。
+        assert_eq!(
+            q.select(&idle, now + Duration::from_millis(4), deadline).0,
+            Some((9, 12))
+        );
+        assert!(
+            q.select(&prefetch, now + Duration::from_millis(4), deadline)
+                .0
+                .is_none()
+        );
+        for i in 12..48 {
+            q.requests
+                .entry(-1)
+                .or_default()
+                .push_back(queued(i, -1, now));
+        }
+        assert_eq!(q.select(&prefetch, now, deadline).0, Some((9, 48)));
+    }
 }

@@ -265,8 +265,8 @@ fn only_graph_nodes_outlive_terminal_cycle_and_transposition_samples() {
             cycle: false,
             start: 0,
         },
-        live: HashMap::from([(0, 0)]),
-        retained: HashMap::new(),
+        live: [(0, 0)].into_iter().collect(),
+        retained: HashMap::default(),
         next: 1,
         shared_is_cycle: false,
     };
@@ -1298,7 +1298,7 @@ fn afterstate_depth_one_stops_at_next_ply_and_audits_transpositions() {
             cycle: false,
             start: 0,
         },
-        live: HashMap::from([(0, 0)]),
+        live: [(0, 0)].into_iter().collect(),
         next: 1,
     };
     let (res, encoded) = drive(
@@ -1396,10 +1396,12 @@ fn horizon_runner_batches_top_k_with_crn_seeds_and_blends_q() {
             cycle: false,
             start: 0,
         },
-        live: HashMap::from([(0, (0, 1.)), (999, (99, 2.))]),
-        retained: HashMap::from([((0, r#"{"kind":"end","x":1.0}"#.to_owned()), 999)]),
+        live: [(0, (0, 1.)), (999, (99, 2.))].into_iter().collect(),
+        retained: [((0, r#"{"kind":"end","x":1.0}"#.to_owned()), 999)]
+            .into_iter()
+            .collect(),
         next: 1,
-        stochastic_seeds: HashMap::new(),
+        stochastic_seeds: HashMap::default(),
     };
     let mut rng = testing();
     let mut search = Search::new(4, 1, 0., true).with_horizon(3, 2, 2);

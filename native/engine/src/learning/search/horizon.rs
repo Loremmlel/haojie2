@@ -6,7 +6,7 @@ use crate::learning::{
     random::Random,
 };
 use crate::model::Command;
-use std::collections::HashSet;
+use rustc_hash::FxHashSet as HashSet;
 
 // 正常 3 ply 约 10-30 步原子动作；48 步熔断可在训练初期策略未收敛时避免无效踱步耗费算力。
 const HORIZON_STEP_LIMIT: usize = 48;
@@ -64,7 +64,7 @@ impl HorizonRunner {
         rng: &mut Random,
     ) -> Result<Self, String> {
         let mut tapes: Vec<Vec<u32>> = (0..config.scenarios).map(|_| Vec::new()).collect();
-        let mut owned = HashSet::new();
+        let mut owned = HashSet::default();
         let mut rollouts = Vec::with_capacity(candidates.len() * config.scenarios);
         let mut edge_indices = Vec::with_capacity(candidates.len());
         let mut q_before = Vec::with_capacity(candidates.len());
@@ -288,12 +288,19 @@ impl HorizonRunner {
         r_idx: usize,
         cmd: Command,
     ) -> Result<(), String> {
-        let key = serde_json::to_string(&cmd).map_err(|e| e.to_string())?;
         let scen = self.rollouts[r_idx].scenario;
         let cursor = self.rollouts[r_idx].cursor;
         let old_id = self.rollouts[r_idx].pos_id;
+        // 推演器自建临时节点绝不挂 retain_child，无需为查询空 children 表做 JSON 序列化。
+        let owned_key;
+        let key: &str = if self.owned.contains(&old_id) {
+            ""
+        } else {
+            owned_key = serde_json::to_string(&cmd).map_err(|e| e.to_string())?;
+            &owned_key
+        };
         let seed = Self::tape_seed(&mut self.tapes[scen], cursor, rng);
-        let (next, origin) = host.transition(old_id, &cmd, &key, seed)?;
+        let (next, origin) = host.transition(old_id, &cmd, key, seed)?;
         let fresh = origin != TransitionOrigin::Retained && next.id != 0;
         if origin == TransitionOrigin::Stochastic {
             self.rollouts[r_idx].cursor += 1;

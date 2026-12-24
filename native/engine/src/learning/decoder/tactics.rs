@@ -1,6 +1,6 @@
 //! 正式根的战术候选与内节点的直接致胜证明，共用合法解码器和公开裁判。
 use super::{Decoder, Stage};
-use crate::geometry::{base_point, cell_iter, distance};
+use crate::geometry::{base_id, base_point, cell_iter, distance};
 use crate::model::{Catalog, Command, Point, State, Winner};
 
 #[cfg(test)]
@@ -224,7 +224,7 @@ struct Scan<'a> {
     state: &'a State,
     catalog: &'a Catalog,
     actor: usize,
-    base: String,
+    base: &'static str,
     at: Point,
     detour: Option<Vec<Point>>,
     only_base: bool,
@@ -239,7 +239,7 @@ impl<'a> Scan<'a> {
             state: s,
             catalog,
             actor,
-            base: format!("base-{}", 3 - actor),
+            base: base_id(3 - actor),
             at: base_point(3 - actor),
             detour: None,
             only_base: false,
@@ -312,7 +312,7 @@ impl<'a> Scan<'a> {
         } else if drew {
             // 暴击会掷骰，但输赢可能与骰点无关。面板仅用于筛选，必须由裁判完整枚举证明。
             if c.kind == "attack"
-                && c.target_id.as_deref() == Some(self.base.as_str())
+                && c.target_id.as_deref() == Some(self.base)
                 && let Some(u) = c.unit_id.as_deref().and_then(|id| self.state.unit(id))
                 && queries.attributes(self.state, u, self.catalog).attack
                     >= self.state.bases[3 - self.actor]
@@ -334,7 +334,7 @@ impl<'a> Scan<'a> {
 
     fn useful(&self, c: &Command) -> bool {
         let s = self.state;
-        let direct = c.target_id.as_deref() == Some(self.base.as_str());
+        let direct = c.target_id.as_deref() == Some(self.base);
         let source = c.unit_id.as_deref().and_then(|id| s.unit(id));
         match c.kind.as_str() {
             "end" => true,
@@ -389,27 +389,44 @@ pub(crate) fn immediate_win(
     }
     let hp = s.bases[3 - s.active];
     let mut scan = Scan::new(s, catalog, s.active);
+    let mut base_rc: Option<std::rc::Rc<str>> = None;
     for u in &s.units {
         if u.owner != s.active
             || u.side() != s.active
             || !u.live()
             || !matches!(u.mode.as_str(), "none" | "attack")
             || (!u.silenced && u.has("firelord"))
+            || !crate::combat::cannon_ready(u, catalog)
         {
             continue;
+        }
+        // 在求完整属性（含移动力和圣者光环）前先做严格保守的射程与动作数上界预筛。
+        let d = catalog.by_kind(&u.kind);
+        if d.actions <= 0. && d.landmark.is_none() {
+            continue;
+        }
+        if !u.has("3p") && !u.has("15") {
+            let max_range = d.range
+                + crate::model::extra_number(u, "rangeBonus")
+                + f64::from(u.has("4"))
+                + f64::from(u.weapon("u5") || u.weapon("s16"));
+            if !cell_iter(u, u.at()).any(|p| distance(p, scan.at) <= max_range) {
+                continue;
+            }
         }
         let stats = queries.attributes(s, u, catalog);
         if stats.attack < hp
             || stats.actions <= 0.
             || !crate::combat::attacks_left(&stats)
-            || !crate::combat::cannon_ready(u, catalog)
             || !cell_iter(u, u.at()).any(|p| distance(p, scan.at) <= stats.range)
         {
             continue;
         }
         let mut c = Command::new("attack");
         c.unit_id = Some(u.id.as_str().into());
-        c.target_id = Some(scan.base.as_str().into());
+        c.target_id = Some(std::rc::Rc::clone(
+            base_rc.get_or_insert_with(|| std::rc::Rc::from(scan.base)),
+        ));
         if catalog.traits.signed(u) {
             c.mode = Some("damage".into());
         }
@@ -568,7 +585,7 @@ impl Decoder {
                     .and_then(|id| s.unit(id))
                     .filter(|u| u.weapon("u28"))
                     .and_then(|u| {
-                        let t = crate::geometry::find_target(s, &scan.base)?;
+                        let t = crate::geometry::find_target(s, scan.base)?;
                         let range = self.queries.attributes(s, u, catalog).range;
                         let route = crate::geometry::attack_path(s, u, &t, range, None, false)?;
                         // 单格来源的所有最短路都在起点与基地的矩形内。若不会穿过敌方或

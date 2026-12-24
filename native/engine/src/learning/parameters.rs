@@ -175,7 +175,14 @@ pub(super) fn legal(
     catalog: &Catalog,
     queries: &mut Queries,
 ) -> Result<bool, String> {
-    let status = options::inspect(s, crate::runtime::viewer(s), c, catalog, queries)?;
+    let actor = crate::runtime::viewer(s);
+    if c.kind == "attack"
+        && !can_block_transit(s, c, catalog)
+        && let Some(result) = queries.attack_legal(s, actor, c, catalog)?
+    {
+        return Ok(result);
+    }
+    let status = options::inspect(s, actor, c, catalog, queries)?;
     if status == "invalid" {
         return Ok(false);
     }
@@ -275,31 +282,199 @@ pub(super) fn expand(
             }
         }
         "target" => {
-            for t in geometry::targets(s) {
-                if step.unit_only && t.unit.is_none() {
-                    continue;
+            if c.kind == "attack" && c.path.is_none() {
+                let Some(u) = c.unit_id.as_deref().and_then(|id| s.unit(id)) else {
+                    return Ok(values);
+                };
+                if !u.silenced && u.has("firelord") {
+                    return Ok(values);
                 }
-                let side = t.unit.as_ref().map_or(t.owner, |u| u.side());
-                if (step.relation == "friend" && side != actor)
-                    || (step.relation == "enemy" && side == actor)
-                {
-                    continue;
+                let stats = queries.attributes(s, u, catalog);
+                let max_dist = stats.range.ceil().max(0.0);
+                let base_attack = catalog.by_kind(&u.kind).attack;
+                let s14 = !u.silenced && u.has("s14");
+                let signed = catalog.traits.signed(u);
+                let healing_atk = crate::combat::healing_attack(u, catalog);
+                let mode = c.mode.as_deref();
+                let piercing = u.piercing();
+                let no_repeat = u.has("9") && !u.silenced;
+                let u_x2 = u.x + u.size - 1.0;
+                let u_y2 = u.y + u.size - 1.0;
+                let dist_lb = |tx: f64, ty: f64, tsize: f64| {
+                    let dx = if u_x2 < tx {
+                        tx - u_x2
+                    } else if tx + tsize - 1.0 < u.x {
+                        u.x - (tx + tsize - 1.0)
+                    } else {
+                        0.0
+                    };
+                    let dy = if u_y2 < ty {
+                        ty - u_y2
+                    } else if ty + tsize - 1.0 < u.y {
+                        u.y - (ty + tsize - 1.0)
+                    } else {
+                        0.0
+                    };
+                    dx + dy
+                };
+                for v in s.pieces() {
+                    let side = v.side();
+                    if (step.relation == "friend" && side != actor)
+                        || (step.relation == "enemy" && side == actor)
+                    {
+                        continue;
+                    }
+                    let ally = side == u.owner;
+                    let healing = base_attack < 0.0
+                        || s14
+                        || if signed {
+                            mode == Some("heal") || (mode.is_none() && ally)
+                        } else {
+                            healing_atk && ally
+                        };
+                    if ally && !healing && !catalog.traits.friendly(u, v, catalog) {
+                        continue;
+                    }
+                    if v.id == u.id && !healing {
+                        continue;
+                    }
+                    if !(v.id == u.id && healing)
+                        && !geometry::top_unit_target(s, v, v.at(), v.owner, &v.id, catalog)
+                        && !(piercing && catalog.by_kind(&v.kind).landmark.is_some())
+                    {
+                        continue;
+                    }
+                    if no_repeat && u.attacked.iter().any(|id| id == &v.id) {
+                        continue;
+                    }
+                    if dist_lb(v.x, v.y, v.size) > max_dist {
+                        continue;
+                    }
+                    let mut next = c.clone();
+                    match step.field {
+                        "secondId" => next.second_id = Some(v.id.clone()),
+                        "sacrificeIds" => {
+                            if next
+                                .sacrifice_ids
+                                .as_deref()
+                                .unwrap_or(&[])
+                                .contains(&v.id)
+                            {
+                                continue;
+                            }
+                            next.sacrifice_ids
+                                .get_or_insert_with(Vec::new)
+                                .push(v.id.clone());
+                        }
+                        _ => next.target_id = Some(Rc::from(v.id.as_str())),
+                    }
+                    values.push((next, false));
                 }
-                if !skill_target(s, c, &action.id, &t, catalog, queries) {
-                    continue;
-                }
-                let mut next = c.clone();
-                match step.field {
-                    "secondId" => next.second_id = Some(t.id),
-                    "sacrificeIds" => {
-                        if next.sacrifice_ids.as_deref().unwrap_or(&[]).contains(&t.id) {
+                if !step.unit_only {
+                    for owner in 1..=2 {
+                        if (step.relation == "friend" && owner != actor)
+                            || (step.relation == "enemy" && owner == actor)
+                        {
                             continue;
                         }
-                        next.sacrifice_ids.get_or_insert_with(Vec::new).push(t.id);
+                        let ally = owner == u.owner;
+                        let healing = base_attack < 0.0
+                            || s14
+                            || if signed {
+                                mode == Some("heal") || (mode.is_none() && ally)
+                            } else {
+                                healing_atk && ally
+                            };
+                        if ally || healing {
+                            continue;
+                        }
+                        let id = geometry::base_id(owner);
+                        if no_repeat && u.attacked.iter().any(|a| a == id) {
+                            continue;
+                        }
+                        let at = geometry::base_point(owner);
+                        if dist_lb(at.x, at.y, 1.0) > max_dist {
+                            continue;
+                        }
+                        let mut next = c.clone();
+                        match step.field {
+                            "secondId" => next.second_id = Some(id.to_owned()),
+                            "sacrificeIds" => {
+                                if next
+                                    .sacrifice_ids
+                                    .as_deref()
+                                    .unwrap_or(&[])
+                                    .iter()
+                                    .any(|x| x == id)
+                                {
+                                    continue;
+                                }
+                                next.sacrifice_ids
+                                    .get_or_insert_with(Vec::new)
+                                    .push(id.to_owned());
+                            }
+                            _ => next.target_id = Some(Rc::from(id)),
+                        }
+                        values.push((next, false));
                     }
-                    _ => next.target_id = Some(Rc::from(t.id.as_str())),
                 }
-                values.push((next, false));
+            } else {
+                // 先按阵营过滤再构造 Target，避免为无关棋子克隆 ID 与 Unit。
+                for u in s.pieces() {
+                    let side = u.side();
+                    if (step.relation == "friend" && side != actor)
+                        || (step.relation == "enemy" && side == actor)
+                    {
+                        continue;
+                    }
+                    let t = geometry::Target::from(u);
+                    if !skill_target(s, c, &action.id, &t, catalog, queries) {
+                        continue;
+                    }
+                    let mut next = c.clone();
+                    match step.field {
+                        "secondId" => next.second_id = Some(t.id),
+                        "sacrificeIds" => {
+                            if next.sacrifice_ids.as_deref().unwrap_or(&[]).contains(&t.id) {
+                                continue;
+                            }
+                            next.sacrifice_ids.get_or_insert_with(Vec::new).push(t.id);
+                        }
+                        _ => next.target_id = Some(Rc::from(t.id.as_str())),
+                    }
+                    values.push((next, false));
+                }
+                if !step.unit_only {
+                    for owner in 1..=2 {
+                        if (step.relation == "friend" && owner != actor)
+                            || (step.relation == "enemy" && owner == actor)
+                        {
+                            continue;
+                        }
+                        let id = geometry::base_id(owner);
+                        let t = geometry::Target {
+                            id: id.to_owned(),
+                            owner,
+                            at: geometry::base_point(owner),
+                            unit: None,
+                        };
+                        if !skill_target(s, c, &action.id, &t, catalog, queries) {
+                            continue;
+                        }
+                        let mut next = c.clone();
+                        match step.field {
+                            "secondId" => next.second_id = Some(t.id),
+                            "sacrificeIds" => {
+                                if next.sacrifice_ids.as_deref().unwrap_or(&[]).contains(&t.id) {
+                                    continue;
+                                }
+                                next.sacrifice_ids.get_or_insert_with(Vec::new).push(t.id);
+                            }
+                            _ => next.target_id = Some(Rc::from(id)),
+                        }
+                        values.push((next, false));
+                    }
+                }
             }
         }
         "point" => {

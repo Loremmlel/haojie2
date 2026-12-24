@@ -4,6 +4,7 @@ use crate::{
     model::{Catalog, Command, State},
     options::{self, Action, Step},
 };
+use rustc_hash::FxHashMap;
 use serde_json::{Value, json};
 use std::rc::Rc;
 mod blocking;
@@ -46,16 +47,29 @@ struct Completion {
 #[derive(Clone)]
 enum Stage {
     Root,
-    Source(Vec<usize>),
+    Source(Rc<[usize]>),
     Parameters(Parameter),
     Leaf,
 }
 
 #[derive(Clone)]
-struct Node {
-    command: Command,
+pub(super) struct Node {
+    pub(super) command: Command,
     stage: Stage,
     children: Option<Vec<usize>>,
+}
+impl Node {
+    #[inline]
+    pub(super) fn is_leaf(&self) -> bool {
+        matches!(self.stage, Stage::Leaf)
+    }
+}
+pub(super) struct Expanded<'a> {
+    pub(super) command: Option<&'a Command>,
+    pub(super) children: &'a [usize],
+    pub(super) nodes: &'a [Node],
+    pub(super) stage: usize,
+    pub(super) focus: &'static str,
 }
 pub struct Choices {
     pub command: Option<Command>,
@@ -73,7 +87,7 @@ pub struct Decoder {
     nodes: Vec<Node>,
     pub(super) queries: Queries,
     completions: Vec<Completion>,
-    revival_points: std::collections::HashMap<(usize, String), Vec<crate::model::Point>>,
+    revival_points: FxHashMap<(usize, String), Vec<crate::model::Point>>,
 }
 
 impl Decoder {
@@ -297,44 +311,29 @@ impl Decoder {
             && self.steps[p.action][0].kind == "point"
         {
             let actor = crate::runtime::viewer(s);
-            let mut probe = c.clone();
-            let mut witness = |at: crate::model::Point| -> Result<bool, String> {
-                probe.x = Some(at.x);
-                probe.y = Some(at.y);
-                Ok(options::inspect(s, actor, &probe, catalog, &mut self.queries)? == "available")
-            };
             if c.kind == "deploy" {
-                // 与 Queries::points 复用同一放置判定。只建一次模板，避免为二号方逐格建几十次。
-                let Ok(card) = crate::preparation::deploy_card(s, c, catalog) else {
-                    self.completions[p.memo].legal = Some(false);
-                    return Ok(false);
-                };
-                let ghost = crate::resolution::template(
-                    s,
-                    &card.kind.key_ref(),
-                    s.active,
-                    crate::model::Point { x: 1., y: 1. },
-                    "preview",
-                    catalog,
-                );
-                for mut at in crate::geometry::all_cells() {
-                    if s.active == 2 {
-                        at.y = 14. - at.y;
-                    }
-                    if crate::geometry::can_deploy(s, &ghost, at, catalog) {
-                        let legal = witness(at)?;
-                        self.completions[p.memo].legal = Some(legal);
-                        return Ok(legal);
-                    }
-                }
-                self.completions[p.memo].legal = Some(false);
-                return Ok(false);
+                let legal = options::permitted_command(s, actor, c)
+                    && match self.queries.has_deployment_cell(s, c, catalog) {
+                        Ok(found) => found,
+                        Err(
+                            crate::model::Failure::Invalid(_)
+                            | crate::model::Failure::InvalidOwned(_),
+                        ) => false,
+                        Err(error) => return Err(format!("point preparation failed: {error:?}")),
+                    };
+                self.completions[p.memo].legal = Some(legal);
+                return Ok(legal);
             } else if c.kind == "move"
                 && let Some(u) = c.unit_id.as_deref().and_then(|id| s.unit(id))
                 && !u.runner()
             {
+                let mut probe = c.clone();
                 for at in crate::geometry::neighbors(u.at()) {
-                    if witness(at)? {
+                    probe.x = Some(at.x);
+                    probe.y = Some(at.y);
+                    if options::inspect(s, actor, &probe, catalog, &mut self.queries)?
+                        == "available"
+                    {
                         self.completions[p.memo].legal = Some(true);
                         return Ok(true);
                     }
@@ -377,12 +376,13 @@ impl Decoder {
         });
         id
     }
-    pub fn front(
+    /// 零克隆借用展开：供搜索解码与选项编码直接读取子节点命令，避免整组 Vec<Command> 拷贝。
+    pub(super) fn expand(
         &mut self,
         s: &State,
         catalog: &Catalog,
         prefix: usize,
-    ) -> Result<Choices, String> {
+    ) -> Result<Expanded<'_>, String> {
         super::pool::interrupt::check()?;
         if self.nodes.is_empty() {
             self.prepare(s, catalog)?;
@@ -406,11 +406,10 @@ impl Decoder {
             _ => "action",
         };
         if matches!(node.stage, Stage::Leaf) {
-            return Ok(Choices {
-                command: Some(node.command.clone()),
-                children: vec![],
-                commands: vec![],
-                leaves: vec![],
+            return Ok(Expanded {
+                command: Some(&self.nodes[prefix].command),
+                children: &[],
+                nodes: &self.nodes,
                 stage,
                 focus,
             });
@@ -441,11 +440,11 @@ impl Decoder {
                         }
                     }
                     for (c, group) in groups {
-                        children.push(self.push(c, Stage::Source(group)));
+                        children.push(self.push(c, Stage::Source(group.into())));
                     }
                 }
                 Stage::Source(group) => {
-                    for a in group {
+                    for &a in group.iter() {
                         // 根上找到第一条合法动作就能确认来源，其他动作延迟到选择该来源时再验。
                         let command = self.actions[a].command.clone();
                         if !self.completable(s, catalog, Parameter::root(a), &command)? {
@@ -480,20 +479,47 @@ impl Decoder {
             }
             self.nodes[prefix].children = Some(children);
         }
-        let children = self.nodes[prefix].children.as_ref().unwrap();
-        Ok(Choices {
+        let children = self.nodes[prefix].children.as_deref().unwrap();
+        Ok(Expanded {
             command: None,
-            children: children.clone(),
-            leaves: children
-                .iter()
-                .map(|&id| matches!(self.nodes[id].stage, Stage::Leaf))
-                .collect(),
-            commands: children
-                .iter()
-                .map(|id| self.nodes[*id].command.clone())
-                .collect(),
+            children,
+            nodes: &self.nodes,
             stage,
             focus,
+        })
+    }
+    pub fn front(
+        &mut self,
+        s: &State,
+        catalog: &Catalog,
+        prefix: usize,
+    ) -> Result<Choices, String> {
+        let expanded = self.expand(s, catalog, prefix)?;
+        if let Some(command) = expanded.command {
+            return Ok(Choices {
+                command: Some(command.clone()),
+                children: vec![],
+                commands: vec![],
+                leaves: vec![],
+                stage: expanded.stage,
+                focus: expanded.focus,
+            });
+        }
+        Ok(Choices {
+            command: None,
+            children: expanded.children.to_vec(),
+            leaves: expanded
+                .children
+                .iter()
+                .map(|&id| expanded.nodes[id].is_leaf())
+                .collect(),
+            commands: expanded
+                .children
+                .iter()
+                .map(|&id| expanded.nodes[id].command.clone())
+                .collect(),
+            stage: expanded.stage,
+            focus: expanded.focus,
         })
     }
     pub fn choices(

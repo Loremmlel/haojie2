@@ -29,10 +29,11 @@ pub struct Queries {
 
 impl Queries {
     pub fn attributes(&mut self, s: &State, u: &Unit, catalog: &Catalog) -> Rc<Stats> {
+        let attacks = &mut self.attacks;
         Rc::clone(
             self.attributes
                 .entry(u as *const Unit)
-                .or_insert_with(|| Rc::new(crate::stats::stats(s, u, catalog))),
+                .or_insert_with(|| Rc::new(crate::stats::stats_with_attacks(s, u, catalog, attacks))),
         )
     }
     fn stage(&self, s: &State, c: &Command, catalog: &Catalog) -> Result<(), Failure> {
@@ -70,7 +71,134 @@ impl Queries {
             })
             .as_ref()
             .map_err(Clone::clone)?;
-        Ok(geometry::all_cells().filter(move |&at| query.can_deploy(s, ghost, at, catalog)))
+        let rows = query.rows_mask()[s.active];
+        let row_filter = !ghost.has("u27")
+            && ghost.size == 1.0
+            && catalog.by_kind(&ghost.kind).landmark.is_none()
+            && s.landmarks().is_empty();
+        Ok((1..=13)
+            .filter(move |&y| !row_filter || rows & (1 << y) != 0)
+            .flat_map(|y| {
+                (1..=9).map(move |x| Point {
+                    x: x as f64,
+                    y: y as f64,
+                })
+            })
+            .filter(move |&at| query.can_deploy(s, ghost, at, catalog)))
+    }
+
+    /// 快速判定是否存在至少一个合法部署格；二号方自底向上扫描以尽快命中己方部署行。
+    pub(crate) fn has_deployment_cell(
+        &mut self,
+        s: &State,
+        c: &Command,
+        catalog: &Catalog,
+    ) -> Result<bool, Failure> {
+        self.stage(s, c, catalog)?;
+        let query = self
+            .placement
+            .get_or_init(|| geometry::PlacementQuery::new(s));
+        let ghost = self
+            .deployments
+            .entry(c.card_id.clone())
+            .or_insert_with(|| {
+                let card = preparation::deploy_card(s, c, catalog)?;
+                Ok(crate::resolution::template(
+                    s,
+                    &card.kind.key(),
+                    s.active,
+                    Point { x: 1.0, y: 1.0 },
+                    "preview",
+                    catalog,
+                ))
+            })
+            .as_ref()
+            .map_err(Clone::clone)?;
+        let rows = query.rows_mask()[s.active];
+        let row_filter = !ghost.has("u27")
+            && ghost.size == 1.0
+            && catalog.by_kind(&ghost.kind).landmark.is_none()
+            && s.landmarks().is_empty();
+        let found = if s.active == 2 {
+            (1..=13).rev().any(|y| {
+                (!row_filter || rows & (1 << y) != 0)
+                    && (1..=9).any(|x| {
+                        query.can_deploy(
+                            s,
+                            ghost,
+                            Point {
+                                x: x as f64,
+                                y: y as f64,
+                            },
+                            catalog,
+                        )
+                    })
+            })
+        } else {
+            (1..=13).any(|y| {
+                (!row_filter || rows & (1 << y) != 0)
+                    && (1..=9).any(|x| {
+                        query.can_deploy(
+                            s,
+                            ghost,
+                            Point {
+                                x: x as f64,
+                                y: y as f64,
+                            },
+                            catalog,
+                        )
+                    })
+            })
+        };
+        Ok(found)
+    }
+
+    /// 非穿透普通攻击通过 prepare_inspection 后不会再触发规则拒绝，可直接判定合法性。
+    pub(crate) fn attack_legal(
+        &mut self,
+        s: &State,
+        actor: usize,
+        c: &Command,
+        catalog: &Catalog,
+    ) -> Result<Option<bool>, String> {
+        if !crate::options::permitted_command(s, actor, c) {
+            return Ok(Some(false));
+        }
+        match self.stage(s, c, catalog) {
+            Ok(()) => {}
+            Err(Failure::Invalid(_) | Failure::InvalidOwned(_)) => return Ok(Some(false)),
+            Err(Failure::Uncertain) => return Ok(None),
+            Err(Failure::Unsupported(r)) => {
+                return Err(format!("unsupported rule inspection: {r}"));
+            }
+        }
+        let raw_attributes = &mut self.attributes;
+        let attacks = &mut self.attacks;
+        let (u, attributes) = match self.attackers.entry(c.unit_id.clone()).or_insert_with(|| {
+            combat::projected_attacker(s, c, catalog, |raw| {
+                Rc::clone(raw_attributes.entry(raw as *const Unit).or_insert_with(|| {
+                    Rc::new(crate::stats::stats_with_attacks(s, raw, catalog, attacks))
+                }))
+            })
+        }) {
+            Ok(pair) => pair,
+            Err(Failure::Invalid(_) | Failure::InvalidOwned(_)) => return Ok(Some(false)),
+            Err(Failure::Uncertain) => return Ok(None),
+            Err(Failure::Unsupported(r)) => {
+                return Err(format!("unsupported rule inspection: {r}"));
+            }
+        };
+        let deterministic_attacks = &self.deterministic_attacks;
+        match combat::prepare_inspection(s, c, u, catalog, &mut self.attacks, attributes, || {
+            *deterministic_attacks.get_or_init(|| combat::deterministic_attack_position(s))
+        }) {
+            Ok(None) => Ok(Some(true)),
+            Ok(Some(prepared)) if !prepared.can_pierce() && !u.piercing() => Ok(Some(true)),
+            Err(Failure::Invalid(_) | Failure::InvalidOwned(_)) => Ok(Some(false)),
+            Err(Failure::Uncertain) if !u.piercing() => Ok(Some(true)),
+            Ok(Some(_)) | Err(Failure::Uncertain) => Ok(None),
+            Err(Failure::Unsupported(r)) => Err(format!("unsupported rule inspection: {r}")),
+        }
     }
 
     /// 与 TS points 共用来源和精确落点判定；false 表示冲撞仍须完整预检。
@@ -129,15 +257,7 @@ impl Queries {
             .or_insert_with(|| movement::move_source(s, u.fork(), catalog))
             .as_ref()
             .map_err(Clone::clone)?;
-        let mut points = vec![];
-        for at in geometry::all_cells() {
-            match movement::move_contains(s, source, at, catalog, query) {
-                Ok(complete) => points.push((at, complete)),
-                Err(Failure::Invalid(_) | Failure::InvalidOwned(_)) => {}
-                Err(error) => return Err(error),
-            }
-        }
-        Ok(Some(points))
+        Ok(Some(movement::move_points(s, source, catalog, query)?))
     }
     pub fn inspect(&mut self, s: &State, c: &Command, catalog: &Catalog) -> Result<(), Failure> {
         self.stage(s, c, catalog)?;
@@ -199,13 +319,18 @@ impl Queries {
             }
             "attack" => {
                 let raw_attributes = &mut self.attributes;
+                let attacks = &mut self.attacks;
                 let (u, attributes) =
                     self.attackers
                         .entry(c.unit_id.clone())
                         .or_insert_with(|| {
                             combat::projected_attacker(s, c, catalog, |raw| {
                                 Rc::clone(raw_attributes.entry(raw as *const Unit).or_insert_with(
-                                    || Rc::new(crate::stats::stats(s, raw, catalog)),
+                                    || {
+                                        Rc::new(crate::stats::stats_with_attacks(
+                                            s, raw, catalog, attacks,
+                                        ))
+                                    },
                                 ))
                             })
                         })
@@ -259,6 +384,9 @@ impl Queries {
             }
             "end" => {
                 lifecycle::prepare_end(s, catalog)?;
+                if lifecycle::end_is_deterministic(s) {
+                    return Ok(());
+                }
             }
             "clock" => {
                 crate::shrines::prepare_clock(s, c, catalog)?;

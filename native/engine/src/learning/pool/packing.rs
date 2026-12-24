@@ -39,27 +39,37 @@ fn ids(src: &[i32], dst: &mut [i64]) {
         *to = i64::from(from);
     }
 }
+#[inline]
+fn bf16_8(src: &[f32; 8]) -> [u16; 8] {
+    std::array::from_fn(|i| {
+        let bits = src[i].to_bits();
+        (bits.wrapping_add(0x7fff + ((bits >> 16) & 1)) >> 16) as u16
+    })
+}
 const GEOMETRY: usize = 8;
 const LINKS: usize = RELATION_WIDTH - GEOMETRY;
 pub(super) struct Relations {
     geometry: Vec<u16>,
-    links: Vec<(usize, [u16; LINKS])>,
+    links: Vec<(u32, u32, [u16; LINKS])>,
 }
 // 几何稠密，但指向关系通常只占实体对的百分之一。每个非空对只发送一次，保留叠层值。
 pub(super) fn relations(b: &super::Bundle) -> Relations {
+    let n = b.relation_shape[0];
     let pairs = b.relations.as_chunks::<RELATION_WIDTH>().0;
-    let mut geometry = vec![0; pairs.len() * GEOMETRY];
-    let mut links = Vec::new();
-    for (i, (src, dst)) in pairs
-        .iter()
-        .zip(geometry.as_chunks_mut::<GEOMETRY>().0)
-        .enumerate()
-    {
-        bf16(&src[..GEOMETRY], dst);
-        if src[GEOMETRY..].iter().any(|&x| x != 0.) {
-            let mut values = [0; LINKS];
-            bf16(&src[GEOMETRY..], &mut values);
-            links.push((i, values));
+    let mut geometry = Vec::with_capacity(pairs.len() * GEOMETRY);
+    let mut links = Vec::with_capacity(n * 2);
+    for (i, src) in pairs.iter().enumerate() {
+        let geom: &[f32; GEOMETRY] = src[..GEOMETRY].try_into().unwrap();
+        geometry.extend_from_slice(&bf16_8(geom));
+        let tail: &[f32; LINKS] = src[GEOMETRY..].try_into().unwrap();
+        // 掩去符号位再按位 OR：+0.0 / -0.0 均为 0，任意非零值/NaN 均非零，与 x != 0.0 完全等价。
+        let nonzero = tail
+            .iter()
+            .fold(0u32, |acc, &x| acc | (x.to_bits() & 0x7fff_ffff));
+        if nonzero != 0 {
+            let row = (i / n) as u32;
+            let col = (i - row as usize * n) as u32;
+            links.push((row, col, bf16_8(tail)));
         }
     }
     Relations { geometry, links }
@@ -241,9 +251,9 @@ pub unsafe extern "C" fn hc_pool_pack(
                 ids(categories, out[id_buf].row::<i64>(i, max * 3)?);
             }
             ids(&bundle.owners, out[4].row::<i64>(i, m)?);
-            for &(index, features) in &item.relations.links {
+            for &(row_idx, col_idx, features) in &item.relations.links {
                 let (offset, row) = links.next().ok_or("指向关系过多")?;
-                *offset = ((i * n + index / size) * n + index % size) as i64;
+                *offset = ((i * n + row_idx as usize) * n + col_idx as usize) as i64;
                 row.copy_from_slice(&features);
             }
             let stride = n * GEOMETRY;

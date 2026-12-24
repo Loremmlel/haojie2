@@ -638,13 +638,23 @@ pub fn actions(
         ));
         candidates.push(simple("react", Command::new("react")));
     } else {
-        for t in ["begin", "end", "skip-synthesis"] {
-            candidates.push(simple(t, Command::new(t)));
-        }
-        for ultimate in [false, true] {
-            let mut command = Command::new("summon");
-            command.ultimate = Some(ultimate);
-            candidates.push(simple("summon", command));
+        if actor == s.active {
+            if s.phase == "summon" && s.summon_slots == 0.0 {
+                candidates.push(simple("begin", Command::new("begin")));
+            }
+            if s.phase == "play" {
+                candidates.push(simple("end", Command::new("end")));
+            }
+            if s.phase == "synthesis" {
+                candidates.push(simple("skip-synthesis", Command::new("skip-synthesis")));
+            }
+            if s.summon_slots > 0.0 && s.summon_offer.is_none() {
+                for ultimate in [false, true] {
+                    let mut command = Command::new("summon");
+                    command.ultimate = Some(ultimate);
+                    candidates.push(simple("summon", command));
+                }
+            }
         }
         for u in s.pieces().filter(|u| u.owner == actor) {
             let giant = u.has("u7");

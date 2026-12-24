@@ -138,19 +138,24 @@ fn field<'a, T: Canonical>(name: &'a str, value: &'a T) -> Field<'a> {
 fn optional<'a, T: Canonical>(name: &'a str, value: &'a Option<T>) -> Field<'a> {
     (name, value.as_ref().map(|v| v as &dyn Canonical))
 }
-fn object<'a>(
+fn write_object_merged<'a>(
     out: &mut dyn Sink,
     fixed: &[Field<'a>],
-    extra: impl Iterator<Item = (&'a str, &'a dyn Canonical)>,
+    extra: &[(&'a str, &'a dyn Canonical)],
 ) {
-    debug_assert!(fixed.windows(2).all(|p| p[0].0 < p[1].0));
-    let mut extra: Vec<_> = extra.collect();
-    extra.sort_unstable_by_key(|v| v.0);
-    let count = extra.len()
-        + fixed
-            .iter()
-            .filter(|(k, v)| v.is_some() && extra.binary_search_by_key(k, |e| e.0).is_err())
-            .count();
+    // 两侧均已按 UTF-8 升序排列，一次线性双指针扫描计算合并后字段总数，避免逐项二分查找。
+    let mut count = extra.len();
+    let mut at = 0;
+    for &(key, value) in fixed {
+        while at < extra.len() && extra[at].0 < key {
+            at += 1;
+        }
+        if at < extra.len() && extra[at].0 == key {
+            at += 1;
+        } else if value.is_some() {
+            count += 1;
+        }
+    }
     size(out, 5, count);
     let mut at = 0;
     for &(key, value) in fixed {
@@ -171,6 +176,48 @@ fn object<'a>(
     for &(key, value) in &extra[at..] {
         key.write(out);
         value.write(out);
+    }
+}
+fn object<'a>(
+    out: &mut dyn Sink,
+    fixed: &[Field<'a>],
+    mut extra: impl Iterator<Item = (&'a str, &'a dyn Canonical)>,
+) {
+    debug_assert!(fixed.windows(2).all(|p| p[0].0 < p[1].0));
+    let Some(first) = extra.next() else {
+        let count = fixed.iter().filter(|(_, v)| v.is_some()).count();
+        size(out, 5, count);
+        for &(key, value) in fixed {
+            if let Some(value) = value {
+                key.write(out);
+                value.write(out);
+            }
+        }
+        return;
+    };
+    // 绝大多数单位/局面扩展字段不超过 8 个，用栈数组原地排序省去堆分配。
+    let mut stack = [first; 8];
+    let mut len = 1usize;
+    let mut spill: Option<Vec<(&'a str, &'a dyn Canonical)>> = None;
+    for item in extra {
+        if let Some(vec) = &mut spill {
+            vec.push(item);
+        } else if len < stack.len() {
+            stack[len] = item;
+            len += 1;
+        } else {
+            let mut vec = Vec::with_capacity(16);
+            vec.extend_from_slice(&stack);
+            vec.push(item);
+            spill = Some(vec);
+        }
+    }
+    if let Some(mut vec) = spill {
+        vec.sort_unstable_by_key(|v| v.0);
+        write_object_merged(out, fixed, &vec);
+    } else {
+        stack[..len].sort_unstable_by_key(|v| v.0);
+        write_object_merged(out, fixed, &stack[..len]);
     }
 }
 fn fields(out: &mut dyn Sink, values: &[Field<'_>]) {
@@ -558,12 +605,41 @@ impl Canonical for PublicKey<'_> {
         );
     }
 }
+struct LiveRows([u16; 3]);
+impl Canonical for LiveRows {
+    fn write(&self, out: &mut dyn Sink) {
+        size(out, 5, 2);
+        for (label, raw) in [("1", self.0[1]), ("2", self.0[2])] {
+            label.write(out);
+            let mut bits = raw & 0x3ffe;
+            size(out, 4, bits.count_ones() as usize);
+            while bits != 0 {
+                let y = bits.trailing_zeros() as usize;
+                y.write(out);
+                bits &= bits - 1;
+            }
+        }
+    }
+}
+
 impl Canonical for State {
     fn write(&self, out: &mut dyn Sink) {
         self.write_fields(out, None, &self.turns, &self.deaths);
     }
 }
 impl State {
+    pub(crate) fn write_with_deaths(&self, out: &mut dyn Sink, deaths: &dyn Canonical) {
+        self.write_fields(out, None, &self.turns, deaths);
+    }
+    pub(crate) fn write_repetition_into(
+        &self,
+        out: &mut Vec<u8>,
+        turns: &BTreeMap<String, f64>,
+        deaths: &dyn Canonical,
+    ) {
+        self.write_fields(out, None, turns, deaths);
+    }
+    #[cfg(test)]
     pub(crate) fn repetition_bytes(
         &self,
         turns: &BTreeMap<String, f64>,
@@ -602,10 +678,11 @@ impl State {
         deaths: &dyn Canonical,
     ) {
         let serial = view.map_or(self.serial, |v| v.1);
-        let rows = if view.is_some() {
-            self.live_rows()
-        } else {
-            self.rows_for_wire()
+        let live_rows = (view.is_some() || self.deploy_rows.is_null())
+            .then(|| LiveRows(self.units.placement().rows_mask()));
+        let deploy_rows: &dyn Canonical = match &live_rows {
+            Some(rows) => rows,
+            None => &*self.deploy_rows,
         };
         let visible_draft: Optional<_> = view
             .and_then(|(p, _)| {
@@ -646,7 +723,7 @@ impl State {
                 field("bonus", &self.bonus),
                 optional("clockFrames", &self.clock_frames),
                 ("deaths", Some(deaths)),
-                field("deployRows", &*rows),
+                ("deployRows", Some(deploy_rows)),
                 field("hands", &self.hands),
                 field("hazards", &self.hazards),
                 field("heads", &self.heads),

@@ -169,8 +169,10 @@ class Phase1ColabTests(unittest.TestCase):
         l4 = colab_launch.HardwareInfo("NVIDIA L4", 22.5, True, 12, 53.0)
         name, args = colab_launch.select_profile(l4)
         self.assertEqual(name, "l4")
-        self.assertEqual(args["workers"], 10)
-        self.assertEqual(args["inference_batch"], 256)
+        self.assertEqual(args["workers"], 8)
+        self.assertEqual(args["games_per_worker"], 28)
+        self.assertEqual(args["inference_batch"], 128)
+        self.assertEqual(args["wave_slots"], 2)
         self.assertEqual(args["replay_compress"], 0)
         self.assertEqual(args["opponent_window"], 4)
 

@@ -1,4 +1,4 @@
-use crate::geometry::{Target, attack_path, cell_iter};
+use crate::geometry::{AttackQuery, Target, attack_path, cell_iter, distance};
 use crate::model::{Catalog, Kind, State, Unit, extra_number};
 use crate::movement::{mobility, reserve};
 
@@ -29,6 +29,25 @@ pub fn banner_count(s: &State, owner: usize) -> usize {
 
 /// 完整属性查询与 TS getStats 对照；攻击光环只读印刷射程，禁止递归求攻击力。
 pub fn stats(s: &State, u: &Unit, catalog: &Catalog) -> Stats {
+    stats_inner(s, u, catalog, None)
+}
+
+/// 同一不可变局面下复用 AttackQuery 缓存圣者光环可达性，结果与 stats 完全一致。
+pub(crate) fn stats_with_attacks(
+    s: &State,
+    u: &Unit,
+    catalog: &Catalog,
+    attacks: &mut AttackQuery,
+) -> Stats {
+    stats_inner(s, u, catalog, Some(attacks))
+}
+
+fn stats_inner(
+    s: &State,
+    u: &Unit,
+    catalog: &Catalog,
+    mut attacks: Option<&mut AttackQuery>,
+) -> Stats {
     let d = catalog.by_kind(&u.kind);
     let enabled = !u.silenced;
     let mobility = mobility(s, u, catalog);
@@ -87,31 +106,40 @@ pub fn stats(s: &State, u: &Unit, catalog: &Catalog) -> Stats {
     actions -= f64::from(mobility.adjacent_enemy);
     attack += mobility.attack_bonus;
     if !u.any(&["10", "s7"]) && u.side() == u.owner {
-        let sources = s
-            .units
-            .placement()
-            .sages()
-            .iter()
-            .map(|&i| &s.units[i])
-            .filter(|v| {
-                v.owner == u.owner
-                    && attack_path(
-                        s,
-                        v,
-                        &Target::from(u),
-                        catalog.by_kind(&v.kind).range
-                            + extra_number(v, "rangeBonus")
-                            + if v.weapon("u5") || v.weapon("s16") {
-                                1.0
-                            } else {
-                                0.0
-                            },
-                        None,
-                        false,
-                    )
-                    .is_some()
-            })
-            .count();
+        let sages = s.units.placement().sages();
+        let mut sources = 0usize;
+        if !sages.is_empty() {
+            let mut target = None;
+            for &i in sages {
+                let v = &s.units[i];
+                if v.owner != u.owner {
+                    continue;
+                }
+                let sage_range = catalog.by_kind(&v.kind).range
+                    + extra_number(v, "rangeBonus")
+                    + if v.weapon("u5") || v.weapon("s16") {
+                        1.0
+                    } else {
+                        0.0
+                    };
+                // 曼哈顿距离已超射程时绝无合法攻击路径，直接跳过建目标与寻路。
+                if !cell_iter(v, v.at())
+                    .any(|p| cell_iter(u, u.at()).any(|q| distance(p, q) <= sage_range))
+                {
+                    continue;
+                }
+                let target_ref = target.get_or_insert_with(|| Target::from(u));
+                let reachable = match attacks.as_deref_mut() {
+                    Some(query) => query
+                        .path(s, v, target_ref, sage_range, None, false)
+                        .is_some(),
+                    None => attack_path(s, v, target_ref, sage_range, None, false).is_some(),
+                };
+                if reachable {
+                    sources += 1;
+                }
+            }
+        }
         attack += sources as f64 * catalog.combat.sage_aura_attack;
         attack += banner_count(s, u.owner) as f64 * 10.0;
     }
