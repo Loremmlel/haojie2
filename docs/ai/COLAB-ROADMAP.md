@@ -147,5 +147,10 @@
 
 - [ ] **阶段 4：上 Colab GPU 实测与长训**
   - [x] 推送 `colab` 分支至 GitHub 并补充网页端一键入口 [colab_train.ipynb](../../training/colab/colab_train.ipynb)（避开 `colab-cli` 对高端 GPU 的 30 秒 503 超时问题与高频重试风控）
-  - [ ] 先租 `L4`（或 `G4`）跑 `HAOJIE_PROFILE=1` 短测验收图命中率、平均批量、显存峰值与异步备份
-  - [ ] 达标后切 `G4`（48 核 Zen 5 + 96G RTX PRO 6000）启动 28M 模型正式长训
+  - [x] 在真实 Colab **L4**（亚洲区 `2.73 CU/hr`，22.0 GiB / 12 vCPU / 53 GiB RAM，升级 PyTorch `2.15+cu132`）完成 `HAOJIE_PROFILE=1` 体检短测与稳态剖析验收：
+    - 精确 `27,242,770` 参数（`entity-wdl-v9.4`），显存峰值 **`1.05 GiB`**（预留 `1.37 GiB`），RSS `3.05 GiB`
+    - CUDA Graph 复用率 **`94.47%`**（49 图、`eviction=0`、`recapture=0`），多槽重叠率 **`76.5%`**
+    - 平均推理批量 **`79.8–90.9`**（较主线 `8.57` 提升 9–10×），首版发布后 `frozen_small = 0%`（`frozen_large` 均批 `81.9`）
+    - 吞吐 **`459–475 命令/秒`**（约 2 万次 `batch=64` 更新/小时），S1a + S2 3-ply 深搜算力占比 `41%–46%` 低于 55% 护栏
+    - 10 核 Rust 线程仅忙 24%，L4 GPU 100% 满载且 `inference_batch=128` 已有 64.4% 顶满，据此已将 L4 档默认 `inference_batch` 调优至 `256`
+  - [ ] 启动 L4 / G4 28M 正式长训，并在训出有效权重后补跑 S1a+S2 与主线 `v9.6` 的固定预算换边棋力对战

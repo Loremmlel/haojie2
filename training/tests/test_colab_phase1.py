@@ -170,7 +170,7 @@ class Phase1ColabTests(unittest.TestCase):
         name, args = colab_launch.select_profile(l4)
         self.assertEqual(name, "l4")
         self.assertEqual(args["workers"], 10)
-        self.assertEqual(args["inference_batch"], 128)
+        self.assertEqual(args["inference_batch"], 256)
         self.assertEqual(args["replay_compress"], 0)
         self.assertEqual(args["opponent_window"], 4)
 
