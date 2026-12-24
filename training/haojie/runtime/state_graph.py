@@ -5,7 +5,7 @@ import copy
 import time
 
 import torch
-from ..backends.pytorch import graph_mode
+from ..backends.pytorch import WorkspacePool, graph_mode, torch_version
 from ..profiling import GraphStats
 from ..native import RELATION_WIDTH
 from ..native_pool import PackedInputs
@@ -51,11 +51,9 @@ class StateGraphs:
         self.max_graphs = max(1, int(max_graphs))
         self.pool = torch.cuda.graph_pool_handle()
         self.capture_stream = torch.cuda.Stream(device=self.device)
-        self._workspace = None
-        if mode == "cuda-graph-compat":
-            from ..backends.cuda import WorkspacePool
-
-            self._workspace = WorkspacePool(torch, self.device, self.capture_stream)
+        self._workspace = (
+            WorkspacePool(self.device, self.capture_stream) if torch_version() < (2, 15) else None
+        )
         self.buckets = OrderedDict()
         self.disabled = set()
         self.stats = GraphStats()

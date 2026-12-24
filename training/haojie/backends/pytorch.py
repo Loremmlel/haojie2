@@ -59,6 +59,37 @@ def graph_mode(device, config=None):
     return runtime_info(device, config)["graph_mode"]
 
 
+class WorkspacePool:
+    """2.12～2.14 每条捕获流独占一个池，删除图后抢先恢复同一工作区地址。"""
+
+    def __init__(self, device, stream):
+        self.device, self.stream = device, stream
+        if torch.cuda.get_allocator_backend() != "native":
+            raise RuntimeError("旧版图回放保护需要 PyTorch 原生显存分配器")
+        # 预热张量也要在捕获流分配，不能抢占主流尚未消费完的权重地址。
+        with torch.cuda.device(device), torch.cuda.stream(stream):
+            self.pool = torch.cuda.MemPool()
+            shape = (2, 64, 64) if torch.version.hip else (16, 16)
+            self.buffers = [torch.zeros(shape, device=device, dtype=torch.bfloat16)
+                            for _ in range(3)]
+        self.prime()
+
+    def prime(self):
+        with (
+            torch.inference_mode(),
+            torch.cuda.device(self.device),
+            torch.cuda.stream(self.stream),
+            torch.cuda.use_mem_pool(self.pool),
+        ):
+            a, b, out = self.buffers
+            if torch.version.hip:
+                # HIP 的 BLAS 和 BLASLt 工作区分开缓存，覆盖批量乘与带偏置的线性层。
+                torch.bmm(a, b, out=out)
+                torch.addmm(a[0, 0], a[0], b[0], out=out[0])
+            else:
+                torch.mm(a, b, out=out)
+
+
 def check_device():
     device = device_for_bf16("cuda")
     x = torch.ones((32, 32), device=device, dtype=torch.bfloat16)

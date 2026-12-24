@@ -81,6 +81,26 @@ class StartupTests(unittest.TestCase):
 
 
 class ReplayTests(unittest.TestCase):
+    def test_legacy_hip_workspace_primes_both_matrix_paths(self):
+        from contextlib import nullcontext
+
+        with (
+            patch.object(torch.version, "hip", "7.2.3"),
+            patch.object(torch.cuda, "get_allocator_backend", return_value="native"),
+            patch.object(torch.cuda, "MemPool"),
+            patch.object(torch.cuda, "device", return_value=nullcontext()),
+            patch.object(torch.cuda, "stream", return_value=nullcontext()),
+            patch.object(torch.cuda, "use_mem_pool", return_value=nullcontext()) as use_pool,
+        ):
+            workspace = pytorch.WorkspacePool(torch.device("cpu"), None)
+            workspace.buffers[0].fill_(1)
+            workspace.buffers[1].fill_(1)
+            workspace.prime()
+            self.assertEqual(use_pool.call_count, 2)
+            use_pool.assert_called_with(workspace.pool)
+        first, second = workspace.buffers[2]
+        self.assertTrue((first == 65).all() and (second == 64).all())
+
     def test_probe_rejects_fallback_nonfinite_and_wrong_outputs(self):
         x = torch.ones(1)
         expected = ((x, x), x, x)
