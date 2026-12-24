@@ -44,8 +44,9 @@ class StateGraphs:
         return cls(model, max_graphs=max_graphs)
 
     @torch.inference_mode()
-    def __init__(self, model, *, max_graphs=72):
-        mode = graph_mode(next(model.parameters()).device)
+    def __init__(self, model, *, max_graphs=72, _hip_probe=False):
+        # 只有隔离的探测进程需要在验收前创建候选图，避免递归启动探测。
+        mode = "hip-graph" if _hip_probe else graph_mode(next(model.parameters()).device)
         if mode == "eager":
             raise ValueError("当前设备或配置未启用图回放")
         self.model = frozen_slot(model, initialized=True)
