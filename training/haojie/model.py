@@ -8,21 +8,12 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from .backends.pytorch import device_for_bf16
 from .local_policy import LocalPolicy, board_coordinates
 from .native import (
     STATE_WIDTH, ACTION_FEATURES, ACTION_IDS, ROLE_COUNT, KIND_COUNT,
     check_state_indices, kind_attributes, POLICY_WIDTH, RELATION_WIDTH,
 )
-
-
-def device_for_bf16(name):
-    device = torch.device(name)
-    if device.type == "cuda":
-        if not torch.cuda.is_available():
-            raise RuntimeError("CUDA 不可用；CPU 验收可选择 --device cpu")
-        if not torch.cuda.is_bf16_supported(including_emulation=False):
-            raise RuntimeError("训练与推理要求硬件原生 BF16")
-    return device
 
 
 @dataclass

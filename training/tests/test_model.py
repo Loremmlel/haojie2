@@ -527,7 +527,9 @@ class ModelTests(unittest.TestCase):
         from training.haojie.runtime.state_graph import StateGraphs
         device = torch.device("cuda")
         model = Network(tiny_config(32)).to(device).eval()
-        graphs = StateGraphs(model, max_graphs=2)
+        graphs = StateGraphs.create(model, device, max_graphs=2)
+        if graphs is None:
+            self.skipTest("当前后端使用 Eager")
         gen = torch.Generator(device=device).manual_seed(77)
 
         with torch.inference_mode():
@@ -589,15 +591,11 @@ class ModelTests(unittest.TestCase):
             self.assertEqual(before, graphs.captures)
 
     def test_state_graphs_reject_shared_cublas_workspace(self):
-        from torch.torch_version import TorchVersion
-        from training.haojie.runtime.state_graph import StateGraphs
+        from training.haojie.backends.cuda import graph_mode
 
-        with patch.object(torch, "__version__", TorchVersion("2.14.0+cu130")):
-            with self.assertRaisesRegex(ValueError, "PyTorch 2.15"):
-                StateGraphs(None)
         with patch.dict(os.environ, TORCH_CUBLAS_WORKSPACE_CACHE="1"):
             with self.assertRaisesRegex(ValueError, "TORCH_CUBLAS_WORKSPACE_CACHE"):
-                StateGraphs(None)
+                graph_mode(torch, (2, 15))
 
     def test_state_graphs_replay_after_eviction_and_empty_cache(self):
         if not torch.cuda.is_available():
@@ -615,7 +613,11 @@ class ModelTests(unittest.TestCase):
             .eval()
             .requires_grad_(False)
         )
-        graphs = StateGraphs(model, max_graphs=2)
+        graphs = StateGraphs.create(model, device, max_graphs=2)
+        if graphs is None:
+            self.skipTest("当前后端使用 Eager")
+        from training.haojie.backends.pytorch import torch_version
+        self.assertEqual(graphs._workspace is not None, torch_version() < (2, 15))
         gen = torch.Generator(device=device).manual_seed(88)
 
         def bucket_key(tensors):
@@ -687,6 +689,12 @@ class ModelTests(unittest.TestCase):
     def test_cudagraph_reset_does_not_free_sibling_workspace(self):
         if not torch.cuda.is_available():
             self.skipTest("需要 CUDA 环境复现 PyTorch CUDAGraph 工作区释放问题")
+        from training.haojie.backends.cuda import WorkspacePool
+        from training.haojie.backends.pytorch import graph_mode
+
+        mode = graph_mode(torch.device("cuda"))
+        if mode == "eager":
+            self.skipTest("当前后端使用 Eager")
         gc.collect()
         torch.cuda.empty_cache()
         device = torch.device("cuda")
@@ -710,6 +718,7 @@ class ModelTests(unittest.TestCase):
 
         stream = torch.cuda.Stream(device=device)
         pool = torch.cuda.graph_pool_handle()
+        workspace = WorkspacePool(torch, device, stream) if mode == "cuda-graph-compat" else None
         with torch.inference_mode(), torch.cuda.stream(stream):
             for _ in range(2):
                 for a, b, out1, _ in pairs:
@@ -728,6 +737,8 @@ class ModelTests(unittest.TestCase):
         # 先用哨兵张量占位检测释放后被复写，在旧版 PyTorch 上不会触发驱动重置或污染上下文；
         # 占位通过后再执行 empty_cache + 回放，一并验证整段卸载路径。
         del g1
+        if workspace is not None:
+            workspace.prime()
         with torch.cuda.stream(stream):
             sentinels = [
                 torch.full(
