@@ -7,7 +7,7 @@ from itertools import chain
 import torch
 from torch.nn import functional as F
 
-from ..backends.pytorch import runtime_info
+from ..backends.pytorch import graph_fallback_reason, runtime_info
 from ..model import (
     ModelConfig,
     Network,
@@ -172,7 +172,8 @@ class Inference:
     def init_graphs(self, model=None, *, training=False):
         # 共享评测线程只读模型元数据，不切换当前 GPU 或另建设备上下文。
         device = next(model.parameters()).device if model is not None else self.device
-        self.runtime = runtime_info(device, model.config if model is not None else None)
+        self.graph_config = model.config if model is not None else None
+        self.runtime = runtime_info(device, self.graph_config)
         self.graphs_enabled = self.runtime["graph_mode"] != "eager"
         self.state_graphs = self.frozen_graphs = self.frozen_bucket_graphs = None
         self.frozen_stats = GraphStats()
@@ -197,6 +198,16 @@ class Inference:
             getattr(self.config, "frozen_capacity", 144) if training else 48
         )
 
+    def fallback_graph(self, error, slot=None):
+        stream = slot.capture_stream if slot is not None else None
+        reason = graph_fallback_reason(self.runtime["graph_mode"], self.device, error, stream)
+        if reason is None:
+            return False
+        self.graphs_enabled = False
+        self.state_graphs = self.frozen_graphs = self.frozen_bucket_graphs = None
+        self.runtime.update(graph_mode="eager", graph_fallback=reason)
+        return True
+
     def bind_frozen_bucket_graphs(self, version, model):
         if self.frozen_bucket_graphs is None and not self.frozen_bucket_oom:
             try:
@@ -211,6 +222,10 @@ class Inference:
                 self.frozen_bucket_switches += 1
             except torch.cuda.OutOfMemoryError:
                 self.frozen_bucket_oom = True
+            except RuntimeError as error:
+                if not self.fallback_graph(error):
+                    raise
+                return None
         if self.frozen_bucket_graphs is None:
             return None
         if model.config != self.frozen_bucket_graphs.model.config:
@@ -222,6 +237,10 @@ class Inference:
         return self.frozen_bucket_graphs
 
     def bind_frozen_graphs(self, version, model):
+        # 独立评测允许双方宽深不同，首批也只给通过验收的主模型架构建槽。
+        if self.graph_config is not None and model.config != self.graph_config:
+            self.frozen_stats.miss("architecture")
+            return None
         if self.frozen_graphs is None and not self.frozen_oom:
             try:
                 # 必须在执行推理的设备线程首次建图，评测线程不接触 CUDA。
@@ -231,12 +250,12 @@ class Inference:
                 self.frozen_switches += 1
             except torch.cuda.OutOfMemoryError:
                 self.frozen_oom = True
+            except RuntimeError as error:
+                if not self.fallback_graph(error):
+                    raise
+                return None
         if self.frozen_graphs is None:
             self.frozen_stats.miss("frozen_oom")
-            return None
-        if model.config != self.frozen_graphs.model.config:
-            # 独立评测允许双方宽深不同，不能将不同架构装入同一槽。
-            self.frozen_stats.miss("architecture")
             return None
         if version != self.frozen_version:
             self.frozen_graphs.publish(model)
@@ -307,13 +326,13 @@ class Inference:
                     ):
                         graphs = self.bind_frozen_bucket_graphs(d.version, model)
                         dedicated_frozen = graphs is not None
-                    if graphs is None and group == "frozen_small":
+                    if graphs is None and group == "frozen_small" and self.graphs_enabled:
                         # 独立冻结槽建槽失败时，小批回落到精确冻结槽而不污染主发布图槽。
                         use_bucket = False
                         graphs = self.bind_frozen_graphs(d.version, model)
                         key = b, d.n, d.m
                     else:
-                        if graphs is None:
+                        if graphs is None and self.state_graphs is not None:
                             graphs = self.state_graphs
                             # 在途根仍绑定旧头。只改图槽内的 BF16 参数，不改变发布版本或根引用。
                             if self.bucket_version != d.version:
@@ -339,6 +358,9 @@ class Inference:
                             self.frozen_graphs = graphs = None
                             self.frozen_oom = True
                             self.frozen_stats.miss("frozen_oom")
+                    except RuntimeError as error:
+                        if not self.fallback_graph(error, graphs):
+                            raise
             graphed = result is not None
             values_only = d.boundaries == b and hasattr(batch, "reply_values")
             if graphed:

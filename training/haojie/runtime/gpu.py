@@ -73,11 +73,14 @@ class Executor(Compute):
         if initial["optimizer"] is None:
             self.publish(self.published)
         # 续训时发布版可能落后于学习器，图槽从实际发布权重初始化。
-        self.state_graphs = StateGraphs.create(
-            self.inference_model(self.published),
-            self.device,
-            max_graphs=config.max_graphs,
-        )
+        published_model = self.inference_model(self.published)
+        try:
+            self.state_graphs = StateGraphs.create(
+                published_model, self.device, max_graphs=config.max_graphs,
+            )
+        except RuntimeError as error:
+            if not self.fallback_graph(error):
+                raise
         if self.state_graphs is not None:
             self.bucket_version = self.published
         self.queued_requests = initial["stats"].get("inference_queue_requests", 0)

@@ -7,6 +7,7 @@ import torch
 
 from ..model import ModelConfig, Network
 from ..native import RELATION_WIDTH, STATE_WIDTH
+from ..native_pool import PackedInputs
 from ..runtime.state_graph import StateGraphs
 
 
@@ -91,6 +92,19 @@ def verify_replay(model, graphs):
     del guards, before
     torch.cuda.empty_cache()
     _compare(graphs.evaluate(tensors, middle), expected)
+    # 训练提交的是稀疏关系。复用写满的图桶，检查缩小三个维度后不会读到旧批数据。
+    b, n, m = 7, 56, 88
+    small = _inputs(device, (b, n, m))
+    relations = small[7].view(-1, RELATION_WIDTH)
+    indices = torch.arange(0, len(relations), 11, device=device)
+    packed = small[:7] + (small[7][..., :8].contiguous(), indices, relations[indices, 8:])
+    # 用同尺寸、独立补零的 Eager 作参照，避免不同矩阵形状的 BF16 归约次序影响判定。
+    padded = tuple(torch.zeros_like(x) for x in tensors)
+    for dst, src in zip(padded, PackedInputs.expand(packed), strict=True):
+        dst[tuple(slice(size) for size in src.shape)].copy_(src)
+    padded[1][b:, 0] = True
+    (entities, records), value, wdl = model.evaluate(*padded)
+    _compare(graphs.evaluate(packed, middle), ((entities[:b, :n], records[:b, :m]), value[:b], wdl[:b]))
     torch.cuda.synchronize(device)
 
 

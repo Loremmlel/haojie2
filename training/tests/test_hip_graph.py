@@ -1,20 +1,23 @@
 """HIP 图的启动验收与失败回退。"""
 
+from contextlib import nullcontext
 from dataclasses import asdict
 import json
 import os
 import subprocess
 import sys
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 
 from training.haojie.backends import hip_probe, pytorch, rocm
-from training.haojie.model import ModelConfig, Network
+from training.haojie.evaluation import FrozenNetworks
+from training.haojie.model import ModelConfig, Network, collate_states
 from training.haojie.runtime.presets import MODEL_28M_PRESET
 from training.haojie.runtime.state_graph import StateGraphs
-from training.tests.helpers import tiny_config
+from training.tests.helpers import empty_bundle, tiny_config, tiny_trainer_config
 
 
 class StartupTests(unittest.TestCase):
@@ -81,9 +84,51 @@ class StartupTests(unittest.TestCase):
 
 
 class ReplayTests(unittest.TestCase):
-    def test_legacy_hip_workspace_primes_both_matrix_paths(self):
-        from contextlib import nullcontext
+    @torch.inference_mode()
+    def test_new_shape_capture_failure_retries_current_batch_without_swallowing_device_faults(self):
+        model = Network(tiny_config()).eval()
+        runner = FrozenNetworks(tiny_trainer_config(), [model])
+        runner.runtime.update(backend="rocm", graph_mode="hip-graph", graph_probe="passed")
+        runner.graphs_enabled = True
+        slot = runner.frozen_graphs = Mock(model=model)
+        runner.frozen_version = 0
+        dense = collate_states([empty_bundle(8)], runner.device)
+        packed = dense[:7] + (dense[7][..., :8], torch.empty(0, dtype=torch.long), torch.empty(0, 8))
+        runner.packed_inputs = Mock()
+        runner.packed_inputs.pack.side_effect = lambda batch, compact: packed if compact else dense
+        desc = SimpleNamespace(version=0, n=8, m=0, graph_b=4, graph_n=8, graph_m=0,
+                               entities=8, records=0, pairs=64, boundaries=0)
+        batch = SimpleNamespace(count=1, slot=0, desc=desc, reply=Mock())
+        for reason in ("HIP error: illegal memory access during graph replay", "输入尺寸不正确"):
+            slot.evaluate.side_effect = RuntimeError(reason)
+            with self.assertRaisesRegex(RuntimeError, reason):
+                runner.infer(batch)
+            self.assertTrue(runner.graphs_enabled)
+        slot.evaluate.side_effect = RuntimeError("hipErrorStreamCaptureUnsupported")
+        with (
+            patch.object(torch.cuda, "stream", return_value=nullcontext()),
+            patch.object(torch.cuda, "is_current_stream_capturing", side_effect=[True, False]),
+            patch.object(torch.cuda, "synchronize") as sync,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "CaptureUnsupported"):
+                runner.infer(batch)
+            batch.reply.assert_not_called()
+            runner.infer(batch)
+            sync.assert_called_once_with(runner.device)
+        self.assertFalse(runner.graphs_enabled)
+        self.assertIsNone(runner.frozen_graphs)
+        self.assertEqual(runner.report()["graph_mode"], "eager")
+        self.assertIn("CaptureUnsupported", runner.report()["graph_fallback"])
+        runner.infer(batch)
+        self.assertEqual(batch.reply.call_count, 2)
+        (z, h), v, wdl = model.evaluate(*dense)
+        expected = torch.cat((v[:, None], wdl, z.flatten(1), h.flatten(1)), 1)
+        for reply in batch.reply.call_args_list:
+            actual, _, padded = reply.args
+            self.assertFalse(padded)
+            torch.testing.assert_close(torch.from_numpy(actual), expected, rtol=0, atol=0)
 
+    def test_legacy_hip_workspace_primes_both_matrix_paths(self):
         with (
             patch.object(torch.version, "hip", "7.2.3"),
             patch.object(torch.cuda, "get_allocator_backend", return_value="native"),
@@ -116,4 +161,4 @@ class ReplayTests(unittest.TestCase):
             self.skipTest("当前后端使用 Eager")
         hip_probe.verify_replay(model, graphs)
         self.assertEqual(graphs.captures, 4)
-        self.assertEqual(graphs.stats.counts["reuse"], 3)
+        self.assertEqual(graphs.stats.counts["reuse"], 4)

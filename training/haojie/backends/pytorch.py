@@ -5,6 +5,8 @@ import re
 
 import torch
 
+from ..runtime.memory_guard import cuda_fault
+
 
 def torch_version():
     match = re.match(r"(\d+)\.(\d+)", str(torch.__version__))
@@ -57,6 +59,24 @@ def runtime_info(device, config=None):
 
 def graph_mode(device, config=None):
     return runtime_info(device, config)["graph_mode"]
+
+
+def graph_fallback_reason(mode, device, error, stream):
+    """设备故障沿用原有保护。图接口不兼容时，确认捕获结束和同步成功后才允许重算。"""
+    if mode != "hip-graph" or cuda_fault(error):
+        return None
+    message = str(error).lower()
+    if "device-side assert" in message or not (
+        isinstance(error, (NotImplementedError, torch.cuda.OutOfMemoryError))
+        or "graph" in message or "captur" in message
+    ):
+        return None
+    if stream is not None:
+        with torch.cuda.stream(stream):
+            if torch.cuda.is_current_stream_capturing():
+                return None
+    torch.cuda.synchronize(device)
+    return f"HIP Graph 执行失败：{str(error)[:240]}"
 
 
 class WorkspacePool:
