@@ -198,7 +198,7 @@ pub fn prepare_end(s: &State, catalog: &Catalog) -> Result<Vec<crate::model::Car
             catalog,
         );
         let places = places.get_or_init(|| PlacementQuery::new(s));
-        if all_cells().any(|p| places.can_deploy(s, &ghost, p, catalog)) {
+        if places.deployment_cells(s, &ghost, catalog).next().is_some() {
             return Err(Failure::InvalidOwned(format!(
                 "请先部署{}，随从不能储存。",
                 catalog[&k].name

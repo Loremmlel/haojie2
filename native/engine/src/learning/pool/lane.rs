@@ -88,6 +88,7 @@ pub struct Lane {
     root_depth: Option<usize>,
     root_slow: Option<bool>,
     root_deep: Option<bool>,
+    root_critical: Option<bool>,
     root_step_limit: Option<usize>,
     root_teacher: Option<Value>,
     tree: Tree,
@@ -143,6 +144,7 @@ impl Lane {
             root_depth: restored["root_depth"].as_u64().map(|n| n as usize),
             root_slow: restored["root_slow"].as_bool(),
             root_deep: restored["root_deep"].as_bool(),
+            root_critical: None,
             root_step_limit: restored["root_step_limit"].as_u64().map(|n| n as usize),
             root_teacher: None,
             tree: serde_json::from_value(
@@ -194,7 +196,13 @@ impl Lane {
             && (self.game["opponent"] == "self" || self.game["learner"] == self.info.actor as u64)
     }
 
-    fn draw_budget(&self, cfg: super::Schedule, ticket: f64) -> (bool, bool) {
+    fn root_is_critical(&mut self) -> bool {
+        *self
+            .root_critical
+            .get_or_insert_with(|| critical(self.host.public_state(), &self.host.catalog))
+    }
+
+    fn draw_budget(&mut self, cfg: super::Schedule, ticket: f64) -> (bool, bool) {
         if ticket >= cfg.policy {
             return (false, false);
         }
@@ -202,7 +210,7 @@ impl Lane {
         let deep = ticket < cfg.deep
             || (ticket < cfg.deep * cfg.critical
                 && ((ticket < cfg.deep * (1. + cfg.critical) * 0.5 && self.opening())
-                    || critical(self.host.public_state(), &self.host.catalog)));
+                    || self.root_is_critical()));
         (true, deep)
     }
 
@@ -378,7 +386,7 @@ impl Lane {
                 .map(retention_key)
                 .collect::<Vec<_>>()
         });
-        let key_decision = critical(self.host.public_state(), &self.host.catalog);
+        let key_decision = self.root_is_critical();
         self.repetitions.push(self.host.repetition_key(0)?);
         let info = self.host.apply(&command)?;
         let key = serde_json::to_string(&command).map_err(|e| e.to_string())?;
@@ -488,6 +496,7 @@ impl Lane {
         self.root_depth = None;
         self.root_slow = None;
         self.root_deep = None;
+        self.root_critical = None;
         self.root_step_limit = None;
         self.root_teacher = None;
         self.root_version = None;

@@ -4,8 +4,9 @@ use crate::{
     model::{Catalog, Point, State, Winner},
     options::{array, text},
 };
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use serde_json::Value;
-use std::{collections::HashMap, sync::Arc};
+use std::sync::Arc;
 
 // 棋盘锚点与 1×1、2×2 足迹共 234 类。只缓存静态距离，射线、遮挡、攻击合法性仍查当前状态。
 const CELLS: usize = 117;
@@ -25,10 +26,38 @@ static DISTANCE: std::sync::LazyLock<Vec<[u8; SPANS]>> = std::sync::LazyLock::ne
         .collect()
 });
 
-fn footprint(t: &crate::geometry::Target) -> Option<usize> {
-    let size = t.unit.as_ref().map_or(1., |u| u.size);
-    (crate::geometry::inside(t.at) && (size == 1. || size == 2.))
-        .then(|| (size as usize - 1) * CELLS + (t.at.y as usize - 1) * 9 + t.at.x as usize - 1)
+fn footprint_at(at: Point, size: f64) -> Option<usize> {
+    (crate::geometry::inside(at) && (size == 1. || size == 2.))
+        .then(|| (size as usize - 1) * CELLS + (at.y as usize - 1) * 9 + at.x as usize - 1)
+}
+
+#[derive(Clone, Copy)]
+struct TargetRef<'a> {
+    id: &'a str,
+    owner: usize,
+    at: Point,
+    size: f64,
+    unit: Option<&'a crate::model::Unit>,
+    from_live_units: bool,
+}
+
+impl<'a> TargetRef<'a> {
+    fn footprint_iter(self) -> impl Iterator<Item = Point> {
+        crate::geometry::square_cells(self.size as usize, self.at)
+    }
+
+    fn to_target(self) -> crate::geometry::Target {
+        if let Some(unit) = self.unit {
+            crate::geometry::Target::from(unit)
+        } else {
+            crate::geometry::Target {
+                id: self.id.to_owned(),
+                owner: self.owner,
+                at: self.at,
+                unit: None,
+            }
+        }
+    }
 }
 
 #[test]
@@ -274,7 +303,14 @@ impl Encoder<'_> {
         row[127] = f32::from(effect.kind == "mark");
         self.push(row, "");
     }
-    fn unit(&mut self, u: &crate::model::Unit, parent: &str, order: usize, state: &State) {
+    fn unit(
+        &mut self,
+        u: &crate::model::Unit,
+        parent: &str,
+        order: usize,
+        state: &State,
+        live: Option<&crate::model::Unit>,
+    ) {
         let id = u.id.as_str();
         let extra = |key: &str| u.extra.get(key).unwrap_or(&Value::Null);
         let mut row = self.row(2., Some(u.owner), id, parent, order);
@@ -325,7 +361,7 @@ impl Encoder<'_> {
         for &(i, k) in UNIT_EXTRA {
             scalar(&mut row, i, number(extra(k)));
         }
-        if let Some(live) = state.unit(id) {
+        if let Some(live) = live {
             let stats = self.queries.attributes(state, live, self.catalog);
             for (i, n) in [
                 stats.attack,
@@ -415,10 +451,11 @@ fn detailed(
         kinds,
         queries,
         viewer,
-        rows: vec![[0.; STATE_WIDTH]],
-        identities: HashMap::new(),
-        indices: HashMap::new(),
+        rows: Vec::with_capacity(s.units.len() * 3 + 32),
+        identities: HashMap::default(),
+        indices: HashMap::default(),
     };
+    e.rows.push([0.; STATE_WIDTH]);
     for (i, n) in [
         s.ply,
         if s.active == viewer { 1. } else { -1. },
@@ -436,8 +473,8 @@ fn detailed(
     e.rows[0][116] = (s.ply / 256.) as f32;
     e.rows[0][117] = (s.ply.rem_euclid(16.) / 16.) as f32;
     for side in [viewer, 3 - viewer] {
-        let id = format!("base-{side}");
-        let mut row = e.row(1., Some(side), &id, "", side);
+        let id = crate::geometry::base_id(side);
+        let mut row = e.row(1., Some(side), id, "", side);
         for (i, v) in [s.bases[side], s.heads[side], s.bonus[side]]
             .into_iter()
             .enumerate()
@@ -446,16 +483,16 @@ fn detailed(
         }
         row[116] = (s.bases[side] / 300.) as f32;
         row[117] = f32::from(s.bases[side] == 300.);
-        e.push(row, &id);
+        e.push(row, id);
         for (i, eff) in s.base_effects[side].iter().enumerate() {
-            e.effect(eff, &id, i, s.ply);
+            e.effect(eff, id, i, s.ply);
         }
     }
     for (i, u) in s.units.iter().enumerate() {
         if u.traits.is_some() || u.ability_charges.is_some() {
             return Err("shrine-only unit in classic training".into());
         }
-        e.unit(u, "", i, s);
+        e.unit(u, "", i, s, Some(u));
     }
     for side in [viewer, 3 - viewer] {
         for (i, card) in s.hands[side].iter().enumerate() {
@@ -558,7 +595,7 @@ fn detailed(
         let parent = format!("reaction-{i}");
         row[3] = e.reference(&parent);
         e.push(row, "");
-        e.unit(&r.source, &parent, i, s);
+        e.unit(&r.source, &parent, i, s, s.unit(&r.source.id));
     }
     e.rows[0][9] = e.reference(s.transit_unit_id.as_deref().unwrap_or(""));
     Ok((e.rows, e.indices))
@@ -699,20 +736,24 @@ fn row_change(s: &State, c: &crate::model::Command, at: Point, catalog: &Catalog
     {
         return;
     }
-    let mut moved = s.fork();
-    let v = moved.unit_mut(&u.id).unwrap();
-    v.x = at.x;
-    v.y = at.y;
-    let before = crate::geometry::deployment_rows(s, u.owner);
-    let after = crate::geometry::deployment_rows(&moved, u.owner);
-    let gained = after
-        .iter()
-        .filter(|y| !before.contains(y))
-        .copied()
-        .collect::<Vec<_>>();
-    f[22] = gained.len() as f32;
-    f[23] = before.iter().filter(|y| !after.contains(y)).count() as f32;
-    if !gained.is_empty() {
+    // 直接基于已缓存的行计数推算移动后的部署行掩码，绝大多数移动无需 State::fork()。
+    let placement = s.units.placement();
+    let before_mask = placement.rows_mask()[u.owner];
+    let after_mask = placement.rows_after_move(u, at);
+    let gained_mask = after_mask & !before_mask;
+    let lost_mask = before_mask & !after_mask;
+    f[22] = gained_mask.count_ones() as f32;
+    f[23] = lost_mask.count_ones() as f32;
+    if gained_mask != 0
+        && s.hands[u.owner].iter().any(|card| {
+            let d = catalog.by_kind(&card.kind);
+            d.spell.is_none() && d.weapon.is_none() && !d.aura
+        })
+    {
+        let mut moved = s.fork();
+        let v = moved.unit_mut(&u.id).unwrap();
+        v.x = at.x;
+        v.y = at.y;
         f[24] = f32::from(s.hands[u.owner].iter().any(|card| {
             let d = catalog.by_kind(&card.kind);
             if d.spell.is_some() || d.weapon.is_some() || d.aura {
@@ -726,8 +767,9 @@ fn row_change(s: &State, c: &crate::model::Command, at: Point, catalog: &Catalog
                 "preview",
                 catalog,
             );
+            let span_mask = (1u16 << (ghost.size as usize)) - 1;
             crate::geometry::all_cells().any(|p| {
-                crate::geometry::cell_iter(&ghost, p).any(|q| gained.contains(&(q.y as usize)))
+                ((gained_mask >> (p.y as usize)) & span_mask) != 0
                     && crate::geometry::can_deploy(&moved, &ghost, p, catalog)
             })
         }));
@@ -837,18 +879,28 @@ impl Compact {
             .filter(|(i, r)| *i == 0 || [1., 2., 3.].contains(&r[0]))
             .map(|(i, _)| i)
             .collect();
-        let mut identities = HashMap::new();
+        let mut max_ident = 0usize;
         let mut mapping = vec![0; raw.len()];
         for (i, r) in entities.iter().enumerate() {
             mapping[*r] = i as i32;
-            // 跨实体引用优先指向在场实体；同 ID 的反应快照各有自己的附属记录。
-            if raw[*r][3] > 0. {
-                identities.entry(raw[*r][3] as usize).or_insert(i);
+            let id = raw[*r][3] as usize;
+            if id > max_ident {
+                max_ident = id;
             }
         }
-        let mut records = vec![];
-        let mut owners = vec![];
-        let mut record_ids = vec![];
+        // 用稠密数组按身份号直接下标查找，替换 SipHash HashMap。
+        let mut identities = vec![None; max_ident + 1];
+        for (i, r) in entities.iter().enumerate() {
+            // 跨实体引用优先指向在场实体；同 ID 的反应快照各有自己的附属记录。
+            let id = raw[*r][3] as usize;
+            if id > 0 && identities[id].is_none() {
+                identities[id] = Some(i);
+            }
+        }
+        let rec_cap = raw.len().saturating_sub(entities.len());
+        let mut records = Vec::with_capacity(rec_cap * STATE_WIDTH);
+        let mut owners = Vec::with_capacity(rec_cap);
+        let mut record_ids = Vec::with_capacity(rec_cap * 3);
         let scaled = |mut row: Row| {
             for v in &mut row[3..11] {
                 *v /= 256.;
@@ -870,33 +922,44 @@ impl Compact {
             }
         }
         let geometry_scope = timing::scope(Phase::Geometry);
-        let mut targets = vec![];
-        let mut units = vec![];
+        let mut targets: Vec<Option<TargetRef<'_>>> = Vec::with_capacity(entities.len());
+        let mut units = Vec::with_capacity(entities.len());
         let mut unit_index = 0;
+        let viewer = crate::runtime::viewer(public);
         for index in &entities {
             let row = &raw[*index];
             if row[0] == 1. {
-                let owner = if row[2] > 0. {
-                    crate::runtime::viewer(public)
-                } else {
-                    3 - crate::runtime::viewer(public)
-                };
-                targets.push(Some(crate::geometry::Target {
-                    id: format!("base-{owner}"),
+                let owner = if row[2] > 0. { viewer } else { 3 - viewer };
+                targets.push(Some(TargetRef {
+                    id: crate::geometry::base_id(owner),
                     owner,
                     at: crate::geometry::base_point(owner),
+                    size: 1.,
                     unit: None,
+                    from_live_units: false,
                 }));
                 units.push(None);
             } else if row[0] == 2. {
-                let unit = public.units.get(unit_index).or_else(|| {
-                    public
-                        .pending
-                        .get(unit_index - public.units.len())
-                        .map(|r| &r.source)
-                });
+                let (unit, from_live_units) = if let Some(u) = public.units.get(unit_index) {
+                    (Some(u), true)
+                } else {
+                    (
+                        public
+                            .pending
+                            .get(unit_index - public.units.len())
+                            .map(|r| &r.source),
+                        false,
+                    )
+                };
                 unit_index += 1;
-                targets.push(unit.map(crate::geometry::Target::from));
+                targets.push(unit.map(|u| TargetRef {
+                    id: u.id.as_str(),
+                    owner: u.owner,
+                    at: u.at(),
+                    size: u.size,
+                    unit: Some(u),
+                    from_live_units,
+                }));
                 units.push(unit);
             } else {
                 targets.push(None);
@@ -907,7 +970,7 @@ impl Compact {
         let (columns, channels) = (n, RELATION_WIDTH);
         let mut relations = vec![0.; n * columns * channels];
         // 把记录中的引用解析为真实实体下标。缺失的外部来源不指向全局槽。
-        let resolve = |id: f32| identities.get(&(id as usize)).copied();
+        let resolve = |id: f32| identities.get(id as usize).copied().flatten();
         let mut link = |a: Option<usize>, b: Option<usize>, channel: usize, amount: f32| {
             if let (Some(i), Some(j)) = (a, b) {
                 relations[(i * n + j) * channels + channel] += amount;
@@ -937,12 +1000,12 @@ impl Compact {
                 _ => {}
             }
         }
-        let mut known = std::collections::HashSet::new();
+        let mut known = HashSet::default();
         let duplicate = public
             .units
             .iter()
             .filter_map(|u| (!known.insert(u.id.as_str())).then_some(u.id.as_str()))
-            .collect::<std::collections::HashSet<_>>();
+            .collect::<HashSet<_>>();
         let can_act = public.version == 2
             && !public.winner.is_some_and(Winner::terminal)
             && public.pending.is_empty()
@@ -952,15 +1015,52 @@ impl Compact {
             && crate::movement::transit(public, catalog).is_none();
         let spans: Vec<_> = targets
             .iter()
-            .map(|target| target.as_ref().and_then(footprint))
+            .map(|target| target.and_then(|t| footprint_at(t.at, t.size)))
             .collect();
         let top: Vec<bool> = targets
             .iter()
             .map(|t| {
-                t.as_ref()
-                    .is_some_and(|t| crate::geometry::top_target(public, t, catalog))
+                t.is_some_and(|t| {
+                    let Some(u) = t.unit else {
+                        return true;
+                    };
+                    crate::geometry::top_unit_target(public, u, t.at, t.owner, t.id, catalog)
+                })
             })
             .collect();
+        // 外提与源无关的目标属性，避免在 O(N²) 关系循环内重复查重复 ID 与 public.unit。
+        let ordinary: Vec<bool> = targets
+            .iter()
+            .map(|t| {
+                t.and_then(|t| t.unit.map(|u| (t, u)))
+                    .is_some_and(|(t, target)| {
+                        !duplicate.contains(target.id.as_str())
+                            && !target.id.starts_with("base-")
+                            && (t.from_live_units
+                                || public
+                                    .unit(&target.id)
+                                    .is_none_or(|v| v.at() == target.at() && v.size == target.size))
+                    })
+            })
+            .collect();
+        // 预先按阵营构建两份敌方阻挡场，供所有非重复自有单位直接复用，避免 N 次全表扫描。
+        let mut blocked_by_owner = [[false; 117]; 3];
+        for v in public.pieces() {
+            let side = v.side();
+            for p in crate::geometry::cell_iter(v, v.at()) {
+                if crate::geometry::inside(p) {
+                    let cell = (p.y as usize - 1) * 9 + p.x as usize - 1;
+                    if side != 1 {
+                        blocked_by_owner[1][cell] = true;
+                    }
+                    if side != 2 {
+                        blocked_by_owner[2][cell] = true;
+                    }
+                }
+            }
+        }
+        let sides: Vec<f32> = entities.iter().map(|&idx| raw[idx][2]).collect();
+        let groups: Vec<f32> = entities.iter().map(|&idx| raw[idx][7]).collect();
         let mut attacks = Vec::with_capacity(n);
         for i in 0..n {
             let attributes = units[i].map(|u| queries.attributes(public, u, catalog));
@@ -972,16 +1072,29 @@ impl Compact {
                         && crate::combat::attacks_left(stats)
                         && crate::combat::cannon_ready(u, catalog)
                 });
+            let side_i = sides[i];
+            let group_i = groups[i];
+            let from_ref = targets[i];
+            let unit_i = units[i];
+            let piercing_i = unit_i.is_some_and(|u| u.piercing());
+            let can_reuse_blocked = unit_i.is_some_and(|u| {
+                !piercing_i
+                    && from_ref.is_some_and(|target| target.from_live_units)
+                    && (u.owner == 1 || u.owner == 2)
+                    && u.side() == u.owner
+                    && !duplicate.contains(u.id.as_str())
+            });
+            let healing_unit = unit_i.is_some_and(|u| crate::combat::healing_attack(u, catalog));
+            let has_9_active = unit_i.is_some_and(|u| !u.silenced && u.has("9"));
+            let has_u28 = unit_i.is_some_and(|u| u.weapon("u28"));
             let occupied = std::cell::OnceCell::new();
             let empty = std::cell::OnceCell::new();
             for j in 0..columns {
                 let row =
                     &mut relations[(i * columns + j) * channels..(i * columns + j + 1) * channels];
-                let side = raw[entities[i]][2];
-                row[6] = u8::from(side != 0. && side == raw[entities[j]][2]) as f32;
-                let group = raw[entities[i]][7];
-                row[14] = f32::from(i != j && group > 0. && group == raw[entities[j]][7]);
-                if let (Some(from), Some(to)) = (&targets[i], &targets[j]) {
+                row[6] = u8::from(side_i != 0. && side_i == sides[j]) as f32;
+                row[14] = f32::from(i != j && group_i > 0. && group_i == groups[j]);
+                if let (Some(from), Some(to)) = (from_ref, targets[j]) {
                     row[0] = ((to.at.x - from.at.x) / 9.) as f32;
                     row[1] = ((to.at.y - from.at.y) / 13.) as f32;
                     let distance = if let (Some(a), Some(b)) = (spans[i], spans[j]) {
@@ -995,38 +1108,38 @@ impl Compact {
                             .fold(f64::INFINITY, f64::min)
                     };
                     row[2] = (distance / 22.) as f32;
-                    if let (Some(unit), Some(stats)) = (units[i], &attributes) {
+                    if let (Some(unit), Some(stats)) = (unit_i, &attributes) {
                         let range = stats.range;
                         row[3] = (range / 100.) as f32;
                         if i != j && distance <= range {
-                            // 基地及同 ID 的异位反应快照需按目标排除整枚实体，沿用精确路径。
-                            let ordinary = to.unit.as_ref().is_some_and(|target| {
-                                !duplicate.contains(target.id.as_str())
-                                    && !target.id.starts_with("base-")
-                                    && public.unit(&target.id).is_none_or(|v| {
-                                        v.at() == target.at() && v.size == target.size
-                                    })
-                            });
-                            let reachable = if ordinary {
+                            let is_ordinary = ordinary[j];
+                            let mut to_owned = None;
+                            let reachable = if is_ordinary {
                                 let field = occupied.get_or_init(|| {
-                                    crate::geometry::PointAttackQuery::for_source(
-                                        public,
-                                        unit,
-                                        range,
-                                        unit.piercing(),
-                                    )
+                                    if can_reuse_blocked {
+                                        crate::geometry::PointAttackQuery::from_blocked(
+                                            &blocked_by_owner[unit.owner],
+                                            unit,
+                                            range,
+                                        )
+                                    } else {
+                                        crate::geometry::PointAttackQuery::for_source(
+                                            public, unit, range, piercing_i,
+                                        )
+                                    }
                                 });
                                 to.footprint_iter().any(|p| field.has(p))
                             } else {
+                                let target = to_owned.get_or_insert_with(|| to.to_target());
                                 queries
                                     .attacks
-                                    .path(public, unit, to, range, None, unit.piercing())
+                                    .path(public, unit, target, range, None, piercing_i)
                                     .is_some()
                             };
                             row[4] = u8::from(reachable) as f32;
                             row[5] = u8::from(
                                 !reachable
-                                    && if ordinary {
+                                    && if is_ordinary {
                                         let field = empty.get_or_init(|| {
                                             crate::geometry::PointAttackQuery::for_source(
                                                 public, unit, range, true,
@@ -1034,42 +1147,40 @@ impl Compact {
                                         });
                                         to.footprint_iter().any(|p| field.has(p))
                                     } else {
+                                        let target = to_owned.get_or_insert_with(|| to.to_target());
                                         crate::geometry::attack_path(
-                                            public, unit, to, range, None, true,
+                                            public, unit, target, range, None, true,
                                         )
                                         .is_some()
                                     },
                             ) as f32;
                             if ready {
-                                let ally =
-                                    to.unit.as_ref().map_or(to.owner, |v| v.side()) == unit.owner;
-                                let healing = stats.attack < 0.0
-                                    || (ally && crate::combat::healing_attack(unit, catalog));
+                                let ally = to.unit.map_or(to.owner, |v| v.side()) == unit.owner;
+                                let healing = stats.attack < 0.0 || (ally && healing_unit);
                                 if (to.unit.is_none() && (healing || ally))
                                     || (ally
                                         && !healing
-                                        && to.unit.as_ref().is_some_and(|v| {
+                                        && to.unit.is_some_and(|v| {
                                             !catalog.traits.friendly(unit, v, catalog)
                                         }))
                                     || (to.id == unit.id && !healing)
                                     || !(top[j]
                                         || (to.id == unit.id && healing)
-                                        || (unit.piercing()
-                                            && to.unit.as_ref().is_some_and(|v| {
+                                        || (piercing_i
+                                            && to.unit.is_some_and(|v| {
                                                 catalog.by_kind(&v.kind).landmark.is_some()
                                             })))
-                                    || (!unit.silenced
-                                        && unit.has("9")
-                                        && unit.attacked.contains(&to.id))
+                                    || (has_9_active && unit.attacked.iter().any(|id| id == to.id))
                                 {
                                     continue;
                                 }
-                                let legal = if unit.piercing() && (ally || healing) {
+                                let legal = if piercing_i && (ally || healing) {
+                                    let target = to_owned.get_or_insert_with(|| to.to_target());
                                     queries
                                         .attacks
-                                        .path(public, unit, to, range, None, false)
+                                        .path(public, unit, target, range, None, false)
                                         .is_some()
-                                } else if unit.piercing() && !unit.weapon("u28") {
+                                } else if piercing_i && !has_u28 {
                                     from.footprint_iter().any(|p| {
                                         to.footprint_iter().any(|q| {
                                             (p.x == q.x || p.y == q.y)
@@ -1109,16 +1220,49 @@ impl Compact {
             bundle,
         ))
     }
+    #[cfg(test)]
     pub fn options(
         &self,
         catalog: &Catalog,
         view: &crate::runtime::PublicPosition,
         front: &super::decoder::Choices,
     ) -> Result<Options, String> {
+        self.options_iter(
+            catalog,
+            view,
+            front.commands.len(),
+            front.stage,
+            front.focus,
+            front.commands.iter().zip(front.leaves.iter().copied()),
+        )
+    }
+
+    pub(super) fn options_expanded(
+        &self,
+        catalog: &Catalog,
+        view: &crate::runtime::PublicPosition,
+        expanded: &super::decoder::Expanded<'_>,
+    ) -> Result<Options, String> {
+        self.options_iter(
+            catalog,
+            view,
+            expanded.children.len(),
+            expanded.stage,
+            expanded.focus,
+            expanded.options(),
+        )
+    }
+
+    fn options_iter<'a>(
+        &self,
+        catalog: &Catalog,
+        view: &crate::runtime::PublicPosition,
+        count: usize,
+        stage: usize,
+        focus: &'static str,
+        items: impl Iterator<Item = (&'a crate::model::Command, bool)>,
+    ) -> Result<Options, String> {
         let _scope = timing::scope(Phase::OptionEncoding);
-        let commands = &front.commands;
-        let stage = front.stage;
-        let focus = front.focus;
         let s = view.position();
         let index = |id: Option<&str>| {
             id.and_then(|s| self.indices.get(s))
@@ -1126,10 +1270,10 @@ impl Compact {
         };
         let kind =
             |k: &crate::model::Kind| self.kinds.get(k.key_ref().as_ref()).copied().unwrap_or(0);
-        let mut features = Vec::with_capacity(commands.len() * ACTION_FEATURES);
-        let mut ids = Vec::with_capacity(commands.len() * ACTION_IDS);
+        let mut features = Vec::with_capacity(count * ACTION_FEATURES);
+        let mut ids = Vec::with_capacity(count * ACTION_IDS);
         let mut paths = vec![];
-        for (j, c) in commands.iter().enumerate() {
+        for (j, (c, is_leaf)) in items.enumerate() {
             let mut f = [0.; ACTION_FEATURES];
             f[0] = c.charge.map_or(-1., |v| f32::from(u8::from(v)));
             f[1] = c.ultimate.map_or(-1., |v| f32::from(u8::from(v)));
@@ -1151,6 +1295,16 @@ impl Compact {
                     f[26] = at.x as f32 / 13.;
                     f[27] = at.y as f32 / 13.;
                     f[28] = 1.;
+                    // 用 117 格位掩码记录前置路径点，避免对每个单位线性重扫整条路径。
+                    let mut prior_mask = 0u128;
+                    let mut outside_prior = false;
+                    for &p in &path[..path.len() - 1] {
+                        if crate::geometry::inside(p) {
+                            prior_mask |= 1u128 << ((p.y as usize - 1) * 9 + p.x as usize - 1);
+                        } else {
+                            outside_prior = true;
+                        }
+                    }
                     // 延伸到同一枚大体型的第二格不会再次命中。
                     for u in &s.units {
                         if u.side() == view.viewer || !crate::geometry::covers(u, *at) {
@@ -1159,10 +1313,19 @@ impl Compact {
                         if u.side() == 0 {
                             f[29] += 0.25;
                         }
-                        if !path[..path.len() - 1]
-                            .iter()
-                            .any(|&p| crate::geometry::covers(u, p))
-                        {
+                        let visited = if !outside_prior && crate::geometry::inside(u.at()) {
+                            crate::geometry::cell_iter(u, u.at()).any(|p| {
+                                crate::geometry::inside(p)
+                                    && (prior_mask
+                                        & (1u128 << ((p.y as usize - 1) * 9 + p.x as usize - 1)))
+                                        != 0
+                            })
+                        } else {
+                            path[..path.len() - 1]
+                                .iter()
+                                .any(|&p| crate::geometry::covers(u, p))
+                        };
+                        if !visited {
                             f[30] += 1.;
                         }
                     }
@@ -1172,15 +1335,23 @@ impl Compact {
                 }
             }
             let source = c.unit_id.as_deref().or(c.card_id.as_deref());
-            f[11] = f32::from(front.leaves[j]);
-            let target = c
-                .target_id
-                .as_deref()
-                .and_then(|id| crate::geometry::find_target(s, id));
+            f[11] = f32::from(is_leaf);
+            // 直接借用查找目标坐标与血量，省去每条候选命令克隆 Target 与 Unit。
+            let target_info = c.target_id.as_deref().and_then(|id| {
+                if let Some(u) = s.unit(id) {
+                    Some((u.at(), u.owner, u.hp, true))
+                } else {
+                    match id {
+                        "base-1" => Some((crate::geometry::base_point(1), 1, s.bases[1], false)),
+                        "base-2" => Some((crate::geometry::base_point(2), 2, s.bases[2], false)),
+                        _ => None,
+                    }
+                }
+            });
             if let Some(at) =
                 c.x.zip(c.y)
                     .map(|(x, y)| Point { x, y })
-                    .or_else(|| target.as_ref().map(|t| t.at))
+                    .or_else(|| target_info.map(|t| t.0))
             {
                 for (i, side) in [view.viewer, 3 - view.viewer].into_iter().enumerate() {
                     f[12 + i] = (crate::geometry::distance(at, crate::geometry::base_point(side))
@@ -1191,9 +1362,8 @@ impl Compact {
                 spatial_features(s, view.viewer, c, catalog, &mut f);
             }
             if c.kind == "attack"
-                && let Some(t) = &target
+                && let Some((_, t_owner, hp, is_unit)) = target_info
             {
-                let hp = t.unit.as_ref().map_or_else(|| s.bases[t.owner], |u| u.hp);
                 // 只提示面板差值，不预言随机伤害、免疫和连锁结算。
                 let attack = usize::try_from(index(source))
                     .ok()
@@ -1203,7 +1373,7 @@ impl Compact {
                 let margin = attack - hp;
                 f[16] = (margin.clamp(-128., 128.) / 128.) as f32;
                 f[17] = f32::from(margin >= 0.);
-                f[18] = f32::from(t.unit.is_none() && t.owner != view.viewer);
+                f[18] = f32::from(!is_unit && t_owner != view.viewer);
             }
             features.extend(f);
             let selected = match focus {
@@ -1224,10 +1394,14 @@ impl Compact {
             ids.extend([
                 category(&c.kind, COMMANDS) as i32,
                 c.ability.as_ref().map_or(0, kind),
-                catalog
-                    .recipes
-                    .iter()
-                    .position(|r| r["id"].as_str() == c.recipe_id.as_deref())
+                c.recipe_id
+                    .as_deref()
+                    .and_then(|rid| {
+                        catalog
+                            .recipes
+                            .iter()
+                            .position(|r| r["id"].as_str() == Some(rid))
+                    })
                     .map_or(0, |i| i as i32 + 1),
                 category(c.mode.as_deref().unwrap_or(""), MODES) as i32,
                 category(

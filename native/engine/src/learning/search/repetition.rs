@@ -78,6 +78,7 @@ pub(crate) struct DeathProjection {
     source: Weak<Vec<Rc<Value>>>,
     ply: f64,
     bytes: Vec<u8>,
+    scratch: Vec<u8>,
 }
 
 impl DeathProjection {
@@ -160,9 +161,13 @@ pub(crate) fn repetition_key(view: &PublicPosition, deaths: &mut DeathProjection
         let offset = state.unit(&m.source_id).map_or(0., |u| u.offset);
         m.due = remaining(m.due, ply + offset);
     }
-    // 仅复用重复键的字段字节，仍完整拼回旧格式并一次性送入两个摘要。
-    let bytes = public.repetition_bytes(&relevant_turns, deaths.project(state));
-    repetition_digest(&bytes)
+    // 复用暂存字节缓冲，避免每次提交重复分配整份状态字节流。
+    let mut scratch = std::mem::take(&mut deaths.scratch);
+    scratch.clear();
+    public.write_repetition_into(&mut scratch, &relevant_turns, deaths.project(state));
+    let digest = repetition_digest(&scratch);
+    deaths.scratch = scratch;
+    digest
 }
 
 #[test]

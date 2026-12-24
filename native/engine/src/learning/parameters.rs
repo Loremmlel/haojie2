@@ -275,16 +275,33 @@ pub(super) fn expand(
             }
         }
         "target" => {
-            for t in geometry::targets(s) {
-                if step.unit_only && t.unit.is_none() {
-                    continue;
-                }
-                let side = t.unit.as_ref().map_or(t.owner, |u| u.side());
-                if (step.relation == "friend" && side != actor)
-                    || (step.relation == "enemy" && side == actor)
-                {
-                    continue;
-                }
+            // 先按阵营和普通攻击的距离下界筛选，再构造目标。保留棋子、地标、基地的原顺序。
+            let attack = c
+                .unit_id
+                .as_deref()
+                .filter(|_| c.kind == "attack" && c.path.is_none())
+                .and_then(|id| s.unit(id))
+                .map(|u| (u, queries.attributes(s, u, catalog).range));
+            let eligible = |side, at: Point, size| {
+                (step.relation != "friend" || side == actor)
+                    && (step.relation != "enemy" || side != actor)
+                    && attack.is_none_or(|(u, limit)| {
+                        geometry::within_attack_distance(u, geometry::square_cells(size, at), limit)
+                    })
+            };
+            let pieces = s
+                .pieces()
+                .filter(|v| eligible(v.side(), v.at(), v.size as usize))
+                .map(geometry::Target::from);
+            let bases = (1..=2)
+                .filter(|&owner| !step.unit_only && eligible(owner, geometry::base_point(owner), 1))
+                .map(|owner| geometry::Target {
+                    id: geometry::base_id(owner).into(),
+                    owner,
+                    at: geometry::base_point(owner),
+                    unit: None,
+                });
+            for t in pieces.chain(bases) {
                 if !skill_target(s, c, &action.id, &t, catalog, queries) {
                     continue;
                 }

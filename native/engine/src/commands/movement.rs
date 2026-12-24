@@ -363,13 +363,42 @@ pub fn move_contains(
         check_step(s, source, to, catalog, Some(query))?;
         return Ok(!source.runner);
     }
+    // 普通一步尚未建场时，只需检查相邻终点。直线三格仍须检查整条路径。
+    let straight = u.has("13") && !u.silenced;
+    if !straight && source.limit > 0. && source.field.get().is_none() && distance(u.at(), to) == 1.
+    {
+        ensure(query.can_place(s, u, to, catalog), INVALID_MOVE)?;
+        return Ok(true);
+    }
     let field = source.field.get_or_init(|| {
-        crate::geometry::MovementField::new(u, source.limit, u.has("13") && !u.silenced, |at| {
+        crate::geometry::MovementField::new(u, source.limit, straight, |at| {
             query.can_place(s, u, at, catalog)
         })
     });
     ensure(field.has(to), INVALID_MOVE)?;
     Ok(true)
+}
+
+/// 与可达场按步扩展的上限一致，按原行序筛选候选，实际合法性仍由 move_contains 判定。
+pub(super) fn move_candidates(source: &MoveSource) -> impl Iterator<Item = Point> + use<> {
+    let u = &source.unit;
+    let radius = if source.runner || u.size > 1. {
+        1
+    } else if u.has("13") && !u.silenced {
+        3
+    } else {
+        source.limit.ceil().clamp(0., 22.) as i32
+    };
+    let (x0, y0) = (u.x as i32, u.y as i32);
+    ((y0 - radius).max(1)..=(y0 + radius).min(13)).flat_map(move |y| {
+        let dx = radius - (y - y0).abs();
+        ((x0 - dx).max(1)..=(x0 + dx).min(9))
+            .filter(move |&x| (x, y) != (x0, y0))
+            .map(move |x| Point {
+                x: x as f64,
+                y: y as f64,
+            })
+    })
 }
 pub fn prepare_move(s: &State, c: &Command, catalog: &Catalog) -> Result<Prepared, Failure> {
     let u = actor(s, c, catalog)?.fork();
@@ -535,6 +564,48 @@ pub fn apply(previous: &State, c: &Command, catalog: &Catalog) -> Result<State, 
 mod tests {
     use super::*;
     use crate::runtime::{place_unit, play_state};
+
+    #[test]
+    fn bounded_moves_match_the_full_field_in_row_order() {
+        for (kind, size, limit) in [
+            ("1", 1., 0.5),
+            ("1", 1., 2.5),
+            ("13", 1., 1.),
+            ("1", 2., 2.),
+            ("u12p", 1., 5.),
+        ] {
+            let (catalog, mut s) = play_state(713);
+            place_unit(&mut s, kind, 1, 2., 3., "a", &catalog).size = size;
+            place_unit(&mut s, "1", 2, 2., 2., "b", &catalog);
+            let u = s.unit("a").unwrap();
+            let q = s.units.placement();
+            let source = MoveSource {
+                unit: u.fork(),
+                starting: true,
+                charge: None,
+                moves: 2.,
+                runner: u.runner(),
+                limit,
+                field: Default::default(),
+            };
+            let field = crate::geometry::MovementField::new(u, limit, u.has("13"), |p| {
+                q.can_place(&s, u, p, &catalog)
+            });
+            let expected: Vec<_> = crate::geometry::all_cells()
+                .filter(|&p| {
+                    if source.runner || size > 1. {
+                        check_step(&s, &source, p, &catalog, Some(q)).is_ok()
+                    } else {
+                        field.has(p)
+                    }
+                })
+                .collect();
+            let actual: Vec<_> = move_candidates(&source)
+                .filter(|&p| move_contains(&s, &source, p, &catalog, q).is_ok())
+                .collect();
+            assert_eq!(actual, expected, "{kind} {size} {limit}");
+        }
+    }
 
     #[test]
     fn runner_transit_survives_serialization_order_and_inactive_mode() {

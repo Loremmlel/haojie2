@@ -247,8 +247,8 @@ fn only_graph_nodes_outlive_terminal_cycle_and_transposition_samples() {
             cycle: false,
             start: 0,
         },
-        live: HashMap::from([(0, 0)]),
-        retained: HashMap::new(),
+        live: [(0, 0)].into_iter().collect(),
+        retained: HashMap::default(),
         next: 1,
         shared_is_cycle: false,
     };

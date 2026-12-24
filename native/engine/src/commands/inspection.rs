@@ -29,10 +29,11 @@ pub struct Queries {
 
 impl Queries {
     pub fn attributes(&mut self, s: &State, u: &Unit, catalog: &Catalog) -> Rc<Stats> {
+        let attacks = &mut self.attacks;
         Rc::clone(
-            self.attributes
-                .entry(u as *const Unit)
-                .or_insert_with(|| Rc::new(crate::stats::stats(s, u, catalog))),
+            self.attributes.entry(u as *const Unit).or_insert_with(|| {
+                Rc::new(crate::stats::stats_with_attacks(s, u, catalog, attacks))
+            }),
         )
     }
     fn stage(&self, s: &State, c: &Command, catalog: &Catalog) -> Result<(), Failure> {
@@ -70,7 +71,7 @@ impl Queries {
             })
             .as_ref()
             .map_err(Clone::clone)?;
-        Ok(geometry::all_cells().filter(move |&at| query.can_deploy(s, ghost, at, catalog)))
+        Ok(query.deployment_cells(s, ghost, catalog))
     }
 
     /// 与 TS points 共用来源和精确落点判定；false 表示冲撞仍须完整预检。
@@ -130,7 +131,7 @@ impl Queries {
             .as_ref()
             .map_err(Clone::clone)?;
         let mut points = vec![];
-        for at in geometry::all_cells() {
+        for at in movement::move_candidates(source) {
             match movement::move_contains(s, source, at, catalog, query) {
                 Ok(complete) => points.push((at, complete)),
                 Err(Failure::Invalid(_) | Failure::InvalidOwned(_)) => {}
@@ -199,18 +200,23 @@ impl Queries {
             }
             "attack" => {
                 let raw_attributes = &mut self.attributes;
-                let (u, attributes) =
-                    self.attackers
-                        .entry(c.unit_id.clone())
-                        .or_insert_with(|| {
-                            combat::projected_attacker(s, c, catalog, |raw| {
-                                Rc::clone(raw_attributes.entry(raw as *const Unit).or_insert_with(
-                                    || Rc::new(crate::stats::stats(s, raw, catalog)),
-                                ))
-                            })
+                let attacks = &mut self.attacks;
+                let (u, attributes) = self
+                    .attackers
+                    .entry(c.unit_id.clone())
+                    .or_insert_with(|| {
+                        combat::projected_attacker(s, c, catalog, |raw| {
+                            Rc::clone(raw_attributes.entry(raw as *const Unit).or_insert_with(
+                                || {
+                                    Rc::new(crate::stats::stats_with_attacks(
+                                        s, raw, catalog, attacks,
+                                    ))
+                                },
+                            ))
                         })
-                        .as_ref()
-                        .map_err(Clone::clone)?;
+                    })
+                    .as_ref()
+                    .map_err(Clone::clone)?;
                 // 同批预检复用模式选择原时点的属性；正式结算和连锁攻击仍按自身状态计算。
                 let Some(prepared) = combat::prepare_inspection(
                     s,
