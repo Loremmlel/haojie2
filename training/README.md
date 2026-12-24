@@ -4,6 +4,12 @@
 
 ## 魔搭 A10 和 MI300X
 
+**从 CPU 实例开始**。在 `/mnt/workspace/haojie2` 切到 `colab` 分支，打开[魔搭环境准备笔记本](colab/modelscope.ipynb)，选现有 Python 3.11 或更高版本的内核，点击「全部运行」。它会准备 Python 3.12、Rust 和原生训练库。换到 GPU 实例后确认工作区可见，再运行一次，复用镜像的 PyTorch 并验证 BF16。最后一个单元格只打印训练台启动命令。
+
+如需续训，将自己用 `export-run` 导出的交接包上传为 `/mnt/workspace/transfer.zip`，将笔记本的 `IMPORT_RUN` 改为 `True`。默认导入到 `/mnt/workspace/haojie-runs/selfplay`，保留已有存档和当前代码。训练台命令使用 `/tmp/haojie-runs` 作为实例工作目录，异步备份到 `/mnt/workspace/haojie-runs`。确认最新保存点已同步再停止实例。
+
+### 手动准备
+
 在所选 GPU 镜像的终端中进入源码根目录。建议直接使用镜像提供的 Python 3.12 环境。先确认安装了 [rustup](https://rustup.rs/) 和系统链接器，再执行以下命令。仓库的 `rust-toolchain.toml` 会选择 Rust 版本。
 
 ```bash

@@ -915,6 +915,7 @@ class StorageTests(unittest.TestCase):
                 )
                 self.assertNotIn("training/haojie/legacy_model.py", z.namelist())
                 self.assertIn("training/haojie/model.py", z.namelist())
+                self.assertIn("training/colab/modelscope.ipynb", z.namelist())
 
     def test_old_queued_roots_keep_saved_depth_when_resuming_with_new_budget(self):
         with tempfile.TemporaryDirectory() as root:

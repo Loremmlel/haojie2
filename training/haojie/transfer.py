@@ -33,6 +33,7 @@ def export_run(directory, output):
             "training/requirements.txt",
             "training/haojie/web/index.html",
             "training/colab/continue.ipynb",
+            "training/colab/modelscope.ipynb",
             "training/colab/launch.py",
             "rust-toolchain.toml",
             "training/README.md",
