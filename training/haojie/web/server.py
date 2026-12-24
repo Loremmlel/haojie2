@@ -4,6 +4,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import re
 import signal
 import socket
 from urllib.parse import urlsplit, parse_qs
@@ -11,6 +12,21 @@ from urllib.parse import urlsplit, parse_qs
 from ..runtime.config import TRAINING_VERSION
 from .controller import Controller
 from .settings import defaults, schema
+
+# 仅放行 Google Colab 内核端口代理（google.colab.kernel.proxyPort）生成的 HTTPS 来源。
+COLAB_PROXY_ORIGIN = re.compile(
+    r"^https://[a-z0-9-]+(?:\.[a-z0-9-]+)*\.colab\.googleusercontent\.com(?::\d+)?$"
+)
+
+
+def _allowed_control_origin(host, origin, port, *, colab_proxy):
+    local_hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
+    if host in local_hosts and origin in (None, "http://" + host):
+        return True
+    if colab_proxy and origin and COLAB_PROXY_ORIGIN.fullmatch(origin):
+        proxy_host = urlsplit(origin).netloc
+        return host in local_hosts or host == proxy_host
+    return False
 
 
 class LocalServer(ThreadingHTTPServer):
@@ -22,7 +38,13 @@ class LocalServer(ThreadingHTTPServer):
         super().server_bind()
 
 
-def server(controller, port):
+def server(controller, port, *, colab_proxy=False):
+    frame_ancestors = (
+        "frame-ancestors 'self' https://colab.research.google.com https://*.googleusercontent.com"
+        if colab_proxy
+        else "frame-ancestors 'none'"
+    )
+
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *_):
             pass
@@ -42,7 +64,7 @@ def server(controller, port):
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header(
                 "Content-Security-Policy",
-                "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'",
+                f"default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; {frame_ancestors}",
             )
             self.end_headers()
             self.wfile.write(data)
@@ -60,10 +82,15 @@ def server(controller, port):
                     since = int(parse_qs(url.query).get("since", [0])[0])
                     self.reply(200, controller.snapshot(since))
                 elif url.path == "/api/schema":
+                    schema_defaults = (
+                        controller.default_config()
+                        if hasattr(controller, "default_config")
+                        else defaults()
+                    )
                     self.reply(
                         200,
                         dict(
-                            defaults=defaults(),
+                            defaults=schema_defaults,
                             training_version=TRAINING_VERSION,
                             fields=schema(),
                         ),
@@ -76,13 +103,10 @@ def server(controller, port):
         def do_POST(self):
             host = self.headers.get("Host", "")
             origin = self.headers.get("Origin")
-            allowed = {
-                f"127.0.0.1:{self.server.server_port}",
-                f"localhost:{self.server.server_port}",
-            }
             if (
-                host not in allowed
-                or origin not in (None, "http://" + host)
+                not _allowed_control_origin(
+                    host, origin, self.server.server_port, colab_proxy=colab_proxy
+                )
                 or self.headers.get("X-Haojie-Control") != "1"
             ):
                 self.reply(403, {"error": "控制请求须来自本机控制台"})
@@ -105,16 +129,32 @@ def server(controller, port):
     return LocalServer(("127.0.0.1", port), Handler)
 
 
-def serve(root, port):
-    controller = Controller(root)
-    http = server(controller, port)
+def serve(
+    root,
+    port,
+    *,
+    colab_proxy=False,
+    backup_root=None,
+    backup_interval=30.0,
+    default_overrides=None,
+):
+    controller = Controller(
+        root,
+        default_overrides=default_overrides,
+        backup_root=backup_root,
+        backup_interval=backup_interval,
+    )
+    http = server(controller, port, colab_proxy=colab_proxy)
 
     def interrupt(*_):
         raise KeyboardInterrupt
 
     signal.signal(signal.SIGTERM, interrupt)
+    suffix = "  ·  Colab代理已启用" if colab_proxy else ""
+    if controller.backup_root is not None:
+        suffix += f"  ·  异步备份 {controller.backup_root}"
     print(
-        f"浩劫训练台：http://127.0.0.1:{http.server_port}  ·  {controller.root}",
+        f"浩劫训练台：http://127.0.0.1:{http.server_port}  ·  {controller.root}{suffix}",
         flush=True,
     )
     try:

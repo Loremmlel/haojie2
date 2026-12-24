@@ -3,6 +3,7 @@
 from dataclasses import asdict
 import io
 import json
+from pathlib import Path
 from unittest.mock import Mock, patch
 import tempfile
 import threading
@@ -297,6 +298,134 @@ class WebTests(unittest.TestCase):
                 self.assertEqual(snap["stats"], {})
                 self.assertEqual(snap["history"], [])
             finally:
+                control.close()
+
+    def test_colab_proxy_origin_whitelist_and_csp(self):
+        colab_origin = "https://abc123-8765.colab.googleusercontent.com"
+        payload = json.dumps(
+            {"action": "start", "name": "../escape", "revision": 0, "session": "bad"}
+        ).encode()
+        with tempfile.TemporaryDirectory() as directory:
+            # 默认未启用 colab_proxy 时，拒绝所有非本机 Origin 且禁止 iframe。
+            control = Controller(directory)
+            http = server(control, 0)
+            thread = threading.Thread(target=http.serve_forever)
+            thread.start()
+            url = f"http://127.0.0.1:{http.server_port}"
+            try:
+                with urlopen(url + "/") as resp:
+                    self.assertIn("frame-ancestors 'none'", resp.headers["Content-Security-Policy"])
+                req = Request(
+                    url + "/api/control",
+                    data=payload,
+                    headers={
+                        "Content-Type": "application/json",
+                        "X-Haojie-Control": "1",
+                        "Origin": colab_origin,
+                    },
+                )
+                with self.assertRaises(HTTPError) as err:
+                    urlopen(req)
+                self.assertEqual(err.exception.code, 403)
+            finally:
+                http.shutdown()
+                http.server_close()
+                thread.join()
+                control.close()
+
+            # 启用 colab_proxy 后，仅放行严格匹配 *.colab.googleusercontent.com 的 HTTPS Origin。
+            control = Controller(directory)
+            http = server(control, 0, colab_proxy=True)
+            thread = threading.Thread(target=http.serve_forever)
+            thread.start()
+            url = f"http://127.0.0.1:{http.server_port}"
+            try:
+                with urlopen(url + "/") as resp:
+                    self.assertIn(
+                        "https://colab.research.google.com",
+                        resp.headers["Content-Security-Policy"],
+                    )
+                for origin, host, header, expected in (
+                    (colab_origin, None, "1", 400),
+                    (colab_origin, "abc123-8765.colab.googleusercontent.com", "1", 400),
+                    (colab_origin, None, "0", 403),
+                    ("http://abc123-8765.colab.googleusercontent.com", None, "1", 403),
+                    ("https://abc.colab.googleusercontent.com.evil.test", None, "1", 403),
+                    ("https://untrusted.invalid", None, "1", 403),
+                ):
+                    headers = {
+                        "Content-Type": "application/json",
+                        "X-Haojie-Control": header,
+                        "Origin": origin,
+                    }
+                    if host is not None:
+                        headers["Host"] = host
+                    req = Request(url + "/api/control", data=payload, headers=headers)
+                    with self.subTest(origin=origin, host=host, header=header):
+                        with self.assertRaises(HTTPError) as err:
+                            urlopen(req)
+                        self.assertEqual(err.exception.code, expected)
+            finally:
+                http.shutdown()
+                http.server_close()
+                thread.join()
+                control.close()
+
+    def test_controller_default_overrides_and_backup_restore_mirror(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(Controller, "_sample_loop"):
+            work_root = Path(tmp) / "work"
+            backup_root = Path(tmp) / "drive"
+            old_backup = backup_root / "past-28m"
+            (old_backup / "models").mkdir(parents=True)
+            (old_backup / "models" / "model-00000001.pt").write_bytes(b"m1")
+            (old_backup / "status.json").write_text(
+                json.dumps({"config": defaults(), "updates": 12}), encoding="utf-8"
+            )
+            (old_backup / "checkpoint.pt").write_bytes(b"ckpt-old")
+
+            overrides = {
+                "width": 512,
+                "layers": 8,
+                "heads": 16,
+                "afterstate_turn": 1,
+                "horizon_depth": 3,
+                "inference_batch": 256,
+            }
+            control = Controller(
+                work_root,
+                default_overrides=overrides,
+                backup_root=backup_root,
+                backup_interval=60.0,
+            )
+            http = server(control, 0, colab_proxy=True)
+            thread = threading.Thread(target=http.serve_forever)
+            thread.start()
+            try:
+                # 启动时自动从备份根目录把历史运行拉到本地工作根目录。
+                run_names = [r["name"] for r in control.runs()]
+                self.assertIn("past-28m", run_names)
+                self.assertTrue((work_root / "past-28m" / "checkpoint.pt").is_file())
+                with urlopen(f"http://127.0.0.1:{http.server_port}/api/schema") as resp:
+                    schema_data = json.load(resp)
+                self.assertEqual(schema_data["defaults"]["width"], 512)
+                self.assertEqual(schema_data["defaults"]["afterstate_turn"], 1)
+                self.assertEqual(schema_data["defaults"]["inference_batch"], 256)
+
+                # 新建运行启动镜像后，本地新文件可同步回备份根目录。
+                new_dir = control.directory("fresh-run")
+                new_dir.mkdir()
+                (new_dir / "checkpoint.pt").write_bytes(b"ckpt-new")
+                (new_dir / "status.json").write_text('{"updates":1}', encoding="utf-8")
+                control._start_mirror("fresh-run")
+                control._stop_mirror()
+                self.assertEqual(
+                    (backup_root / "fresh-run" / "checkpoint.pt").read_bytes(),
+                    b"ckpt-new",
+                )
+            finally:
+                http.shutdown()
+                http.server_close()
+                thread.join()
                 control.close()
 
 

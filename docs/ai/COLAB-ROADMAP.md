@@ -147,6 +147,7 @@
 
 - [ ] **阶段 4：上 Colab GPU 实测与长训**
   - [x] 推送 `colab` 分支至 GitHub 并补充网页端一键入口 [colab_train.ipynb](../../training/colab/colab_train.ipynb)（避开 `colab-cli` 对高端 GPU 的 30 秒 503 超时问题与高频重试风控）
+  - [x] 接入原版训练 WebUI 控制台（`--colab-proxy` + `--colab-preset` + `--backup-root`），通过 Colab 原生端口代理免隧道打开全屏看板，自动预填 27.24M + S1a/S2 参数并后台异步同步 Drive
   - [x] 在真实 Colab **L4**（亚洲区 `2.73 CU/hr`，22.0 GiB / 12 vCPU / 53 GiB RAM，升级 PyTorch `2.15+cu132`）完成 `HAOJIE_PROFILE=1` 体检短测与稳态剖析验收：
     - 精确 `27,242,770` 参数（`entity-wdl-v9.4`），显存峰值 **`1.05 GiB`**（预留 `1.37 GiB`），RSS `3.05 GiB`
     - CUDA Graph 复用率 **`94.47%`**（49 图、`eviction=0`、`recapture=0`），多槽重叠率 **`76.5%`**

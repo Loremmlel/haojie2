@@ -15,21 +15,38 @@ import psutil
 
 from .settings import defaults, validate
 from . import recovery
+from ..runtime.backup import DriveBackupMirror
 from ..runtime.evaluation import read_evaluation
 from ..runtime.config import HOT_FIELDS, resume_settings
 from ..runtime.memory_guard import sample
 
 
 class Controller:
-    def __init__(self, root):
+    def __init__(
+        self,
+        root,
+        *,
+        default_overrides=None,
+        backup_root=None,
+        backup_interval=30.0,
+    ):
         self.root = Path(root).resolve()
         self.root.mkdir(parents=True, exist_ok=True)
+        self.backup_root = Path(backup_root).resolve() if backup_root else None
+        self.backup_interval = max(5.0, float(backup_interval))
+        self._mirror = None
+        self._mirror_name = None
+        if self.backup_root is not None:
+            DriveBackupMirror.restore_root(self.backup_root, self.root)
+        self.base_defaults = (
+            validate(default_overrides) if default_overrides else defaults()
+        )
         self.lock = threading.RLock()
         self.process = None
         self.trainer_pid = None
         self.reader = None
         self.name = None
-        self.config = defaults()
+        self.config = dict(self.base_defaults)
         self.state = "idle"
         self.message = "选择已有训练，或新建一次训练。"
         self.stats = {}
@@ -48,6 +65,31 @@ class Controller:
             target=self._sample_loop, daemon=True, name="training-monitor"
         )
         self.sampler.start()
+
+    def default_config(self):
+        return dict(self.base_defaults)
+
+    def _start_mirror(self, name):
+        if self.backup_root is None:
+            return
+        if self._mirror is not None and self._mirror_name == name:
+            return
+        self._stop_mirror()
+        mirror = DriveBackupMirror(
+            self.directory(name),
+            self.backup_root / name,
+            poll_seconds=self.backup_interval,
+        )
+        mirror.start()
+        self._mirror = mirror
+        self._mirror_name = name
+
+    def _stop_mirror(self):
+        mirror = self._mirror
+        self._mirror = None
+        self._mirror_name = None
+        if mirror is not None:
+            mirror.stop()
 
     def directory(self, name):
         if (
@@ -91,7 +133,7 @@ class Controller:
                 self.name = None
                 self.state = "idle"
                 self.message = "先前选中的训练目录已移除，请选择已有训练或新建训练。"
-                self.config = defaults()
+                self.config = dict(self.base_defaults)
                 self.stats = {}
                 self.history.clear()
                 self.logs.clear()
@@ -168,7 +210,11 @@ class Controller:
                 name = self.name if resume else name
                 if resume and not name:
                     raise ValueError("先选择需要继续的训练")
-                values = validate(config or {}, self.config if resume else None)
+                values = (
+                    validate(config or {}, self.config)
+                    if resume
+                    else validate({**self.base_defaults, **(config or {})})
+                )
                 path = self.directory(name)
                 if resume:
                     if not (path / "checkpoint.pt").is_file():
@@ -232,6 +278,8 @@ class Controller:
             command.append("--resume")
         for key, value in config.items():
             command.extend(["--" + key.replace("_", "-"), str(value)])
+        env = {**os.environ, "PYTHONIOENCODING": "utf-8"}
+        env.pop("TORCH_CUBLAS_WORKSPACE_CACHE", None)
         process = subprocess.Popen(
             command,
             cwd=Path(__file__).resolve().parents[3],
@@ -241,9 +289,10 @@ class Controller:
             text=True,
             encoding="utf-8",
             errors="replace",
-            env={**os.environ, "PYTHONIOENCODING": "utf-8"},
+            env=env,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
+        self._start_mirror(name)
         self.process, self.name, self.config = process, name, config
         self.trainer_pid = None
         self.state, self.message = "starting", "正在加载训练环境和模型…"
@@ -347,6 +396,8 @@ class Controller:
             self.state = "saved" if code == 0 else "error"
             detail = self.stats.get("error") or (self.logs[-1] if self.logs else "查看运行记录定位原因。")
             self._notice("已保存，可继续训练。" if code == 0 else f"训练退出（代码 {code}）。{detail}")
+            if self._mirror is not None:
+                self._mirror.sync_once()
             # 只接受本次子进程发出的分类。旧文件、退出码、堆栈文字都不授权重启。
             if (not code or stopping or config or failure not in ("cuda", "cuda_stall")
                     or self.config["device"] != "cuda"):
@@ -505,3 +556,4 @@ class Controller:
         if self.reader:
             self.reader.join(timeout=5)
         self.sampler.join(timeout=5)
+        self._stop_mirror()

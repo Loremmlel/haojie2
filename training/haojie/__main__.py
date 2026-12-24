@@ -58,6 +58,41 @@ def main():
     web = commands.add_parser("web", help="本地训练控制台")
     web.add_argument("--root", default="artifacts/training")
     web.add_argument("--port", type=int, default=8765)
+    web.add_argument(
+        "--colab-proxy",
+        action="store_true",
+        help="允许来自 Google Colab 内核端口代理（*.colab.googleusercontent.com）的控制请求",
+    )
+    web.add_argument(
+        "--backup-root",
+        type=Path,
+        default=None,
+        help="可选持久备份根目录（例如 Google Drive），控制台自动从该目录恢复并异步镜像检查点",
+    )
+    web.add_argument(
+        "--backup-interval",
+        type=float,
+        default=30.0,
+        help="后台异步镜像检查点至备份根目录的轮询间隔秒数",
+    )
+    web.add_argument(
+        "--colab-preset",
+        choices=("none", "auto", "l4", "g4", "a100"),
+        default="none",
+        help="按 Colab 显卡档位预填新建训练表单的默认参数",
+    )
+    web.add_argument(
+        "--model-preset",
+        choices=("28m", "default"),
+        default="28m",
+        help="搭配 --colab-preset 使用的默认模型规模",
+    )
+    web.add_argument(
+        "--search-mode",
+        choices=("colab", "classic"),
+        default="colab",
+        help="搭配 --colab-preset 使用的默认搜索模式",
+    )
     args = parser.parse_args()
     if args.command == "run":
         from .runtime.memory_guard import MemoryGuard, training_writer
@@ -114,7 +149,34 @@ def execute(parser, args, guard=None):
     elif args.command == "web":
         from .web.server import serve
 
-        serve(args.root, args.port)
+        overrides = None
+        if args.colab_preset != "none":
+            from ..colab.launch import (
+                MODEL_28M_PRESET,
+                SEARCH_COLAB_PRESET,
+                detect_hardware,
+                select_profile,
+            )
+
+            hw = detect_hardware()
+            profile_name, profile_args = select_profile(hw, args.colab_preset)
+            overrides = dict(profile_args)
+            if args.search_mode == "colab":
+                overrides = {**SEARCH_COLAB_PRESET, **overrides}
+            if args.model_preset == "28m":
+                overrides = {**MODEL_28M_PRESET, **overrides}
+            print(
+                f"已加载 Colab WebUI 默认预设：{profile_name} / {args.model_preset} / {args.search_mode}",
+                flush=True,
+            )
+        serve(
+            args.root,
+            args.port,
+            colab_proxy=args.colab_proxy,
+            backup_root=args.backup_root,
+            backup_interval=args.backup_interval,
+            default_overrides=overrides,
+        )
     elif args.command == "evaluate-round":
         from .evaluation import evaluate_round
 
