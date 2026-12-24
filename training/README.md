@@ -4,7 +4,9 @@
 
 ## 魔搭 A10 和 MI300X
 
-**从 CPU 实例开始**。在 `/mnt/workspace/haojie2` 切到 `colab` 分支，打开[魔搭环境准备笔记本](colab/modelscope.ipynb)，选现有 Python 3.11 或更高版本的内核，点击「全部运行」。它会准备 Python 3.12、Rust 和原生训练库。换到 GPU 实例后确认工作区可见，再运行一次，复用镜像的 PyTorch 并验证 BF16。最后一个单元格只打印训练台启动命令。
+**从 CPU 实例开始**。在 `/mnt/workspace/haojie2` 切到 `colab` 分支，打开[魔搭环境准备笔记本](colab/modelscope.ipynb)，选现有 Python 3.11 或更高版本的内核，点击「全部运行」。它会准备 Python 3.12、Rust 和原生训练库。换到 GPU 实例后确认工作区可见，再运行一次，复用镜像的 PyTorch 并验证 BF16。
+
+第 5 节按当前实例生成带 `--allowed-origin` 的训练台命令和 [DSW 代理链接](https://help.aliyun.com/zh/pai/use-cases/responsible-ai-error-analysis)。复制两行命令到魔搭终端执行，待服务启动后点击「打开浩劫训练台」。默认端口为 8765，缺少地域变量时按杭州生成。换实例后重新生成命令和链接。
 
 笔记本默认从中科大或南京大学镜像下载 CPython，pip 和 uv 使用清华 PyPI 镜像，rustup、Rust 工具链与 Cargo 使用 RsProxy。可在第 1 节修改 `PYPI_INDEX` 和 `USE_RSPROXY`，无需修改系统配置。
 
