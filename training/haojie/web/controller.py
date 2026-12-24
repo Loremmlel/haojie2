@@ -69,12 +69,23 @@ class Controller:
     def default_config(self):
         return dict(self.base_defaults)
 
+    def _detach_mirror(self):
+        mirror = self._mirror
+        self._mirror = None
+        self._mirror_name = None
+        return mirror
+
     def _start_mirror(self, name):
         if self.backup_root is None:
             return
         if self._mirror is not None and self._mirror_name == name:
             return
-        self._stop_mirror()
+        old_mirror = self._detach_mirror()
+        if old_mirror is not None:
+            # 异步收尾旧镜像，避免在持有控制锁时阻塞于 Drive FUSE 写盘。
+            threading.Thread(
+                target=old_mirror.stop, name="haojie-backup-drain", daemon=True
+            ).start()
         mirror = DriveBackupMirror(
             self.directory(name),
             self.backup_root / name,
@@ -85,9 +96,7 @@ class Controller:
         self._mirror_name = name
 
     def _stop_mirror(self):
-        mirror = self._mirror
-        self._mirror = None
-        self._mirror_name = None
+        mirror = self._detach_mirror()
         if mirror is not None:
             mirror.stop()
 
@@ -382,6 +391,8 @@ class Controller:
         code = process.wait()
         process.stdout.close()
         process.stdin.close()
+        mirror_to_flush = None
+        recover_args = None
         with self.lock:
             if self.process is not None and self.process is not process:
                 return
@@ -396,21 +407,32 @@ class Controller:
             self.state = "saved" if code == 0 else "error"
             detail = self.stats.get("error") or (self.logs[-1] if self.logs else "查看运行记录定位原因。")
             self._notice("已保存，可继续训练。" if code == 0 else f"训练退出（代码 {code}）。{detail}")
-            if self._mirror is not None:
-                self._mirror.sync_once()
+            mirror_to_flush = self._mirror
             # 只接受本次子进程发出的分类。旧文件、退出码、堆栈文字都不授权重启。
-            if (not code or stopping or config or failure not in ("cuda", "cuda_stall")
-                    or self.config["device"] != "cuda"):
-                return
-            path = self.directory(self.name)
-            if (path / "STOP").exists():
-                return
-            if not (path / "checkpoint.pt").is_file():
-                self._notice("缺少完整检查点，自动恢复已停止。")
-                return
-            cancel = self.recovery_cancel = threading.Event()
-            self.state = "recovering"
-        self._recover(path, cancel, initial, started, detail)
+            if (
+                code
+                and not stopping
+                and not config
+                and failure in ("cuda", "cuda_stall")
+                and self.config["device"] == "cuda"
+            ):
+                path = self.directory(self.name)
+                if not (path / "STOP").exists():
+                    if not (path / "checkpoint.pt").is_file():
+                        self._notice("缺少完整检查点，自动恢复已停止。")
+                    else:
+                        cancel = self.recovery_cancel = threading.Event()
+                        self.state = "recovering"
+                        recover_args = (path, cancel, initial, started, detail)
+        if mirror_to_flush is not None:
+            # 在锁外异步刷盘，避免 Drive FUSE 写大检查点时卡住控制台轮询或控制接口。
+            threading.Thread(
+                target=mirror_to_flush.sync_once,
+                name="haojie-backup-flush",
+                daemon=True,
+            ).start()
+        if recover_args is not None:
+            self._recover(*recover_args)
 
     def _notice(self, message):
         self.message = message

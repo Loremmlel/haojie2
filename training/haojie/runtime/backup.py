@@ -29,6 +29,7 @@ class DriveBackupMirror:
         self.backup_dir = Path(backup_dir)
         self.poll_seconds = poll_seconds
         self._stop = threading.Event()
+        self._sync_lock = threading.Lock()
         self._thread: threading.Thread | None = None
         self._synced_ckpt_mtime: int = -1
         self._synced_models: set[str] = set()
@@ -89,6 +90,10 @@ class DriveBackupMirror:
         return restored
 
     def sync_once(self) -> bool:
+        with self._sync_lock:
+            return self._sync_once_locked()
+
+    def _sync_once_locked(self) -> bool:
         changed = False
         try:
             self.backup_dir.mkdir(parents=True, exist_ok=True)

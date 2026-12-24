@@ -61,7 +61,13 @@ def main():
     web.add_argument(
         "--colab-proxy",
         action="store_true",
-        help="允许来自 Google Colab 内核端口代理（*.colab.googleusercontent.com）的控制请求",
+        help="允许来自 Google Colab 内核端口代理（*-colab.googleusercontent.com / *.colab.dev 等）的控制请求",
+    )
+    web.add_argument(
+        "--allowed-origin",
+        action="append",
+        default=[],
+        help="额外允许的 HTTPS 控制台来源（可重复指定，例如 Colab proxyPort 返回的精确地址）",
     )
     web.add_argument(
         "--backup-root",
@@ -173,6 +179,7 @@ def execute(parser, args, guard=None):
             args.root,
             args.port,
             colab_proxy=args.colab_proxy,
+            allowed_origins=args.allowed_origin,
             backup_root=args.backup_root,
             backup_interval=args.backup_interval,
             default_overrides=overrides,

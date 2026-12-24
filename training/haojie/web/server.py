@@ -7,30 +7,71 @@ from pathlib import Path
 import re
 import signal
 import socket
+import sys
 from urllib.parse import urlsplit, parse_qs
 
 from ..runtime.config import TRAINING_VERSION
 from .controller import Controller
 from .settings import defaults, schema
 
-# 仅放行 Google Colab 内核端口代理（google.colab.kernel.proxyPort）生成的 HTTPS 来源。
+# 仅放行 Google Colab 内核端口代理（google.colab.kernel.proxyPort）生成的 HTTPS 来源：
+# 覆盖 *-colab.googleusercontent.com、*.colab.googleusercontent.com、*.colab.dev 及 *.colab.research.google.com。
 COLAB_PROXY_ORIGIN = re.compile(
-    r"^https://[a-z0-9-]+(?:\.[a-z0-9-]+)*\.colab\.googleusercontent\.com(?::\d+)?$"
+    r"^https://(?:"
+    r"[a-z0-9-]+-colab\.googleusercontent\.com"
+    r"|[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:colab\.googleusercontent\.com|colab\.dev|colab\.research\.google\.com)"
+    r")(?::\d+)?$"
 )
+MAX_CONTROL_BODY = 65536
 
 
-def _allowed_control_origin(host, origin, port, *, colab_proxy):
-    local_hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
-    if host in local_hosts and origin in (None, "http://" + host):
+def _normalize_https_origin(value):
+    parts = urlsplit((value or "").strip())
+    if parts.scheme.lower() != "https" or not parts.netloc:
+        raise ValueError(f"额外允许的来源须为合法 HTTPS 地址：{value}")
+    return f"https://{parts.netloc.lower()}"
+
+
+def _is_trusted_proxy_origin(origin, *, colab_proxy, allowed_origins):
+    if not origin:
+        return False
+    if origin in allowed_origins:
         return True
-    if colab_proxy and origin and COLAB_PROXY_ORIGIN.fullmatch(origin):
-        proxy_host = urlsplit(origin).netloc
-        return host in local_hosts or host == proxy_host
-    return False
+    return bool(colab_proxy and COLAB_PROXY_ORIGIN.fullmatch(origin))
+
+
+def _allowed_control_origin(host, origin, port, *, colab_proxy, allowed_origins=()):
+    host_norm = (host or "").strip().lower()
+    origin_norm = origin.strip().lower() if isinstance(origin, str) else None
+    local_hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
+    if host_norm in local_hosts and origin_norm in (None, "http://" + host_norm):
+        return True
+    if not colab_proxy and not allowed_origins:
+        return False
+    proxy_local_hosts = local_hosts | {"127.0.0.1", "localhost", f"[::1]:{port}", "[::1]"}
+    if origin_norm is None:
+        return bool(
+            host_norm
+            and _is_trusted_proxy_origin(
+                f"https://{host_norm}",
+                colab_proxy=colab_proxy,
+                allowed_origins=allowed_origins,
+            )
+        )
+    if not _is_trusted_proxy_origin(
+        origin_norm, colab_proxy=colab_proxy, allowed_origins=allowed_origins
+    ):
+        return False
+    proxy_host = urlsplit(origin_norm).netloc
+    return (
+        host_norm in (proxy_local_hosts | {proxy_host, f"{proxy_host}:443"})
+        or host_norm.endswith(f":{port}")
+    )
 
 
 class LocalServer(ThreadingHTTPServer):
     allow_reuse_address = os.name != "nt"
+    daemon_threads = True
 
     def server_bind(self):
         if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
@@ -38,16 +79,75 @@ class LocalServer(ThreadingHTTPServer):
         super().server_bind()
 
 
-def server(controller, port, *, colab_proxy=False):
+def server(controller, port, *, colab_proxy=False, allowed_origins=()):
+    trusted_origins = frozenset(_normalize_https_origin(item) for item in allowed_origins)
     frame_ancestors = (
-        "frame-ancestors 'self' https://colab.research.google.com https://*.googleusercontent.com"
-        if colab_proxy
+        "frame-ancestors 'self' https://colab.research.google.com https://*.googleusercontent.com https://*.colab.dev"
+        if (colab_proxy or trusted_origins)
         else "frame-ancestors 'none'"
     )
 
     class Handler(BaseHTTPRequestHandler):
+        # 启用 HTTP/1.1 以正确响应反向代理发出的 Expect: 100-continue，配合 Connection: close 避免连接复用竞态。
+        protocol_version = "HTTP/1.1"
+        timeout = 30
+
         def log_message(self, *_):
             pass
+
+        def _read_body(self, max_bytes=MAX_CONTROL_BODY):
+            transfer = self.headers.get("Transfer-Encoding", "").lower()
+            if "chunked" in transfer:
+                chunks = bytearray()
+                while True:
+                    line = self.rfile.readline(128)
+                    if not line:
+                        raise ValueError("请求体意外中断")
+                    try:
+                        chunk_size = int(line.split(b";", 1)[0].strip(), 16)
+                    except ValueError:
+                        raise ValueError("分块请求格式无效") from None
+                    if chunk_size < 0 or len(chunks) + chunk_size > max_bytes:
+                        raise ValueError("请求大小无效")
+                    if chunk_size == 0:
+                        while True:
+                            trailer = self.rfile.readline(256)
+                            if not trailer or trailer in (b"\r\n", b"\n"):
+                                break
+                        break
+                    chunk = self.rfile.read(chunk_size)
+                    if len(chunk) != chunk_size:
+                        raise ValueError("请求体意外中断")
+                    chunks.extend(chunk)
+                    crlf = self.rfile.read(2)
+                    if crlf != b"\r\n":
+                        raise ValueError("分块请求格式无效")
+                if not chunks:
+                    raise ValueError("请求大小无效")
+                return bytes(chunks)
+            try:
+                size = int(self.headers.get("Content-Length", 0))
+            except ValueError:
+                raise ValueError("请求大小无效") from None
+            if not 0 < size <= max_bytes:
+                raise ValueError("请求大小无效")
+            body = self.rfile.read(size)
+            if len(body) != size:
+                raise ValueError("请求体意外中断")
+            return body
+
+        def _drain_small_body(self):
+            # 在返回 403 前排空小体积请求体，避免提前关套接字触发 TCP RST 导致反向代理卡死超时。
+            try:
+                transfer = self.headers.get("Transfer-Encoding", "").lower()
+                if "chunked" in transfer:
+                    self._read_body(MAX_CONTROL_BODY)
+                    return
+                size = int(self.headers.get("Content-Length", 0))
+                if 0 < size <= MAX_CONTROL_BODY:
+                    self.rfile.read(size)
+            except (ValueError, OSError):
+                pass
 
         def reply(self, status, value, content_type="application/json; charset=utf-8"):
             data = (
@@ -57,9 +157,11 @@ def server(controller, port, *, colab_proxy=False):
                     "utf-8"
                 )
             )
+            self.close_connection = True
             self.send_response(status)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(data)))
+            self.send_header("Connection", "close")
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header(
@@ -103,12 +205,24 @@ def server(controller, port, *, colab_proxy=False):
         def do_POST(self):
             host = self.headers.get("Host", "")
             origin = self.headers.get("Origin")
+            has_control_header = self.headers.get("X-Haojie-Control") == "1"
             if (
                 not _allowed_control_origin(
-                    host, origin, self.server.server_port, colab_proxy=colab_proxy
+                    host,
+                    origin,
+                    self.server.server_port,
+                    colab_proxy=colab_proxy,
+                    allowed_origins=trusted_origins,
                 )
-                or self.headers.get("X-Haojie-Control") != "1"
+                or not has_control_header
             ):
+                self._drain_small_body()
+                if colab_proxy or trusted_origins:
+                    print(
+                        f"[web-403] host={host!r} origin={origin!r} control_header={has_control_header}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
                 self.reply(403, {"error": "控制请求须来自本机控制台"})
                 return
             try:
@@ -116,11 +230,10 @@ def server(controller, port, *, colab_proxy=False):
                     self.path != "/api/control"
                     or self.headers.get_content_type() != "application/json"
                 ):
+                    self._drain_small_body()
                     raise ValueError("无效的控制请求")
-                size = int(self.headers.get("Content-Length", 0))
-                if not 0 < size <= 65536:
-                    raise ValueError("请求大小无效")
-                data = json.loads(self.rfile.read(size))
+                raw = self._read_body(MAX_CONTROL_BODY)
+                data = json.loads(raw)
                 result = controller.control(**data)
                 self.reply(200, result)
             except (ValueError, TypeError, KeyError, OSError) as error:
@@ -134,6 +247,7 @@ def serve(
     port,
     *,
     colab_proxy=False,
+    allowed_origins=(),
     backup_root=None,
     backup_interval=30.0,
     default_overrides=None,
@@ -144,7 +258,12 @@ def serve(
         backup_root=backup_root,
         backup_interval=backup_interval,
     )
-    http = server(controller, port, colab_proxy=colab_proxy)
+    http = server(
+        controller,
+        port,
+        colab_proxy=colab_proxy,
+        allowed_origins=allowed_origins,
+    )
 
     def interrupt(*_):
         raise KeyboardInterrupt

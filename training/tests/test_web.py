@@ -1,9 +1,11 @@
 """本机控制协议与配置约束；不启动训练或加载原生规则库。"""
 
 from dataclasses import asdict
+import http.client
 import io
 import json
 from pathlib import Path
+import socket
 from unittest.mock import Mock, patch
 import tempfile
 import threading
@@ -333,31 +335,46 @@ class WebTests(unittest.TestCase):
                 thread.join()
                 control.close()
 
-            # 启用 colab_proxy 后，仅放行严格匹配 *.colab.googleusercontent.com 的 HTTPS Origin。
+            # 启用 colab_proxy 后，放行真实 Colab 代理域名（含 -colab.googleusercontent.com 与 *.colab.dev）。
             control = Controller(directory)
-            http = server(control, 0, colab_proxy=True)
+            http = server(
+                control,
+                0,
+                colab_proxy=True,
+                allowed_origins=("https://custom-proxy.example.test/",),
+            )
             thread = threading.Thread(target=http.serve_forever)
             thread.start()
             url = f"http://127.0.0.1:{http.server_port}"
+            hyphen_colab = "https://ncxdil8nuj-496ff2e9c6d22116-8765-colab.googleusercontent.com"
+            prod_colab_dev = "https://8765-gpu-l4-s-abc123-a.asia-southeast1-1.prod.colab.dev"
+            prod_r_colab_dev = "https://8765-m-s-abc123-a.us-central1-0.prod.r.colab.dev"
             try:
                 with urlopen(url + "/") as resp:
-                    self.assertIn(
-                        "https://colab.research.google.com",
-                        resp.headers["Content-Security-Policy"],
-                    )
+                    csp = resp.headers["Content-Security-Policy"]
+                    self.assertIn("https://colab.research.google.com", csp)
+                    self.assertIn("https://*.colab.dev", csp)
                 for origin, host, header, expected in (
                     (colab_origin, None, "1", 400),
                     (colab_origin, "abc123-8765.colab.googleusercontent.com", "1", 400),
+                    (hyphen_colab, None, "1", 400),
+                    (hyphen_colab, "ncxdil8nuj-496ff2e9c6d22116-8765-colab.googleusercontent.com", "1", 400),
+                    (prod_colab_dev, "8765-gpu-l4-s-abc123-a.asia-southeast1-1.prod.colab.dev", "1", 400),
+                    (prod_r_colab_dev, f"172.28.0.12:{http.server_port}", "1", 400),
+                    ("https://custom-proxy.example.test", "custom-proxy.example.test", "1", 400),
+                    (None, "8765-gpu-l4-s-abc123-a.asia-southeast1-1.prod.colab.dev", "1", 400),
                     (colab_origin, None, "0", 403),
-                    ("http://abc123-8765.colab.googleusercontent.com", None, "1", 403),
+                    ("http://ncxdil8nuj-8765-colab.googleusercontent.com", None, "1", 403),
+                    ("https://evil-colab.dev", None, "1", 403),
                     ("https://abc.colab.googleusercontent.com.evil.test", None, "1", 403),
-                    ("https://untrusted.invalid", None, "1", 403),
+                    ("https://untrusted.invalid", "8765-gpu-l4-s-abc123-a.asia-southeast1-1.prod.colab.dev", "1", 403),
                 ):
                     headers = {
                         "Content-Type": "application/json",
                         "X-Haojie-Control": header,
-                        "Origin": origin,
                     }
+                    if origin is not None:
+                        headers["Origin"] = origin
                     if host is not None:
                         headers["Host"] = host
                     req = Request(url + "/api/control", data=payload, headers=headers)
@@ -365,10 +382,122 @@ class WebTests(unittest.TestCase):
                         with self.assertRaises(HTTPError) as err:
                             urlopen(req)
                         self.assertEqual(err.exception.code, expected)
+                with self.assertRaises(ValueError):
+                    server(control, 0, allowed_origins=("http://not-https.example",))
             finally:
                 http.shutdown()
                 http.server_close()
                 thread.join()
+                control.close()
+
+    def test_http11_expect_continue_chunked_and_403_drain(self):
+        large_payload = json.dumps(
+            {
+                "action": "start",
+                "name": "../escape",
+                "config": defaults(),
+                "revision": 0,
+                "session": "bad",
+                "since": 0,
+            }
+        ).encode("utf-8")
+        self.assertGreater(len(large_payload), 1200)
+        colab_origin = "https://ncxdil8nuj-496ff2e9c6d22116-8765-colab.googleusercontent.com"
+        with tempfile.TemporaryDirectory() as directory:
+            control = Controller(directory)
+            srv = server(control, 0, colab_proxy=True)
+            thread = threading.Thread(target=srv.serve_forever)
+            thread.start()
+            port = srv.server_port
+            try:
+                # 1. Expect: 100-continue + 大请求体正常收到 100 Continue 并交由控制器校验返回 400。
+                with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+                    headers = (
+                        f"POST /api/control HTTP/1.1\r\n"
+                        f"Host: 127.0.0.1:{port}\r\n"
+                        f"Origin: {colab_origin}\r\n"
+                        f"X-Haojie-Control: 1\r\n"
+                        f"Content-Type: application/json\r\n"
+                        f"Expect: 100-continue\r\n"
+                        f"Content-Length: {len(large_payload)}\r\n"
+                        f"\r\n"
+                    ).encode("ascii")
+                    sock.sendall(headers)
+                    interim = sock.recv(1024)
+                    self.assertTrue(interim.startswith(b"HTTP/1.1 100 Continue"))
+                    sock.sendall(large_payload)
+                    response = b""
+                    while chunk := sock.recv(4096):
+                        response += chunk
+                    self.assertIn(b"HTTP/1.1 400 ", response)
+
+                # 2. Transfer-Encoding: chunked 大请求体正常解析并交由控制器返回 400。
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                conn.putrequest("POST", "/api/control")
+                conn.putheader("Origin", colab_origin)
+                conn.putheader("X-Haojie-Control", "1")
+                conn.putheader("Content-Type", "application/json")
+                conn.putheader("Transfer-Encoding", "chunked")
+                conn.endheaders()
+                mid = len(large_payload) // 2
+                for part in (large_payload[:mid], large_payload[mid:]):
+                    conn.send(f"{len(part):x}\r\n".encode("ascii") + part + b"\r\n")
+                conn.send(b"0\r\n\r\n")
+                resp = conn.getresponse()
+                self.assertEqual(resp.status, 400)
+                body = json.loads(resp.read().decode("utf-8"))
+                self.assertIn("其他页面", body["error"])
+                conn.close()
+
+                # 3. 403 拒绝大请求体时须先排空请求体，避免提前关连接导致反向代理收不到响应而超时。
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                conn.request(
+                    "POST",
+                    "/api/control",
+                    body=large_payload,
+                    headers={
+                        "Content-Type": "application/json",
+                        "X-Haojie-Control": "1",
+                        "Origin": "https://untrusted.invalid",
+                    },
+                )
+                resp = conn.getresponse()
+                self.assertEqual(resp.status, 403)
+                body = json.loads(resp.read().decode("utf-8"))
+                self.assertIn("本机控制台", body["error"])
+                conn.close()
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                thread.join()
+                control.close()
+
+    def test_mirror_flush_on_exit_does_not_block_controller_lock(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(Controller, "_sample_loop"):
+            control = Controller(folder)
+            entered = threading.Event()
+            release = threading.Event()
+            fake_mirror = Mock()
+
+            def slow_sync():
+                entered.set()
+                release.wait(5)
+
+            fake_mirror.sync_once.side_effect = slow_sync
+            control._mirror = fake_mirror
+            process = Mock()
+            process.wait.return_value = 0
+            process.stdout = io.StringIO("")
+            process.stdin = io.StringIO()
+            try:
+                control._read(process)
+                self.assertTrue(entered.wait(2))
+                # 即使镜像刷盘仍在进行，控制锁早已释放，snapshot 可立即返回。
+                snap = control.snapshot()
+                self.assertEqual(snap["state"], "saved")
+            finally:
+                release.set()
+                control._mirror = None
                 control.close()
 
     def test_controller_default_overrides_and_backup_restore_mirror(self):
