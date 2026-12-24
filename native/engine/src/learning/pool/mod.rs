@@ -1285,28 +1285,74 @@ mod wave_tests {
     fn high_batch_mode_splits_by_entities_and_records_and_coalesces_frozen() {
         let start = Instant::now();
         let plan = batching::Plan::new(9, 128, 224, Take::Wait, true);
-        let mut q = Queues::default();
-        // 混合 18 条中盘（N=40, M=40）和 14 条重记录残局（N=40, M=220）：
-        // 旧规则只看 N<=48 拆不开，新规则应按 M<=128 拆成两批并保序归还另一侧。
+
+        // 1) 中后期常规 N=60 / N=90（M<=192）混合 32 条，不应在分布腹部拦腰拆碎。
+        let mut q_mid = Queues::default();
         for id in 0..32u64 {
-            let heavy = id >= 18;
             let key = if id % 2 == 0 { -1 } else { 9 };
             let mut item = queued(id, key, start + Duration::from_micros(id));
             let bundle = Arc::get_mut(&mut item.request.bundle).unwrap();
-            bundle.relation_shape[0] = 40;
-            bundle.owners = vec![0; if heavy { 220 } else { 40 }].into();
-            q.requests.entry(key).or_default().push_back(item);
+            bundle.relation_shape[0] = if id < 16 { 60 } else { 90 };
+            bundle.owners = vec![0; 80].into();
+            q_mid.requests.entry(key).or_default().push_back(item);
         }
         let mut held = vec![];
-        q.take_group(&plan, 9, 32, &mut held);
-        assert_eq!(held.len(), 18);
+        q_mid.take_group(&plan, 9, 32, &mut held);
+        assert_eq!(held.len(), 32);
+        assert!(q_mid.requests.is_empty());
+
+        // 2) 足够大（40 条）的发布批混有 24 条常规记录（M=40）与 16 条重记录残局（M=260）：
+        // 应按 M<=192 拆成 24 + 16 两批并保序归还另一侧，且冻结大批不再被拆碎。
+        let mut q = Queues::default();
+        for id in 0..40u64 {
+            let heavy = id >= 24;
+            let key = if id % 2 == 0 { -1 } else { 9 };
+            let mut item = queued(id, key, start + Duration::from_micros(id));
+            let bundle = Arc::get_mut(&mut item.request.bundle).unwrap();
+            bundle.relation_shape[0] = 72;
+            bundle.owners = vec![0; if heavy { 260 } else { 40 }].into();
+            q.requests.entry(key).or_default().push_back(item);
+        }
+        held.clear();
+        q.take_group(&plan, 9, 40, &mut held);
+        assert_eq!(held.len(), 24);
         assert!(held.iter().all(|r| r.request.bundle.owners.len() == 40));
-        // 归还的 14 条重记录残局仍保持原未绑定(-1)与已绑定(9)归属，不会提前绑定新版本。
+        // 归还的 16 条重记录残局仍保持原未绑定(-1)与已绑定(9)归属，不会提前绑定新版本。
         let remaining: usize = q.requests.values().map(VecDeque::len).sum();
-        assert_eq!(remaining, 14);
+        assert_eq!(remaining, 16);
         assert!(q.requests.get(&-1).is_some_and(|v| !v.is_empty()));
 
-        // 高并发模式下，当 published 已有工作且冻结仅 2 条时，不因 frozen_reuse 抢跑碎片批。
+        // 3) 即使只有 1 条超图上限（N>160 或 M>768）的离群盘面，也应与正常批隔离，不拖整批退回 Eager。
+        let mut q_out = Queues::default();
+        for id in 0..16u64 {
+            let mut item = queued(id, -1, start + Duration::from_micros(id));
+            let bundle = Arc::get_mut(&mut item.request.bundle).unwrap();
+            bundle.relation_shape[0] = if id == 15 {
+                packing::GRAPH_MAX_N + 8
+            } else {
+                80
+            };
+            bundle.owners = vec![0; 64].into();
+            q_out.requests.entry(-1).or_default().push_back(item);
+        }
+        held.clear();
+        q_out.take_group(&plan, 9, 16, &mut held);
+        assert_eq!(held.len(), 15);
+        assert!(
+            held.iter()
+                .all(|r| r.request.bundle.relation_shape[0] <= packing::GRAPH_MAX_N)
+        );
+        // 留下的 1 条离群盘面已在队首，下一轮立即出队，不会饿死。
+        assert_eq!(q_out.requests[&-1].len(), 1);
+        held.clear();
+        q_out.take_group(&plan, 9, 1, &mut held);
+        assert_eq!(held.len(), 1);
+        assert_eq!(
+            held[0].request.bundle.relation_shape[0],
+            packing::GRAPH_MAX_N + 8
+        );
+
+        // 4) 高并发模式下，当 published 已有工作且冻结仅 2 条时，不因 frozen_reuse 抢跑碎片批。
         let now = start + Duration::from_millis(50);
         let deadline = now + Duration::from_secs(1);
         let mut q2 = Queues {
@@ -1331,5 +1377,21 @@ mod wave_tests {
             q2.select(&plan, now + Duration::from_millis(32), deadline).0,
             Some((9, 10))
         );
+
+        // 5) 冻结批（>=4 条）熬满 24 ms 时，若发布版已有 16+ 条则同步触发发布版先行，避免小冻结批反超。
+        let mut q3 = Queues::default();
+        for id in 0..18u64 {
+            q3.requests
+                .entry(9)
+                .or_default()
+                .push_back(queued(id, 9, now - Duration::from_millis(2)));
+        }
+        for id in 18..23u64 {
+            q3.requests
+                .entry(5)
+                .or_default()
+                .push_back(queued(id, 5, now - Duration::from_millis(25)));
+        }
+        assert_eq!(q3.select(&plan, now, deadline).0, Some((9, 18)));
     }
 }

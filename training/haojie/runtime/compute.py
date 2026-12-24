@@ -176,7 +176,8 @@ class Inference:
         self.frozen_version = None
         self.frozen_switches = 0
         self.frozen_oom = False
-        # 高显存档（max_graphs >= 128）为 frozen_large 分配独立图槽，避免与 published 乒乓换权。
+        # 高显存档（max_graphs >= 128）为冻结批分配独立分桶图槽，避免与 published 乒乓换权
+        # 以及精确形状小槽（frozen_graphs）在中后期大盘面下的 LRU 淘汰抖动。
         self.frozen_bucket_version = None
         self.frozen_bucket_switches = 0
         self.frozen_bucket_oom = False
@@ -195,7 +196,11 @@ class Inference:
     def bind_frozen_bucket_graphs(self, version, model):
         if self.frozen_bucket_graphs is None and not self.frozen_bucket_oom:
             try:
-                capacity = max(64, int(getattr(self.config, "max_graphs", 72)) // 2)
+                capacity = max(
+                    64,
+                    int(getattr(self.config, "max_graphs", 72)) // 2,
+                    int(getattr(self.config, "frozen_capacity", 0)),
+                )
                 self.frozen_bucket_graphs = StateGraphs(model, max_graphs=capacity)
                 self.frozen_bucket_graphs.stats = self.frozen_bucket_stats
                 self.frozen_bucket_version = version
@@ -262,38 +267,56 @@ class Inference:
         # 提交时固定计费形状。异步回填前可能已有新版本发布。
         use_bucket = False
         group = None
+        dedicated_frozen_enabled = (
+            self.state_graphs is not None
+            and getattr(self.config, "max_graphs", 72) >= 128
+        )
         if self.batch_mix is not None:
             group = ("published" if d.version == self.published else
                      "frozen_small" if b <= SMALL_FROZEN_BATCH else "frozen_large")
             counts = self.batch_mix[group]
             counts["batches"] += 1
             counts["requests"] += b
-            use_bucket = group != "frozen_small" and self.state_graphs is not None
+            # 高显存启用独立冻结分桶槽后，frozen_small 一并走分桶（graph_b=4），
+            # 消除精确形状小槽的第三套图池与频繁 LRU 淘汰重捕停顿。
+            use_bucket = (
+                (group != "frozen_small" or dedicated_frozen_enabled)
+                and self.state_graphs is not None
+            )
         result = None
         with self.profile.stage(
             "inference.state.network_submit",
             cuda=sampled and self.device.type == "cuda",
         ):
             if self.graphs_enabled and not d.graph_b:
-                (self.state_graphs.stats if use_bucket else self.frozen_stats).miss("shape")
+                if group in ("frozen_small", "frozen_large") and dedicated_frozen_enabled:
+                    self.frozen_bucket_stats.miss("shape")
+                else:
+                    (self.state_graphs.stats if use_bucket else self.frozen_stats).miss("shape")
             elif self.graphs_enabled:
                 dedicated_frozen = False
                 if use_bucket:
                     graphs = None
                     if (
-                        group == "frozen_large"
-                        and getattr(self.config, "max_graphs", 72) >= 128
+                        group in ("frozen_small", "frozen_large")
+                        and dedicated_frozen_enabled
                     ):
                         graphs = self.bind_frozen_bucket_graphs(d.version, model)
                         dedicated_frozen = graphs is not None
-                    if graphs is None:
-                        graphs = self.state_graphs
-                        # 在途根仍绑定旧头。只改图槽内的 BF16 参数，不改变发布版本或根引用。
-                        if self.bucket_version != d.version:
-                            graphs.publish(model)
-                            self.bucket_version = d.version
-                            self.bucket_switches += 1
-                    key = d.graph_b, d.graph_n, d.graph_m
+                    if graphs is None and group == "frozen_small":
+                        # 独立冻结槽建槽失败时，小批回落到精确冻结槽而不污染主发布图槽。
+                        use_bucket = False
+                        graphs = self.bind_frozen_graphs(d.version, model)
+                        key = b, d.n, d.m
+                    else:
+                        if graphs is None:
+                            graphs = self.state_graphs
+                            # 在途根仍绑定旧头。只改图槽内的 BF16 参数，不改变发布版本或根引用。
+                            if self.bucket_version != d.version:
+                                graphs.publish(model)
+                                self.bucket_version = d.version
+                                self.bucket_switches += 1
+                        key = d.graph_b, d.graph_n, d.graph_m
                 else:
                     graphs = self.bind_frozen_graphs(d.version, model)
                     key = b, d.n, d.m

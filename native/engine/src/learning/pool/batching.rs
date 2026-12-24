@@ -1,5 +1,5 @@
 //! 只在同一实际版本内拼批。未绑定的新根直到真正出队才取得发布号。
-use super::{Queues, RequestEnvelope, Take};
+use super::{Queues, RequestEnvelope, Take, packing};
 use std::time::{Duration, Instant};
 
 const BATCH_WAIT: Duration = Duration::from_millis(2);
@@ -12,10 +12,11 @@ const FAIR_WAIT: Duration = Duration::from_millis(200);
 const SMALL_BOARD: usize = 48;
 const MIN_SMALL: usize = 8;
 const MIN_LARGE: usize = 5;
-const MIN_SMALL_HIGH: usize = 16;
-const MIN_LARGE_HIGH: usize = 12;
-// 高并发大批量模式下按 (实体数, 记录数) 阶梯拆批，防止少数残局大盘面把整批填充拉爆。
-const SHAPE_TIERS_HIGH: [(usize, usize); 3] = [(64, 128), (80, 192), (32, 64)];
+const MIN_SMALL_HIGH: usize = 24;
+const MIN_LARGE_HIGH: usize = 16;
+// 高并发大批量模式下仅在批规模足够大（>= 40）且存在明显轻重分层时才拆批：
+// 避开中后期 N≈80 分布腹部，优先剥离重记录残局（M>192）或极轻开局（N<=48, M<=128）。
+const SHAPE_TIERS_HIGH: [(usize, usize); 2] = [(packing::GRAPH_MAX_N, 192), (48, 128)];
 // 与训练端 SMALL_FROZEN_BATCH 一致。更大的冻结批借主图，不覆盖小批槽。
 const SMALL_FROZEN_BATCH: usize = 3;
 
@@ -94,7 +95,7 @@ impl Queues {
         } else {
             SINGLE_WAIT
         };
-        let early_min = if plan.high_batch { 32 } else { 8 };
+        let early_min = if plan.high_batch { 16 } else { 8 };
         let mut consider = |version, count, at: Instant, wait, early: bool| {
             let age = now.saturating_duration_since(at);
             // 冻结槽可提前再发一次；高并发模式下若当前版已有足够工作，让冻结小批继续攒大。
@@ -151,7 +152,10 @@ impl Queues {
                 BATCH_WAIT
             };
             let at = q[0].at;
-            release_current |= q.len() >= plan.threshold || now >= at + single_wait;
+            // 高并发下冻结批在达到自身等待窗口（24ms / 36ms）时同步允许发布版提前放行，
+            // 避免 4~15 条的冻结小批在 24ms 抢在已有 16+ 条的发布版之前发出。
+            let release_wait = if plan.high_batch { wait } else { single_wait };
+            release_current |= q.len() >= plan.threshold || now >= at + release_wait;
             consider(version, q.len(), at, wait, false);
         }
         if let Some((count, at)) = current {
@@ -186,16 +190,35 @@ impl Queues {
                 self.requests.swap_remove(&key);
             }
         }
+        // 先剥离超出 CUDA Graph 尺寸上限的极少数离群盘面，防止单条超长局把整批正常局面拖入 Eager。
+        // 始终保留队首所属一侧，确保离群请求到达队首时立即出队，不会饿死。
+        if plan.training && held.len() >= 2 {
+            let in_graph = |r: &RequestEnvelope| {
+                packing::graphable(
+                    r.request.bundle.relation_shape[0],
+                    r.request.bundle.owners.len(),
+                )
+            };
+            let n_in = held.iter().filter(|r| in_graph(r)).count();
+            if n_in > 0 && n_in < held.len() {
+                let first = in_graph(&held[0]);
+                let rest: Vec<_> = held.extract_if(.., |r| in_graph(r) != first).collect();
+                for row in rest.into_iter().rev() {
+                    self.requests.entry(row.model).or_default().push_front(row);
+                }
+            }
+        }
         // 两侧都有足够工作才分批，始终保留队首所属的一侧。另一侧按原队列、
         // 原时间和原顺序归还；期间发布换版时，未绑定根仍能跟随新版本。
-        if plan.high_batch && count >= MIN_SMALL_HIGH + MIN_LARGE_HIGH {
+        let kept = held.len();
+        if plan.high_batch && version == plan.published && kept >= MIN_SMALL_HIGH + MIN_LARGE_HIGH {
             for &(max_n, max_m) in &SHAPE_TIERS_HIGH {
                 let light = |r: &RequestEnvelope| {
                     r.request.bundle.relation_shape[0] <= max_n
                         && r.request.bundle.owners.len() <= max_m
                 };
                 let n_light = held.iter().filter(|r| light(r)).count();
-                if n_light >= MIN_SMALL_HIGH && count - n_light >= MIN_LARGE_HIGH {
+                if n_light >= MIN_SMALL_HIGH && kept - n_light >= MIN_LARGE_HIGH {
                     let first = light(&held[0]);
                     let rest: Vec<_> = held.extract_if(.., |r| light(r) != first).collect();
                     for row in rest.into_iter().rev() {
@@ -204,10 +227,14 @@ impl Queues {
                     break;
                 }
             }
-        } else if plan.training && version == plan.published && count >= MIN_SMALL + MIN_LARGE {
+        } else if plan.training
+            && !plan.high_batch
+            && version == plan.published
+            && kept >= MIN_SMALL + MIN_LARGE
+        {
             let small = |r: &RequestEnvelope| r.request.bundle.relation_shape[0] <= SMALL_BOARD;
             let n = held.iter().filter(|r| small(r)).count();
-            if n >= MIN_SMALL && count - n >= MIN_LARGE {
+            if n >= MIN_SMALL && kept - n >= MIN_LARGE {
                 let first = small(&held[0]);
                 let rest: Vec<_> = held.extract_if(.., |r| small(r) != first).collect();
                 for row in rest.into_iter().rev() {
@@ -217,7 +244,7 @@ impl Queues {
         }
         if !plan.training {
             self.frozen_reuse = None;
-        } else if version != plan.published && count <= SMALL_FROZEN_BATCH {
+        } else if version != plan.published && held.len() <= SMALL_FROZEN_BATCH {
             self.frozen_reuse = (self.frozen_reuse != Some(version)).then_some(version);
         }
         for request in held {

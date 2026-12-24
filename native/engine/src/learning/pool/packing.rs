@@ -48,6 +48,14 @@ fn bf16_8(src: &[f32; 8]) -> [u16; 8] {
 }
 const GEOMETRY: usize = 8;
 const LINKS: usize = RELATION_WIDTH - GEOMETRY;
+// 放宽图桶尺寸上限以覆盖中后期大盘面，并与合批器的离群剥离共享同一边界。
+pub(super) const GRAPH_MAX_N: usize = 160;
+pub(super) const GRAPH_MAX_M: usize = 768;
+
+#[inline]
+pub(super) fn graphable(n: usize, m: usize) -> bool {
+    n <= GRAPH_MAX_N && m <= GRAPH_MAX_M
+}
 pub(super) struct Relations {
     geometry: Vec<u16>,
     links: Vec<(u32, u32, [u16; LINKS])>,
@@ -139,11 +147,11 @@ impl Batch {
         } else {
             batch.n.next_multiple_of(16)
         };
-        batch.graph_m = [0, 16, 32, 64, 96, 128, 192, 256, 320, 384, 512]
+        batch.graph_m = [0, 16, 32, 64, 96, 128, 192, 256, 320, 384, 512, 640, 768]
             .into_iter()
             .find(|&v| v >= batch.m)
             .unwrap_or(0);
-        if batch.graph_n > 128 || batch.graph_m < batch.m {
+        if batch.graph_n > GRAPH_MAX_N || batch.graph_m < batch.m {
             batch.graph_b = 0;
         }
         Ok(batch)
@@ -408,5 +416,44 @@ mod tests {
             true,
         );
         assert_eq!(large.threshold, 256);
+        assert!(graphable(GRAPH_MAX_N, GRAPH_MAX_M));
+        assert!(!graphable(GRAPH_MAX_N + 1, 0));
+        assert!(!graphable(64, GRAPH_MAX_M + 1));
+
+        // 核对放宽后的 graph_n / graph_m 上限与越界置零。
+        let make_sized = |n: usize, m: usize| -> RequestEnvelope {
+            let bundle = std::sync::Arc::new(crate::learning::ffi::Bundle {
+                states: vec![0.0; n * 128].into(),
+                records: vec![0.0; m * 128].into(),
+                owners: vec![0; m].into(),
+                state_ids: vec![0; n * 3].into(),
+                record_ids: vec![0; m * 3].into(),
+                relations: vec![0.0; n * n * RELATION_WIDTH].into(),
+                relation_shape: [n, RELATION_WIDTH],
+            });
+            RequestEnvelope {
+                id: 0,
+                lane: 0,
+                game_id: 0,
+                step: 0,
+                model: 3,
+                at: Instant::now(),
+                replied: false,
+                relations: relations(&bundle),
+                request: Request {
+                    context: 0,
+                    boundary: true,
+                    bundle,
+                },
+            }
+        };
+        let d_mid = Batch::describe(&[make_sized(140, 600)]).unwrap();
+        assert_eq!((d_mid.graph_b, d_mid.graph_n, d_mid.graph_m), (4, 144, 640));
+        let d_cap = Batch::describe(&[make_sized(160, 768)]).unwrap();
+        assert_eq!((d_cap.graph_b, d_cap.graph_n, d_cap.graph_m), (4, 160, 768));
+        let d_over_n = Batch::describe(&[make_sized(161, 64)]).unwrap();
+        assert_eq!(d_over_n.graph_b, 0);
+        let d_over_m = Batch::describe(&[make_sized(64, 769)]).unwrap();
+        assert_eq!(d_over_m.graph_b, 0);
     }
 }

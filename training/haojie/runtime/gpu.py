@@ -217,6 +217,11 @@ class Executor(Compute):
                 frozen_bucket_switches=self.frozen_bucket_switches,
             )
             result["cuda_graphs"]["frozen"] = dict(**frozen.report(), switches=self.frozen_switches)
+            if self.frozen_bucket_graphs is not None or self.frozen_bucket_switches:
+                result["cuda_graphs"]["frozen_bucket"] = dict(
+                    **self.frozen_bucket_stats.report(),
+                    switches=self.frozen_bucket_switches,
+                )
         if self.profile.enabled:
             result["profile_gpu"] = self.profile.report()
         return result
