@@ -36,7 +36,13 @@ python -B training/colab/launch.py --work-root ./runs --run-name selfplay --prof
 python -B training/colab/launch.py --work-root ./runs --run-name selfplay --profile auto --resume -- --clear-stop
 ```
 
-手动选择资源档用 `--profile a10` 或 `--profile mi300x`。指定 `--backend cuda` 或 `--backend rocm` 可校验镜像，默认自动识别。保存点中的 `device=cuda` 是 PyTorch 通用 GPU 设备名，[HIP 版 PyTorch 也使用此设备名](https://docs.pytorch.org/docs/2.12/notes/hip.html)。实际后端、框架版本和图策略见启动日志与 `status.json` 的 `backend`、`torch_version`、`graph_mode`。旧版 CUDA 使用独立工作区，ROCm 使用 Eager 与异步 HIP 流。详见[执行后端](../docs/ai/TRAINING-RUNTIME.md#执行后端)。
+手动选择资源档用 `--profile a10` 或 `--profile mi300x`。指定 `--backend cuda` 或 `--backend rocm` 可校验镜像，默认自动识别。保存点中的 `device=cuda` 是 PyTorch 通用 GPU 设备名，[HIP 版 PyTorch 也使用此设备名](https://docs.pytorch.org/docs/2.12/notes/hip.html)。实际后端、框架版本和图策略见启动日志与 `status.json` 的 `backend`、`torch_version`、`graph_mode`。
+
+**MI300X 默认自动验证 HIP Graph。** 实际启动训练或评测时，程序在同一张卡的独立子进程中验证当前网络结构，最多等待 90 秒。`--dry-run` 只检查启动配置。启动后可在训练台日志或运行目录的 `status.json` 确认结果。
+
+- `backend=rocm`、`graph_probe=passed`、`graph_mode=hip-graph` 表示已启用图推理。预热后查看 `cuda_graphs.state.reuse` 和 `reuse_rate` 了解实际复用情况。
+- `graph_mode=eager` 时查看 `graph_fallback` 了解回退原因。自检失败、超时或崩溃会自动使用 Eager 继续运行。下次启动会重新验证。
+- 对照测试可在启动命令前加 `HAOJIE_HIP_GRAPH=0` 跳过自检并使用 Eager，状态显示 `graph_probe=disabled`。恢复自动选择时取消该变量。详见[状态图](../docs/ai/TRAINING-RUNTIME.md#状态图)。
 
 ## 安装
 
@@ -186,4 +192,4 @@ foreach ($budget in 16,4) {
 
 使用 `--execute --feedback <文件>` 可运行单组，`--save-numerics <文件>` 与 `--compare-numerics <文件>` 分别记录、核对确定性 CUDA 下的正式命令、监督、随机状态、网络与完整优化器状态。普通吞吐使用正常的 CUDA 算子。独立剖析可在真实检查点副本上设置 `HAOJIE_PROFILE=1`、`HAOJIE_TRACE=<trace.json>` 后运行限时续训。
 
-学习步使用 Eager。CUDA 图模式下，发布版推理自动分桶。高显存预设对冻结版本使用独立图桶，统计见 `cuda_graphs.frozen_bucket`。ROCm 在异步流上直接推理。训练用 Python 桥与原生库须匹配，批量 ABI 改动后需要重新构建原生库。详见[状态图](../docs/ai/TRAINING-RUNTIME.md#状态图)与[冻结推理与评测实测](../docs/ai/history/INFERENCE.md)。
+学习步使用 Eager。CUDA Graph 与 HIP Graph 共用发布版推理分桶，高显存预设对冻结版本使用独立图桶，统计见 `cuda_graphs.frozen_bucket`。训练用 Python 桥与原生库须匹配，批量 ABI 改动后需要重新构建原生库。详见[状态图](../docs/ai/TRAINING-RUNTIME.md#状态图)与[冻结推理与评测实测](../docs/ai/history/INFERENCE.md)。

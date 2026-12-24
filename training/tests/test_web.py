@@ -125,6 +125,24 @@ class WebTests(unittest.TestCase):
             validate({"inference_model_limit": 8})["inference_model_limit"], 8
         )
 
+    def test_hip_graph_fallback_is_logged_once_per_process(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(Controller, "_sample_loop"):
+            control = Controller(folder)
+            process = Mock()
+            process.wait.return_value = 0
+            detail = dict(graph_mode="eager", graph_fallback="HIP Graph 验证超时")
+            process.stdout = io.StringIO("\n".join(map(json.dumps, [
+                dict(event="started", backend="rocm", torch_version="2.12.0", config=defaults(), **detail),
+                dict(status="running", **detail),
+                dict(status="saved", **detail),
+            ])))
+            try:
+                control._read(process)
+                self.assertEqual(sum("已回退 Eager · HIP Graph 验证超时" in s for s in control.logs), 1)
+                self.assertEqual(control.state, "saved")
+            finally:
+                control.close()
+
     def test_native_abort_stack_does_not_overwrite_device_error(self):
         with tempfile.TemporaryDirectory() as folder, patch.object(Controller, "_sample_loop"):
             control = Controller(folder)

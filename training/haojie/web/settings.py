@@ -60,7 +60,7 @@ FIELDS = [
         1,
         1024,
         16,
-        "发布与大批量 CUDA Graph 桶 LRU 上限",
+        "发布与大批量推理的 CUDA / HIP 图桶 LRU 上限",
     ),
     (
         "frozen_capacity",
@@ -69,7 +69,7 @@ FIELDS = [
         1,
         1024,
         16,
-        "小批量冻结模型 CUDA Graph 缓存上限",
+        "小批量冻结模型的 CUDA / HIP 图缓存上限",
     ),
     (
         "weights_cache_mib",

@@ -8,7 +8,7 @@ Rust 工作线程各自拥有棋局、模拟 PCG64 与搜索树。默认 8×8 �
 
 训练调度器通过 [TrainingBackend 和 DeviceQueue](../../training/haojie/backends/__init__.py) 交接请求。默认的 [TorchExecution](../../training/haojie/runtime/gpu.py) 管理推理波、学习与评测流、设备事件和性能跟踪。模型数学、FP32 主权重、融合 AdamW、BF16 发布以及 Rust 策略头在两种 GPU 上共用。硬件档位只调并发与内存，不决定实际设备后端。
 
-[PyTorch 设备选择](../../training/haojie/backends/pytorch.py) 优先识别 `torch.version.hip`。[ROCm](../../training/haojie/backends/rocm.py) 使用 [PyTorch HIP 接口](https://docs.pytorch.org/docs/2.12/notes/hip.html) 提供的 `torch.cuda` 流、事件、锁页传输和随机状态。当前以 Eager 执行，不捕获 HIP 图。控制台读取 AMDGPU 内核的占用率和显存字节数，缺少单卡读数时尝试 `rocm-smi`。[CUDA](../../training/haojie/backends/cuda.py) 管理 cuBLAS 工作区与 NVIDIA 采样。控制台按训练进程上报的后端选择采样方式，采样不可用时相关曲线留空。
+[PyTorch 设备选择](../../training/haojie/backends/pytorch.py) 优先识别 `torch.version.hip`。[ROCm](../../training/haojie/backends/rocm.py) 使用 [PyTorch HIP 接口](https://docs.pytorch.org/docs/2.12/notes/hip.html) 提供的 `torch.cuda` 流、事件、锁页传输和随机状态。ROCm 构建通过 `torch.cuda.CUDAGraph` 和 `torch.cuda.graph` 捕获和回放 [HIP Graph](https://rocm.docs.amd.com/projects/HIP/en/docs-7.2.3/how-to/hip_runtime_api/hipgraph.html)。控制台读取 AMDGPU 内核的占用率和显存字节数，缺少单卡读数时尝试 `rocm-smi`。[CUDA](../../training/haojie/backends/cuda.py) 管理 NVIDIA 图策略和显卡采样。控制台按训练进程上报的后端选择采样方式，采样不可用时相关曲线留空。
 
 切换实例时在目标设备重新加载匹配的 PyTorch 构建。训练、评测和控制台命令的 `--backend auto|cuda|rocm` 对应进程变量 `HAOJIE_BACKEND`。显式选择与实际构建冲突时在设备初始化前报错。检查点沿用 v9 的 `device`、`torch_rng` 和 `cuda_rng`。换卡恢复时重建流、图与冻结槽，GPU 后端由本次进程选择。
 
@@ -64,15 +64,19 @@ v9 使用 `kind-table` 从原生库一次取得 66 种公开规则属性，按�
 
 创建冻结槽时直接将参数绑定到独立的连续 BF16 视图。待恢复的版本保留 CPU 权重或归档引用，只有已发布和已绑定运行根的临时版本计入发布门槛。图统计的 `capture_attempts`、`capture_wall_seconds` 与 `max_capture_wall_seconds` 分别为捕获尝试次数、累计墙钟时间与最大单次停顿，包含预热、淘汰和显存不足回退。
 
-`HAOJIE_CUDA_GRAPH=0` 可关闭自动捕获。Rust 先将实体与记录轴按 8 对齐。训练推理的权重槽和 `wave_slots` 个在途输入输出槽分开管理。
+`HAOJIE_CUDA_GRAPH=0` 保留为两种 GPU 共用的关闭开关。`HAOJIE_HIP_GRAPH=0` 只关闭 ROCm 图和自检。Rust 先将实体与记录轴按 8 对齐。训练推理的权重槽和 `wave_slots` 个在途输入输出槽分开管理。
 
-同一条流可捕获多张图，淘汰其中一张时，其他图仍会回放。PyTorch 2.12～2.14 的 CUDA 后端使用 `cuda-graph-compat`，每条捕获流有独立的 `MemPool`。预热张量也在捕获流上分配，删除旧图或因显存不足重置图后，立即在该私有池内执行矩阵乘，保住同流存活图引用的 cuBLAS 工作区地址。缺少私有池接口或使用非原生分配器时退回 Eager。2.15 及以上使用 `cuda-graph`。图模式拒绝手动启用 `TORCH_CUBLAS_WORKSPACE_CACHE=1`。回归测试用哨兵和新图输入检测误写，再释放空闲显存并对照 Eager 输出。
+ROCm 启动时运行[隔离自检](../../training/haojie/backends/hip_probe.py)。子进程使用相同的 Python、PyTorch 和 HIP 构建及可见设备编号，以当前网络结构和独立随机权重执行 BF16 前向，不读取训练目录。验证覆盖空记录、稀疏关系、补齐分桶、原地换权、两次 LRU 淘汰、显存哨兵与释放空闲缓存后回放。实体与记录投影、估值和胜平负概率均须有限且与同尺寸 Eager 结果吻合。相同设备、构建、模型结构的槽共用本进程的验收结果。
+
+子进程成功退出并返回成功标记后启用 `hip-graph`。超时（90 秒）、异常退出、接口缺失或结果不符时回退 Eager。`hip_version` 记录 PyTorch 报告的 HIP 构建版本，`graph_probe` 记录启动验证结果，`graph_mode` 反映实际模式，`graph_fallback` 记录回退原因。运行中遇到可恢复的图接口错误，确认捕获已结束且设备同步成功后，以 Eager 重新执行当前批并停用该执行器的图。设备故障仍走原有保护。
+
+同一条流可捕获多张图，淘汰其中一张时，其他图仍会回放。PyTorch 2.12～2.14 为每条捕获流分配独立的 `MemPool`。旧图销毁会[清理捕获流的工作区](https://github.com/pytorch/pytorch/blob/v2.12.0/aten/src/ATen/cuda/CUDAGraph.cpp)。删除旧图或因显存不足重置图后，立即在私有池内重建工作区，避免同流存活图引用的地址被其他张量复用。CUDA 使用 `cuda-graph-compat`，ROCm 通过批量矩阵乘和带偏置的矩阵乘预热 [hipBLAS](https://docs.pytorch.org/docs/2.12/notes/hip.html#hipblas-workspaces) 与 hipBLASLt。缺少私有池接口或使用非原生分配器时退回 Eager。2.15 及以上使用默认工作区，CUDA 模式为 `cuda-graph`，ROCm 仍需通过自检。CUDA 图模式拒绝手动启用 `TORCH_CUBLAS_WORKSPACE_CACHE=1`。
 
 - 当前发布版使用[原生分桶](../../native/engine/src/learning/pool/packing.rs)，批量最大 256，实体不超过 32 时按 8 对齐，之后按 16 对齐至 160，记录桶最大 768。按 LRU 最多保留 `max_graphs` 张图。
 - `max_graphs >= 128` 时，旧根和历史对手优先使用独立的冻结分桶槽，容量取 64、主槽容量的一半和 `frozen_capacity` 中的最大值。低显存档或分桶槽未能建立时，1～3 行使用精确冻结槽，4 行及以上复用主槽。图槽版本、实际发布号和每批 Rust 动作头分别管理。计费依据提交时实际执行的形状，异步回复不重新判断版本。
 - 两槽各自预热与淘汰。首见形状走 Eager，第二次捕获。每个槽内的图共享私有显存池，淘汰前等待上一批输出消费完成。切换权重前等待上一批图输出拼入独立回传矩阵，原地复制参数后才可重放。动作头取自该批绑定的冻结网络，图缓存和临时句柄均不落盘。超大形状和显存不足的桶回退 Eager，冻结槽创建时显存不足则本次进程停用该槽。学习仍走 Eager。
 
-`status.json` 中 `cuda_graphs.state` 汇总各槽，`cuda_graphs.frozen` 和 `cuda_graphs.frozen_bucket` 分列精确冻结槽与冻结分桶槽，`bucket_switches` 记录主图桶换权次数。复用率按批次计，首次捕获与重捕都不算复用。`inference_mix` 按当前发布、冻结小批、冻结大批分别累计批次数和请求数。`paired_requests` 统计本进程已排入队列的第二条请求，跨批返回也计一次。
+CUDA 和 HIP 沿用 `status.json` 的 `cuda_graphs` 字段。`cuda_graphs.state` 汇总各槽，`cuda_graphs.frozen` 和 `cuda_graphs.frozen_bucket` 分列精确冻结槽与冻结分桶槽，`bucket_switches` 记录主图桶换权次数。复用率按批次计，首次捕获与重捕都不算复用。`inference_mix` 按当前发布、冻结小批、冻结大批分别累计批次数和请求数。`paired_requests` 统计本进程已排入队列的第二条请求，跨批返回也计一次。
 
 后台评测、独立评测和训练冻结小批共用等形状冻结图执行逻辑。每轮评测在设备线程惰性创建独立槽，以实际批量和 Rust 对齐后的长度捕获，最多保留 48 张图。不同架构的对手走 Eager。冻结图不复制 Rust 句柄，冻结版本有连续 BF16 存储时一次原地换入。评测计数单列在轮次状态 `progress.graphs`。
 

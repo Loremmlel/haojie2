@@ -364,6 +364,7 @@ class Controller:
 
     def _read(self, process):
         failure = initial = None
+        graph_fallback = None
         started = time.monotonic()
         for line in process.stdout:
             try:
@@ -386,8 +387,6 @@ class Controller:
                         self.logs.append(
                             f"计算后端 {driver} · PyTorch {data.get('torch_version')} · {data.get('graph_mode')}"
                         )
-                        if data.get("graph_fallback"):
-                            self.logs.append(f"已回退 Eager · {data['graph_fallback']}")
                     initial = dict(updates=data.get("updates", 0), completed=data.get("completed", 0))
                     started = time.monotonic()
                     self.config = data["config"]
@@ -398,6 +397,9 @@ class Controller:
                         self.logs.append(
                             datetime.now().strftime("%H:%M:%S ") + self.message
                         )
+                if data.get("graph_fallback") and data["graph_fallback"] != graph_fallback:
+                    graph_fallback = data["graph_fallback"]
+                    self.logs.append(f"已回退 Eager · {graph_fallback}")
                 if data.get("event") == "memory_guard":
                     failure = data.get("failure_kind")
                     self.message = data["error"] + "，已终止训练。详情见 failed-memory.json。"
