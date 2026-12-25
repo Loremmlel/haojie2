@@ -1144,22 +1144,7 @@ impl Compact {
                     })
             })
             .collect();
-        // 预先按阵营构建两份敌方阻挡场，供所有非重复自有单位直接复用，避免 N 次全表扫描。
-        let mut blocked_by_owner = [[false; 117]; 3];
-        for v in public.pieces() {
-            let side = v.side();
-            for p in crate::geometry::cell_iter(v, v.at()) {
-                if crate::geometry::inside(p) {
-                    let cell = (p.y as usize - 1) * 9 + p.x as usize - 1;
-                    if side != 1 {
-                        blocked_by_owner[1][cell] = true;
-                    }
-                    if side != 2 {
-                        blocked_by_owner[2][cell] = true;
-                    }
-                }
-            }
-        }
+        let blocked_by_owner = crate::geometry::PointAttackQuery::blocked_by_owner(public);
         let sides: Vec<f32> = entities.iter().map(|row| row[2]).collect();
         let groups: Vec<f32> = entities.iter().map(|row| row[7]).collect();
         let mut attacks = Vec::with_capacity(n);
@@ -1218,7 +1203,7 @@ impl Compact {
                                 let field = occupied.get_or_init(|| {
                                     if can_reuse_blocked {
                                         crate::geometry::PointAttackQuery::from_blocked(
-                                            &blocked_by_owner[unit.owner],
+                                            blocked_by_owner[unit.owner],
                                             unit,
                                             range,
                                         )
