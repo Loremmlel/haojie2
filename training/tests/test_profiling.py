@@ -190,9 +190,12 @@ class ProfilingTests(unittest.TestCase):
             for context in (7, 8, 7):
                 values += 1
                 expected.append(values.copy())
-                _, finish = record.infer(Stub(), make(context), asynchronous=True)
-                finish()
+                with patch("training.tests.bench_pipeline.time.perf_counter", side_effect=[1, 1.125]):
+                    _, finish = record.infer(Stub(), make(context), asynchronous=True)
+                    self.assertEqual(len(record.service_ms), len(expected) - 1)
+                    finish()
             record.finish(1)
+            self.assertEqual(record.service_ms, [125.] * 3)
             values[:] = 3
             for asynchronous in (False, True):
                 # 同轮预取的两条回应分批逆序到达，仍应逐位置匹配，并检查缺失的行。
@@ -208,6 +211,7 @@ class ProfilingTests(unittest.TestCase):
                         with self.assertRaisesRegex(AssertionError, "数量不匹配"):
                             replay.finish(1)
                 replay.finish(1)
+                self.assertEqual(len(replay.service_ms), len(expected))
                 with self.assertRaisesRegex(AssertionError, "多余"):
                     replay.infer(Stub(), make(8), asynchronous=False)
 

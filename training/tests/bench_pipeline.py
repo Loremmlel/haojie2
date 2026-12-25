@@ -175,11 +175,14 @@ class Feedback:
                     self.values.setdefault((case, step, value[0][2]), []).append(value)
         self.positions = Counter()
         self.received = Counter()
+        self.service_ms = []
         offsets = Counter()
         original = executor_class.infer
 
         def controlled(executor, batch, *, asynchronous=False):
             def apply_feedback(send, outputs, head, graphed=False):
+                # 原始 D2H 已就绪，尚未查表替换反馈。异步批在回填时结算，不能只量提交。
+                self.service_ms.append((time.perf_counter() - submitted) * 1000)
                 from training.haojie.native import ENTITY_WIDTH, POLICY_WIDTH
 
                 for row in batch.rows[: batch.count]:
@@ -220,6 +223,7 @@ class Feedback:
             batch.reply = partial(apply_feedback, batch.reply)
             if hasattr(batch, "reply_values"):
                 batch.reply_values = partial(apply_feedback, batch.reply_values)
+            submitted = time.perf_counter()
             return original(executor, batch, asynchronous=asynchronous)
 
         self.infer = controlled
@@ -473,18 +477,21 @@ def execute(args):
 
         old_event = trainer.event
         buffered = {}
+        window = []
 
         def event(message):
             credit = trainer.credit
             old_event(message)
             if message["type"] == "done":
-                game_seconds.append(
-                    time.perf_counter() - assigned_at.pop(message["game"]["id"])
-                )
+                now = time.perf_counter()
+                game_seconds.append(now - assigned_at.pop(message["game"]["id"]))
                 buffered[message["game"]["id"]] = copy.deepcopy(message["data"])
                 # 基准的学习量固定，真实终局奖励仍通过冻结源回放进入学习。
                 trainer.credit = credit
                 state["completed"] += 1
+                # 去掉一轮并发量的预热和收尾。只在协调线程记边界，不干预补局次序。
+                if args.tasks >= 3 * capacity and state["completed"] in (capacity, args.tasks - capacity):
+                    window.append((now, trainer.stats["commands"], len(feedback.service_ms)))
                 progress(state["completed"] == args.tasks)
 
         trainer.game, trainer.event = game, event
@@ -585,9 +592,19 @@ def execute(args):
                 / elapsed,
                 "supervised_per_second": trainer.stats["supervised_samples"] / elapsed,
                 "natural_games_per_hour": trainer.stats["completed"] * 3600 / elapsed,
+                "inference_service_ms": summarize(feedback.service_ms),
                 "mean_queue_ms": trainer.stats.get("inference_queue_seconds", 0) * 1000
                 / max(1, trainer.stats["inference_queue_requests"]),
             }
+            if len(window) == 2:
+                (t0, c0, b0), (t1, c1, b1) = window
+                result["steady_selfplay"] = {
+                    "seconds": t1 - t0,
+                    "commands": c1 - c0,
+                    "commands_per_second": (c1 - c0) / (t1 - t0),
+                    "batches": b1 - b0,
+                    "inference_service_ms": summarize(feedback.service_ms[b0:b1]),
+                }
             atomic_json(output / "result.json", result)
             if trainer.profile_log and trainer.profile_log.path.is_file():
                 shutil.copyfile(trainer.profile_log.path, output / "profile.jsonl")
