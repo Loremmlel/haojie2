@@ -58,6 +58,10 @@ python -B training/colab/launch.py --work-root ./runs --run-name selfplay --prof
 - `graph_mode=eager` 时查看 `graph_fallback` 了解回退原因。自检失败、超时或崩溃会自动使用 Eager 继续运行。下次启动会重新验证。
 - 对照测试可在启动命令前加 `HAOJIE_HIP_GRAPH=0` 跳过自检并使用 Eager，状态显示 `graph_probe=disabled`。恢复自动选择时取消该变量。详见[状态图](../docs/ai/TRAINING-RUNTIME.md#状态图)。
 
+### 查看运行时剖析
+
+更新后重建原生库并重启训练台，下一次开训自动启用抽样剖析。在「推理与评测」下方展开[运行时剖析](../docs/ai/TRAINING-WEB.md#运行时剖析)，查看 Rust 热点、推理与学习耗时、发布及保存事件。运行目录的 `profile.jsonl` 和 `profile-resources.jsonl` 会随备份同步。训练台启动前设置 `HAOJIE_PROFILE=0` 可关闭采集，命令行直训可用 `HAOJIE_PROFILE=sample` 开启。
+
 ## 安装
 
 在仓库根目录执行。需要 Python 3.12、PyTorch 2.12 及以上、rustup 和平台链接器，Rust 工具链由 [rust-toolchain.toml](../rust-toolchain.toml) 指定。安装依赖后，正式训练不需要 Node、V8、C++ 宿主或 LibTorch 开发包。
@@ -205,5 +209,7 @@ foreach ($budget in 16,4) {
 ```
 
 使用 `--execute --feedback <文件>` 可运行单组，`--save-numerics <文件>` 与 `--compare-numerics <文件>` 分别记录、核对确定性 CUDA 下的正式命令、监督、随机状态、网络与完整优化器状态。普通吞吐使用正常的 CUDA 算子。独立剖析可在真实检查点副本上设置 `HAOJIE_PROFILE=1`、`HAOJIE_TRACE=<trace.json>` 后运行限时续训。
+
+只测 Rust 搜索时使用 `python -B -m training.tests.bench_native <可信检查点路径> --commands 64 --trials 4`。基准读取在途环境，重建单工作线程搜索，使用固定策略与价值反馈，不写回保存点。每局至多执行指定条数的命令。用 `HAOJIE_PROFILE=1` 查看独占耗时，关闭计时后对照各轮总耗时，先核对命令摘要和请求数。该基准包含 Python 回填开销，不能推算 GPU 整体训练速度。
 
 学习步使用 Eager。CUDA Graph 与 HIP Graph 共用发布版推理分桶，高显存预设对冻结版本使用独立图桶，统计见 `cuda_graphs.frozen_bucket`。训练用 Python 桥与原生库须匹配，批量 ABI 改动后需要重新构建原生库。详见[状态图](../docs/ai/TRAINING-RUNTIME.md#状态图)与[冻结推理与评测实测](../docs/ai/history/INFERENCE.md)。

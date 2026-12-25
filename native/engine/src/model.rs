@@ -46,17 +46,18 @@ impl Kind {
     }
     /// 图鉴编号直接借用静态文本，旧档扩展编号保留其原始类型。
     pub fn key_ref(&self) -> Cow<'_, str> {
+        // 显式静态存储，避免 Windows Release 在每次动态索引时把整张表写入栈。
+        static NUMBERS: [&str; 27] = [
+            "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15",
+            "16", "17", "18", "19", "20", "21", "22", "23", "24", "25", "26",
+        ];
         match self {
-            Self::Number(n @ 0..=26) => Cow::Borrowed(
-                [
-                    "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14",
-                    "15", "16", "17", "18", "19", "20", "21", "22", "23", "24", "25", "26",
-                ][*n as usize],
-            ),
+            Self::Number(n @ 0..=26) => Cow::Borrowed(NUMBERS[*n as usize]),
             Self::Number(n) => Cow::Owned(n.to_string()),
             Self::Text(s) => Cow::Borrowed(s.as_ref()),
         }
     }
+    #[inline]
     pub fn is(&self, key: &str) -> bool {
         match self {
             Self::Number(_) => self.key_ref().as_ref() == key,
@@ -892,6 +893,21 @@ mod command_tests {
         command.units[0].hp -= 1.0;
         command.log.push("命令分支日志".into());
         assert_eq!(serde_json::to_value(&source).unwrap(), frozen);
+    }
+
+    #[test]
+    fn numeric_kind_keys_keep_decimal_spelling_and_borrow_catalog_numbers() {
+        for n in (-1..=27).chain([i32::MIN, i32::MAX]) {
+            let kind = Kind::Number(n);
+            let text = n.to_string();
+            assert_eq!(kind.key_ref(), text);
+            assert_eq!(
+                matches!(kind.key_ref(), Cow::Borrowed(_)),
+                (0..=26).contains(&n)
+            );
+            assert!(kind.is(&text));
+            assert!(!kind.is(&format!("0{text}")));
+        }
     }
 
     #[test]
