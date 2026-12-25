@@ -6,7 +6,7 @@ use std::ops::{Deref, DerefMut};
 use std::rc::Rc;
 
 mod symbols;
-pub use symbols::{EffectKind, KindText, Phase, UnitMode};
+pub use symbols::{CatalogKind, EffectKind, KindText, Phase, UnitMode};
 mod records;
 pub use records::{
     Aura, Card, DamageRecord, Hazard, IceMark, List, ShrineChoice, ShrineDraft, Siphon, SummonOffer,
@@ -26,6 +26,13 @@ pub enum Kind {
     Number(i32),
     Text(KindText),
 }
+
+// 用静态存储避免 Windows Release 对动态索引反复构建栈上的整张编号表。
+static NUMBER_KEYS: [&str; 27] = [
+    "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16",
+    "17", "18", "19", "20", "21", "22", "23", "24", "25", "26",
+];
+
 impl std::hash::Hash for Kind {
     fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
         match self {
@@ -47,19 +54,19 @@ impl Kind {
     /// 图鉴编号直接借用静态文本，旧档扩展编号保留其原始类型。
     pub fn key_ref(&self) -> Cow<'_, str> {
         match self {
-            Self::Number(n @ 0..=26) => Cow::Borrowed(
-                [
-                    "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14",
-                    "15", "16", "17", "18", "19", "20", "21", "22", "23", "24", "25", "26",
-                ][*n as usize],
-            ),
-            Self::Number(n) => Cow::Owned(n.to_string()),
+            Self::Number(n) => NUMBER_KEYS
+                .get(*n as usize)
+                .map_or_else(|| Cow::Owned(n.to_string()), |&s| Cow::Borrowed(s)),
             Self::Text(s) => Cow::Borrowed(s.as_ref()),
         }
     }
+    #[inline]
     pub fn is(&self, key: &str) -> bool {
         match self {
-            Self::Number(_) => self.key_ref().as_ref() == key,
+            Self::Number(n) => match NUMBER_KEYS.get(*n as usize) {
+                Some(&text) => text == key,
+                None => n.to_string() == key,
+            },
             Self::Text(s) => s.as_ref() == key,
         }
     }
@@ -95,6 +102,7 @@ pub struct Definition {
 pub struct Catalog {
     pub entries: BTreeMap<String, Rc<Definition>>,
     pub numbers: [Option<Rc<Definition>>; 32],
+    pub named: [Option<Rc<Definition>>; CatalogKind::NAMES.len()],
     pub combat: crate::catalog::CombatRules,
     pub traits: crate::traits::TraitRules,
     pub pools: BTreeMap<String, Vec<Kind>>,
@@ -107,7 +115,7 @@ impl Deref for Catalog {
     }
 }
 impl Catalog {
-    /// 普通编号直接索引；文本编号借用查找，不再为每次属性查询生成 String。
+    /// 规则包内的数字和已登记名称均可直接索引，扩展编号仍按旧档的文本查询。
     pub fn by_kind(&self, k: &Kind) -> &Definition {
         self.get_kind(k).expect("规则包编号")
     }
@@ -116,6 +124,7 @@ impl Catalog {
             Kind::Number(n) if *n >= 0 && (*n as usize) < self.numbers.len() => {
                 self.numbers[*n as usize].as_deref()
             }
+            Kind::Text(KindText::Catalog(kind)) => self.named[*kind as usize].as_deref(),
             Kind::Text(s) => self.entries.get(s.as_ref()).map(Rc::as_ref),
             _ => self.entries.get(&k.key()).map(Rc::as_ref),
         }
@@ -892,6 +901,24 @@ mod command_tests {
         command.units[0].hp -= 1.0;
         command.log.push("命令分支日志".into());
         assert_eq!(serde_json::to_value(&source).unwrap(), frozen);
+    }
+
+    #[test]
+    fn numeric_kind_keys_keep_decimal_spelling_and_borrow_catalog_numbers() {
+        for n in (-1..=27).chain([i32::MIN, i32::MAX]) {
+            let kind = Kind::Number(n);
+            let text = n.to_string();
+            assert_eq!(kind.key_ref(), text);
+            assert_eq!(
+                matches!(kind.key_ref(), Cow::Borrowed(_)),
+                (0..=26).contains(&n)
+            );
+            assert!(kind.is(&text));
+            assert!(!kind.is(&format!("0{text}")));
+            for other in ["", "grave", "u12", "3p", "+1", "1 ", "01", "11", "26", "-1"] {
+                assert_eq!(kind.is(other), text == other);
+            }
+        }
     }
 
     #[test]

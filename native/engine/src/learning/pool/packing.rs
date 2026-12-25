@@ -50,6 +50,7 @@ pub(super) struct Relations {
 }
 // 几何稠密，但指向关系通常只占实体对的百分之一。每个非空对只发送一次，保留叠层值。
 pub(super) fn relations(b: &super::Bundle) -> Relations {
+    let _scope = super::timing::scope(super::Phase::PackRelations);
     let n = b.relation_shape[0];
     let pairs = b.relations.as_chunks::<RELATION_WIDTH>().0;
     let mut geometry = Vec::with_capacity(pairs.len() * GEOMETRY);

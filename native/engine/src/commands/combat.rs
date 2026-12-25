@@ -28,6 +28,11 @@ pub struct Prepared {
     can_pierce: bool,
     source_stats: Option<Rc<Stats>>,
 }
+impl Prepared {
+    pub(super) fn can_pierce(&self) -> bool {
+        self.can_pierce
+    }
+}
 pub fn healing_attack(u: &Unit, catalog: &Catalog) -> bool {
     catalog.by_kind(&u.kind).attack < 0.0
         || catalog.traits.signed(u)

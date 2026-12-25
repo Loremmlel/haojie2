@@ -1,7 +1,7 @@
 //! 法术先校验全部参数，再反制、支付和结算。伤害来源保留基地身份，AOE 按覆盖格逐包处理。
 use crate::abilities::{target, unit};
 use crate::damage::{Source, area_damage, heal, kill, protected};
-use crate::geometry::{Target, inside, targets};
+use crate::geometry::{Target, area_targets, base_point, cell_iter, inside};
 use crate::model::{Catalog, Command, Failure, Point, State, Unit, ensure, extra_number};
 use crate::preparation::{card, draw, remove_card};
 use crate::resolution::{Resolution, add_effect};
@@ -17,9 +17,9 @@ pub fn cast(
         let selected = card(s, c);
         let mut facts = json!({"stage":"apply"});
         if let Some(card) = selected.as_ref() {
-            let k = card.kind.clone().key();
+            let k = card.kind.key_ref();
             facts["ability"] = json!(card.kind);
-            facts["action"] = json!(match k.as_str() {
+            facts["action"] = json!(match k.as_ref() {
                 "8" => "bomb",
                 "17" => "ward",
                 "18" => "execution",
@@ -59,15 +59,15 @@ struct Prepared {
 fn prepare(s: &State, c: &Command, catalog: &Catalog) -> Result<Prepared, Failure> {
     let owner = s.active;
     let card = card(s, c)
-        .filter(|v| catalog[&v.kind.clone().key()].spell.is_some())
+        .filter(|v| catalog.by_kind(&v.kind).spell.is_some())
         .ok_or(Failure::Invalid("请选择法术牌。"))?;
-    let k = card.kind.clone().key();
+    let k = card.kind.key_ref();
     let t = if c.target_id.is_some() {
         Some(target(s, c.target_id.as_deref())?)
     } else {
         None
     };
-    if ["17", "18", "22", "u17"].contains(&k.as_str()) {
+    if ["17", "18", "22", "u17"].contains(&k.as_ref()) {
         ensure(
             t.as_ref()
                 .and_then(|t| t.unit.as_ref())
@@ -128,54 +128,47 @@ fn prepare(s: &State, c: &Command, catalog: &Catalog) -> Result<Prepared, Failur
         target: t,
     })
 }
-fn counters(s: &State, owner: usize) -> Vec<Unit> {
-    let mut mages: Vec<_> = s
-        .units
-        .iter()
-        .filter(|u| {
-            u.owner != owner
-                && !u.silenced
-                && (u.has("archmage") || u.has("u3"))
-                && !(u.has("archmage") && s.effect(u, "freeze"))
-        })
-        .cloned()
-        .collect();
-    mages.sort_by(|a, b| extra_number(a, "deployedAt").total_cmp(&extra_number(b, "deployedAt")));
-    mages
+fn counters(s: &State, owner: usize) -> impl Iterator<Item = &Unit> {
+    s.units.iter().filter(move |u| {
+        u.owner != owner
+            && !u.silenced
+            && (u.has("archmage") || u.has("u3"))
+            && !(u.has("archmage") && s.effect(u, "freeze"))
+    })
+}
+
+fn blast_hits(at: Point, p: Point) -> bool {
+    p.x >= at.x && p.x <= at.x + 1.0 && p.y >= at.y && p.y <= at.y + 1.0
 }
 fn hits(k: &str, c: &Command, p: Point) -> bool {
     if k == "8" {
-        c.x.is_some_and(|x| p.x >= x && p.x <= x + 1.0)
-            && c.y.is_some_and(|y| p.y >= y && p.y <= y + 1.0)
+        c.x.zip(c.y)
+            .is_some_and(|(x, y)| blast_hits(Point { x, y }, p))
     } else if c.mode.as_deref() == Some("row") {
         Some(p.y) == c.row
     } else {
         Some(p.x) == c.column
     }
 }
-fn victims(s: &State, owner: usize, k: &str, c: &Command) -> Vec<Target> {
-    targets(s)
-        .into_iter()
-        .filter(|t| {
-            t.unit.as_ref().map(Unit::side).unwrap_or(t.owner) != owner
-                && t.footprint().into_iter().any(|p| hits(k, c, p))
-        })
-        .collect()
+fn enemy_cells(s: &State, owner: usize) -> impl Iterator<Item = Point> {
+    s.pieces()
+        .filter(move |u| u.side() != owner)
+        .flat_map(|u| cell_iter(u, u.at()))
+        .chain([base_point(3 - owner)])
 }
+
 /// 对应 TS hasCastVictim；只读存在性查询不构造拥有型目标和覆盖格数组。
 fn has_victim(s: &State, owner: usize, k: &str, c: &Command) -> bool {
-    s.pieces()
-        .any(|u| u.side() != owner && crate::geometry::cell_iter(u, u.at()).any(|p| hits(k, c, p)))
-        || hits(k, c, crate::geometry::base_point(3 - owner))
+    enemy_cells(s, owner).any(|p| hits(k, c, p))
 }
 /// 对应 TS prepareCastInspection；纯附魔无需模拟，抽牌与反制停在原随机边界。
 pub fn prepare_inspection(s: &State, c: &Command, catalog: &Catalog) -> Result<bool, Failure> {
     let prepared = prepare(s, c, catalog)?;
-    if !counters(s, prepared.owner).is_empty() {
+    if counters(s, prepared.owner).next().is_some() {
         return Err(Failure::Uncertain);
     }
-    let k = prepared.card.kind.clone().key();
-    if ["17", "18", "22"].contains(&k.as_str()) {
+    let k = prepared.card.kind.key_ref();
+    if ["17", "18", "22"].contains(&k.as_ref()) {
         return Ok(true);
     }
     if k == "25" && c.mode.as_deref() != Some("double") && c.chosen_kind.is_none() {
@@ -189,9 +182,9 @@ pub fn points(
     c: &Command,
     catalog: &Catalog,
 ) -> Result<Option<Vec<(Point, bool)>>, Failure> {
-    let Some(card) = card(s, c).filter(|card| card.kind.is("8")) else {
+    if card(s, c).is_none_or(|card| !card.kind.is("8")) {
         return Ok(None);
-    };
+    }
     // 坐标由点域提供；其余前缀条件仍走与正式施法相同的准备入口。
     let prepared = prepare(
         s,
@@ -202,21 +195,15 @@ pub fn points(
         },
         catalog,
     )?;
-    if !counters(s, prepared.owner).is_empty() {
+    if counters(s, prepared.owner).next().is_some() {
         return Ok(None);
     }
-    let k = card.kind.clone().key();
+    // 96 个候选共享同一份受击格，命中时仍由完整预检处理伤害、死亡和随机边界。
+    let cells: Vec<_> = enemy_cells(s, prepared.owner).collect();
     Ok(Some(
         crate::geometry::all_cells()
             .filter(|at| at.x <= 8.0 && at.y <= 12.0)
-            .map(|at| {
-                let candidate = Command {
-                    x: Some(at.x),
-                    y: Some(at.y),
-                    ..c.clone()
-                };
-                (at, !has_victim(s, prepared.owner, &k, &candidate))
-            })
+            .map(|at| (at, !cells.iter().any(|&p| blast_hits(at, p))))
             .collect(),
     ))
 }
@@ -231,9 +218,12 @@ fn resolve(
         card,
         target: t,
     } = prepare(s, c, catalog)?;
-    let k = card.kind.clone().key();
+    let key = card.kind.key_ref();
+    let k = key.as_ref();
     let source = Source::effect(owner, "spell");
-    for mage in counters(s, owner) {
+    let mut mages: Vec<_> = counters(s, owner).cloned().collect();
+    mages.sort_by(|a, b| extra_number(a, "deployedAt").total_cmp(&extra_number(b, "deployedAt")));
+    for mage in mages {
         let chance = if mage.has("archmage") {
             catalog.combat.archmage_counter_chance
         } else {
@@ -251,11 +241,18 @@ fn resolve(
                 )?;
             }
             remove_card(s, &card);
-            ctx.emit(s,json!({"type":"shield","to":mage.actor_event(),"owner":mage.owner,"action":"counter","stage":"blocked","text":"法术反制"}),Some(format!("{}被反制并消耗",catalog[&k].name)));
+            ctx.emit(
+                s,
+                json!({
+                    "type": "shield", "to": mage.actor_event(), "owner": mage.owner,
+                    "action": "counter", "stage": "blocked", "text": "法术反制"
+                }),
+                Some(format!("{}被反制并消耗", catalog[k].name)),
+            );
             return Ok(());
         }
     }
-    match k.as_str() {
+    match k {
         "8" | "u9" => {
             if k == "8" {
                 ctx.emit(s,json!({"type":"skill","to":{"x":c.x.unwrap()+0.5,"y":c.y.unwrap()+0.5},"owner":owner,"text":"爆弹"}),None);
@@ -277,11 +274,11 @@ fn resolve(
                 s.serial += 1;
                 s.hazards.push(hazard);
             }
-            let victims = victims(s, owner, &k, c);
+            let victims: Vec<_> = area_targets(s, owner, |p| hits(k, c, p)).collect();
             area_damage(
                 s,
                 &victims,
-                |p| if hits(&k, c, p) { 20.0 } else { 0.0 },
+                |p| if hits(k, c, p) { 20.0 } else { 0.0 },
                 &source,
                 catalog,
                 ctx,
@@ -289,7 +286,7 @@ fn resolve(
         }
         "17" | "18" | "22" => {
             let t = t.as_ref().unwrap();
-            let effect = match k.as_str() {
+            let effect = match k {
                 "17" => "immune",
                 "18" => "execute",
                 _ => "convert",
@@ -316,7 +313,7 @@ fn resolve(
             }
             ctx.emit(
                 s,
-                json!({"type":"shield","to":t.actor(),"owner":owner,"text":catalog[&k].name}),
+                json!({"type":"shield","to":t.actor(),"owner":owner,"text":catalog[k].name}),
                 None,
             );
         }
@@ -363,6 +360,65 @@ fn resolve(
         _ => return Err(Failure::Invalid("未定义的法术。")),
     }
     remove_card(s, &card);
-    ctx.emit(s,json!({"type":"skill","owner":owner,"text":catalog[&k].name,"ultimate":catalog[&k].tier=="ultimate"}),Some(format!("施放{}",catalog[&k].name)));
+    ctx.emit(
+        s,
+        json!({
+            "type": "skill", "owner": owner, "text": catalog[k].name,
+            "ultimate": catalog[k].tier == "ultimate"
+        }),
+        Some(format!("施放{}", catalog[k].name)),
+    );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::{place_unit, play_state};
+
+    #[test]
+    fn blast_points_match_full_target_order_and_leave_counters_uncertain() {
+        for owner in 1..=2 {
+            let (catalog, mut state) = play_state(42);
+            let other = 3 - owner;
+            state.active = owner;
+            state.hands[owner].push(serde_json::from_value(json!({"id":"bomb","kind":8})).unwrap());
+            place_unit(&mut state, "5", other, 4., 6., "giant", &catalog);
+            place_unit(&mut state, "u25", other, 3., 5., "clone-a", &catalog);
+            place_unit(&mut state, "u25", other, 3., 5., "clone-b", &catalog);
+            place_unit(&mut state, "4", owner, 6., 6., "ally", &catalog);
+            let mut command = Command::new("cast");
+            command.card_id = Some("bomb".into());
+            let before = serde_json::to_value(&state).unwrap();
+            let points = points(&state, &command, &catalog).unwrap().unwrap();
+            assert_eq!(points.len(), 96);
+            for (at, empty) in points {
+                command.x = Some(at.x);
+                command.y = Some(at.y);
+                let expected: Vec<_> = crate::geometry::targets(&state)
+                    .into_iter()
+                    .filter(|t| {
+                        t.unit.as_ref().map(Unit::side).unwrap_or(t.owner) != owner
+                            && t.footprint().iter().any(|p| {
+                                (0.0..=1.0).contains(&(p.x - at.x))
+                                    && (0.0..=1.0).contains(&(p.y - at.y))
+                            })
+                    })
+                    .map(|t| t.id)
+                    .collect();
+                assert_eq!(empty, expected.is_empty());
+                let actual: Vec<_> = area_targets(&state, owner, |p| hits("8", &command, p))
+                    .map(|t| t.id)
+                    .collect();
+                assert_eq!(actual, expected);
+            }
+            assert_eq!(serde_json::to_value(&state).unwrap(), before);
+            place_unit(&mut state, "u3", other, 7., 6., "counter", &catalog);
+            assert!(super::points(&state, &command, &catalog).unwrap().is_none());
+            assert!(matches!(
+                prepare_inspection(&state, &command, &catalog),
+                Err(Failure::Uncertain)
+            ));
+        }
+    }
 }

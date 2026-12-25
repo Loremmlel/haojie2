@@ -23,12 +23,12 @@ impl Environment for Line {
     }
     fn encode(&mut self, _: u64) -> Result<Arc<Bundle>, String> {
         Ok(Arc::new(Bundle {
-            states: Arc::default(),
-            records: Arc::default(),
-            owners: Arc::default(),
-            relations: Arc::default(),
-            state_ids: Arc::default(),
-            record_ids: Arc::default(),
+            states: Vec::new(),
+            records: Vec::new(),
+            owners: Vec::new(),
+            relations: Vec::new(),
+            state_ids: Vec::new(),
+            record_ids: Vec::new(),
             relation_shape: [0, crate::learning::encoding::RELATION_WIDTH],
         }))
     }
@@ -43,9 +43,9 @@ impl Environment for Line {
                 vec![]
             },
             options: Arc::new(Options {
-                features: vec![0.; self.width * crate::learning::encoding::ACTION_FEATURES].into(),
-                ids: vec![0; self.width * 22].into(),
-                paths: Arc::default(),
+                features: vec![0.; self.width * crate::learning::encoding::ACTION_FEATURES],
+                ids: vec![0; self.width * 22],
+                paths: Vec::new(),
             }),
             stage: 0,
             focus: "source",

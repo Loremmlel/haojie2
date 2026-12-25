@@ -1,84 +1,14 @@
 //! 普通局实体行与完整命令行；公开状态之外的数据不得进入网络缓冲。
 use super::timing::{self, Phase};
 use crate::{
-    model::{Catalog, Point, State, Winner},
+    model::{Catalog, Point, State},
     options::{array, text},
 };
-use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
+use rustc_hash::FxHashMap as HashMap;
 use serde_json::Value;
 use std::sync::Arc;
 
-// 棋盘锚点与 1×1、2×2 足迹共 234 类。只缓存静态距离，射线、遮挡、攻击合法性仍查当前状态。
-const CELLS: usize = 117;
-const SPANS: usize = 2 * CELLS;
-fn gap(a: usize, b: usize, sa: usize, sb: usize) -> usize {
-    a.saturating_sub(b + sb) + b.saturating_sub(a + sa)
-}
-static DISTANCE: std::sync::LazyLock<Vec<[u8; SPANS]>> = std::sync::LazyLock::new(|| {
-    (0..SPANS)
-        .map(|a| {
-            std::array::from_fn(|b| {
-                let (sa, sb) = (a / CELLS, b / CELLS);
-                let (i, j) = (a % CELLS, b % CELLS);
-                (gap(i % 9, j % 9, sa, sb) + gap(i / 9, j / 9, sa, sb)) as u8
-            })
-        })
-        .collect()
-});
-
-fn footprint_at(at: Point, size: f64) -> Option<usize> {
-    (crate::geometry::inside(at) && (size == 1. || size == 2.))
-        .then(|| (size as usize - 1) * CELLS + (at.y as usize - 1) * 9 + at.x as usize - 1)
-}
-
-#[derive(Clone, Copy)]
-struct TargetRef<'a> {
-    id: &'a str,
-    owner: usize,
-    at: Point,
-    size: f64,
-    unit: Option<&'a crate::model::Unit>,
-    from_live_units: bool,
-}
-
-impl<'a> TargetRef<'a> {
-    fn footprint_iter(self) -> impl Iterator<Item = Point> {
-        crate::geometry::square_cells(self.size as usize, self.at)
-    }
-
-    fn to_target(self) -> crate::geometry::Target {
-        if let Some(unit) = self.unit {
-            crate::geometry::Target::from(unit)
-        } else {
-            crate::geometry::Target {
-                id: self.id.to_owned(),
-                owner: self.owner,
-                at: self.at,
-                unit: None,
-            }
-        }
-    }
-}
-
-#[test]
-fn distance_table_matches_all_anchors_and_footprints() {
-    for i in 0..SPANS {
-        for j in 0..SPANS {
-            let points = |a: usize| {
-                (0..=a / CELLS).flat_map(move |dy| {
-                    (0..=a / CELLS).map(move |dx| Point {
-                        x: (a % 9 + 1 + dx) as f64,
-                        y: (a % CELLS / 9 + 1 + dy) as f64,
-                    })
-                })
-            };
-            let expected = points(i)
-                .flat_map(|a| points(j).map(move |b| crate::geometry::distance(a, b)))
-                .fold(f64::INFINITY, f64::min);
-            assert_eq!(f64::from(DISTANCE[i][j]), expected);
-        }
-    }
-}
+mod relations;
 
 pub const STATE_WIDTH: usize = 128;
 pub const ACTION_FEATURES: usize = 32;
@@ -195,14 +125,94 @@ pub(super) fn attributes(s: &State, catalog: &Catalog, kinds: &KindIds) -> Vec<[
 }
 
 type Row = [f32; STATE_WIDTH];
+
+// 直接写入网络所需的两块连续内存。映射仍按公开观察的原始顺序编号，负数指向附属记录。
+struct Rows {
+    states: Vec<Row>,
+    records: Vec<Row>,
+    owners: Vec<i32>,
+    state_ids: Vec<i32>,
+    record_ids: Vec<i32>,
+    mapping: Vec<i32>,
+}
+
+impl Rows {
+    fn new(s: &State) -> Self {
+        let n = 3 + s.units.len() + s.hands[1].len() + s.hands[2].len() + s.pending.len();
+        Self {
+            states: Vec::with_capacity(n),
+            records: Vec::with_capacity(n),
+            owners: Vec::with_capacity(n),
+            state_ids: Vec::with_capacity(n * 3),
+            record_ids: Vec::with_capacity(n * 3),
+            mapping: Vec::with_capacity(n * 2),
+        }
+    }
+
+    fn push(&mut self, row: Row) -> i32 {
+        let ids = [row[0] as i32, row[1] as i32, self.mapping.len() as i32];
+        let index = if self.mapping.is_empty() || matches!(row[0], 1. | 2. | 3.) {
+            self.state_ids.extend(ids);
+            self.states.push(row);
+            self.states.len() as i32 - 1
+        } else {
+            // 基地或单位的子记录紧跟所属实体，其余记录归全局槽。
+            self.owners.push(if row[4] == 0. {
+                0
+            } else {
+                self.states.len() as i32 - 1
+            });
+            self.record_ids.extend(ids);
+            self.records.push(row);
+            -(self.records.len() as i32)
+        };
+        self.mapping.push(index);
+        index
+    }
+
+    fn in_order(&self) -> impl Iterator<Item = &Row> {
+        self.mapping.iter().map(|&i| {
+            if i < 0 {
+                &self.records[(-i - 1) as usize]
+            } else {
+                &self.states[i as usize]
+            }
+        })
+    }
+
+    fn finish(mut self, relations: Vec<f32>) -> Bundle {
+        // 几何与跨行引用使用未缩放的身份编号，只在交给网络前缩放一次。
+        for row in self.states.iter_mut().chain(&mut self.records) {
+            for v in &mut row[3..11] {
+                *v /= 256.;
+            }
+        }
+        let n = self.states.len();
+        Bundle {
+            states: self.states.into_flattened(),
+            records: self.records.into_flattened(),
+            owners: self.owners,
+            state_ids: self.state_ids,
+            record_ids: self.record_ids,
+            relations,
+            relation_shape: [n, RELATION_WIDTH],
+        }
+    }
+}
+
+// 引用号按首次提及分配，动作下标按首次实际出现的行填写。外部来源沿用全局槽 0。
+struct Identity {
+    reference: f32,
+    index: i32,
+}
+
 struct Encoder<'a> {
     catalog: &'a Catalog,
     kinds: &'a KindIds,
     queries: &'a mut crate::inspection::Queries,
     viewer: usize,
-    rows: Vec<Row>,
-    identities: HashMap<String, usize>,
-    indices: HashMap<String, usize>,
+    rows: Rows,
+    identities: HashMap<String, Identity>,
 }
 
 impl Encoder<'_> {
@@ -219,12 +229,18 @@ impl Encoder<'_> {
         if id.is_empty() {
             return 0.;
         }
-        if let Some(&known) = self.identities.get(id) {
-            return known as f32;
+        if let Some(known) = self.identities.get(id) {
+            return known.reference;
         }
-        let index = self.identities.len() + 1;
-        self.identities.insert(id.into(), index);
-        index as f32
+        let reference = (self.identities.len() + 1) as f32;
+        self.identities.insert(
+            id.into(),
+            Identity {
+                reference,
+                index: 0,
+            },
+        );
+        reference
     }
     fn kind(&self, key: &str) -> f32 {
         self.kinds.get(key).copied().unwrap_or(0) as f32
@@ -247,10 +263,13 @@ impl Encoder<'_> {
         row
     }
     fn push(&mut self, row: Row, id: &str) {
+        let index = self.rows.push(row);
         if !id.is_empty() {
-            self.indices.entry(id.to_owned()).or_insert(self.rows.len());
+            let entry = self.identities.get_mut(id).expect("实体行必须先登记引用");
+            if entry.index == 0 {
+                entry.index = index;
+            }
         }
-        self.rows.push(row);
     }
     fn json_row(
         &mut self,
@@ -443,7 +462,7 @@ fn detailed(
     catalog: &Catalog,
     kinds: &KindIds,
     queries: &mut crate::inspection::Queries,
-) -> Result<(Vec<Row>, HashMap<String, usize>), String> {
+) -> Result<(Rows, HashMap<String, Identity>), String> {
     let s = view.position();
     let viewer = view.viewer;
     let mut e = Encoder {
@@ -451,9 +470,8 @@ fn detailed(
         kinds,
         queries,
         viewer,
-        rows: Vec::with_capacity(s.units.len() * 3 + 32),
+        rows: Rows::new(s),
         identities: HashMap::default(),
-        indices: HashMap::default(),
     };
     e.rows.push([0.; STATE_WIDTH]);
     for (i, n) in [
@@ -468,10 +486,10 @@ fn detailed(
     .into_iter()
     .enumerate()
     {
-        scalar(&mut e.rows[0], i, Some(n));
+        scalar(&mut e.rows.states[0], i, Some(n));
     }
-    e.rows[0][116] = (s.ply / 256.) as f32;
-    e.rows[0][117] = (s.ply.rem_euclid(16.) / 16.) as f32;
+    e.rows.states[0][116] = (s.ply / 256.) as f32;
+    e.rows.states[0][117] = (s.ply.rem_euclid(16.) / 16.) as f32;
     for side in [viewer, 3 - viewer] {
         let id = crate::geometry::base_id(side);
         let mut row = e.row(1., Some(side), id, "", side);
@@ -597,8 +615,8 @@ fn detailed(
         e.push(row, "");
         e.unit(&r.source, &parent, i, s, s.unit(&r.source.id));
     }
-    e.rows[0][9] = e.reference(s.transit_unit_id.as_deref().unwrap_or(""));
-    Ok((e.rows, e.indices))
+    e.rows.states[0][9] = e.reference(s.transit_unit_id.as_deref().unwrap_or(""));
+    Ok((e.rows, e.identities))
 }
 
 pub const RELATION_WIDTH: usize = 16;
@@ -607,6 +625,33 @@ pub const RELATION_WIDTH: usize = 16;
 mod tests {
     use super::*;
     use crate::model::{Point, Reaction};
+
+    #[test]
+    fn split_rows_keep_wire_order_and_scale_references_only_at_finish() {
+        let (_, state) = crate::runtime::play_state(87);
+        let mut rows = Rows::new(&state);
+        let mut source = Vec::new();
+        for (role, parent) in [(0., 0.), (1., 0.), (5., 1.), (13., 0.), (2., 7.), (8., 2.)] {
+            let mut row = [0.; STATE_WIDTH];
+            row[0] = role;
+            row[3] = 9.;
+            row[4] = parent;
+            row[11] = 1.;
+            source.push(row);
+            rows.push(row);
+        }
+        assert!(rows.in_order().eq(&source));
+        assert_eq!(rows.mapping, [0, 1, -1, -2, 2, -3]);
+        let bundle = rows.finish(vec![0.; 9 * RELATION_WIDTH]);
+        assert_eq!(bundle.owners, [1, 0, 2]);
+        assert_eq!(bundle.state_ids, [0, 0, 0, 1, 0, 1, 2, 0, 4]);
+        assert_eq!(bundle.record_ids, [5, 0, 2, 13, 0, 3, 8, 0, 5]);
+        for data in [&bundle.states, &bundle.records] {
+            for row in data.as_chunks::<STATE_WIDTH>().0 {
+                assert_eq!((row[3], row[11]), (9. / 256., 1.));
+            }
+        }
+    }
 
     #[test]
     fn classic_attributes_and_exact_area_footprint() {
@@ -666,11 +711,17 @@ mod tests {
                 crate::resolution::template(&s, kind, owner, Point { x, y: 5. }, id, &catalog);
             s.units.push(unit);
         }
+        s.units[0].attacked.push("enemy".into());
+        s.units[0].attacked.push("missing".into());
         let mut snap = s.units[2].fork();
         snap.owner = 2;
         s.pending.push(Reaction::new("reflect", &snap, 5.));
         let view = crate::runtime::public_view(&s, 2).unwrap();
-        let (_, bundle) = Compact::new(&view, &catalog).unwrap();
+        let (compact, bundle) = Compact::new(&view, &catalog).unwrap();
+        assert_eq!(compact.indices["enemy"].index, 4);
+        assert_eq!(compact.indices["missing"].index, 0);
+        assert_eq!(compact.indices["neutral"].index, 5);
+        assert_eq!(compact.indices["reaction-0"].index, 0);
         let (rows, _) = bundle.states.as_chunks::<STATE_WIDTH>();
         let sides = [
             (0., 0.),
@@ -694,6 +745,8 @@ mod tests {
         assert_eq!(rows[1][3], 1. / 256.);
         assert_ne!(rows[6][4], 0.);
         let (records, _) = bundle.records.as_chunks::<STATE_WIDTH>();
+        assert_eq!(records[0][6], rows[4][3]);
+        assert_ne!(records[1][6], 0.);
         let reaction = records.iter().find(|r| r[0] == 13.).unwrap();
         assert_eq!((reaction[2], reaction[11]), (1., 1.));
     }
@@ -701,26 +754,26 @@ mod tests {
 
 #[derive(Default)]
 pub struct Options {
-    pub features: Arc<[f32]>,
-    pub ids: Arc<[i32]>,
+    pub features: Vec<f32>,
+    pub ids: Vec<i32>,
     // 每个实际路径点携带候选号、坐标和路径顺序。
-    pub paths: Arc<[i32]>,
+    pub paths: Vec<i32>,
 }
 
+// 以整个编码为共享单位。搜索、推理和回放都只读，避免每列再分配并复制进独立的 Arc。
 pub struct Bundle {
-    pub states: Arc<[f32]>,
-    pub records: Arc<[f32]>,
-    pub owners: Arc<[i32]>,
-    pub state_ids: Arc<[i32]>,
-    pub record_ids: Arc<[i32]>,
-    pub relations: Arc<[f32]>,
+    pub states: Vec<f32>,
+    pub records: Vec<f32>,
+    pub owners: Vec<i32>,
+    pub state_ids: Vec<i32>,
+    pub record_ids: Vec<i32>,
+    pub relations: Vec<f32>,
     pub relation_shape: [usize; 2],
 }
 
 pub struct Compact {
-    indices: HashMap<String, usize>,
+    indices: HashMap<String, Identity>,
     kinds: KindIds,
-    mapping: Vec<i32>,
     attacks: Vec<f64>,
 }
 
@@ -871,350 +924,13 @@ impl Compact {
         queries: &mut crate::inspection::Queries,
     ) -> Result<(Self, Bundle), String> {
         let _scope = timing::scope(Phase::StateEncoding);
-        let public = state.position();
-        let (raw, indices) = detailed(state, catalog, kinds, queries)?;
-        let entities: Vec<_> = raw
-            .iter()
-            .enumerate()
-            .filter(|(i, r)| *i == 0 || [1., 2., 3.].contains(&r[0]))
-            .map(|(i, _)| i)
-            .collect();
-        let mut max_ident = 0usize;
-        let mut mapping = vec![0; raw.len()];
-        for (i, r) in entities.iter().enumerate() {
-            mapping[*r] = i as i32;
-            let id = raw[*r][3] as usize;
-            if id > max_ident {
-                max_ident = id;
-            }
-        }
-        // 用稠密数组按身份号直接下标查找，替换 SipHash HashMap。
-        let mut identities = vec![None; max_ident + 1];
-        for (i, r) in entities.iter().enumerate() {
-            // 跨实体引用优先指向在场实体；同 ID 的反应快照各有自己的附属记录。
-            let id = raw[*r][3] as usize;
-            if id > 0 && identities[id].is_none() {
-                identities[id] = Some(i);
-            }
-        }
-        let rec_cap = raw.len().saturating_sub(entities.len());
-        let mut records = Vec::with_capacity(rec_cap * STATE_WIDTH);
-        let mut owners = Vec::with_capacity(rec_cap);
-        let mut record_ids = Vec::with_capacity(rec_cap * 3);
-        let scaled = |mut row: Row| {
-            for v in &mut row[3..11] {
-                *v /= 256.;
-            }
-            row
-        };
-        {
-            let mut parent = 0;
-            for (i, row) in raw.iter().enumerate() {
-                if i == 0 || matches!(row[0], 1. | 2. | 3.) {
-                    parent = mapping[i];
-                    continue;
-                }
-                mapping[i] = -(owners.len() as i32) - 1;
-                records.extend_from_slice(&scaled(*row));
-                record_ids.extend([row[0] as i32, row[1] as i32, i as i32]);
-                // 基地与单位的子记录紧随所属行，其余记录归全局槽。
-                owners.push(if row[4] == 0. { 0 } else { parent });
-            }
-        }
-        let geometry_scope = timing::scope(Phase::Geometry);
-        let mut targets: Vec<Option<TargetRef<'_>>> = Vec::with_capacity(entities.len());
-        let mut units = Vec::with_capacity(entities.len());
-        let mut unit_index = 0;
-        let viewer = crate::runtime::viewer(public);
-        for index in &entities {
-            let row = &raw[*index];
-            if row[0] == 1. {
-                let owner = if row[2] > 0. { viewer } else { 3 - viewer };
-                targets.push(Some(TargetRef {
-                    id: crate::geometry::base_id(owner),
-                    owner,
-                    at: crate::geometry::base_point(owner),
-                    size: 1.,
-                    unit: None,
-                    from_live_units: false,
-                }));
-                units.push(None);
-            } else if row[0] == 2. {
-                let (unit, from_live_units) = if let Some(u) = public.units.get(unit_index) {
-                    (Some(u), true)
-                } else {
-                    (
-                        public
-                            .pending
-                            .get(unit_index - public.units.len())
-                            .map(|r| &r.source),
-                        false,
-                    )
-                };
-                unit_index += 1;
-                targets.push(unit.map(|u| TargetRef {
-                    id: u.id.as_str(),
-                    owner: u.owner,
-                    at: u.at(),
-                    size: u.size,
-                    unit: Some(u),
-                    from_live_units,
-                }));
-                units.push(unit);
-            } else {
-                targets.push(None);
-                units.push(None);
-            }
-        }
-        let n = entities.len();
-        let (columns, channels) = (n, RELATION_WIDTH);
-        let mut relations = vec![0.; n * columns * channels];
-        // 把记录中的引用解析为真实实体下标。缺失的外部来源不指向全局槽。
-        let resolve = |id: f32| identities.get(id as usize).copied().flatten();
-        let mut link = |a: Option<usize>, b: Option<usize>, channel: usize, amount: f32| {
-            if let (Some(i), Some(j)) = (a, b) {
-                relations[(i * n + j) * channels + channel] += amount;
-            }
-        };
-        let mut previous = None;
-        let mut owner = None;
-        for (idx, r) in raw.iter().enumerate() {
-            match r[0] as usize {
-                // 反应来源可以与在场单位同 ID。子记录归属紧邻的快照实体。
-                1 | 2 => owner = Some(mapping[idx] as usize),
-                11 => {
-                    link(resolve(r[9]), resolve(r[10]), 8, 1.);
-                    link(resolve(r[5]), resolve(r[9]), 9, 1.);
-                    link(resolve(r[5]), resolve(r[10]), 10, 1.);
-                }
-                8 => link(resolve(r[5]), owner, 11, 1.),
-                5 if r[127] == 1. => link(resolve(r[5]), owner, 12, 1.),
-                7 => link(owner, resolve(r[6]), 13, 1.),
-                13 => {
-                    // 每条反应记录紧邻它的独立来源快照。位 0 指目标，位 1 指队列下一项。
-                    let snapshot = Some(mapping[idx + 1] as usize);
-                    link(snapshot, resolve(r[6]), 15, 1.);
-                    link(previous, snapshot, 15, 2.);
-                    previous = snapshot;
-                }
-                _ => {}
-            }
-        }
-        let mut known = HashSet::default();
-        let duplicate = public
-            .units
-            .iter()
-            .filter_map(|u| (!known.insert(u.id.as_str())).then_some(u.id.as_str()))
-            .collect::<HashSet<_>>();
-        let can_act = public.version == 2
-            && !public.winner.is_some_and(Winner::terminal)
-            && public.pending.is_empty()
-            && public.phase == "play"
-            && public.summon_slots != -1.0
-            && public.summon_offer.is_none()
-            && crate::movement::transit(public, catalog).is_none();
-        let spans: Vec<_> = targets
-            .iter()
-            .map(|target| target.and_then(|t| footprint_at(t.at, t.size)))
-            .collect();
-        let top: Vec<bool> = targets
-            .iter()
-            .map(|t| {
-                t.is_some_and(|t| {
-                    let Some(u) = t.unit else {
-                        return true;
-                    };
-                    crate::geometry::top_unit_target(public, u, t.at, t.owner, t.id, catalog)
-                })
-            })
-            .collect();
-        // 外提与源无关的目标属性，避免在 O(N²) 关系循环内重复查重复 ID 与 public.unit。
-        let ordinary: Vec<bool> = targets
-            .iter()
-            .map(|t| {
-                t.and_then(|t| t.unit.map(|u| (t, u)))
-                    .is_some_and(|(t, target)| {
-                        !duplicate.contains(target.id.as_str())
-                            && !target.id.starts_with("base-")
-                            && (t.from_live_units
-                                || public
-                                    .unit(&target.id)
-                                    .is_none_or(|v| v.at() == target.at() && v.size == target.size))
-                    })
-            })
-            .collect();
-        // 预先按阵营构建两份敌方阻挡场，供所有非重复自有单位直接复用，避免 N 次全表扫描。
-        let mut blocked_by_owner = [[false; 117]; 3];
-        for v in public.pieces() {
-            let side = v.side();
-            for p in crate::geometry::cell_iter(v, v.at()) {
-                if crate::geometry::inside(p) {
-                    let cell = (p.y as usize - 1) * 9 + p.x as usize - 1;
-                    if side != 1 {
-                        blocked_by_owner[1][cell] = true;
-                    }
-                    if side != 2 {
-                        blocked_by_owner[2][cell] = true;
-                    }
-                }
-            }
-        }
-        let sides: Vec<f32> = entities.iter().map(|&idx| raw[idx][2]).collect();
-        let groups: Vec<f32> = entities.iter().map(|&idx| raw[idx][7]).collect();
-        let mut attacks = Vec::with_capacity(n);
-        for i in 0..n {
-            let attributes = units[i].map(|u| queries.attributes(public, u, catalog));
-            attacks.push(attributes.as_ref().map_or(0., |a| a.attack));
-            let ready = can_act
-                && units[i].zip(attributes.as_ref()).is_some_and(|(u, stats)| {
-                    u.owner == state.viewer
-                        && u.side() == public.active
-                        && crate::combat::attacks_left(stats)
-                        && crate::combat::cannon_ready(u, catalog)
-                });
-            let side_i = sides[i];
-            let group_i = groups[i];
-            let from_ref = targets[i];
-            let unit_i = units[i];
-            let piercing_i = unit_i.is_some_and(|u| u.piercing());
-            let can_reuse_blocked = unit_i.is_some_and(|u| {
-                !piercing_i
-                    && from_ref.is_some_and(|target| target.from_live_units)
-                    && (u.owner == 1 || u.owner == 2)
-                    && u.side() == u.owner
-                    && !duplicate.contains(u.id.as_str())
-            });
-            let healing_unit = unit_i.is_some_and(|u| crate::combat::healing_attack(u, catalog));
-            let has_9_active = unit_i.is_some_and(|u| !u.silenced && u.has("9"));
-            let has_u28 = unit_i.is_some_and(|u| u.weapon("u28"));
-            let occupied = std::cell::OnceCell::new();
-            let empty = std::cell::OnceCell::new();
-            for j in 0..columns {
-                let row =
-                    &mut relations[(i * columns + j) * channels..(i * columns + j + 1) * channels];
-                row[6] = u8::from(side_i != 0. && side_i == sides[j]) as f32;
-                row[14] = f32::from(i != j && group_i > 0. && group_i == groups[j]);
-                if let (Some(from), Some(to)) = (from_ref, targets[j]) {
-                    row[0] = ((to.at.x - from.at.x) / 9.) as f32;
-                    row[1] = ((to.at.y - from.at.y) / 13.) as f32;
-                    let distance = if let (Some(a), Some(b)) = (spans[i], spans[j]) {
-                        f64::from(DISTANCE[a][b])
-                    } else {
-                        from.footprint_iter()
-                            .flat_map(|a| {
-                                to.footprint_iter()
-                                    .map(move |b| crate::geometry::distance(a, b))
-                            })
-                            .fold(f64::INFINITY, f64::min)
-                    };
-                    row[2] = (distance / 22.) as f32;
-                    if let (Some(unit), Some(stats)) = (unit_i, &attributes) {
-                        let range = stats.range;
-                        row[3] = (range / 100.) as f32;
-                        if i != j && distance <= range {
-                            let is_ordinary = ordinary[j];
-                            let mut to_owned = None;
-                            let reachable = if is_ordinary {
-                                let field = occupied.get_or_init(|| {
-                                    if can_reuse_blocked {
-                                        crate::geometry::PointAttackQuery::from_blocked(
-                                            &blocked_by_owner[unit.owner],
-                                            unit,
-                                            range,
-                                        )
-                                    } else {
-                                        crate::geometry::PointAttackQuery::for_source(
-                                            public, unit, range, piercing_i,
-                                        )
-                                    }
-                                });
-                                to.footprint_iter().any(|p| field.has(p))
-                            } else {
-                                let target = to_owned.get_or_insert_with(|| to.to_target());
-                                queries
-                                    .attacks
-                                    .path(public, unit, target, range, None, piercing_i)
-                                    .is_some()
-                            };
-                            row[4] = u8::from(reachable) as f32;
-                            row[5] = u8::from(
-                                !reachable
-                                    && if is_ordinary {
-                                        let field = empty.get_or_init(|| {
-                                            crate::geometry::PointAttackQuery::for_source(
-                                                public, unit, range, true,
-                                            )
-                                        });
-                                        to.footprint_iter().any(|p| field.has(p))
-                                    } else {
-                                        let target = to_owned.get_or_insert_with(|| to.to_target());
-                                        crate::geometry::attack_path(
-                                            public, unit, target, range, None, true,
-                                        )
-                                        .is_some()
-                                    },
-                            ) as f32;
-                            if ready {
-                                let ally = to.unit.map_or(to.owner, |v| v.side()) == unit.owner;
-                                let healing = stats.attack < 0.0 || (ally && healing_unit);
-                                if (to.unit.is_none() && (healing || ally))
-                                    || (ally
-                                        && !healing
-                                        && to.unit.is_some_and(|v| {
-                                            !catalog.traits.friendly(unit, v, catalog)
-                                        }))
-                                    || (to.id == unit.id && !healing)
-                                    || !(top[j]
-                                        || (to.id == unit.id && healing)
-                                        || (piercing_i
-                                            && to.unit.is_some_and(|v| {
-                                                catalog.by_kind(&v.kind).landmark.is_some()
-                                            })))
-                                    || (has_9_active && unit.attacked.iter().any(|id| id == to.id))
-                                {
-                                    continue;
-                                }
-                                let legal = if piercing_i && (ally || healing) {
-                                    let target = to_owned.get_or_insert_with(|| to.to_target());
-                                    queries
-                                        .attacks
-                                        .path(public, unit, target, range, None, false)
-                                        .is_some()
-                                } else if piercing_i && !has_u28 {
-                                    from.footprint_iter().any(|p| {
-                                        to.footprint_iter().any(|q| {
-                                            (p.x == q.x || p.y == q.y)
-                                                && crate::geometry::distance(p, q) <= range
-                                        })
-                                    })
-                                } else {
-                                    reachable
-                                };
-                                row[7] = u8::from(legal) as f32;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        drop(geometry_scope);
-        let bundle = Bundle {
-            states: entities.iter().flat_map(|i| scaled(raw[*i])).collect(),
-            state_ids: entities
-                .iter()
-                .flat_map(|&i| [raw[i][0] as i32, raw[i][1] as i32, i as i32])
-                .collect(),
-            record_ids: record_ids.into(),
-            records: records.into(),
-            owners: owners.into(),
-            relations: relations.into(),
-            relation_shape: [columns, channels],
-        };
+        let (rows, indices) = detailed(state, catalog, kinds, queries)?;
+        let (relations, attacks) = relations::encode(&rows, state, catalog, queries);
+        let bundle = rows.finish(relations);
         Ok((
             Self {
                 indices,
                 kinds: Arc::clone(kinds),
-                mapping,
                 attacks,
             },
             bundle,
@@ -1264,10 +980,7 @@ impl Compact {
     ) -> Result<Options, String> {
         let _scope = timing::scope(Phase::OptionEncoding);
         let s = view.position();
-        let index = |id: Option<&str>| {
-            id.and_then(|s| self.indices.get(s))
-                .map_or(0, |&i| self.mapping[i])
-        };
+        let index = |id: Option<&str>| id.and_then(|s| self.indices.get(s)).map_or(0, |r| r.index);
         let kind =
             |k: &crate::model::Kind| self.kinds.get(k.key_ref().as_ref()).copied().unwrap_or(0);
         let mut features = Vec::with_capacity(count * ACTION_FEATURES);
@@ -1431,9 +1144,9 @@ impl Compact {
             }
         }
         Ok(Options {
-            features: features.into(),
-            ids: ids.into(),
-            paths: paths.into(),
+            features,
+            ids,
+            paths,
         })
     }
 }

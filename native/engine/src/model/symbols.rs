@@ -13,8 +13,10 @@ macro_rules! symbols {
             $(#[serde(rename = $wire)] $variant),+
         }
         impl $name {
+            pub const NAMES: &'static [&'static str] = &[$($wire),+];
+
             pub fn as_str(self) -> &'static str {
-                match self { $(Self::$variant => $wire),+ }
+                Self::NAMES[self as usize]
             }
             pub fn parse(name: &str) -> Option<Self> {
                 match name { $($wire => Some(Self::$variant),)+ _ => None }

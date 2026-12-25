@@ -1,4 +1,4 @@
-//! 取消由池所有者发出，不依赖忙线程返回消息循环。单局解码器没有池绑定。
+//! 搜索和解码只在安全点检查取消。池为每条工作线程绑定一次，独立单局无需绑定。
 use std::{
     cell::OnceCell,
     sync::{
@@ -58,7 +58,7 @@ impl Worker {
     }
 }
 
-pub(crate) fn path(unit: &str, depth: usize) {
+pub(super) fn path(unit: &str, depth: usize) {
     ACTIVE.with(|slot| {
         if let Some(worker) = slot.get() {
             let mut p = worker.current.lock().unwrap();
@@ -69,7 +69,7 @@ pub(crate) fn path(unit: &str, depth: usize) {
 }
 
 #[inline]
-pub(crate) fn check() -> Result<(), String> {
+pub(super) fn check() -> Result<(), String> {
     if ACTIVE.with(|slot| {
         slot.get()
             .is_some_and(|w| w.cancelled.load(Ordering::Relaxed))

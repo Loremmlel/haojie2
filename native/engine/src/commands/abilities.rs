@@ -1,8 +1,8 @@
 //! 主动技能复用移动、攻击、伤害与部署入口。继承能力只投影自己的次数和蓄力。
 use crate::damage::{Source, area_damage, damage, kill, lower_max, protected};
 use crate::geometry::{
-    PlacementQuery, PointAttackQuery, Target, attack_path, can_place, find_target, movement_path,
-    point_target, ring, square, targets, top_target,
+    PlacementQuery, PointAttackQuery, Target, area_targets, attack_path, can_place, find_target,
+    movement_path, point_target, ring, square, targets, top_target,
 };
 use crate::model::{
     AbilityUsage, Catalog, Charge, Command, Failure, Point, State, Unit, ensure, extra_number,
@@ -156,31 +156,25 @@ fn prepare_sacrifice(
                 .is_some_and(|x| x.fract() == 0.0 && (1.0..=9.0).contains(&x)),
         "请选择一列。",
     )?;
-    let mut choices: Vec<_> = targets(s)
-        .into_iter()
-        .filter(|t| {
-            t.unit.as_ref().map(Unit::side).unwrap_or(t.owner) != u.owner
-                && t.footprint().iter().any(|p| {
-                    Some(p.x) == c.column && if u.owner == 1 { p.y >= u.y } else { p.y <= u.y }
-                })
-                && attack_path(s, u, t, range, None, false).is_some()
-                && top_target(s, t, catalog)
-        })
-        .collect();
-    choices.sort_by(|a, b| {
+    // 同一纵坐标仍取在场顺序中的首个合法目标。
+    let target = area_targets(s, u.owner, |p| {
+        Some(p.x) == c.column && if u.owner == 1 { p.y >= u.y } else { p.y <= u.y }
+    })
+    .filter(|t| attack_path(s, u, t, range, None, false).is_some() && top_target(s, t, catalog))
+    .min_by(|a, b| {
         if u.owner == 1 {
             a.at.y.total_cmp(&b.at.y)
         } else {
             b.at.y.total_cmp(&a.at.y)
         }
     });
-    ensure(!choices.is_empty() || same, "这一列没有射程内的敌方目标。")?;
+    ensure(target.is_some() || same, "这一列没有射程内的敌方目标。")?;
     Ok(Sacrifice {
         amount: stats(s, &v, catalog).attack,
         victim: v,
         same,
         summon,
-        target: choices.into_iter().next(),
+        target,
     })
 }
 fn prepare_revival(
@@ -683,13 +677,8 @@ fn resolve_skill(
             let p = point(c)?;
             ensure(square(&u, p), "交点必须位于自身11×11区域。")?;
             let hit = |v: Point| square(&u, v) && (v.x == p.x || v.y == p.y);
-            let victims: Vec<_> = targets(s)
-                .into_iter()
-                .filter(|t| {
-                    t.unit.as_ref().map(Unit::side).unwrap_or(t.owner) != u.owner
-                        && top_target(s, t, catalog)
-                        && t.footprint().into_iter().any(&hit)
-                })
+            let victims: Vec<_> = area_targets(s, u.owner, hit)
+                .filter(|t| top_target(s, t, catalog))
                 .collect();
             ctx.emit(
                 s,
@@ -903,6 +892,34 @@ fn prepare_wall(
 mod tests {
     use super::*;
     use crate::runtime::{place_unit, play_state};
+
+    #[test]
+    fn sacrifice_selects_nearest_forward_target_for_either_side() {
+        for owner in 1..=2 {
+            let (catalog, mut s) = play_state(47);
+            let other = 3 - owner;
+            let dir = if owner == 1 { 1. } else { -1. };
+            place_unit(&mut s, "14", owner, 3., 7., "gun", &catalog).max_hp = 100.;
+            place_unit(&mut s, "1", owner, 2., 7., "payment", &catalog);
+            for (id, steps) in [("far", 3.), ("behind", -1.), ("near", 1.)] {
+                place_unit(&mut s, "1", other, 5., 7. + steps * dir, id, &catalog);
+            }
+            // 后放的大型单位也覆盖第 5 列，锚点与 near 同行，不能挤掉先到的目标。
+            place_unit(&mut s, "5", other, 4., 7. + dir, "tie", &catalog);
+            let gun = s.unit("gun").unwrap();
+            let tie = find_target(&s, "tie").unwrap();
+            assert!(top_target(&s, &tie, &catalog));
+            assert!(attack_path(&s, gun, &tie, 20., None, false).is_some());
+            assert!(tie.footprint_iter().any(|p| p.x == 5.));
+            let mut c = Command::new("skill");
+            c.target_id = Some("payment".into());
+            c.column = Some(5.);
+            let shot = prepare_sacrifice(&s, gun, &c, 20., &catalog).unwrap();
+            assert_eq!(shot.target.unwrap().id, "near");
+            c.column = Some(9.);
+            assert!(prepare_sacrifice(&s, gun, &c, 20., &catalog).is_err());
+        }
+    }
 
     #[test]
     fn lazy_skill_facts_keep_ice_coordinates_before_silence_rejection() {

@@ -1,6 +1,7 @@
 //! 来源、动作、参数的惰性合法解码树；参数前缀不是游戏状态或搜索深度。
 use crate::{
     inspection::Queries,
+    learning::timing::{self, Phase},
     model::{Catalog, Command, State},
     options::{self, Action, Step},
 };
@@ -102,7 +103,9 @@ impl Decoder {
         if s.mode.is_some() {
             return Err("decoder supports classic only".into());
         }
-        let actions = options::actions(s, crate::runtime::viewer(s), catalog, &mut self.queries)?;
+        let actions = timing::measure(Phase::Actions, || {
+            options::actions(s, crate::runtime::viewer(s), catalog, &mut self.queries)
+        })?;
         let steps = actions
             .iter()
             .map(|a| {
@@ -232,6 +235,7 @@ impl Decoder {
         if let Some(branches) = &self.completions[p.memo].branches {
             return Ok(branches.clone());
         }
+        let _scope = timing::scope(Phase::Parameters);
         let last = p.offset + 1 == self.steps[p.action].len();
         // 只有规则预检能完整判定时才跨同模板亡者共享落点，濒死施法仍逐条裁决。
         let revival = (last && self.actions[p.action].id == "revive")
@@ -300,7 +304,7 @@ impl Decoder {
         p: Parameter,
         c: &Command,
     ) -> Result<bool, String> {
-        super::pool::interrupt::check()?;
+        super::interrupt::check()?;
         if let Some(legal) = self.completions[p.memo].legal {
             return Ok(legal);
         }
@@ -315,8 +319,8 @@ impl Decoder {
             let actor = crate::runtime::viewer(s);
             if c.kind == "deploy" {
                 let legal = options::permitted_command(s, actor, c)
-                    && match self.queries.deployment_cells(s, c, catalog) {
-                        Ok(mut cells) => cells.next().is_some(),
+                    && match self.queries.has_deployment_cell(s, c, catalog) {
+                        Ok(found) => found,
                         Err(
                             crate::model::Failure::Invalid(_)
                             | crate::model::Failure::InvalidOwned(_),
@@ -325,6 +329,17 @@ impl Decoder {
                     };
                 self.completions[p.memo].legal = Some(legal);
                 return Ok(legal);
+            } else if self.actions[p.action].id == "blast" {
+                // 只证明手牌可选。未找到见证时仍枚举整个点域，选中手牌后也照常逐点裁决。
+                let probe = Command {
+                    x: Some(1.),
+                    y: Some(1.),
+                    ..c.clone()
+                };
+                if super::parameters::legal(s, &probe, catalog, &mut self.queries)? {
+                    self.completions[p.memo].legal = Some(true);
+                    return Ok(true);
+                }
             } else if c.kind == "move"
                 && let Some(u) = c.unit_id.as_deref().and_then(|id| s.unit(id))
                 && !u.runner()
@@ -385,7 +400,7 @@ impl Decoder {
         catalog: &Catalog,
         prefix: usize,
     ) -> Result<Expanded<'_>, String> {
-        super::pool::interrupt::check()?;
+        super::interrupt::check()?;
         if self.nodes.is_empty() {
             self.prepare(s, catalog)?;
         }
@@ -630,6 +645,39 @@ impl Decoder {
 mod tests {
     use super::*;
     use crate::runtime::{place_unit, play_state};
+
+    #[test]
+    fn blast_witness_defers_points_and_preserves_every_legal_leaf() {
+        for enemy in [None, Some("1"), Some("u3")] {
+            let (catalog, mut s) = play_state(35);
+            s.hands[1].push(serde_json::from_value(json!({"id":"bomb","kind":8})).unwrap());
+            if let Some(kind) = enemy {
+                place_unit(&mut s, kind, 2, 2., 2., "target", &catalog);
+            }
+            let before = json!(s);
+            let leaves = |witness: bool| {
+                let mut d = Decoder::new(&s, &catalog).unwrap();
+                let index = d.actions.iter().position(|a| a.id == "blast").unwrap();
+                if !witness {
+                    d.actions[index].id = "unpruned".into();
+                }
+                let root = d.front(&s, &catalog, 0).unwrap();
+                let i = root
+                    .commands
+                    .iter()
+                    .position(|c| c.card_id.as_deref() == Some("bomb"))
+                    .unwrap();
+                assert_eq!(d.completions[index].branches.is_none(), witness);
+                let source = d.front(&s, &catalog, root.children[i]).unwrap();
+                let points = d.front(&s, &catalog, source.children[0]).unwrap();
+                assert_eq!(points.commands.len(), 96);
+                assert!(points.leaves.iter().all(|&leaf| leaf));
+                json!(points.commands)
+            };
+            assert_eq!(leaves(true), leaves(false));
+            assert_eq!(json!(s), before);
+        }
+    }
 
     #[test]
     fn skill_pruning_preserves_ordered_legal_leaves() {

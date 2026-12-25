@@ -104,7 +104,7 @@ pub fn area_damage(
 ) -> Result<(), Failure> {
     let mut packets = vec![];
     for t in victims {
-        for p in t.footprint() {
+        for p in t.footprint_iter() {
             let v = amount(p);
             if v > 0.0 {
                 packets.push((t, v));

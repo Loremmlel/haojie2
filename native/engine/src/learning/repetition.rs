@@ -1,12 +1,21 @@
 //! 保留最近正式落子的公开局面，跨单方回合识别无进展回环。
 use crate::canonical::{Canonical, Sink};
-use crate::learning::ffi::repetition_digest;
 use crate::model::{Effect, State, Unit};
 use crate::runtime::PublicPosition;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
+use std::hash::{DefaultHasher, Hasher};
 use std::rc::{Rc, Weak};
+
+/// 重复规则继续使用按回合归一的独立旧摘要，不受搜索键布局影响。
+pub(super) fn repetition_digest(bytes: &[u8]) -> u128 {
+    let mut fast = rustc_hash::FxHasher::default();
+    let mut sip = DefaultHasher::new();
+    fast.write(bytes);
+    sip.write(bytes);
+    u128::from(fast.finish()) << 64 | u128::from(sip.finish())
+}
 
 fn remaining(stamp: f64, now: f64) -> f64 {
     (stamp - now).max(0.)
@@ -33,11 +42,10 @@ fn normalize_effect(effect: &mut Effect, clock: f64) {
     }
 }
 
-fn normalize_unit(u: &mut Unit, ply: f64, turns: &[f64; 3], deployments: &[f64]) {
+fn normalize_unit(u: &mut Unit, ply: f64, turn: f64, rank: usize) {
     let now = ply + u.offset;
-    u.born = (turns[u.owner] + u.offset / 2. - u.born).min(2.);
+    u.born = (turn + u.offset / 2. - u.born).min(2.);
     // 守护和改判会比较部署先后，冲锋装备还会判断是否刚刚部署。
-    let rank = deployments.partition_point(|&t| t < u.deployed_at);
     u.deployed_at = (2 * rank) as f64 + f64::from(u.deployed_at == ply);
     u.free_used = used(u.free_used, ply);
     u.reserve.last_charge = used(u.reserve.last_charge, now);
@@ -74,11 +82,10 @@ fn normalize_unit(u: &mut Unit, ply: f64, turns: &[f64; 3], deployments: &[f64])
 
 // 每局只保留最近一份投影。弱引用不保活试走分支；写时分离或原列表释放后必定失效。
 #[derive(Default)]
-pub(crate) struct DeathProjection {
+struct DeathProjection {
     source: Weak<Vec<Rc<Value>>>,
     ply: f64,
     bytes: Vec<u8>,
-    scratch: Vec<u8>,
 }
 
 impl DeathProjection {
@@ -104,7 +111,49 @@ impl Canonical for DeathProjection {
     }
 }
 
-pub(crate) fn repetition_key(view: &PublicPosition, deaths: &mut DeathProjection) -> u128 {
+// 只保留上一份公开局面每个槽的投影。保留共享引用可防止地址复用，写时分离后必定重算。
+// 仅重复键使用连续字节；搜索键仍按原始字段分片写入并在摘要相等时对照完整局面。
+#[derive(Default)]
+struct UnitProjection {
+    source: Option<Unit>,
+    clocks: (u64, u64, usize),
+    bytes: Vec<u8>,
+}
+
+impl UnitProjection {
+    fn project(&mut self, unit: &Unit, ply: f64, turn: f64, rank: usize) {
+        let clocks = (ply.to_bits(), turn.to_bits(), rank);
+        if self.clocks == clocks
+            && self
+                .source
+                .as_deref()
+                .is_some_and(|p| std::ptr::eq(p, &**unit))
+        {
+            return;
+        }
+        let mut copy = unit.fork();
+        normalize_unit(&mut copy, ply, turn, rank);
+        self.bytes.clear();
+        copy.write(&mut self.bytes);
+        self.source = Some(unit.fork());
+        self.clocks = clocks;
+    }
+}
+
+impl Canonical for UnitProjection {
+    fn write(&self, out: &mut dyn Sink) {
+        out.put(&self.bytes);
+    }
+}
+
+#[derive(Default)]
+pub(super) struct RepetitionProjection {
+    deaths: DeathProjection,
+    units: Vec<UnitProjection>,
+    scratch: Vec<u8>,
+}
+
+pub(super) fn repetition_key(view: &PublicPosition, cache: &mut RepetitionProjection) -> u128 {
     let state = view.position();
     let ply = state.ply;
     let turns = [0., state.turn(1), state.turn(2)];
@@ -116,12 +165,18 @@ pub(crate) fn repetition_key(view: &PublicPosition, deaths: &mut DeathProjection
     let mut deployments: Vec<_> = state.units.iter().map(|u| u.deployed_at).collect();
     deployments.sort_unstable_by(f64::total_cmp);
     deployments.dedup();
-    for u in &mut public.units {
-        normalize_unit(u, ply, &turns, &deployments);
+    let rank = |unit: &Unit| deployments.partition_point(|&t| t < unit.deployed_at);
+    cache
+        .units
+        .resize_with(state.units.len(), UnitProjection::default);
+    for (slot, unit) in cache.units.iter_mut().zip(&state.units) {
+        slot.project(unit, ply, turns[unit.owner], rank(unit));
     }
     for r in &mut public.pending {
         let last_charge = r.source.reserve.last_charge;
-        normalize_unit(&mut r.source, ply, &turns, &deployments);
+        let turn = turns[r.source.owner];
+        let deployed = rank(&r.source);
+        normalize_unit(&mut r.source, ply, turn, deployed);
         if r.kind == "hut-spawn" {
             // 小屋的待决快照以流水号判断同次触发。
             r.source.reserve.last_charge = used(last_charge, state.serial as f64);
@@ -162,12 +217,50 @@ pub(crate) fn repetition_key(view: &PublicPosition, deaths: &mut DeathProjection
         m.due = remaining(m.due, ply + offset);
     }
     // 复用暂存字节缓冲，避免每次提交重复分配整份状态字节流。
-    let mut scratch = std::mem::take(&mut deaths.scratch);
-    scratch.clear();
-    public.write_repetition_into(&mut scratch, &relevant_turns, deaths.project(state));
-    let digest = repetition_digest(&scratch);
-    deaths.scratch = scratch;
-    digest
+    cache.scratch.clear();
+    public.write_repetition_into(
+        &mut cache.scratch,
+        &relevant_turns,
+        cache.deaths.project(state),
+        &cache.units,
+    );
+    repetition_digest(&cache.scratch)
+}
+
+#[test]
+fn unit_projection_requires_the_same_snapshot_clocks_and_deployment_rank() {
+    let (catalog, state) = crate::runtime::play_state(17);
+    let mut unit = crate::resolution::template(
+        &state,
+        "4",
+        1,
+        crate::model::Point { x: 3., y: 5. },
+        "unit",
+        &catalog,
+    );
+    unit.born = 4.;
+    unit.deployed_at = 8.;
+    unit.reserve.last_charge = 9.;
+    unit.extra.insert("hookReadyAt".into(), json!(12.));
+    let mut cache = UnitProjection::default();
+    let mut check = |u: &Unit, ply, turn, rank| {
+        cache.project(u, ply, turn, rank);
+        let mut expected = u.fork();
+        normalize_unit(&mut expected, ply, turn, rank);
+        assert!(crate::canonical::bytes(&cache) == crate::canonical::bytes(&expected));
+    };
+    check(&unit, 8., 4., 0);
+    check(&unit.fork(), 8., 4., 0);
+    check(&unit, 8., 4., 1);
+    check(&unit, 8., 5., 1);
+    check(&unit, 9., 5., 1);
+    let mut branch = unit.fork();
+    branch.hp -= 1.;
+    check(&branch, 9., 5., 1);
+    check(&unit, 9., 5., 1);
+    unit.extra.insert("unknown".into(), json!([null, "甲"]));
+    check(&unit, 9., 5., 1);
+    assert_eq!(unit.reserve.last_charge, 9.);
 }
 
 #[test]
@@ -227,7 +320,7 @@ fn death_projection_matches_normalized_records_byte_for_byte() {
 }
 
 #[derive(Default, Clone, Deserialize, Serialize)]
-pub(crate) struct Repetitions(VecDeque<[u64; 2]>);
+pub(super) struct Repetitions(VecDeque<[u64; 2]>);
 
 impl Repetitions {
     pub fn push(&mut self, key: u128) {

@@ -38,7 +38,7 @@ TS 外部快照与内部拥有型局面分开；工作分支按写入需要分�
 | 无评分合法参数域           | `src/ai/classic/options.ts`                  | `commands/options.rs`                                         |
 | 合法参数展开               | `src/ai/classic/parameters.ts`               | `learning/parameters.rs`                                      |
 | 分层合法参数解码           | `src/ai/classic/decoder.ts`                  | `learning/decoder.rs`                                         |
-| 实体关系几何               | `src/ai/classic/relations.ts`                | `learning/encoding.rs`                                        |
+| 实体关系几何               | `src/ai/classic/relations.ts`                | `learning/encoding/relations.rs`                              |
 | 公开张量编码与进程内接口   | 新训练专用                                   | `learning/encoding.rs`、`ffi.rs`，`training/haojie/native.py` |
 | 神经网络 PUCT 与搜索 RNG   | 新训练专用                                   | `learning/search.rs`、`random.rs`                             |
 | 固定线程池与批量请求       | 新训练专用                                   | `learning/pool/`、`training/haojie/native_pool.py`            |
@@ -48,13 +48,27 @@ TS 外部快照与内部拥有型局面分开；工作分支按写入需要分�
 
 Rust 的权威 RNG、双方资源、手牌、光环、延迟区域与神龛暗选使用类型化字段。117 格占位使用 u128 位图，部署行和光环来源共享当前在场单位的索引，写入棋子时使本分支的索引失效。导出按 v2 结构还原双方数字键和实时部署行。普通局的 `receivedDamage` 也保留在 v2 的公开快照中，内核直接更新类型化的受伤记录。
 
+只查询落点可达性时，TS `createPointAttackQuery` 逐格出队，Rust `PointAttackQuery` 用位图逐层展开同一四邻广搜。两端都从来源全部占格出发，敌方占格可到达但不继续扩展，敌方基地不作为普通落点。需要路径、方向、正面优先或反应顺序时保留有序前驱搜索。
+
+关系通道 4、5 的基地目标按 TS `attackSearch` 的终点例外处理。Rust 在同一次扩展中单独记录是否可命中敌方基地，该位不进入后续层。反应来源快照或与棋子编号冲突的基地走完整目标查询。
+
 TS 的 `createStateKeys` 与 Rust 的 `SearchState` 都按只读搜索快照复用局面键和计划指纹。候选与评价按局面复用行动窗口、属性、攻击路径、兵力估值和让路收益。基地及技能掩护只复用移动前的威胁与路线，每个相交的候选落点仍按新占位重算。
 
 冲撞穿行时，手工 AI 和命令校验共用 TS `transitUnit` / Rust `movement::transit`，按公开的 `transitUnitId` 生成实际穿行者的续步，不受重叠棋子的排列影响；未决反应仍优先。
 
-批量移动预检和可选落点共用 TS `createMoveQuery` / Rust `move_contains`。普通移动按下、上、右、左建立可达场，正式移动才还原路径。Rust 对普通一步直接检查终点占位，枚举时按原行序扫描步数上限内的格子，直线三格仍查完整路径。2×2 检查整块占位，冲撞仍须模拟伤害、弹出和能否离开重叠格。
+TS `inspectionQueries` 和 Rust `Queries` 都只服务一个只读局面。部署在同一占格索引上检查模板，返回的完整点域按行、列升序排列。Rust 的 `deployment_cells` 也用于证明是否存在落点，二号方可从末尾找见证。该见证只返回布尔值，不参与候选排序。
 
-Rust 在同一只读棋盘缓存栈顶和逐行人数差。部署候选与 TS 共用实时部署行语义，特殊部署和地标保留完整落点判定。神经解码器只对无显式路径的普通攻击预筛距离，距离下界与 `attack_search` 共用双方足迹及射程上限，剩余命令仍经完整预检。公开编码预建两方的阻挡格，穿透、反应快照、重复身份等情况按来源单独查询。
+批量移动预检和可选落点共用 TS `createMoveQuery` / Rust `Queries::move_source`。Rust 按来源缓存移动资格与可达场，由在场单位列表持有占格索引。行动者、坐标、模式与资源的报错优先级与正式移动一致。普通移动按下、上、右、左建立可达场，预检只查询可达性，正式移动再还原路径。普通一步直接检查终点占位，按行序枚举步数上限内的格子，直线三格仍查完整路径。2×2 检查整块占位，冲撞仍须模拟伤害、弹出和能否离开重叠格。
+
+TS `prepareCastPoints` 与 Rust `spells::points` 都先核实爆弹选择资格。无反制时，TS 用 `hasCastVictim` 逐点查询，Rust 在同一公开局面共用受击格列表。两端都让空区域直接通过，命中区域继续完整预检。结算仍按在场顺序和同一目标占格顺序生成伤害包，保留重叠目标，基地最后结算。
+
+法术、十字浩劫与献祭炮共用 Rust `area_targets`，按敌我关系和占格过滤，再为命中者建立快照。TS `prepareSacrifice` 按施法方的前进方向对锚点纵坐标稳定排序，Rust `prepare_sacrifice` 按相同次序取第一个最小值。同排时均保留原目标顺序，路径、遮挡和支付条件不变。
+
+攻击预检对应 TS `projectedAttacker`、`prepareAttack` 和 `inspectPreparedAttack`。Rust `options` 检查观察者权限，`Queries::inspect_attack` 在一次调用内完成模式投影、命中路径与后续预检。只有确认不影响冲撞出口、且不穿透的普通攻击，搜索才可在资格已足以证明合法时返回。完整预览仍在首次随机处报告不确定，穿透后果、概率分支与出口判断保持原流程。
+
+训练的参数解码器在来源阶段只需证明至少有一条合法完整命令。爆弹先用首个落点调用完整合法性检查，未通过则枚举原点域。选择这张手牌后仍从第一个落点开始展开全部合法命令，保留坐标顺序和反制随机边界。
+
+Rust 在同一只读棋盘缓存栈顶和逐行人数差。部署候选与 TS 共用实时部署行语义，特殊部署和地标保留完整落点判定。神经解码器只对无显式路径的普通攻击预筛距离，距离下界与 `attack_search` 共用双方足迹及射程上限。公开编码预建两方的阻挡格，穿透、反应快照、重复身份等情况按来源单独查询。
 
 极难的 `exchange.ts` 和 `exchange.rs` 共用当前直攻、移动后射程、落点反击三项判断。两端都按棋盘顺序扫描可达格，同分时优先离目标基地较近的位置。部署搜索只调整合法候选的检查次序，实际行动照常由命令引擎结算。
 

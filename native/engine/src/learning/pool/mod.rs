@@ -1,16 +1,18 @@
 //! 单进程内固定归属线程池；工作线程之间只移动请求、结果与控制值。
 mod batching;
 mod ffi;
-pub(crate) mod interrupt;
 mod lane;
 mod packing;
+mod records;
 
 use crate::learning::{
-    ffi::{Bundle, Options},
+    ffi::Bundle,
+    interrupt,
     search::{DEFAULT_STEP_LIMIT, Reply, Request},
     timing::{self, Phase},
 };
 use lane::{Advanced, Lane};
+use records::{Record, RecordBatch};
 use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
@@ -23,55 +25,6 @@ use std::{
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
-
-#[derive(Clone)]
-enum Values {
-    Floats(Arc<[f32]>),
-    Integers(Arc<[i32]>),
-}
-
-#[derive(Clone)]
-pub struct Array {
-    values: Values,
-    shape: Vec<usize>,
-}
-impl Array {
-    fn floats(v: &Arc<[f32]>, shape: Vec<usize>) -> Self {
-        Self {
-            values: Values::Floats(v.clone()),
-            shape,
-        }
-    }
-    fn ints(v: &Arc<[i32]>, shape: Vec<usize>) -> Self {
-        Self {
-            values: Values::Integers(v.clone()),
-            shape,
-        }
-    }
-    fn bundle(b: &Bundle) -> Vec<Self> {
-        let n = b.states.len() / 128;
-        let m = b.owners.len();
-        vec![
-            Self::floats(&b.states, vec![n, 128]),
-            Self::floats(&b.records, vec![m, 128]),
-            Self::ints(&b.owners, vec![m]),
-            Self::floats(
-                &b.relations,
-                vec![n, b.relation_shape[0], b.relation_shape[1]],
-            ),
-            Self::ints(&b.state_ids, vec![n, 3]),
-            Self::ints(&b.record_ids, vec![m, 3]),
-        ]
-    }
-    fn options(o: &Options, n: usize) -> Vec<Self> {
-        use crate::learning::encoding::{ACTION_FEATURES, ACTION_IDS};
-        vec![
-            Self::floats(&o.features, vec![n, ACTION_FEATURES]),
-            Self::ints(&o.ids, vec![n, ACTION_IDS]),
-            Self::ints(&o.paths, vec![o.paths.len() / 4, 4]),
-        ]
-    }
-}
 
 struct Temperature(AtomicU64);
 impl Temperature {
@@ -121,7 +74,7 @@ struct Config {
     value_temperature: f64,
     max_commands: u64,
     audit: bool,
-    profile: bool,
+    profile_every: usize,
 }
 impl Config {
     fn read(v: &Value) -> Result<Self, String> {
@@ -151,7 +104,11 @@ impl Config {
             value_temperature: v["value_temperature"].as_f64().unwrap_or(1.5),
             max_commands: v["max_commands"].as_u64().unwrap_or(20000),
             audit: v["audit"].as_bool().unwrap_or(false),
-            profile: std::env::var("HAOJIE_PROFILE").is_ok_and(|v| v == "1"),
+            profile_every: match std::env::var("HAOJIE_PROFILE").as_deref() {
+                Ok("1") => 1,
+                Ok("sample") => 17,
+                _ => 0,
+            },
         };
         if result.workers == 0
             || result.games_per_worker == 0
@@ -170,10 +127,6 @@ impl Config {
     }
 }
 
-struct Record {
-    metadata: Value,
-    arrays: Vec<Array>,
-}
 struct RequestEnvelope {
     id: u64,
     lane: usize,
@@ -198,7 +151,7 @@ struct Queues {
     // 只提示调度，不参与根版本绑定，也不把不同版本拼到同一波。
     frozen_reuse: Option<i64>,
     wake_requests: bool,
-    batching: Batching,
+    batching: batching::Report,
 }
 
 #[derive(Default)]
@@ -207,26 +160,6 @@ struct RecordQueue {
     wake_records: bool,
 }
 
-/// 只在诊断开启时累加；出队原因互斥，直方图末桶为 32 个及以上。
-#[derive(Clone, Default, serde::Serialize)]
-struct Batching {
-    calls: u64,
-    empty: u64,
-    wake: u64,
-    prefetch: u64,
-    drain: u64,
-    full: u64,
-    age_deadline: u64,
-    caller_deadline: u64,
-    lock_ns: u64,
-    wait_ns: u64,
-    available: u64,
-    taken: u64,
-    remaining: u64,
-    oldest_age_ns: u64,
-    oldest_age_max_ns: u64,
-    sizes: [u64; 32],
-}
 struct Shared {
     queues: Mutex<Queues>,
     changed: Condvar,
@@ -314,7 +247,7 @@ fn worker(
     shared: Arc<Shared>,
     config: Arc<Config>,
 ) {
-    timing::initialize(config.profile);
+    timing::initialize(config.profile_every);
     let progress = &shared.workers[index];
     progress.bind();
     shared.tids[index].store(thread_id(), Ordering::Release);
@@ -529,13 +462,6 @@ fn worker(
     }
 }
 
-#[derive(Default)]
-struct RecordBatch {
-    metadata: Vec<u8>,
-    arrays: Vec<Array>,
-    count: usize,
-}
-
 pub struct Pool {
     config: Arc<Config>,
     shared: Arc<Shared>,
@@ -718,7 +644,7 @@ impl Pool {
                     let queues = self.shared.queues.lock().unwrap_or_else(|e| e.into_inner());
                     (
                         self.shared.error.get().cloned(),
-                        self.config.profile.then(|| queues.batching.clone()),
+                        (self.config.profile_every > 0).then(|| queues.batching.clone()),
                     )
                 };
                 if let Some(error) = error {
@@ -736,8 +662,9 @@ impl Pool {
                     "compact_values":true,"graph_indices":true,
                     "paired_requests":self.shared.paired_requests.load(Ordering::Relaxed),
                     "queue_seconds":self.shared.queue_nanoseconds.load(Ordering::Relaxed) as f64 / 1e9,
-                    "profile":{"enabled":self.config.profile,"batching":batching,
-                        "workers":if self.config.profile {
+                    "profile":{"enabled":self.config.profile_every > 0,"batching":batching,
+                        "every":self.config.profile_every,
+                        "workers":if self.config.profile_every > 0 {
                             groups.iter().map(|g|g["profile"].clone()).collect::<Vec<_>>()
                         } else { vec![] }},
                     "threads":self.shared.tids.iter().map(|id|id.load(Ordering::Acquire)).collect::<Vec<_>>()}),
@@ -768,7 +695,7 @@ impl Pool {
         published: Option<i64>,
         mode: Take,
     ) -> Result<usize, String> {
-        let locking = self.config.profile.then(Instant::now);
+        let locking = (self.config.profile_every > 0).then(Instant::now);
         let mut held = self.request_batch(slot)?.lock().unwrap();
         if maximum == 0 {
             return Err("神经批量必须为正".into());
@@ -804,52 +731,24 @@ impl Pool {
                     queues.take_group(&plan, version, maximum.min(n), &mut held);
                 }
                 let count = held.len();
-                if self.config.profile {
-                    let age = held
-                        .iter()
-                        .map(|r| now.duration_since(r.at).as_nanos() as u64)
-                        .max()
-                        .unwrap_or(0);
+                let wait_ns = if self.config.profile_every > 0 {
                     let wake = queues.wake_requests;
-                    let row = &mut queues.batching;
-                    row.calls += 1;
-                    row.available += available as u64;
-                    row.taken += count as u64;
-                    row.remaining += (available - count) as u64;
-                    row.oldest_age_ns += age;
-                    row.oldest_age_max_ns = row.oldest_age_max_ns.max(age);
-                    if count == 0 {
-                        row.empty += 1;
-                    } else {
-                        row.sizes[count.min(32) - 1] += 1;
-                    }
-                    if flush {
-                        row.drain += 1;
-                    } else if wake && count == 0 {
-                        row.wake += 1;
-                    } else if mode == Take::Prefetch && count > 0 {
-                        row.prefetch += 1;
-                    } else if count >= plan.threshold {
-                        row.full += 1;
-                    } else if count > 0 {
-                        row.age_deadline += 1;
-                    } else {
-                        row.caller_deadline += 1;
-                    }
-                }
+                    queues.batching.record(&plan, &held, now, available, wake)
+                } else {
+                    held.iter()
+                        .map(|r| now.duration_since(r.at).as_nanos() as u64)
+                        .sum()
+                };
                 queues.wake_requests = false;
                 self.shared
                     .requests_taken
                     .fetch_add(count as u64, Ordering::Relaxed);
-                self.shared.queue_nanoseconds.fetch_add(
-                    held.iter()
-                        .map(|r| now.duration_since(r.at).as_nanos() as u64)
-                        .sum(),
-                    Ordering::Relaxed,
-                );
+                self.shared
+                    .queue_nanoseconds
+                    .fetch_add(wait_ns, Ordering::Relaxed);
                 return Ok(count);
             }
-            let waiting = self.config.profile.then(Instant::now);
+            let waiting = (self.config.profile_every > 0).then(Instant::now);
             queues = self
                 .shared
                 .changed
@@ -891,29 +790,7 @@ impl Pool {
         let count = maximum.min(queues.records.len());
         let records: Vec<_> = queues.records.drain(..count).collect();
         drop(queues);
-        let mut metadata = vec![];
-        for mut record in records {
-            let offset = held.arrays.len();
-            for field in ["sample", "comparison"] {
-                let Some(sample) = record.metadata.get_mut(field).filter(|s| !s.is_null()) else {
-                    continue;
-                };
-                for index in sample["bundle"].as_array_mut().unwrap() {
-                    *index = json!(index.as_u64().unwrap() as usize + offset);
-                }
-                for decision in sample["decisions"].as_array_mut().unwrap() {
-                    for index in decision["options"].as_array_mut().unwrap() {
-                        *index = json!(index.as_u64().unwrap() as usize + offset);
-                    }
-                    decision["target"] =
-                        json!(decision["target"].as_u64().unwrap() as usize + offset);
-                }
-            }
-            held.arrays.extend(record.arrays);
-            metadata.push(record.metadata);
-        }
-        held.metadata = serde_json::to_vec(&metadata).map_err(|e| e.to_string())?;
-        held.count = count;
+        *held = RecordBatch::assemble(records)?;
         Ok(count)
     }
 }
@@ -977,6 +854,32 @@ mod wave_tests {
             at,
             replied: false,
         }
+    }
+
+    #[test]
+    fn queue_profile_sums_each_request_and_keeps_exact_group_sizes() {
+        let now = Instant::now();
+        let plan = batching::Plan::new(9, 64, 128, Take::Wait, true);
+        let mut report = batching::Report::default();
+        for (version, size) in [(9, 40), (7, 3), (7, 4), (7, 0)] {
+            let batch: Vec<_> = (1..=size)
+                .map(|id| queued(id, version, now - Duration::from_micros(id)))
+                .collect();
+            let wait = report.record(&plan, &batch, now, batch.len(), false);
+            assert_eq!(wait, size * (size + 1) * 500);
+        }
+        let data = serde_json::to_value(report).unwrap();
+        assert_eq!(data["empty"], 1);
+        assert_eq!(data["sizes"][31], 1);
+        assert_eq!(data["groups"]["published"]["sizes"], json!({"40":1}));
+        assert_eq!(
+            data["groups"]["frozen_small"],
+            json!({"sizes":{"3":1},"wait_ns":6000})
+        );
+        assert_eq!(
+            data["groups"]["frozen_large"],
+            json!({"sizes":{"4":1},"wait_ns":10000})
+        );
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! 环境仅由所属线程使用；开发 JSON 入口与原生搜索共用类型化方法。
 use super::{
     encoding,
+    repetition::{RepetitionProjection, repetition_key},
     timing::{self, Phase},
 };
 use crate::{
@@ -9,7 +10,7 @@ use crate::{
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::{Value, json};
-use std::hash::{DefaultHasher, Hash, Hasher};
+use std::hash::{Hash, Hasher};
 use std::{
     cell::{OnceCell, RefCell},
     panic::{AssertUnwindSafe, catch_unwind},
@@ -113,14 +114,6 @@ impl StateKey {
     }
 }
 
-/// 重复规则继续使用按回合归一的独立旧摘要，不受搜索键布局影响。
-pub(super) fn repetition_digest(bytes: &[u8]) -> u128 {
-    let mut fast = rustc_hash::FxHasher::default();
-    let mut sip = DefaultHasher::new();
-    fast.write(bytes);
-    sip.write(bytes);
-    u128::from(fast.finish()) << 64 | u128::from(sip.finish())
-}
 impl Hash for StateKey {
     fn hash<H: Hasher>(&self, state: &mut H) {
         state.write_u128(self.short);
@@ -223,7 +216,7 @@ pub struct Host {
     pub(super) catalog: Catalog,
     kinds: encoding::KindIds,
     positions: FxHashMap<u64, Position>,
-    deaths: RefCell<super::search::DeathProjection>,
+    repetition: RefCell<RepetitionProjection>,
     public_deaths: RefCell<ChunkedDeaths>,
     next: u64,
     tensor: Vec<f32>,
@@ -267,7 +260,7 @@ impl Host {
             kinds: encoding::kind_ids(&catalog),
             catalog,
             positions,
-            deaths: RefCell::default(),
+            repetition: RefCell::default(),
             public_deaths: RefCell::default(),
             next: 1,
             tensor: vec![],
@@ -341,7 +334,7 @@ impl Host {
         p.decoder.tactics(s, &self.catalog)
     }
     pub(super) fn known_choice(&mut self, id: u64) -> Result<bool, String> {
-        let _scope = timing::scope(Phase::Decoder);
+        let _scope = timing::scope(Phase::ChoiceWitness);
         let p = self.positions.get_mut(&id).ok_or("缺少边界局面")?;
         p.decoder.known_choice(p.public.position(), &self.catalog)
     }
@@ -350,6 +343,7 @@ impl Host {
         id: u64,
         want_labels: bool,
     ) -> Result<Option<Vec<(usize, usize)>>, String> {
+        let _scope = timing::scope(Phase::ImmediateWin);
         let p = self.positions.get_mut(&id).ok_or("缺少内部局面")?;
         let s = p.public.position();
         let Some(command) = super::decoder::immediate_win(s, &self.catalog, &mut p.decoder.queries)
@@ -464,9 +458,9 @@ impl Host {
 
     pub fn repetition_key(&self, id: u64) -> Result<u128, String> {
         let p = self.positions.get(&id).ok_or("重复检测的局面不存在")?;
-        Ok(*p.repetition.get_or_init(|| {
-            super::search::repetition_key(&p.public, &mut self.deaths.borrow_mut())
-        }))
+        Ok(*p
+            .repetition
+            .get_or_init(|| repetition_key(&p.public, &mut self.repetition.borrow_mut())))
     }
 
     pub fn restore(&mut self, snapshot: &Value) -> Result<Info, String> {
@@ -1020,7 +1014,7 @@ mod tests {
         wire["turns"] = json!({});
         assert_eq!(
             host.repetition_key(0).unwrap(),
-            repetition_digest(&crate::canonical::bytes(&wire))
+            crate::learning::repetition::repetition_digest(&crate::canonical::bytes(&wire))
         );
         let mut later = state.fork();
         later.ply += 2.;

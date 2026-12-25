@@ -116,6 +116,15 @@ impl Clone for Target {
     }
 }
 impl Target {
+    pub(crate) fn base(owner: usize) -> Self {
+        Self {
+            id: base_id(owner).into(),
+            owner,
+            at: base_point(owner),
+            unit: None,
+        }
+    }
+
     pub fn from(u: &Unit) -> Self {
         Self {
             id: u.id.clone(),
@@ -144,14 +153,25 @@ impl Target {
 pub fn targets(s: &State) -> Vec<Target> {
     s.pieces()
         .map(Target::from)
-        .chain((1..=2).map(|owner| Target {
-            id: format!("base-{owner}"),
-            owner,
-            at: base_point(owner),
-            unit: None,
-        }))
+        .chain((1..=2).map(Target::base))
         .collect()
 }
+/// 先按占格过滤，再为命中者保留快照。顺序与 targets 一致，重叠单位各自计入。
+pub(crate) fn area_targets(
+    s: &State,
+    owner: usize,
+    hit: impl Fn(Point) -> bool + Copy,
+) -> impl Iterator<Item = Target> {
+    let units = s
+        .pieces()
+        .filter(move |u| u.side() != owner && cell_iter(u, u.at()).any(hit))
+        .map(Target::from);
+    let bases = (1..=2)
+        .filter(move |&side| side != owner && hit(base_point(side)))
+        .map(Target::base);
+    units.chain(bases)
+}
+
 /// 当前目标持有只读 Rc 句柄；写入自动分离，规则需要冻结的死亡/反击快照仍由规则入口创建。
 /// 保持普通棋子、地标、基地的查找顺序。
 pub fn find_target(s: &State, id: &str) -> Option<Target> {
@@ -163,12 +183,7 @@ pub fn find_target(s: &State, id: &str) -> Option<Target> {
         "base-2" => 2,
         _ => return None,
     };
-    Some(Target {
-        id: id.into(),
-        owner,
-        at: base_point(owner),
-        unit: None,
-    })
+    Some(Target::base(owner))
 }
 pub(crate) fn base_id(owner: usize) -> &'static str {
     match owner {
@@ -241,71 +256,68 @@ pub fn attack_path(
 
 /// 同一来源的纯落点共用一次广搜；敌方占位可作终点，敌方基地仍封锁。
 pub struct PointAttackQuery {
-    reached: [bool; 117],
+    reached: Bitboard,
+    enemy_base: bool,
 }
 impl PointAttackQuery {
     pub fn new(s: &State, u: &Unit, limit: f64) -> Self {
         Self::for_source(s, u, limit, false)
     }
     pub fn for_source(s: &State, u: &Unit, limit: f64, pierce: bool) -> Self {
-        let mut blocked = [false; 117];
+        let mut blocked = Bitboard::default();
         if !pierce {
             for v in s.pieces() {
                 if v.id != u.id && v.side() != u.owner {
-                    for p in cell_iter(v, v.at()) {
-                        if inside(p) {
-                            blocked[index(p)] = true;
-                        }
-                    }
+                    blocked.0 |= Bitboard::footprint(v, v.at()).0;
                 }
             }
         }
-        Self::from_blocked(&blocked, u, limit)
+        Self::from_blocked(blocked, u, limit)
     }
-    /// 复用按阵营预建好的敌方阻挡场；调用方须确保 u 自身未误入阻挡格。
-    pub(crate) fn from_blocked(blocked_base: &[bool; 117], u: &Unit, limit: f64) -> Self {
-        let mut blocked = *blocked_base;
-        let mut reached = [false; 117];
-        let mut depth = [-1_i16; 117];
-        let mut queue = [0_usize; 117];
-        let enemy_base = index(base_point(3 - u.owner));
-        blocked[enemy_base] = true;
-        let mut tail = 0;
-        for p in cell_iter(u, u.at()) {
-            let cell = index(p);
-            reached[cell] = true;
-            depth[cell] = 0;
-            queue[tail] = cell;
-            tail += 1;
-        }
-        let mut head = 0;
-        while head < tail {
-            let cell = queue[head];
-            head += 1;
-            let n = depth[cell];
-            if n as f64 >= limit {
-                continue;
+    /// 只给无重名、归属与阵营一致且不穿透的攻击者复用。
+    pub(crate) fn blocked_by_owner(s: &State) -> [Bitboard; 3] {
+        let mut blocked = [Bitboard::default(); 3];
+        for piece in s.pieces() {
+            let side = piece.side();
+            let cells = Bitboard::footprint(piece, piece.at());
+            if side != 1 {
+                blocked[1].0 |= cells.0;
             }
-            for dir in 0..4 {
-                let Some(next) = neighbor_cell(cell, dir) else {
-                    continue;
-                };
-                if next == enemy_base {
-                    continue;
-                }
-                reached[next] = true;
-                if blocked[next] || depth[next] != -1 {
-                    continue;
-                }
-                depth[next] = n + 1;
-                queue[tail] = next;
-                tail += 1;
+            if side != 2 {
+                blocked[2].0 |= cells.0;
             }
         }
-        Self { reached }
+        blocked
+    }
+    pub(crate) fn from_blocked(blocked: Bitboard, u: &Unit, limit: f64) -> Self {
+        let enemy_base = 1u128 << index(base_point(3 - u.owner));
+        let mut reached = Bitboard::footprint(u, u.at());
+        let mut hits_base = reached.0 & enemy_base != 0;
+        let mut frontier = reached;
+        let mut depth = 0;
+        // 这里只查询是否可达，同层四邻一起扩展。需要路径和方向的接口继续使用有序队列。
+        while frontier.0 != 0 {
+            if f64::from(depth) >= limit {
+                break;
+            }
+            let adjacent = frontier.neighbors().0;
+            hits_base |= adjacent & enemy_base != 0;
+            let next = adjacent & !reached.0 & !enemy_base;
+            reached.0 |= next;
+            frontier = Bitboard(next & !blocked.0);
+            depth += 1;
+        }
+        Self {
+            reached,
+            enemy_base: hits_base,
+        }
     }
     pub fn has(&self, to: Point) -> bool {
-        inside(to) && self.reached[index(to)]
+        inside(to) && self.reached.0 & (1u128 << index(to)) != 0
+    }
+    /// 敌方基地只在它自己是目标时可以抵达，不能作为穿行格或普通点目标。
+    pub(crate) fn reaches_enemy_base(&self) -> bool {
+        self.enemy_base
     }
 }
 
@@ -347,7 +359,7 @@ pub fn neighbors(p: Point) -> impl Iterator<Item = Point> {
     .into_iter()
     .filter(|p| inside(*p))
 }
-pub fn all_cells() -> impl Iterator<Item = Point> {
+pub fn all_cells() -> impl DoubleEndedIterator<Item = Point> {
     (1..=13).flat_map(|y| {
         (1..=9).map(move |x| Point {
             x: x as f64,
@@ -373,6 +385,16 @@ fn attack_route_paths(
 #[cfg(test)]
 mod attack_query_tests {
     use super::*;
+
+    #[test]
+    fn bitboard_neighbors_match_ordered_grid_at_every_edge() {
+        for cell in 0..117 {
+            let mask = (0..4)
+                .filter_map(|dir| neighbor_cell(cell, dir))
+                .fold(0u128, |bits, index| bits | (1 << index));
+            assert_eq!(Bitboard(1 << cell).neighbors().0, mask, "格 {cell}");
+        }
+    }
 
     #[test]
     fn point_field_matches_paths_for_both_sides_sizes_blockers_and_fractional_range() {
@@ -407,8 +429,19 @@ mod attack_query_tests {
                     &catalog,
                 )]);
                 let before = serde_json::to_value(&state).unwrap();
+                let blocks = PointAttackQuery::blocked_by_owner(&state);
                 for limit in [-1.0, 0.0, 0.5, 1.5, 3.0, 5.5, 20.0] {
                     let query = PointAttackQuery::new(&state, &source, limit);
+                    let shared = PointAttackQuery::from_blocked(blocks[owner], &source, limit);
+                    let pierce = PointAttackQuery::for_source(&state, &source, limit, true);
+                    let base = find_target(&state, base_id(3 - owner)).unwrap();
+                    for (field, piercing) in [(&query, false), (&shared, false), (&pierce, true)] {
+                        assert_eq!(
+                            field.reaches_enemy_base(),
+                            attack_path(&state, &source, &base, limit, None, piercing).is_some()
+                        );
+                        assert!(!field.has(base.at));
+                    }
                     for at in
                         all_cells().chain([Point { x: 0.0, y: 1.0 }, Point { x: 1.5, y: 2.0 }])
                     {
@@ -417,6 +450,13 @@ mod attack_query_tests {
                             attack_path(&state, &source, &point_target(at), limit, None, false)
                                 .is_some(),
                             "{owner}:{size}:{limit}:{at:?}"
+                        );
+                        assert_eq!(shared.has(at), query.has(at));
+                        assert_eq!(
+                            pierce.has(at),
+                            attack_path(&state, &source, &point_target(at), limit, None, true)
+                                .is_some(),
+                            "穿透 {owner}:{size}:{limit}:{at:?}"
                         );
                     }
                 }
@@ -1051,8 +1091,17 @@ pub fn can_deploy(s: &State, u: &Unit, at: Point, catalog: &Catalog) -> bool {
 }
 /// 与 TS createPlacementQuery 对齐；索引只属于单一不可变观察，不限制每格实体数量。
 #[derive(Default, Clone, Copy)]
-struct Bitboard(u128);
+pub(crate) struct Bitboard(u128);
 impl Bitboard {
+    fn neighbors(self) -> Self {
+        const BOARD: u128 = (1 << 117) - 1;
+        // 每行九位。每行最左格为 1，横移前剔除边界以免串到相邻行。
+        const LEFT: u128 = BOARD / ((1 << 9) - 1);
+        const RIGHT: u128 = LEFT << 8;
+        let horizontal = ((self.0 & !LEFT) >> 1) | ((self.0 & !RIGHT) << 1);
+        Self(((self.0 >> 9) | (self.0 << 9) | horizontal) & BOARD)
+    }
+
     fn footprint(u: &Unit, at: Point) -> Self {
         Self(
             cell_iter(u, at)
@@ -1182,7 +1231,7 @@ impl PlacementQuery {
         s: &'a State,
         u: &'a Unit,
         catalog: &'a Catalog,
-    ) -> impl Iterator<Item = Point> + 'a {
+    ) -> impl DoubleEndedIterator<Item = Point> + 'a {
         // 普通部署的锚点也必须在部署行内。特殊部署和地标仍走完整判定。
         let filter_rows = !u.has("u27")
             && catalog.by_kind(&u.kind).landmark.is_none()

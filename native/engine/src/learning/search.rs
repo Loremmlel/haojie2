@@ -3,18 +3,20 @@ mod decision;
 mod deployment;
 #[cfg(feature = "search-probe")]
 mod probe;
-mod repetition;
+mod supervision;
 mod tree;
 use super::{
     ffi::{Bundle, Front, Host, Info, Options, StateKey, TransitionOrigin},
     policy::Context,
     random::Random,
+    repetition::Repetitions,
 };
 use crate::model::Command;
 use indexmap::IndexMap;
-pub(crate) use repetition::{DeathProjection, Repetitions, repetition_key};
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::sync::Arc;
+pub use supervision::Supervision;
+use supervision::proof_labels;
 pub(crate) use tree::Tree;
 use tree::{Halving, Stats};
 
@@ -142,15 +144,6 @@ pub enum Progress {
     Request(Request),
     Done(Box<SearchResult>),
     Blocked { context: u64, reason: String },
-}
-#[derive(Clone)]
-pub struct Supervision {
-    pub options: Arc<Options>,
-    pub target: Arc<[f32]>,
-    pub weight: f64,
-    pub kl: f64,
-    pub tv: f64,
-    pub deployment: bool,
 }
 pub struct SearchResult {
     pub root_wdl: Option<[f32; 3]>,
@@ -403,120 +396,6 @@ impl Node {
             .sum();
         let visits = visited().map(|e| e.stats.visits).sum::<u64>() as f64;
         (value + visits * mean) / (1. + visits)
-    }
-    fn targets(&self, completion: f64, trials: &deployment::Trials) -> Vec<Supervision> {
-        if self
-            .edges
-            .iter()
-            .all(|e| e.outcome(self.info.actor) == Some(-1.))
-            && self.agenda.is_empty()
-        {
-            return vec![];
-        }
-        let mut masses: IndexMap<usize, Vec<f64>> = IndexMap::new();
-        let mut eliminated = HashMap::<usize, usize>::default();
-        let mut log_reach = HashMap::default();
-        // 所有合法命令以混合完成值为基线，只回投实测叶相对基线的增量。
-        for edge in &self.edges {
-            let result = edge.outcome(self.info.actor);
-            let gain = match result {
-                Some(-1.) => -1.,
-                outcome => (ROOT_Q_SCALE
-                    * (outcome.unwrap_or_else(|| edge.stats.q(completion)) - completion))
-                    .exp_m1(),
-            };
-            for path in &edge.paths {
-                // 先按原路径顺序登记标签，再从叶向根累乘条件质量，深前缀无需相除。
-                let mut log_mass = 0.;
-                for &(p, i) in &path.path {
-                    let prefix = &self.prefixes[&p];
-                    if prefix.prior.len() > 1 {
-                        log_reach.insert(p, log_mass);
-                        masses.entry(p).or_insert_with(|| prefix.prior.clone());
-                    }
-                    log_mass += prefix.prior[i].max(f64::MIN_POSITIVE).ln();
-                }
-                let mut change = gain;
-                let mut dead = result == Some(-1.);
-                for &(p, i) in path.path.iter().rev() {
-                    change *= self.prefixes[&p].prior[i];
-                    if let Some(row) = masses.get_mut(&p) {
-                        if dead {
-                            // 证败子树按合法子项数精确清零，保留极小但仍合法的先验质量。
-                            row[i] = 0.;
-                            let count = eliminated.entry(p).or_default();
-                            *count += 1;
-                            dead = *count == row.len();
-                        } else {
-                            row[i] += change;
-                        }
-                    }
-                }
-            }
-        }
-        // 前缀的目标质量正比于先验到达概率乘局部归一常数，公共根分母在步内约去。
-        let mut labels: Vec<_> = masses
-            .into_iter()
-            .filter_map(|(p, mut mass)| {
-                let prefix = &self.prefixes[&p];
-                for v in &mut mass {
-                    *v = v.max(0.);
-                }
-                let sum: f64 = mass.iter().sum();
-                if sum == 0. {
-                    return None;
-                }
-                let target: Vec<_> = mass.iter().map(|x| (x / sum) as f32).collect();
-                target
-                    .iter()
-                    .zip(&prefix.prior)
-                    .any(|(a, b)| (*a - *b as f32).abs() > 1e-7)
-                    .then(|| {
-                        let (mut kl, mut tv) = (0., 0.);
-                        for (x, &prior) in mass.iter().zip(&prefix.prior) {
-                            let t = x / sum;
-                            if t > 0. {
-                                kl += t * (t.ln() - prior.max(f64::MIN_POSITIVE).ln());
-                            }
-                            tv += 0.5 * (t - prior).abs();
-                        }
-                        (
-                            p,
-                            Supervision {
-                                deployment: false,
-                                kl: kl.max(0.),
-                                tv,
-                                options: prefix.options.clone(),
-                                target: target.into(),
-                                weight: 0.5 * (log_reach[&p] + sum.ln()),
-                            },
-                        )
-                    })
-            })
-            .collect();
-        let max = labels
-            .iter()
-            .map(|(_, r)| r.weight)
-            .fold(f64::NEG_INFINITY, f64::max);
-        for (_, row) in &mut labels {
-            row.weight = (row.weight - max).exp().max(1e-12);
-        }
-        trials.split(self, &mut labels);
-        // 根分布确有变化时，归一化后至少占本步策略梯度的三分之一。
-        let suffix: f64 = labels
-            .iter()
-            .filter(|(p, _)| *p != 0)
-            .map(|(_, r)| r.weight)
-            .sum();
-        labels
-            .into_iter()
-            .map(|(p, mut r)| {
-                if p == 0 {
-                    r.weight = r.weight.max(suffix * 0.5);
-                }
-                r
-            })
-            .collect()
     }
 }
 
@@ -824,7 +703,7 @@ impl Search {
             && past.root == self.nodes[0].key
             && past.budget == self.budget_key();
         loop {
-            super::pool::interrupt::check()?;
+            super::interrupt::check()?;
             let root_ply = self.nodes[0].info.ply;
             let node = &mut self.nodes[self.node];
             let id = node.info.id;
@@ -1474,29 +1353,4 @@ impl Search {
         }
         tree
     }
-}
-
-// 确定性取胜是独立的充分监督。没有选择的前缀不计入损失，不把证明写成访问率或 WDL。
-fn proof_labels(
-    host: &mut impl Environment,
-    id: u64,
-    path: &[(usize, usize)],
-) -> Result<Vec<Supervision>, String> {
-    let mut rows = vec![];
-    for &(p, i) in path {
-        let front = host.decode(id, p)?;
-        if front.next.len() > 1 {
-            let mut target = vec![0.; front.next.len()];
-            target[i] = 1.;
-            rows.push(Supervision {
-                deployment: false,
-                kl: 0.,
-                tv: 0.,
-                options: front.options,
-                target: target.into(),
-                weight: 1.,
-            });
-        }
-    }
-    Ok(rows)
 }

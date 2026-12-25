@@ -109,9 +109,9 @@ fn conditional(options: &Options, prior: &[f64], sites: &[(usize, f64)]) -> Opti
     }
     Some(Supervision {
         options: Arc::new(Options {
-            features: features.into(),
-            ids: ids.into(),
-            paths: Arc::default(),
+            features,
+            ids,
+            paths: Vec::new(),
         }),
         target: mass.into_iter().map(|t| t as f32).collect(),
         weight: 0.,
@@ -146,7 +146,7 @@ mod tests {
         let options = Options {
             features: (0..3 * ACTION_FEATURES).map(|v| v as f32).collect(),
             ids: (0..3 * ACTION_IDS).map(|v| v as i32).collect(),
-            paths: Arc::default(),
+            paths: Vec::new(),
         };
         assert!(conditional(&options, &prior, &[(2, 0.4), (0, 0.4)]).is_none());
         let row = conditional(&options, &prior, &[(2, 0.1), (0, 0.5)]).unwrap();

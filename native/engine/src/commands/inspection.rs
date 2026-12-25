@@ -10,19 +10,23 @@ type Id = Option<Rc<str>>;
 type SkillKey = (Id, Option<Kind>);
 type ChargeKey = (Id, Option<Kind>, Option<String>);
 
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum AttackGoal {
+    Preview,
+    Legality,
+}
+
 #[derive(Default)]
 pub struct Queries {
     pub attacks: geometry::AttackQuery,
     // 只读原局面的实体地址作键；临时能力/模式投影不能写入这份属性缓存。
     attributes: HashMap<*const Unit, Rc<Stats>>,
     transit: OnceCell<Option<String>>,
-    actors: HashMap<Id, Result<Unit, Failure>>,
     moves: HashMap<Id, Result<movement::MoveSource, Failure>>,
     attackers: HashMap<Id, Result<(Unit, Rc<Stats>), Failure>>,
     charges: HashMap<ChargeKey, Result<(), Failure>>,
     skills: HashMap<SkillKey, Result<abilities::SkillInspection, Failure>>,
     deployments: HashMap<Id, Result<Unit, Failure>>,
-    placement: OnceCell<geometry::PlacementQuery>,
     hut: OnceCell<Vec<Point>>,
     deterministic_attacks: OnceCell<bool>,
 }
@@ -50,11 +54,9 @@ impl Queries {
         s: &'a State,
         c: &Command,
         catalog: &'a Catalog,
-    ) -> Result<impl Iterator<Item = Point> + 'a, Failure> {
+    ) -> Result<impl DoubleEndedIterator<Item = Point> + 'a, Failure> {
         self.stage(s, c, catalog)?;
-        let query = self
-            .placement
-            .get_or_init(|| geometry::PlacementQuery::new(s));
+        let query = s.units.placement();
         let ghost = self
             .deployments
             .entry(c.card_id.clone())
@@ -72,6 +74,76 @@ impl Queries {
             .as_ref()
             .map_err(Clone::clone)?;
         Ok(query.deployment_cells(s, ghost, catalog))
+    }
+
+    /// 快速判定是否存在至少一个合法部署格；二号方自底向上扫描以尽快命中己方部署行。
+    pub(crate) fn has_deployment_cell(
+        &mut self,
+        s: &State,
+        c: &Command,
+        catalog: &Catalog,
+    ) -> Result<bool, Failure> {
+        let mut cells = self.deployment_cells(s, c, catalog)?;
+        Ok(if s.active == 2 {
+            cells.next_back().is_some()
+        } else {
+            cells.next().is_some()
+        })
+    }
+
+    fn move_source(
+        &mut self,
+        s: &State,
+        c: &Command,
+        catalog: &Catalog,
+    ) -> Result<&movement::MoveSource, Failure> {
+        self.moves
+            .entry(c.unit_id.clone())
+            .or_insert_with(|| {
+                let u = movement::actor(s, c, catalog)?;
+                movement::move_source(s, u.fork(), catalog)
+            })
+            .as_ref()
+            .map_err(Clone::clone)
+    }
+
+    /// 两种查询共享攻击资格、模式投影与路径。可能穿透的攻击仍需检查后续规则拒绝。
+    pub(crate) fn inspect_attack(
+        &mut self,
+        s: &State,
+        c: &Command,
+        catalog: &Catalog,
+        goal: AttackGoal,
+    ) -> Result<(), Failure> {
+        self.stage(s, c, catalog)?;
+        let raw_attributes = &mut self.attributes;
+        let attacks = &mut self.attacks;
+        let (u, attributes) = self
+            .attackers
+            .entry(c.unit_id.clone())
+            .or_insert_with(|| {
+                combat::projected_attacker(s, c, catalog, |raw| {
+                    Rc::clone(raw_attributes.entry(raw as *const Unit).or_insert_with(|| {
+                        Rc::new(crate::stats::stats_with_attacks(s, raw, catalog, attacks))
+                    }))
+                })
+            })
+            .as_ref()
+            .map_err(Clone::clone)?;
+        let deterministic_attacks = &self.deterministic_attacks;
+        let inspection = combat::prepare_inspection(s, c, u, catalog, attacks, attributes, || {
+            *deterministic_attacks.get_or_init(|| combat::deterministic_attack_position(s))
+        });
+        let simple = goal == AttackGoal::Legality && !u.piercing();
+        match inspection {
+            Ok(None) => Ok(()),
+            Ok(Some(prepared)) if simple && !prepared.can_pierce() => Ok(()),
+            Err(Failure::Uncertain) if simple => Ok(()),
+            Err(error) => Err(error),
+            Ok(Some(prepared)) => {
+                combat::apply_prepared(s, c, catalog, true, Some(prepared)).map(|_| ())
+            }
+        }
     }
 
     /// 与 TS points 共用来源和精确落点判定；false 表示冲撞仍须完整预检。
@@ -115,21 +187,8 @@ impl Queries {
                 .map_err(|error| error.clone())?
                 .points(c, catalog);
         }
-        let query = self
-            .placement
-            .get_or_init(|| geometry::PlacementQuery::new(s));
-        let u = self
-            .actors
-            .entry(c.unit_id.clone())
-            .or_insert_with(|| movement::actor(s, c, catalog).map(Unit::fork))
-            .as_ref()
-            .map_err(Clone::clone)?;
-        let source = self
-            .moves
-            .entry(c.unit_id.clone())
-            .or_insert_with(|| movement::move_source(s, u.fork(), catalog))
-            .as_ref()
-            .map_err(Clone::clone)?;
+        let source = self.move_source(s, c, catalog)?;
+        let query = s.units.placement();
         let mut points = vec![];
         for at in movement::move_candidates(source) {
             match movement::move_contains(s, source, at, catalog, query) {
@@ -141,6 +200,9 @@ impl Queries {
         Ok(Some(points))
     }
     pub fn inspect(&mut self, s: &State, c: &Command, catalog: &Catalog) -> Result<(), Failure> {
+        if c.kind == "attack" {
+            return self.inspect_attack(s, c, catalog, AttackGoal::Preview);
+        }
         self.stage(s, c, catalog)?;
         match c.kind.as_str() {
             "deploy" => {
@@ -160,23 +222,13 @@ impl Queries {
                     .clone();
             }
             "move" => {
-                let u = self
-                    .actors
-                    .entry(c.unit_id.clone())
-                    .or_insert_with(|| movement::actor(s, c, catalog).map(Unit::fork))
-                    .as_ref()
-                    .map_err(Clone::clone)?;
-                let to = crate::shrines::point(c)?;
-                let query = self
-                    .placement
-                    .get_or_init(|| geometry::PlacementQuery::new(s));
-                let source = self
-                    .moves
-                    .entry(c.unit_id.clone())
-                    .or_insert_with(|| movement::move_source(s, u.fork(), catalog))
-                    .as_ref()
-                    .map_err(Clone::clone)?;
-                if movement::move_contains(s, source, to, catalog, query)? {
+                let to = crate::shrines::point(c).or_else(|error| {
+                    // 正式入口先检查行动者，再检查坐标，最后才验证移动模式和资源。
+                    movement::actor(s, c, catalog)?;
+                    Err(error)
+                })?;
+                let source = self.move_source(s, c, catalog)?;
+                if movement::move_contains(s, source, to, catalog, s.units.placement())? {
                     return Ok(());
                 }
             }
@@ -197,44 +249,6 @@ impl Queries {
                 if crate::spells::prepare_inspection(s, c, catalog)? {
                     return Ok(());
                 }
-            }
-            "attack" => {
-                let raw_attributes = &mut self.attributes;
-                let attacks = &mut self.attacks;
-                let (u, attributes) = self
-                    .attackers
-                    .entry(c.unit_id.clone())
-                    .or_insert_with(|| {
-                        combat::projected_attacker(s, c, catalog, |raw| {
-                            Rc::clone(raw_attributes.entry(raw as *const Unit).or_insert_with(
-                                || {
-                                    Rc::new(crate::stats::stats_with_attacks(
-                                        s, raw, catalog, attacks,
-                                    ))
-                                },
-                            ))
-                        })
-                    })
-                    .as_ref()
-                    .map_err(Clone::clone)?;
-                // 同批预检复用模式选择原时点的属性；正式结算和连锁攻击仍按自身状态计算。
-                let Some(prepared) = combat::prepare_inspection(
-                    s,
-                    c,
-                    u,
-                    catalog,
-                    &mut self.attacks,
-                    attributes,
-                    || {
-                        *self
-                            .deterministic_attacks
-                            .get_or_init(|| combat::deterministic_attack_position(s))
-                    },
-                )?
-                else {
-                    return Ok(());
-                };
-                return combat::apply_prepared(s, c, catalog, true, Some(prepared)).map(|_| ());
             }
             "react" => {
                 if let Some(r) = s.pending.first().filter(|r| r.kind == "hut-spawn") {
@@ -282,10 +296,96 @@ impl Queries {
 }
 
 #[cfg(test)]
-mod raw_attribute_tests {
+mod tests {
     use super::*;
     use crate::runtime::{place_unit, play_state};
     use serde_json::json;
+
+    #[test]
+    fn deployment_witness_and_enumeration_match_individual_inspection_for_both_sides() {
+        for side in [1, 2] {
+            let (catalog, mut s) = play_state(172);
+            s.active = side;
+            s.hands[side].push(serde_json::from_value(json!({"id":"card","kind":1})).unwrap());
+            let mut deploy = Command::new("deploy");
+            deploy.card_id = Some("card".into());
+            for blocked in [false, true] {
+                if blocked {
+                    for (i, p) in geometry::all_cells().enumerate() {
+                        place_unit(&mut s, "1", side, p.x, p.y, &format!("u{i}"), &catalog);
+                    }
+                }
+                let mut queries = Queries::default();
+                let expected: Vec<_> = geometry::all_cells()
+                    .filter(|p| {
+                        let mut candidate = deploy.clone();
+                        candidate.x = Some(p.x);
+                        candidate.y = Some(p.y);
+                        preparation::prepare_deploy(&s, &candidate, &catalog).is_ok()
+                    })
+                    .collect();
+                assert_eq!(expected.is_empty(), blocked);
+                assert_eq!(
+                    queries.has_deployment_cell(&s, &deploy, &catalog).unwrap(),
+                    !blocked
+                );
+                let cells = queries.deployment_cells(&s, &deploy, &catalog).unwrap();
+                assert_eq!(cells.collect::<Vec<_>>(), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn move_preview_keeps_actor_coordinate_and_mode_error_order_after_enumeration() {
+        let (catalog, mut s) = play_state(173);
+        place_unit(&mut s, "1", 1, 4., 4., "mover", &catalog);
+        place_unit(&mut s, "1", 1, 5., 4., "busy", &catalog).mode = "attack".into();
+        place_unit(&mut s, "1", 2, 6., 4., "other", &catalog);
+        let mut queries = Queries::default();
+        for id in ["mover", "busy", "other", "missing"] {
+            let mut c = Command::new("move");
+            c.unit_id = Some(id.into());
+            assert_eq!(queries.points(&s, &c, &catalog).is_ok(), id == "mover");
+            for x in [None, Some(4.5), Some(4.)] {
+                c.x = x;
+                c.y = Some(5.);
+                let expected = movement::prepare_move(&s, &c, &catalog).map(|_| ());
+                let actual = queries.inspect(&s, &c, &catalog);
+                assert_eq!(format!("{actual:?}"), format!("{expected:?}"), "{id} {x:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn attack_legality_respects_permission_and_keeps_preview_random_boundaries() {
+        use crate::options;
+
+        for kind in ["1", "slayer", "9"] {
+            let (catalog, mut s) = play_state(19);
+            place_unit(&mut s, kind, 1, 3., 4., "source", &catalog);
+            place_unit(&mut s, "grave", 2, 3., 5., "front", &catalog);
+            place_unit(&mut s, "grave", 2, 3., 6., "rear", &catalog);
+            let mut attack = Command::new("attack");
+            attack.unit_id = Some("source".into());
+            let before = json!(s);
+            let mut q = Queries::default();
+            for name in ["front", "rear", "missing", "front"] {
+                attack.target_id = Some(name.into());
+                let denied = options::attack_legality(&s, 2, &attack, &catalog, &mut q).unwrap();
+                assert_eq!(denied, "invalid");
+                let legal = options::attack_legality(&s, 1, &attack, &catalog, &mut q).unwrap();
+                let status = options::inspect(&s, 1, &attack, &catalog, &mut q).unwrap();
+                assert_eq!(legal == "invalid", status == "invalid");
+                if kind == "1" && name == "front" {
+                    assert_eq!((legal, status), ("available", "uncertain"));
+                }
+                if kind == "slayer" {
+                    assert_eq!(legal, status);
+                }
+            }
+            assert_eq!(json!(s), before);
+        }
+    }
 
     #[test]
     fn raw_attributes_share_root_and_attack_without_crossing_state_or_projection() {
