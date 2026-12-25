@@ -26,6 +26,13 @@ pub enum Kind {
     Number(i32),
     Text(KindText),
 }
+
+// 用静态存储避免 Windows Release 对动态索引反复构建栈上的整张编号表。
+static NUMBER_KEYS: [&str; 27] = [
+    "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16",
+    "17", "18", "19", "20", "21", "22", "23", "24", "25", "26",
+];
+
 impl std::hash::Hash for Kind {
     fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
         match self {
@@ -46,21 +53,20 @@ impl Kind {
     }
     /// 图鉴编号直接借用静态文本，旧档扩展编号保留其原始类型。
     pub fn key_ref(&self) -> Cow<'_, str> {
-        // 显式静态存储，避免 Windows Release 在每次动态索引时把整张表写入栈。
-        static NUMBERS: [&str; 27] = [
-            "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15",
-            "16", "17", "18", "19", "20", "21", "22", "23", "24", "25", "26",
-        ];
         match self {
-            Self::Number(n @ 0..=26) => Cow::Borrowed(NUMBERS[*n as usize]),
-            Self::Number(n) => Cow::Owned(n.to_string()),
+            Self::Number(n) => NUMBER_KEYS
+                .get(*n as usize)
+                .map_or_else(|| Cow::Owned(n.to_string()), |&s| Cow::Borrowed(s)),
             Self::Text(s) => Cow::Borrowed(s.as_ref()),
         }
     }
     #[inline]
     pub fn is(&self, key: &str) -> bool {
         match self {
-            Self::Number(_) => self.key_ref().as_ref() == key,
+            Self::Number(n) => match NUMBER_KEYS.get(*n as usize) {
+                Some(&text) => text == key,
+                None => n.to_string() == key,
+            },
             Self::Text(s) => s.as_ref() == key,
         }
     }
@@ -907,6 +913,9 @@ mod command_tests {
             );
             assert!(kind.is(&text));
             assert!(!kind.is(&format!("0{text}")));
+            for other in ["", "grave", "u12", "3p", "+1", "1 ", "01", "11", "26", "-1"] {
+                assert_eq!(kind.is(other), text == other);
+            }
         }
     }
 
