@@ -51,7 +51,8 @@ class ProfilingTests(unittest.TestCase):
             queues["frozen_small"]["wait_ns"] += 2_000_000
             streams["published"].update(count=5, stream_elapsed_seconds=.011)
             stats["profile_gpu"]["observations"]["state.service_us.frozen_small"].update(count=11, sum=24000)
-            second = log.snapshot(stats, 35, "running")["interval"]["batch"]
+            report = log.snapshot(stats, 35, "running")
+            second = report["interval"]["batch"]
             self.assertEqual(second["frozen_small"]["delivered"], 2)
             self.assertEqual(second["frozen_small"]["service_ms"], 3.75)
             self.assertEqual(second["frozen_small"]["sizes"], {1: 1})
@@ -60,6 +61,14 @@ class ProfilingTests(unittest.TestCase):
             # 小批没有完成计时，不能填 0% 或把当前版标成占满设备。
             self.assertNotIn("device_share", second["published"])
             self.assertNotIn("device_share", second["frozen_small"])
+            # 合并分布后第 51 批落到 64，不能平均两个区间的中位数。
+            total = report["cumulative"]["batch"]
+            self.assertEqual(total["published"]["p50"], 64)
+            small = total["frozen_small"]
+            self.assertEqual((small["batches"], small["requests"]), (11, 27))
+            self.assertEqual((small["delivered"], small["service_ms"]), (11, 24))
+            self.assertAlmostEqual(small["queue_share"], 12 / 102, places=6)
+            self.assertAlmostEqual(small["device_share"], 55 / (55 + 101 * 11 / 5), places=6)
 
     def test_sampling_uses_each_groups_own_submission_index(self):
         with patch.dict(os.environ, HAOJIE_PROFILE="sample"):
@@ -100,13 +109,21 @@ class ProfilingTests(unittest.TestCase):
             second = log.snapshot(stats, 35, "running")
             self.assertEqual(second["interval"]["batch"]["published"], dict(batches=3, requests=30))
             self.assertEqual(second["interval"]["rust"], {})
+            total = second["cumulative"]
+            self.assertEqual((total["seconds"], total["updates"], total["commands"]), (35, 10, 100))
+            self.assertEqual(total["batch"]["published"], dict(batches=8, requests=120))
+            self.assertEqual(total["rust"], first["rust"])
             self.assertEqual(second["events"][0]["ms"], 500)
             self.assertEqual(second["events"][0]["time"], 9.5)
             log.snapshot(stats, 36, "saved")
             new = ProfileLog(root, dict(updates=510))
-            self.assertFalse(new.snapshot({"updates": 513}, 3, "saved")["events"])
+            restarted = new.snapshot({"updates": 513}, 3, "saved")
+            self.assertFalse(restarted["events"])
+            self.assertEqual(restarted["cumulative"]["updates"], 3)
+            self.assertFalse(restarted["cumulative"]["batch"])
             rows = [json.loads(line) for line in log.path.read_text().splitlines()]
             self.assertEqual(len(rows), 5)
+            self.assertTrue(all("cumulative" not in row for row in rows))
             self.assertNotEqual(rows[0]["session"], rows[-1]["session"])
             self.assertEqual(rows[-1]["updates"], 3)
             self.assertEqual(rows[-2]["seconds"], 1)

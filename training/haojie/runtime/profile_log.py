@@ -100,16 +100,36 @@ def _batch_metrics(groups, histograms, every):
             groups[name]["device_share"] = round(ms / total_ms, 6)
 
 
+def _metrics(counters, every):
+    """区间和整次启动共用计数口径。分位数与占比从所选范围的原始计数计算。"""
+    rows = {"rust": {}, "host": {}, "stream": {}, "batch": {}, "graph": {}, "queue": {}}
+    histograms = {}
+    for key, value in counters.items():
+        if isinstance(key, str):
+            rows[key] = value
+        elif key[0] == "sizes":
+            histograms.setdefault(key[1], {})[key[2]] = value
+        elif len(key) == 2:
+            rows[key[0]][key[1]] = round(value, 6)
+        else:
+            group, name, field = key
+            row = rows[group].setdefault(name, {} if group == "batch" else {"ms": 0})
+            row[field] = round(value, 3)
+    _batch_metrics(rows["batch"], histograms, every)
+    return rows
+
+
 class ProfileLog:
     """区间按单调时钟计算，时间戳使用 Unix 秒。诊断日志失败不阻断保存。"""
 
     def __init__(self, directory, initial):
         self.path = directory / "profile.jsonl"
         self.session = uuid4().hex
-        self.previous = _counters(initial)
+        self.start = self.previous = _counters(initial)
         self.elapsed = 0
         self.events = deque(maxlen=8)
         self.latest = None
+        self.cumulative = None
         self.error = None
 
     def _append(self, record):
@@ -128,33 +148,26 @@ class ProfileLog:
         seconds = elapsed - self.elapsed
         if seconds > 0 and (self.latest is None or seconds >= 30 or status != "running"):
             current = _counters(stats)
-            delta = current - self.previous
-            self.previous, self.elapsed = current, elapsed
-            rows = {"rust": {}, "host": {}, "stream": {}, "batch": {}, "graph": {}, "queue": {}}
-            histograms = {}
-            for key, value in delta.items():
-                if isinstance(key, str):
-                    rows[key] = value
-                elif key[0] == "sizes":
-                    histograms.setdefault(key[1], {})[key[2]] = value
-                elif len(key) == 2:
-                    rows[key[0]][key[1]] = round(value, 6)
-                else:
-                    group, name, field = key
-                    row = rows[group].setdefault(name, {} if group == "batch" else {"ms": 0})
-                    row[field] = round(value, 3)
             native = stats.get("profile_native") or {}
             sampling = stats.get("profile_gpu", {}).get("sampling", {})
             every = sampling.get("state", {}).get("every", 1)
-            _batch_metrics(rows["batch"], histograms, every)
-            self.latest = dict(
-                time=time.time(), seconds=round(seconds, 3), status=status,
+            metadata = dict(
+                time=time.time(), status=status,
                 backend=stats.get("backend"), graph_mode=stats.get("graph_mode"),
                 inference_every=every,
                 rust_every=native.get("every", int(bool(native.get("enabled")))),
-                end_updates=stats["updates"], **rows,
+                end_updates=stats["updates"],
             )
+            self.latest = dict(
+                **metadata, seconds=round(seconds, 3), **_metrics(current - self.previous, every)
+            )
+            self.cumulative = dict(
+                **metadata, seconds=round(elapsed, 3), **_metrics(current - self.start, every)
+            )
+            self.previous, self.elapsed = current, elapsed
+            # 时间序列只追加不重叠的增量。累计视图随状态刷新，避免重复计费。
             self._append(self.latest)
         return dict(
-            session=self.session, interval=self.latest, events=list(self.events), error=self.error
+            session=self.session, interval=self.latest, cumulative=self.cumulative,
+            events=list(self.events), error=self.error,
         )

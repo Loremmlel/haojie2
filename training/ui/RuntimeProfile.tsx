@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import { number, readSample, type Point } from './charts';
 
 type Stages = Record<string, { count: number; ms: number }>;
@@ -35,7 +36,12 @@ type Event = {
   ms: number;
   pause_ms?: number;
 };
-type Report = { interval: Interval | null; events: Event[]; error: string | null };
+type Report = {
+  interval: Interval | null;
+  cumulative?: Interval | null;
+  events: Event[];
+  error: string | null;
+};
 const clock = (time: number) =>
   new Date(time * 1000).toLocaleTimeString('zh-CN', { hour12: false });
 const ratio = (n: number, d: number) => (d ? number((100 * (n || 0)) / d) + '%' : '—');
@@ -83,7 +89,10 @@ function stages(data: Stages, limit: number) {
 }
 
 export function RuntimeProfile({ data, points }: { data: Report; points: Point[] }) {
-  const { interval, events, error } = data;
+  const [scope, setScope] = useState('interval');
+  const { events, error } = data;
+  const cumulative = scope === 'cumulative' && data.cumulative != null;
+  const interval = cumulative ? data.cumulative : data.interval;
   if (!interval) return null;
   const { batch, graph, rust, host, stream, seconds } = interval;
   const sources = Object.entries(batch);
@@ -104,7 +113,8 @@ export function RuntimeProfile({ data, points }: { data: Report; points: Point[]
       <summary>
         运行时剖析{' '}
         <span>
-          {interval.graph_mode} · {number(requests / seconds, 0)} 请求/秒
+          {cumulative && '本次启动 · '}
+          {interval.graph_mode} · {number(seconds > 0 ? requests / seconds : null, 0)} 请求/秒
         </span>
       </summary>
       {error && (
@@ -112,13 +122,24 @@ export function RuntimeProfile({ data, points }: { data: Report; points: Point[]
           剖析日志写入失败，{error}
         </p>
       )}
-      <p className="eval-foot">
-        {interval.backend} · {clock(interval.time)} 前 {number(seconds)} 秒 · 平均排队{' '}
-        {number(requests && queueMs != null ? queueMs / requests : null, 2)} ms
-      </p>
+      <div className="profile-range eval-foot">
+        {data.cumulative && (
+          <select aria-label="剖析范围" value={scope} onChange={(e) => setScope(e.target.value)}>
+            <option value="interval">最近区间</option>
+            <option value="cumulative">本次启动</option>
+          </select>
+        )}
+        <span>
+          {interval.backend} · {clock(interval.time)} 前 {number(seconds)} 秒 · 平均排队{' '}
+          {number(requests && queueMs != null ? queueMs / requests : null, 2)} ms
+        </span>
+      </div>
       {requests > 0 && (
         <div className="evaluation-table">
-          <table className="batch-profile" aria-label="区间推理批量">
+          <table
+            className="batch-profile"
+            aria-label={cumulative ? '本次启动推理批量' : '区间推理批量'}
+          >
             <thead>
               <tr>
                 <th>请求来源</th>

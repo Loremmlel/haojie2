@@ -311,6 +311,23 @@ let state = {
     ],
   },
 };
+const recent = state.stats.runtime_profile.interval;
+state.stats.runtime_profile.cumulative = {
+  ...recent,
+  seconds: 900,
+  batch: {
+    published: { ...recent.batch.published, batches: 200, requests: 8000, queue_ms: 14400 },
+    frozen_small: {
+      ...recent.batch.frozen_small,
+      batches: 50,
+      requests: 100,
+      delivered: 50,
+      service_ms: 175,
+      queue_ms: 600,
+    },
+  },
+  rust: { decoder: { count: 10000, ms: 3500 } },
+};
 const browser = await launchBrowser();
 try {
   const errors = [],
@@ -415,6 +432,14 @@ try {
   assert.deepEqual(await cells(phases, /反向与梯度复制/), ['8', '200', '25']);
   assert.equal(await phases.getByText(/worker_wait/).count(), 0);
   assert.match(await page.getByRole('table', { name: '最近发布与保存' }).innerText(), /自动保存/);
+  const profileRange = page.getByRole('combobox', { name: '剖析范围' });
+  await profileRange.selectOption('cumulative');
+  const total = page.getByRole('table', { name: '本次启动推理批量' });
+  assert.match(await total.getByRole('row', { name: /冻结小批/ }).innerText(), /3\.5\s+50 批/);
+  assert.match(await profile.innerText(), /本次启动 · hip-graph · 9 请求\/秒/);
+  assert.deepEqual(await cells(phases, /动作解码/), ['10,000', '3,500', '0.35']);
+  await profileRange.selectOption('interval');
+  assert.match(await frozen.innerText(), /2\.38\s+4 批/);
   if (screenshotDir) {
     await mkdir(screenshotDir, { recursive: true });
     await page
