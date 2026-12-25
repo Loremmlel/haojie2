@@ -1,13 +1,13 @@
 //! 单进程内固定归属线程池；工作线程之间只移动请求、结果与控制值。
 mod batching;
 mod ffi;
-pub(crate) mod interrupt;
 mod lane;
 mod packing;
 mod records;
 
 use crate::learning::{
     ffi::Bundle,
+    interrupt,
     search::{DEFAULT_STEP_LIMIT, Reply, Request},
     timing::{self, Phase},
 };

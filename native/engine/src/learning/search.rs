@@ -4,17 +4,16 @@ mod deployment;
 mod horizon;
 #[cfg(feature = "search-probe")]
 mod probe;
-mod repetition;
 mod supervision;
 mod tree;
 use super::{
     ffi::{Bundle, Front, Host, Info, Options, StateKey, TransitionOrigin},
     policy::Context,
     random::Random,
+    repetition::Repetitions,
 };
 use crate::model::Command;
 use indexmap::IndexMap;
-pub(crate) use repetition::{RepetitionProjection, Repetitions, repetition_key};
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::sync::Arc;
 pub use supervision::Supervision;
@@ -754,7 +753,7 @@ impl Search {
             && past.root == self.nodes[0].key
             && past.budget == self.budget_key();
         loop {
-            super::pool::interrupt::check()?;
+            super::interrupt::check()?;
             let root_ply = self.nodes[0].info.ply;
             let node = &mut self.nodes[self.node];
             let id = node.info.id;

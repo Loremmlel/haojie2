@@ -70,7 +70,7 @@ Windows Very Sleepy 以 22 秒窗口采样并解析 PDB 内联栈。在 `ed6490f
 | 责任 | 所有者与交接方式 |
 | --- | --- |
 | 规则和动作 | [几何查询](../../../native/engine/src/core/geometry.rs)处理占格与可达性，法术和技能保留预检、支付、随机与结算顺序。[解码器](../../../native/engine/src/learning/decoder.rs)只在存在性检查中提前返回合法见证，选中后展开完整命令。 |
-| 局面与树 | 搜索键保持原分段与碰撞复核。[重复判定](../../../native/engine/src/learning/search/repetition.rs)只复用同一公开棋子的等价投影。搜索树与模拟随机流由 Rust 工作线程持有，[监督](../../../native/engine/src/learning/search/supervision.rs)只读搜索统计量。 |
+| 局面与树 | 搜索键保持原分段与碰撞复核。[重复判定](../../../native/engine/src/learning/repetition.rs)只复用同一公开棋子的等价投影。搜索树与模拟随机流由 Rust 工作线程持有，[监督](../../../native/engine/src/learning/search/supervision.rs)只读搜索统计量。 |
 | 编码与交付 | [实体和记录](../../../native/engine/src/learning/encoding.rs)按公开顺序编号，[关系编码](../../../native/engine/src/learning/encoding/relations.rs)维护有向通道和快照归属。[正式记录](../../../native/engine/src/learning/pool/records.rs)持有整包只读引用直到协调线程复制确认。 |
 | 设备与保存 | [推理](../../../training/haojie/runtime/inference.py)绑定提交版本和输出槽，[图槽](../../../training/haojie/runtime/graph_router.py)负责选择、换权和回退。[学习](../../../training/haojie/runtime/compute.py)管理主权重与优化器。回放、发布、快照屏障和写盘由协调层安排，诊断按进程分段。 |
 
@@ -127,5 +127,6 @@ Windows Very Sleepy 以 22 秒窗口采样并解析 PDB 内联栈。在 `ed6490f
 - 正式入口从 32 宽 CPU 保存点续到 XPU 405 次更新，再在独立副本切 CPU 到 407，切回 XPU 到 409。三份保存点均保留 4 组工作线程和 71 组 AdamW 状态。未使用 XPU 时设备随机状态按字节保留，回到 XPU 后继续推进。Windows 基准的 PID 计数器实测取得 18 次进程内存读数，专用显存 0，共享显存峰值约 898 MiB。15 项剖析测试通过。
 - 27.24M 基线从更新 567 的独立副本连续运行，更新 1,160 触发 Windows 可提交内存保护。系统余量 3.87 GiB，进程私有约 7.35 GiB。这次未完成的作业不参与吞吐对照。保留失败报告，最近一次自动保存为第 982 步，后续第 987 步的状态上报并非保存步数。另取副本从实际保存步续到 985，重新载入并核对 148 组 AdamW 状态和 4 个工作线程。保护阈值未改。
 - 原始 GPU 零值与前后训练状态计数现可对照。控制服务保存上报时间，画面只显示有效增量与邻近事件。零值、连续无进展、过期及缺失上报、跨停训、回退、范围边界都覆盖。桌面与手机合成样例、6 项训练 UI 测试和实际 Arc 浏览器流程通过。真机从 29 次更新经历刷新、热调、缩容、保存、扩容和断线重连，最终 205 次更新，服务器历史和资源日志中对应点的时间与计数一致。
+- 将取消检查与重复历史移出线程池和搜索子模块。线程池拥有取消信号，搜索和解码只读。归一投影与摘要由重复规则模块维护，局面查询不再依赖 MCTS。126 项 Rust 库测试、129 项带搜索探针测试、Clippy 及三组逐步快照通过。CPU、XPU 小网络各 5,202 个请求，XPU 27.24M 含历史版本 5,144 个请求。命令、监督、随机状态、BF16 权重、FP32 主权重和优化器与各自参考逐项一致。
 
 </details>

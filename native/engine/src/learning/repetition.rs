@@ -1,12 +1,21 @@
 //! 保留最近正式落子的公开局面，跨单方回合识别无进展回环。
 use crate::canonical::{Canonical, Sink};
-use crate::learning::ffi::repetition_digest;
 use crate::model::{Effect, State, Unit};
 use crate::runtime::PublicPosition;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
+use std::hash::{DefaultHasher, Hasher};
 use std::rc::{Rc, Weak};
+
+/// 重复规则继续使用按回合归一的独立旧摘要，不受搜索键布局影响。
+pub(super) fn repetition_digest(bytes: &[u8]) -> u128 {
+    let mut fast = rustc_hash::FxHasher::default();
+    let mut sip = DefaultHasher::new();
+    fast.write(bytes);
+    sip.write(bytes);
+    u128::from(fast.finish()) << 64 | u128::from(sip.finish())
+}
 
 fn remaining(stamp: f64, now: f64) -> f64 {
     (stamp - now).max(0.)
@@ -138,13 +147,13 @@ impl Canonical for UnitProjection {
 }
 
 #[derive(Default)]
-pub(crate) struct RepetitionProjection {
+pub(super) struct RepetitionProjection {
     deaths: DeathProjection,
     units: Vec<UnitProjection>,
     scratch: Vec<u8>,
 }
 
-pub(crate) fn repetition_key(view: &PublicPosition, cache: &mut RepetitionProjection) -> u128 {
+pub(super) fn repetition_key(view: &PublicPosition, cache: &mut RepetitionProjection) -> u128 {
     let state = view.position();
     let ply = state.ply;
     let turns = [0., state.turn(1), state.turn(2)];
@@ -311,7 +320,7 @@ fn death_projection_matches_normalized_records_byte_for_byte() {
 }
 
 #[derive(Default, Clone, Deserialize, Serialize)]
-pub(crate) struct Repetitions(VecDeque<[u64; 2]>);
+pub(super) struct Repetitions(VecDeque<[u64; 2]>);
 
 impl Repetitions {
     pub fn push(&mut self, key: u128) {

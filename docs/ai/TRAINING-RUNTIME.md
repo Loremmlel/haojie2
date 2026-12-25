@@ -4,6 +4,8 @@
 
 Rust 工作线程各自拥有棋局、模拟 PCG64 与搜索树。默认 8×8 局，神经请求可挂起并让出线程。Python 设备执行器独占学习网络、FP32 主权重、AdamW 与冻结推理网络。协调线程管理内存回放、训练额度、归档和保存。独立评测通过同一设备队列提交工作。
 
+每局在正式提交时向[重复历史](../../native/engine/src/learning/repetition.rs)写入公开局面键，搜索只读最近 128 项。公开投影和历史摘要共用归一规则，独立于搜索图的精确局面键。[取消信号](../../native/engine/src/learning/interrupt.rs)由线程池绑定，解码和搜索只在安全点检查，独立环境无需创建线程池。
+
 [搜索推进](../../native/engine/src/learning/search.rs)维护当前根的候选、选择和回传。[监督目标](../../native/engine/src/learning/search/supervision.rs)只读已评估的边和条件先验，按前缀首次出现的顺序归集质量、证败计数和到达概率。确定性胜招单独从合法路径生成标签。[正式样本交付](../../native/engine/src/learning/pool/records.rs)持有原生数组及其编码包，直至协调线程复制并确认。搜索不持有设备槽或回放文件。
 
 ## 执行后端

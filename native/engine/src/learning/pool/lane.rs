@@ -5,9 +5,9 @@ use crate::{
     learning::{
         ffi::{Bundle, Host, Info},
         random::Random,
+        repetition::Repetitions,
         search::{
-            DEFAULT_STEP_LIMIT, Progress, Repetitions, Reply, Request, Search, SearchResult,
-            Supervision, Tree,
+            DEFAULT_STEP_LIMIT, Progress, Reply, Request, Search, SearchResult, Supervision, Tree,
         },
         timing::{self, Phase},
     },

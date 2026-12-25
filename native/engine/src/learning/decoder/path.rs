@@ -64,7 +64,7 @@ impl Probe<'_> {
     }
 
     fn extend(&mut self, c: &mut Command) -> Result<bool, String> {
-        crate::learning::pool::interrupt::check()?;
+        crate::learning::interrupt::check()?;
         let path = c.path.as_mut().unwrap();
         let n = path.len();
         let at = path[n - 1];
@@ -105,7 +105,7 @@ pub(super) fn completable(
         .and_then(|id| s.unit(id))
         .ok_or("穿透攻击缺少来源")?;
     let path = c.path.as_deref().ok_or("穿透攻击缺少路径")?;
-    crate::learning::pool::interrupt::path(&u.id, path.len());
+    crate::learning::interrupt::path(&u.id, path.len());
     if path.len() > 1 && legal(s, c, catalog, queries)? {
         return Ok(true);
     }

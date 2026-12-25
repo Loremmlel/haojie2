@@ -2,9 +2,11 @@
 pub(crate) mod decoder;
 pub(crate) mod encoding;
 mod ffi;
+mod interrupt;
 mod parameters;
 mod policy;
-pub(crate) mod pool;
-pub(crate) mod random;
-pub(crate) mod search;
+mod pool;
+mod random;
+mod repetition;
+mod search;
 mod timing;
