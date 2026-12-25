@@ -46,12 +46,19 @@ class LearningMetricsTests(unittest.TestCase):
         self.assertNotIn("gradient_spike", engine.learning_metrics.report()["interval"])
 
     def test_gradient_probe_uses_one_dropout_draw_and_never_steps(self):
+        self.check_gradient_probe("cpu", torch)
+
+    @unittest.skipUnless(hasattr(torch, "xpu") and torch.xpu.is_available(), "需要 Intel XPU")
+    def test_gradient_probe_tracks_the_xpu_dropout_stream(self):
+        self.check_gradient_probe("xpu", torch.xpu)
+
+    def check_gradient_probe(self, device, rng):
         from training.tests.probe_gradients import gradients
 
-        engine = make_compute(width=16)
+        engine = make_compute(width=16, device=device)
         batch = [terminal(1), replace(terminal(2), terminal=False, consistency=True,
                                       value_weight=.05, aux_valid=True)]
-        state = torch.get_rng_state()
+        state = rng.get_rng_state()
         trace = dict(norms=[], spikes=[])
         joint, _, hard, future, policy, aux, *_ = gradients(engine, batch, trace=trace, threshold=1e-8)
         self.assertEqual(trace["spikes"][0]["norms"]["joint"], joint)
@@ -61,7 +68,7 @@ class LearningMetricsTests(unittest.TestCase):
         self.assertFalse(engine.optimizer.state)
         self.assertTrue(min(hard, future, aux) > 0)
         self.assertEqual(policy, 0.)
-        torch.set_rng_state(state)
+        rng.set_rng_state(state)
         engine.update(batch)
         self.assertAlmostEqual(joint, engine.stats["loss"]["gradient_norm"], delta=joint * 1e-4)
 

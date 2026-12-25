@@ -66,6 +66,25 @@ class BackendTests(unittest.TestCase):
         self.assertFalse(memory_guard.cuda_fault(RuntimeError("XPU out of memory")))
 
     @unittest.skipUnless(hasattr(torch, "xpu") and torch.xpu.is_available(), "需要 Intel XPU")
+    def test_xpu_clips_mixed_sizes_like_the_full_fp64_vector(self):
+        for scale in (1., 0.001):
+            originals = [torch.full((n,), scale * k) for n, k in ((16, .25), (4097, -.5), (3, 2.))]
+            params = [torch.nn.Parameter(v.to("xpu")) for v in originals]
+            for p in params:
+                p.grad = p.detach().clone()
+            unused = torch.nn.Parameter(torch.ones(1, device="xpu"))
+            params.insert(1, unused)
+            norm, parts = xpu.clip_gradients_(params, 1.)
+            expected = torch.cat(originals).double().norm()
+            torch.testing.assert_close(norm.cpu(), expected.float())
+            expected_parts = torch.stack([v.double().norm() for v in originals]).float()
+            torch.testing.assert_close(parts.cpu(), expected_parts)
+            self.assertIsNone(unused.grad)
+            clipped = torch.cat([p.grad.cpu() for p in params if p.grad is not None])
+            factor = min(1., 1. / (expected.item() + 1e-6))
+            torch.testing.assert_close(clipped, torch.cat(originals) * factor)
+
+    @unittest.skipUnless(hasattr(torch, "xpu") and torch.xpu.is_available(), "需要 Intel XPU")
     def test_xpu_learning_and_device_random_state_survive_resume(self):
         from training.haojie.runtime.gpu import Executor
 

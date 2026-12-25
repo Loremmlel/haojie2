@@ -7,6 +7,7 @@ from itertools import chain
 import torch
 from torch.nn import functional as F
 
+from ..backends import xpu
 from ..model import (
     ModelConfig,
     Network,
@@ -463,9 +464,13 @@ class Compute(Inference):
             loss.backward()
             self.copy_gradients()
         with self.profile.stage("training.clip_grad", device_api=stream_api):
-            norm = torch.nn.utils.clip_grad_norm_(
-                self.master.values(), GRADIENT_LIMIT, error_if_nonfinite=False
-            )
+            parameter_norms = None
+            if self.device.type == "xpu":
+                norm, parameter_norms = xpu.clip_gradients_(self.master.values(), GRADIENT_LIMIT)
+            else:
+                norm = torch.nn.utils.clip_grad_norm_(
+                    self.master.values(), GRADIENT_LIMIT, error_if_nonfinite=False
+                )
         scalars = torch.stack([loss.detach(), norm.detach(), *(v.detach() for v in terms.values())])
         if self.device_api is not None:
             host = torch.empty_like(scalars, device="cpu", pin_memory=True)
@@ -480,7 +485,9 @@ class Compute(Inference):
         shares = None
         if gradient > max(SPIKE_NORM, self.learning_metrics.peaks.get("gradient_norm", 0.)):
             active = {k: p.grad for k, p in self.master.items() if p.grad is not None}
-            squared = torch.stack(torch._foreach_norm(list(active.values()))).square()
+            if parameter_norms is None:
+                parameter_norms = torch.stack(torch._foreach_norm(list(active.values())))
+            squared = parameter_norms.square()
             shares = torch.empty_like(squared, device="cpu", pin_memory=self.device_api is not None)
             shares.copy_(squared, non_blocking=True)
         with self.profile.stage("training.optimizer", device_api=stream_api):
