@@ -4,11 +4,13 @@ import argparse
 import copy
 from contextlib import ExitStack
 from dataclasses import asdict
+from functools import partial
 import json
 import os
 from pathlib import Path
 import pickle
 import queue
+import shutil
 import statistics
 import subprocess
 import sys
@@ -177,9 +179,7 @@ class Feedback:
         original = executor_class.infer
 
         def controlled(executor, batch, *, asynchronous=False):
-            send = batch.reply
-
-            def apply_feedback(outputs, head, graphed=False):
+            def apply_feedback(send, outputs, head, graphed=False):
                 from training.haojie.native import ENTITY_WIDTH, POLICY_WIDTH
 
                 for row in batch.rows[: batch.count]:
@@ -210,10 +210,16 @@ class Feedback:
                             raise AssertionError(
                                 f"冻结请求分岔 {key}: {saved} != {desc}"
                             )
-                        ent[:], rec[:] = a, b
+                        # 边界请求可能换到混合批或全边界批，原生回填只读取该行的前四列。
+                        if len(ent) == 4 or len(a) == 4:
+                            ent[:4] = a[:4]
+                        else:
+                            ent[:], rec[:] = a, b
                 send(outputs, head, graphed)
 
-            batch.reply = apply_feedback
+            batch.reply = partial(apply_feedback, batch.reply)
+            if hasattr(batch, "reply_values"):
+                batch.reply_values = partial(apply_feedback, batch.reply_values)
             return original(executor, batch, asynchronous=asynchronous)
 
         self.infer = controlled
@@ -268,7 +274,7 @@ def fixed_learning(trainer, replay, updates):
 
 def execute(args):
     import torch
-    from training.haojie.runtime.config import Config
+    from training.haojie.runtime.config import ARCH_FIELDS, Config
 
     numerical = args.save_numerics or args.compare_numerics
     if numerical:
@@ -289,7 +295,15 @@ def execute(args):
         starts, replay = starting_positions(saved)
     updates = args.tasks * args.commands // args.batch
     config = Config(
+        **{field: getattr(original_config, field) for field in ARCH_FIELDS},
         device=original_config.device,
+        seed=original_config.seed,
+        afterstate_turn=original_config.afterstate_turn,
+        horizon_depth=original_config.horizon_depth,
+        horizon_candidates=original_config.horizon_candidates,
+        horizon_scenarios=original_config.horizon_scenarios,
+        value_temperature=original_config.value_temperature,
+        temperature=original_config.temperature,
         simulations=args.simulations or original_config.simulations,
         slow_search_fraction=1,
         course_fraction=0,
@@ -342,15 +356,21 @@ def execute(args):
         commands = {}
         if numerical:
             consume = pipeline.Coordinator.consume
+            init = NativePool.__init__
+
+            def audited(pool, config, **kwargs):
+                init(pool, config, **{**kwargs, "audit": True})
 
             def observe_commands(coordinator, rows):
                 for row in rows:
                     sample = row.get("sample")
                     commands.setdefault(row["game"]["id"], []).append(
-                        (row["command"], sample["version"] if sample else None)
+                        (row["command"], sample["version"] if sample else None,
+                         row["audit"]["rng_after"])
                     )
                 return consume(coordinator, rows)
 
+            patches.enter_context(patch.object(NativePool, "__init__", audited))
             patches.enter_context(
                 patch.object(pipeline.Coordinator, "consume", observe_commands)
             )
@@ -362,7 +382,6 @@ def execute(args):
         trainer.initial["weights"] = {0: saved["model"]}
         history = None
         if args.midgame:
-            from shutil import copyfile
             from training.haojie.runtime.storage import Weights
 
             source_models = Path(args.checkpoint).parent / "models"
@@ -379,7 +398,7 @@ def execute(args):
             if entry:
                 history = entry["version"]
                 filename = f"model-{history:08d}.pt"
-                copyfile(source_models / filename, trainer.models / filename)
+                shutil.copyfile(source_models / filename, trainer.models / filename)
                 trainer.pool.entries = [entry.copy()]
 
         fixed_learning(trainer, replay, updates)
@@ -471,6 +490,7 @@ def execute(args):
         trainer.game, trainer.event = game, event
         progress(True)
         if not args.capture:
+            backend = "cpu" if config.device == "cpu" else "rocm" if torch.version.hip else "cuda"
             sampler = subprocess.Popen(
                 [
                     sys.executable,
@@ -479,6 +499,8 @@ def execute(args):
                     "training.tests.bench_pipeline",
                     "--sample",
                     str(output),
+                    "--sample-backend",
+                    backend,
                 ],
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
@@ -513,6 +535,7 @@ def execute(args):
                 reference = dict(
                     signature=signature,
                     commands=commands,
+                    game_rng=trainer.rng.bit_generator.state,
                     loss=trainer.stats["loss"],
                     **{
                         k: frozen[k]
@@ -530,7 +553,7 @@ def execute(args):
                     )
             result = {
                 "backend": "native",
-                "profile_enabled": os.environ.get("HAOJIE_PROFILE", "0") == "1",
+                "profile_enabled": os.environ.get("HAOJIE_PROFILE") in ("1", "sample"),
                 "trace_path": os.environ.get("HAOJIE_TRACE"),
                 "config": asdict(config),
                 "workers": config.workers,
@@ -558,12 +581,17 @@ def execute(args):
                 ),
                 "trained_samples_per_second": trainer.stats["trained_samples"]
                 / elapsed,
+                "supervised_per_second": trainer.stats["supervised_samples"] / elapsed,
+                "natural_games_per_hour": trainer.stats["completed"] * 3600 / elapsed,
+                "mean_queue_ms": trainer.stats.get("inference_queue_seconds", 0) * 1000
+                / max(1, trainer.stats["inference_queue_requests"]),
             }
             atomic_json(output / "result.json", result)
         finally:
             (output / "STOP-MONITOR").touch()
             if sampler is not None:
-                sampler.wait(timeout=15)
+                if sampler.wait(timeout=15) and sys.exc_info()[0] is None:
+                    raise RuntimeError("外部基准采样失败")
 
 
 def summarize(values):
@@ -619,7 +647,7 @@ def process_gpu_memory(counters, pids):
     return result
 
 
-def sample(directory):
+def sample(directory, backend):
     import psutil
 
     directory = Path(directory)
@@ -630,13 +658,15 @@ def sample(directory):
         "--format=csv,noheader,nounits",
         "--loop-ms=500",
     ]
-    process = subprocess.Popen(
-        command,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
-        text=True,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-    )
+    process = None
+    if backend == "cuda" and shutil.which(command[0]):
+        process = subprocess.Popen(
+            command,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
 
     def read_gpu():
         for line in process.stdout:
@@ -663,8 +693,8 @@ def sample(directory):
             except ValueError:
                 pass
 
-    reader = threading.Thread(target=read_gpu, daemon=True)
-    reader.start()
+    if process is not None:
+        threading.Thread(target=read_gpu, daemon=True).start()
     memory_process = None
     memory_output = queue.Queue()
 
@@ -680,23 +710,37 @@ def sample(directory):
     try:
         while not (directory / "STOP-MONITOR").exists():
             at = time.perf_counter()
+            if backend == "rocm":
+                from training.haojie.backends.rocm import sample_gpu
+
+                try:
+                    reading = sample_gpu()
+                    gpu = dict(
+                        active_percent=reading["gpu"],
+                        memory_used_mib=1024 * reading["vram"],
+                        watts=reading.get("gpu_watts"),
+                    )
+                except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+                    gpu = None
             while not output.empty():
                 gpu = output.get()
             while not memory_output.empty():
                 memory_counters = memory_output.get()
             state = read_json(directory / "monitor.json")
-            if os.name == "nt" and state["full_at"] and memory_process is None:
+            if backend == "cuda" and os.name == "nt" and state["full_at"] and memory_process is None:
                 # CUDA 初始化后才枚举计数器，避免遗漏新出现的训练 PID 实例。
                 memory_process = start_windows_gpu_memory()
                 threading.Thread(target=read_gpu_memory, daemon=True).start()
             roles = [read_json(p) for p in (directory / "roles").glob("*.json")]
             processes = {}
+            rss = 0
             for role in roles:
                 pid = role["pid"]
                 if pid not in processes:
                     try:
                         p = psutil.Process(pid)
                         times = p.cpu_times()
+                        rss += p.memory_info().rss
                         processes[pid] = (
                             times.user + times.system,
                             {t.id: t.user_time + t.system_time for t in p.threads()},
@@ -734,6 +778,7 @@ def sample(directory):
                     "steady": steady,
                     "state": state,
                     "gpu": gpu,
+                    "rss_mib": rss / 1024**2 if processes else None,
                     "windows_gpu_memory": process_gpu_memory(
                         memory_counters, {r["pid"] for r in roles}
                     ),
@@ -746,16 +791,19 @@ def sample(directory):
             )
             time.sleep(max(0, 0.5 - (time.perf_counter() - at)))
     finally:
-        process.terminate()
-        process.wait(timeout=5)
+        if process is not None:
+            process.terminate()
+            process.wait(timeout=5)
         if memory_process is not None:
             if memory_process.poll() is None:
                 memory_process.terminate()
             memory_process.wait(timeout=5)
-    active = [r for r in rows if r["steady"] and r["gpu"] is not None]
+    active = [r for r in rows if r["steady"]]
     names = {name for r in active for name in r["thread_cores"]}
     report = {
         "samples": rows,
+        "backend": backend,
+        "rss_mib": summarize([r["rss_mib"] for r in rows]),
         "steady_samples": len(active),
         "steady_seconds": len(active) * 0.5,
         "whole_run_gpu_percent": summarize(
@@ -765,7 +813,7 @@ def sample(directory):
             (
                 r["gpu"]["memory_free_mib"]
                 for r in rows
-                if r["gpu"] and r["gpu"]["memory_free_mib"] is not None
+                if r["gpu"] and r["gpu"].get("memory_free_mib") is not None
             ),
             default=None,
         ),
@@ -774,7 +822,7 @@ def sample(directory):
             for name in names
         },
         "gpu": {
-            name: summarize([r["gpu"][name] for r in active])
+            name: summarize([r["gpu"].get(name) for r in active if r["gpu"]])
             for name in (
                 "active_percent",
                 "memory_active_percent",
@@ -840,6 +888,7 @@ def main():
     parser.add_argument("--feedback")
     parser.add_argument("--capture", action="store_true")
     parser.add_argument("--sample")
+    parser.add_argument("--sample-backend", choices=("cpu", "cuda", "rocm"), default="cuda")
     args = parser.parse_args()
     if (args.save_numerics or args.compare_numerics) and not (
         args.execute and args.feedback and args.midgame
@@ -860,7 +909,7 @@ def main():
             pickle.dump(dict(starts=starts, replay=replay), stream)
         return
     if args.sample:
-        sample(args.sample)
+        sample(args.sample, args.sample_backend)
         return
     if args.compare_profile:
         args.workers, args.batch = 8, 16

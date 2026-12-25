@@ -162,6 +162,39 @@ class ProfilingTests(unittest.TestCase):
                 with self.assertRaisesRegex(AssertionError, "多余"):
                     replay.infer(Stub(), make(8), asynchronous=False)
 
+    def test_bench_boundary_feedback_can_move_between_mixed_and_value_batches(self):
+        import numpy as np
+        from training.haojie.native import ENTITY_WIDTH, POLICY_WIDTH
+        from training.tests.bench_pipeline import Feedback
+
+        class Stub:
+            def infer(self, batch, *, asynchronous):
+                send = batch.reply_values if batch.values_only else batch.reply
+                send(batch.values, None)
+
+        def make(short, fill):
+            width = 4 if short else 4 + ENTITY_WIDTH + POLICY_WIDTH
+            return SimpleNamespace(
+                rows=[SimpleNamespace(index=0, game=0, step=1, context=13, entities=1, records=1)],
+                desc=SimpleNamespace(n=1), count=1, reply=Mock(), reply_values=Mock(),
+                values_only=short, values=np.full((1, width), fill, dtype=np.float32),
+            )
+
+        with tempfile.TemporaryDirectory() as root:
+            for short in (False, True):
+                path = str(Path(root) / f"{short}.pkl")
+                with patch.dict(os.environ, HAOJIE_BENCH_FEEDBACK=path):
+                    record = Feedback(Stub, True)
+                    record.infer(Stub(), make(short, 1))
+                    record.finish(1)
+                    replay = Feedback(Stub, False)
+                    batch = make(not short, 2)
+                    replay.infer(Stub(), batch)
+                    replay.finish(1)
+                    np.testing.assert_array_equal(batch.values[0, :4], 1)
+                    if short:
+                        np.testing.assert_array_equal(batch.values[0, 4:], 2)
+
     def test_fixed_workload_ignores_live_comparisons_and_finishes_last_update(self):
         from training.haojie.runtime.storage import GameBuffer
         from training.haojie.runtime.trainer import Trainer
