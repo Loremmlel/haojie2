@@ -285,7 +285,10 @@ class ProfilingTests(unittest.TestCase):
             writer = GameBuffer(dict(id=0))
             writer.sample(empty_bundle(), [], 1, 1)
             writer.transition(dict(ply=1, winner=1, metrics=[0.] * 4))
-            fixed_learning(trainer, [writer.flush()], updates=2)
+            source = [writer.flush()]
+            fixed_learning(trainer, source, updates=2, paced=True)
+            self.assertEqual(trainer.credit, 0)
+            fixed_learning(trainer, source, updates=2)
             trainer.comparisons.append(dict(bundle=empty_bundle(), decisions=[]))
             for remaining in (32, 0):
                 self.assertGreaterEqual(trainer.credit, trainer.config.batch)

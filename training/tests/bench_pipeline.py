@@ -258,7 +258,7 @@ def records(count, buffered, *, exact=False):
     return {"cases": cases}
 
 
-def fixed_learning(trainer, replay, updates):
+def fixed_learning(trainer, replay, updates, *, paced=False):
     from training.haojie.runtime.storage import Replay
 
     class FixedReplay(Replay):
@@ -270,10 +270,10 @@ def fixed_learning(trainer, replay, updates):
             pass
 
     trainer.replay = FixedReplay(games=replay)
-    # 在线比较随搜索完成次序到达，不能改变冻结源学习内容或消耗预付信用。
+    # 在线比较随搜索完成次序到达，不能改变冻结源学习内容或占用固定预算。
     trainer.comparisons = deque(maxlen=0)
     trainer.replay_rng = np.random.default_rng(818031)
-    trainer.credit = updates * trainer.config.batch
+    trainer.credit = 0 if paced else updates * trainer.config.batch
 
 
 def execute(args):
@@ -405,7 +405,7 @@ def execute(args):
                 shutil.copyfile(source_models / filename, trainer.models / filename)
                 trainer.pool.entries = [entry.copy()]
 
-        fixed_learning(trainer, replay, updates)
+        fixed_learning(trainer, replay, updates, paced=args.pace_learning)
         last_progress = None
         changed_at = time.perf_counter()
 
@@ -486,12 +486,15 @@ def execute(args):
                 now = time.perf_counter()
                 game_seconds.append(now - assigned_at.pop(message["game"]["id"]))
                 buffered[message["game"]["id"]] = copy.deepcopy(message["data"])
-                # 基准的学习量固定，真实终局奖励仍通过冻结源回放进入学习。
-                trainer.credit = credit
+                # 即使提前自然结束，仍按任务预算释放信用，保持总更新数和冻结学习源不变。
+                trainer.credit = credit + (args.commands if args.pace_learning else 0)
                 state["completed"] += 1
                 # 去掉一轮并发量的预热和收尾。只在协调线程记边界，不干预补局次序。
                 if args.tasks >= 3 * capacity and state["completed"] in (capacity, args.tasks - capacity):
-                    window.append((now, trainer.stats["commands"], len(feedback.service_ms)))
+                    window.append((
+                        now, trainer.stats["commands"], len(feedback.service_ms),
+                        trainer.stats["updates"], trainer.stats["supervised_samples"],
+                    ))
                 progress(state["completed"] == args.tasks)
 
         trainer.game, trainer.event = game, event
@@ -517,6 +520,8 @@ def execute(args):
             elapsed = time.perf_counter() - started
             if trainer.stats["updates"] != updates:
                 raise AssertionError("学习更新数量改变")
+            if trainer.credit:
+                raise AssertionError(f"固定作业剩余学习信用 {trainer.credit}")
             feedback.finish(args.tasks)
             signature = records(args.tasks, buffered, exact=bool(numerical))
             signature["learning_rng"] = trainer.replay_rng.bit_generator.state
@@ -568,6 +573,7 @@ def execute(args):
                 "workers": config.workers,
                 "games_per_worker": config.games_per_worker,
                 "training_batch": config.batch,
+                "pace_learning": args.pace_learning,
                 "tasks": args.tasks,
                 "seconds": elapsed,
                 **trainer.stats,
@@ -597,11 +603,14 @@ def execute(args):
                 / max(1, trainer.stats["inference_queue_requests"]),
             }
             if len(window) == 2:
-                (t0, c0, b0), (t1, c1, b1) = window
+                (t0, c0, b0, u0, s0), (t1, c1, b1, u1, s1) = window
                 result["steady_selfplay"] = {
                     "seconds": t1 - t0,
                     "commands": c1 - c0,
                     "commands_per_second": (c1 - c0) / (t1 - t0),
+                    "updates": u1 - u0,
+                    "supervised_samples": s1 - s0,
+                    "supervised_per_second": (s1 - s0) / (t1 - t0),
                     "batches": b1 - b0,
                     "inference_service_ms": summarize(feedback.service_ms[b0:b1]),
                 }
@@ -905,6 +914,10 @@ def main():
         help="逐项核对确定性基准的命令、监督和学习状态",
     )
     parser.add_argument("--batch", type=int, default=16)
+    parser.add_argument(
+        "--pace-learning", action="store_true",
+        help="每完成一局按固定命令预算释放学习信用，默认在开局前预付全部信用",
+    )
     comparison = parser.add_mutually_exclusive_group()
     comparison.add_argument("--compare-workers", type=int, nargs=2, metavar=("A", "B"))
     comparison.add_argument("--compare-profile", action="store_true")
@@ -1001,6 +1014,8 @@ def main():
         ]
         if capture:
             command.append("--capture")
+        if args.pace_learning:
+            command.append("--pace-learning")
         for key in ("midgame", "games_per_worker", "simulations", "inference_batch", "device"):
             if (value := getattr(args, key)) is not None:
                 command.extend(["--" + key.replace("_", "-"), str(value)])
