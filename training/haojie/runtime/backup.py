@@ -9,6 +9,8 @@ import stat
 import sys
 import threading
 
+from .profile_log import PROFILE_FILES
+
 
 def atomic_copy(src: Path | bytes, dst: Path) -> None:
     dst.parent.mkdir(parents=True, exist_ok=True)
@@ -88,7 +90,7 @@ def _copy_evaluations(src, dst, synced=None, *, missing_only=False):
 class DriveBackupMirror:
     """将本地 NVMe 上的检查点、归档权重、日志和评测记录异步镜像回持久目录。"""
 
-    LOGS = ("status.json", "learning.jsonl", "value-monitor.jsonl")
+    LOGS = ("status.json", "learning.jsonl", "value-monitor.jsonl", *PROFILE_FILES)
 
     def __init__(
         self, work_dir: Path, backup_dir: Path, *, poll_seconds: float = 30.0

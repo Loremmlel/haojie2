@@ -226,7 +226,7 @@ class Executor(Compute):
                     **self.frozen_bucket_stats.report(),
                     switches=self.frozen_bucket_switches,
                 )
-        if self.profile.enabled:
+        if self.profile.enabled and (include_learning or advance_interval):
             result["profile_gpu"] = self.profile.report()
         return result
 
@@ -283,7 +283,8 @@ class InferenceWaves:
         event, complete, batch = self.pending[slot]
         with batch:
             if event is not None and not event.query():
-                event.synchronize()
+                with self.executor.profile.stage("inference.wait_ready"):
+                    event.synchronize()
             with self.executor.profile.stage("inference.reply"):
                 complete()
         del self.pending[slot]

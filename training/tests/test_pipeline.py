@@ -1002,6 +1002,7 @@ class PipelineTests(unittest.TestCase):
                 feedback(first)
 
     def test_failed_wave_does_not_release_unanswered_native_requests(self):
+        from training.haojie.profiling import Profile
         from training.haojie.runtime.gpu import InferenceWaves
 
         with NativePool(self.config) as pool:
@@ -1010,7 +1011,7 @@ class PipelineTests(unittest.TestCase):
             event = Mock()
             event.query.return_value = False
             event.synchronize.side_effect = RuntimeError("CUDA error: illegal memory access")
-            waves = InferenceWaves(Mock(device=torch.device("cpu")), pool)
+            waves = InferenceWaves(Mock(device=torch.device("cpu"), profile=Profile()), pool)
             callback = Mock()
             waves.pending[0] = event, callback, batch
             with self.assertRaisesRegex(RuntimeError, "CUDA error") as caught:

@@ -10,9 +10,57 @@ from unittest.mock import Mock, patch
 
 from training.haojie.profiling import Profile, TraceWindow
 from training.haojie.runtime import pipeline
+from training.haojie.runtime.profile_log import ProfileLog
 
 
 class ProfilingTests(unittest.TestCase):
+    def test_interval_totals_events_and_restart(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            stats = dict(updates=500, commands=3000, inference_queue_seconds=8.0)
+            log = ProfileLog(root, stats)
+            worker = {"phases": {"decoder": dict(calls=7, exclusive_ns=1500000)}}
+            stats.update(
+                updates=510, commands=3100, inference_queue_seconds=8.5,
+                profile_native={"workers": [worker, worker], "every": 17, "batching": {"calls": 10}},
+                profile_gpu={"stream_stages": {"forward": dict(count=2, stream_elapsed_seconds=.01)}},
+                inference_mix={"published": dict(batches=5, requests=90)},
+                cuda_graphs={"state": dict(batches=5, reuse=4, shape={"real_pairs": 21})},
+            )
+            first = log.snapshot(stats, 5, "running")["interval"]
+            self.assertEqual(first["rust_every"], 17)
+            self.assertEqual(first["queue"]["calls"], 10)
+            self.assertEqual(first["rust"]["decoder"], dict(count=14, ms=3))
+            self.assertEqual(first["stream"]["forward"], dict(count=2, ms=10))
+            self.assertEqual(first["graph"]["real_pairs"], 21)
+            self.assertEqual(first["updates"], 10)
+            self.assertEqual(first["inference_queue_seconds"], .5)
+            with patch("time.perf_counter", return_value=2.5), patch("time.time", return_value=10):
+                log.event("publish", 2, 511)
+            self.assertIs(log.snapshot(stats, 10, "running")["interval"], first)
+            stats["inference_mix"]["published"].update(batches=8, requests=120)
+            second = log.snapshot(stats, 35, "running")
+            self.assertEqual(second["interval"]["batch"]["published"], dict(batches=3, requests=30))
+            self.assertEqual(second["interval"]["rust"], {})
+            self.assertEqual(second["events"][0]["ms"], 500)
+            self.assertEqual(second["events"][0]["time"], 9.5)
+            log.snapshot(stats, 36, "saved")
+            new = ProfileLog(root, dict(updates=510))
+            self.assertFalse(new.snapshot({"updates": 513}, 3, "saved")["events"])
+            rows = [json.loads(line) for line in log.path.read_text().splitlines()]
+            self.assertEqual(len(rows), 5)
+            self.assertNotEqual(rows[0]["session"], rows[-1]["session"])
+            self.assertEqual(rows[-1]["updates"], 3)
+            self.assertEqual(rows[-2]["seconds"], 1)
+
+    def test_profile_write_failure_is_visible_and_nonfatal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = ProfileLog(Path(tmp), {})
+            log.path.mkdir()
+            report = log.snapshot({"updates": 1}, 5, "running")
+            self.assertTrue(report["error"])
+            self.assertEqual(report["interval"]["updates"], 1)
+
     def test_midgame_fixture_obeys_short_source_budget(self):
         from training.tests import bench_pipeline
 

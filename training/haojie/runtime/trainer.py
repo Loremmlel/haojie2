@@ -14,6 +14,7 @@ from ..native import Environment
 from ..model import Network, ModelConfig
 from .opponents import Opponents
 from .memory_guard import sample
+from .profile_log import ProfileLog
 from .config import (
     ARCH_FIELDS,
     CHECKPOINT_FORMAT,
@@ -59,6 +60,7 @@ class Trainer:
         self.comparisons = deque(maxlen=64)
         self.search_costs = deque(maxlen=1024)
         self.learning_error = None
+        self.profile_log: ProfileLog | None = None
         self.stats.update(full_completed=0, endgame_completed=0, full_truncated=0, endgame_truncated=0,
                           slow_commands=0, deep_commands=0, local_commands=0, fast_commands=0,
                           warmup_commands=0, policy_positions=0)
@@ -288,7 +290,10 @@ class Trainer:
 
     def publish(self):
         self.published = self.stats["updates"]
+        started = time.perf_counter()
         self.remote.publish(self.published)
+        if self.profile_log:
+            self.profile_log.event("publish", started, self.published)
         if self.published and (
             not self.pool.entries
             or self.published - self.pool.entries[-1]["version"]
@@ -411,7 +416,10 @@ class Trainer:
             warmup_active=self.warmup_active,
             workers=compact,
             # 学习损失与裁剪的区间统计只属于当前进程。
-            stats=copy.deepcopy({k: v for k, v in self.stats.items() if k != "learning"}),
+            stats=copy.deepcopy({
+                k: v for k, v in self.stats.items()
+                if k != "learning" and not k.startswith("profile_")
+            }),
             search_costs=list(self.search_costs),
             value_monitor=self.value_monitor.snapshot(),
             rng=self.rng.bit_generator.state,
@@ -499,5 +507,7 @@ class Trainer:
             curriculum=self.curriculum(),
             **extra,
         )
+        if self.profile_log:
+            value["runtime_profile"] = self.profile_log.snapshot(self.stats, elapsed, status)
         atomic_json(self.directory / "status.json", value)
         print(json.dumps(value), flush=True)

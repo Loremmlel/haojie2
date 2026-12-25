@@ -74,7 +74,7 @@ class Profile:
     """每个实例只由所属线程使用；嵌套主机段同时记录包含和排除子段的时间。"""
 
     def __init__(self):
-        self.enabled = os.environ.get("HAOJIE_PROFILE") == "1"
+        self.enabled = os.environ.get("HAOJIE_PROFILE") in ("1", "sample")
         self.annotate = False
         self.host_stages = {}
         self.stream_stages = {}

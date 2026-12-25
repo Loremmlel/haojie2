@@ -126,6 +126,8 @@ class EvaluationBackupTests(unittest.TestCase):
         torch.save(dict(format=CHECKPOINT_FORMAT, config={}, stats=dict(updates=5, commands=8),
                         pool=[], published=4), self.work / "checkpoint.pt")
         (self.work / "status.json").write_bytes(b'{"updates":5}')
+        (self.work / "profile.jsonl").write_bytes(b'{"updates":5}\n')
+        (self.work / "profile-resources.jsonl").write_bytes(b'{"gpu":0}\n')
         handoff = self.root / "handoff.zip"
         export_run(self.work, handoff)
         self.mirror.sync_once()
@@ -148,4 +150,6 @@ class EvaluationBackupTests(unittest.TestCase):
                 exec(code, scope)
                 run = scope["BACKUP"] / archive.stem
                 self.check_records(run)
+                self.assertEqual((run / "profile.jsonl").read_bytes(), b'{"updates":5}\n')
+                self.assertEqual((run / "profile-resources.jsonl").read_bytes(), b'{"gpu":0}\n')
                 self.assertFalse((run / "evaluations/unexpected.jsonl.gz").exists())
