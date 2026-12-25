@@ -327,6 +327,17 @@ impl Decoder {
                     };
                 self.completions[p.memo].legal = Some(legal);
                 return Ok(legal);
+            } else if self.actions[p.action].id == "blast" {
+                // 只证明手牌可选。未找到见证时仍枚举整个点域，选中手牌后也照常逐点裁决。
+                let probe = Command {
+                    x: Some(1.),
+                    y: Some(1.),
+                    ..c.clone()
+                };
+                if super::parameters::legal(s, &probe, catalog, &mut self.queries)? {
+                    self.completions[p.memo].legal = Some(true);
+                    return Ok(true);
+                }
             } else if c.kind == "move"
                 && let Some(u) = c.unit_id.as_deref().and_then(|id| s.unit(id))
                 && !u.runner()
@@ -646,6 +657,39 @@ impl Decoder {
 mod tests {
     use super::*;
     use crate::runtime::{place_unit, play_state};
+
+    #[test]
+    fn blast_witness_defers_points_and_preserves_every_legal_leaf() {
+        for enemy in [None, Some("1"), Some("u3")] {
+            let (catalog, mut s) = play_state(35);
+            s.hands[1].push(serde_json::from_value(json!({"id":"bomb","kind":8})).unwrap());
+            if let Some(kind) = enemy {
+                place_unit(&mut s, kind, 2, 2., 2., "target", &catalog);
+            }
+            let before = json!(s);
+            let leaves = |witness: bool| {
+                let mut d = Decoder::new(&s, &catalog).unwrap();
+                let index = d.actions.iter().position(|a| a.id == "blast").unwrap();
+                if !witness {
+                    d.actions[index].id = "unpruned".into();
+                }
+                let root = d.front(&s, &catalog, 0).unwrap();
+                let i = root
+                    .commands
+                    .iter()
+                    .position(|c| c.card_id.as_deref() == Some("bomb"))
+                    .unwrap();
+                assert_eq!(d.completions[index].branches.is_none(), witness);
+                let source = d.front(&s, &catalog, root.children[i]).unwrap();
+                let points = d.front(&s, &catalog, source.children[0]).unwrap();
+                assert_eq!(points.commands.len(), 96);
+                assert!(points.leaves.iter().all(|&leaf| leaf));
+                json!(points.commands)
+            };
+            assert_eq!(leaves(true), leaves(false));
+            assert_eq!(json!(s), before);
+        }
+    }
 
     #[test]
     fn skill_pruning_preserves_ordered_legal_leaves() {
