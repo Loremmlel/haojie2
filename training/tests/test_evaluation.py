@@ -86,7 +86,7 @@ class EvaluationTests(unittest.TestCase):
         cfg = Config(evaluation_share=.1)
         local = Local(Mock())
         rounds = SharedRounds(local, cfg)
-        ex = Mock()
+        ex = Mock(device_api=None)
         ex.device = torch.device("cpu")
         clock = [0.]
         waits = []

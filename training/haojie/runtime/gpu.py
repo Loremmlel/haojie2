@@ -187,10 +187,10 @@ class Executor(Compute):
         self.prune_models()
 
     def report(self, *, include_learning=False, advance_interval=False):
+        api = self.device_api
         host_stats = (
-            torch.cuda.memory.host_memory_stats()
-            if self.device.type == "cuda"
-            and hasattr(torch.cuda.memory, "host_memory_stats")
+            api.memory.host_memory_stats()
+            if api is not None and hasattr(api.memory, "host_memory_stats")
             else {}
         )
         result = {
@@ -199,10 +199,10 @@ class Executor(Compute):
             "inference_queue_requests": self.queued_requests,
             "inference_mix": {k: dict(v) for k, v in self.batch_mix.items()},
             "cuda_peak_bytes": (
-                torch.cuda.max_memory_allocated() if self.device.type == "cuda" else 0
+                api.max_memory_allocated(self.device) if api is not None else 0
             ),
             "cuda_peak_reserved_bytes": (
-                torch.cuda.max_memory_reserved() if self.device.type == "cuda" else 0
+                api.max_memory_reserved(self.device) if api is not None else 0
             ),
             "pinned_host_bytes": host_stats.get("allocated_bytes.current"),
             "pinned_host_peak_bytes": host_stats.get("allocated_bytes.peak"),
@@ -348,7 +348,7 @@ class Local(DeviceQueue):
             if not ready.query():
                 return
             try:
-                with torch.cuda.stream(self.learn_stream):
+                with executor.device_api.stream(self.learn_stream):
                     ready = next(steps, None)
                 if ready is None:
                     self.updating = None
@@ -386,14 +386,13 @@ class Local(DeviceQueue):
                 waves.drain()
             if op == "learn":
                 self.progress.learning = 1
-                if executor.device.type == "cuda":
+                if executor.device_api is not None:
+                    api = executor.device_api
                     if self.learn_stream is None:
-                        self.learn_stream = torch.cuda.Stream(device=executor.device)
-                    self.learn_stream.wait_stream(
-                        torch.cuda.current_stream(executor.device)
-                    )
+                        self.learn_stream = api.Stream(device=executor.device)
+                    self.learn_stream.wait_stream(api.current_stream(executor.device))
                     steps = executor.update_steps(payload["batch"])
-                    with torch.cuda.stream(self.learn_stream):
+                    with api.stream(self.learn_stream):
                         ready = next(steps, None)
                     if ready is not None:
                         self.updating = steps, ready, future, len(payload["batch"])
@@ -457,23 +456,24 @@ class Local(DeviceQueue):
             elif op == "round_models":
                 from ..evaluation import load
 
+                api = executor.device_api
                 with torch.random.fork_rng(
-                    devices=[executor.device] if executor.device.type == "cuda" else []
+                    devices=[executor.device] if api is not None else [],
+                    device_type=executor.device.type,
                 ):
                     result = [
                         load(path, executor.device) for _, path in payload["paths"]
                     ]
-                if executor.device.type == "cuda":
+                if api is not None:
                     if self.eval_stream is None:
-                        self.eval_stream = torch.cuda.Stream(device=executor.device)
-                    self.eval_stream.wait_stream(
-                        torch.cuda.current_stream(executor.device)
-                    )
+                        self.eval_stream = api.Stream(device=executor.device)
+                    self.eval_stream.wait_stream(api.current_stream(executor.device))
             elif op == "round_infer":
-                if executor.device.type == "cuda":
+                api = executor.device_api
+                if api is not None:
                     if self.eval_stream is None:
-                        self.eval_stream = torch.cuda.Stream(device=executor.device)
-                    with torch.cuda.stream(self.eval_stream):
+                        self.eval_stream = api.Stream(device=executor.device)
+                    with api.stream(self.eval_stream):
                         result = payload["runner"].infer(payload["batch"])
                 else:
                     result = payload["runner"].infer(payload["batch"])

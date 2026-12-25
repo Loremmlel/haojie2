@@ -87,7 +87,7 @@ class PackedInputs:
         import torch
 
         self.device = device
-        self.pinned = device.type == "cuda"
+        self.pinned = device.type != "cpu"
         self.host = [
             torch.zeros(capacity * 65536, dtype=torch.uint8, pin_memory=self.pinned)
             for _ in range(slots)

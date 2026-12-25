@@ -1,4 +1,4 @@
-"""可关闭的分段诊断；CUDA 流区间与主机时间分别汇总，不添加同步。"""
+"""可关闭的分段诊断；设备流区间与主机时间分别汇总，不添加同步。"""
 
 from contextlib import nullcontext
 import copy
@@ -96,10 +96,10 @@ class Profile:
         key = str(bucket)
         row["histogram"][key] = row["histogram"].get(key, 0) + 1
 
-    def stage(self, name, cuda=False):
+    def stage(self, name, device_api=None):
         if not self.enabled and not self.annotate:
             return nullcontext()
-        return Stage(self, name, self.enabled and cuda)
+        return Stage(self, name, device_api if self.enabled else None)
 
     def select(self, kind, every, items=1):
         if not self.enabled:
@@ -150,8 +150,8 @@ class Profile:
 
 
 class Stage:
-    def __init__(self, profile, name, cuda):
-        self.profile, self.name, self.cuda = profile, name, cuda
+    def __init__(self, profile, name, device_api):
+        self.profile, self.name, self.device_api = profile, name, device_api
         self.child_wall = self.child_cpu = 0.0
         self.annotation = None
 
@@ -162,14 +162,14 @@ class Stage:
         if self.profile.enabled:
             self.wall, self.cpu = time.perf_counter(), time.thread_time()
             self.profile.stack.append(self)
-        if self.cuda:
-            self.start = torch.cuda.Event(enable_timing=True)
-            self.end = torch.cuda.Event(enable_timing=True)
+        if self.device_api is not None:
+            self.start = self.device_api.Event(enable_timing=True)
+            self.end = self.device_api.Event(enable_timing=True)
             self.start.record()
         return self
 
     def __exit__(self, *error):
-        if self.cuda:
+        if self.device_api is not None:
             self.end.record()
             self.profile.pending.append((self.name, self.start, self.end))
         if self.profile.enabled:

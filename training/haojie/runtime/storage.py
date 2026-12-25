@@ -751,7 +751,9 @@ class Weights:
             or any(state[k].shape != v.shape for k, v in params.items())
         ):
             raise ValueError("冻结权重与当前网络布局不符")
-        flat, tensors = weight_storage(params.values(), "cpu", pinned=template.state.weight.is_cuda)
+        flat, tensors = weight_storage(
+            params.values(), "cpu", pinned=template.state.weight.device.type != "cpu"
+        )
         # 各版本独占不可变存储，保留在途异步拷贝的源。归档只在内存中升级，不写回文件。
         views = {marker: state[marker]}
         for name, tensor in zip(params, tensors, strict=True):

@@ -617,7 +617,7 @@ class PipelineTests(unittest.TestCase):
             self.assertAlmostEqual(recent["cache_reload_ms"], 10)
 
     def test_read_controls_leave_waves_running_and_release_waits_for_callbacks(self):
-        pool, ex, waves = Mock(), Mock(), Mock()
+        pool, ex, waves = Mock(), Mock(device_api=None), Mock()
         local = Local(pool)
         for op in ("stats", "evaluation", "archive", "publish", "round_infer"):
             payload = (

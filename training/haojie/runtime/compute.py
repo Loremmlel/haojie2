@@ -3,6 +3,7 @@
 import time
 import math
 from itertools import chain
+from functools import cached_property
 
 import torch
 from torch.nn import functional as F
@@ -169,6 +170,11 @@ def validate_checkpoint_state(payload):
 class Inference:
     """一次整批编码，按行回传 WDL、实体和记录投影。调用者管理借用槽。"""
 
+    @cached_property
+    def device_api(self):
+        # 执行器从初始化到销毁只绑定一个设备，CPU 路径不创建流和事件。
+        return None if self.device.type == "cpu" else torch.get_device_module(self.device)
+
     def init_graphs(self, model=None, *, training=False):
         # 共享评测线程只读模型元数据，不切换当前 GPU 或另建设备上下文。
         device = next(model.parameters()).device if model is not None else self.device
@@ -309,7 +315,7 @@ class Inference:
         result = None
         with self.profile.stage(
             "inference.state.network_submit",
-            cuda=sampled and self.device.type == "cuda",
+            device_api=self.device_api if sampled else None,
         ):
             if self.graphs_enabled and not d.graph_b:
                 if group in ("frozen_small", "frozen_large") and dedicated_frozen_enabled:
@@ -388,7 +394,7 @@ class Inference:
             if graphed:
                 graphs.mark_consumed()
             ready = None
-            if asynchronous and self.device.type == "cuda":
+            if asynchronous and self.device_api is not None:
                 host = self.outputs[batch.slot]
                 if host is None or host.numel() < flat.numel():
                     host = self.outputs[batch.slot] = torch.empty(
@@ -396,7 +402,7 @@ class Inference:
                     )
                 view = host[: flat.numel()].view(flat.shape)
                 view.copy_(flat, non_blocking=True)
-                ready = torch.cuda.current_stream(self.device).record_event()
+                ready = self.device_api.current_stream(self.device).record_event()
                 array = view.numpy()
             else:
                 array = flat.cpu().numpy()
@@ -553,17 +559,17 @@ class Compute(Inference):
         for ready in self.update_steps(batch):
             ready.synchronize()
 
-    def batch_losses(self, batch, *, cuda=False):
+    def batch_losses(self, batch, *, sample_stream=None):
         """正式更新和离线梯度诊断共享同一次前向的各分项。"""
         with self.profile.stage("training.prepare"):
             tensors = collate_states(
                 [b.state for b in batch],
                 self.device,
-                pinned=self.device.type == "cuda",
+                pinned=self.device_api is not None,
                 profile=self.profile,
                 scope="training.prepare.states",
             )
-            pinned = self.device.type == "cuda"
+            pinned = self.device_api is not None
             # WDL、价值权重、辅助目标与有效位复用锁页缓冲一次上传，减少每步锁页分配。
             labels_buf = getattr(self, "_labels_host", None)
             if labels_buf is None or labels_buf.shape[0] < len(batch) or labels_buf.is_pinned() != pinned:
@@ -604,7 +610,7 @@ class Compute(Inference):
                 labels[:, 8].bool(),
             )
             self.model.train()
-        with self.profile.stage("training.forward_loss", cuda=cuda):
+        with self.profile.stage("training.forward_loss", device_api=sample_stream):
             context, values, predicted_aux = self.model.encode(*tensors)
             groups = {}
             points = set()
@@ -642,7 +648,7 @@ class Compute(Inference):
                 options = collate_options(
                     [d[1] for d in decisions],
                     self.device,
-                    pinned=self.device.type == "cuda",
+                    pinned=pinned,
                 )
                 indices = torch.tensor(
                     [d[0] for d in decisions], dtype=torch.long, pin_memory=pinned
@@ -708,25 +714,25 @@ class Compute(Inference):
     def update_steps(self, batch):
         started = time.perf_counter()
         sampled = self.profile.select("training", 8, len(batch))
-        cuda = sampled and self.device.type == "cuda"
+        stream_api = self.device_api if sampled else None
         self.optimizer.zero_grad(set_to_none=True)
         self.model.zero_grad(set_to_none=True)
-        loss, terms, stages = self.batch_losses(batch, cuda=cuda)
+        loss, terms, stages = self.batch_losses(batch, sample_stream=stream_api)
         if not loss.requires_grad:
             return
         self.profile.collect()
-        with self.profile.stage("training.backward", cuda=cuda):
+        with self.profile.stage("training.backward", device_api=stream_api):
             loss.backward()
             self.copy_gradients()
-        with self.profile.stage("training.clip_grad", cuda=cuda):
+        with self.profile.stage("training.clip_grad", device_api=stream_api):
             norm = torch.nn.utils.clip_grad_norm_(
                 self.master.values(), GRADIENT_LIMIT, error_if_nonfinite=False
             )
         scalars = torch.stack([loss.detach(), norm.detach(), *(v.detach() for v in terms.values())])
-        if self.device.type == "cuda":
+        if self.device_api is not None:
             host = torch.empty_like(scalars, device="cpu", pin_memory=True)
             host.copy_(scalars, non_blocking=True)
-            yield torch.cuda.current_stream(self.device).record_event()
+            yield self.device_api.current_stream(self.device).record_event()
         else:
             host = scalars
         total, gradient, *values = host.tolist()
@@ -737,16 +743,16 @@ class Compute(Inference):
         if gradient > max(SPIKE_NORM, self.learning_metrics.peaks.get("gradient_norm", 0.)):
             active = {k: p.grad for k, p in self.master.items() if p.grad is not None}
             squared = torch.stack(torch._foreach_norm(list(active.values()))).square()
-            shares = torch.empty_like(squared, device="cpu", pin_memory=self.device.type == "cuda")
+            shares = torch.empty_like(squared, device="cpu", pin_memory=self.device_api is not None)
             shares.copy_(squared, non_blocking=True)
-        with self.profile.stage("training.optimizer", cuda=cuda):
+        with self.profile.stage("training.optimizer", device_api=stream_api):
             lr = self.scheduled_lr()
             for group in self.optimizer.param_groups:
                 group["lr"] = lr
             self.optimizer.step()
             self.sync_compute_weights()
-        if self.device.type == "cuda":
-            yield torch.cuda.current_stream(self.device).record_event()
+        if self.device_api is not None:
+            yield self.device_api.current_stream(self.device).record_event()
         with self.profile.stage("training.report_sync"):
             self.stats["updates"] += 1
             self.stats["trained_samples"] += len(batch)

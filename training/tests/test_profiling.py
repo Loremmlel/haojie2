@@ -8,6 +8,8 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
+import torch
+
 from training.haojie.profiling import Profile, TraceWindow
 from training.haojie.runtime import pipeline
 from training.haojie.runtime.profile_log import ProfileLog
@@ -232,7 +234,7 @@ class ProfilingTests(unittest.TestCase):
             profile = Profile()
             self.assertFalse(profile.select("encode", 32, 4))
             profile.observe("batch", 16)
-            with profile.stage("encode", cuda=True):
+            with profile.stage("encode", device_api=torch.cuda):
                 pass
             report = profile.report()
         self.assertEqual(report["host_stages"], {})
@@ -308,7 +310,7 @@ class ProfilingTests(unittest.TestCase):
             ),
         ):
             profile = Profile()
-            with profile.stage("encode", cuda=True):
+            with profile.stage("encode", device_api=torch.cuda):
                 pass
             waiting = profile.report()
             self.assertEqual(waiting["pending_events"], 1)
