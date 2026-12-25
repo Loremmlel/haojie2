@@ -633,6 +633,8 @@ try {
   await page.locator('#run-name').waitFor();
   assert.equal(await learning.count(), 0);
   assert.equal(await page.locator('#device').inputValue(), 'cuda');
+  await page.locator('#device').selectOption('xpu');
+  assert.match(await page.locator('.stage-track').innerText(), /XPU · BF16/);
   await page.locator('#device').selectOption('cpu');
   assert.equal(await page.locator('#device').inputValue(), 'cpu');
   assert.equal(

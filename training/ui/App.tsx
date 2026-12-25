@@ -445,6 +445,14 @@ export default function App() {
     return points.filter((p) => p.t >= start);
   }, [points, recent, range]);
   const stat = state?.stats || {};
+  const xpu = draft.device === 'xpu';
+  const compatibleBf16 =
+    xpu &&
+    (creating || state?.config.device !== draft.device
+      ? schema?.hardware?.backend === 'xpu' && !schema.hardware.bf16_supported
+      : stat.bf16_mode === 'compatible');
+  const processMemory =
+    xpu && !creating && recent?.vram == null && stat.xpu_allocated_bytes != null;
   const commitFree =
     typeof recent?.commit_free === 'number'
       ? recent.commit_free
@@ -560,7 +568,7 @@ export default function App() {
             {!creating && stat.parameters
               ? `${(stat.parameters / 1e6).toFixed(2)}M`
               : `${draft.width}×${draft.layers}×${draft.heads}`}{' '}
-            · BF16
+            · {xpu && 'XPU · '}BF16{compatibleBf16 && ' 兼容执行'}
           </span>
           <small>
             {schema?.hardware?.gpu_name
@@ -664,9 +672,15 @@ export default function App() {
           }
         />
         <Metric
-          label="GPU / 显存"
+          label={processMemory ? 'GPU / 进程张量' : 'GPU / 显存'}
           value={recent?.gpu != null ? `${number(recent.gpu as number, 0)}%` : '—'}
-          unit={recent?.vram != null ? `${number(recent.vram as number, 2)} GiB` : ''}
+          unit={
+            processMemory
+              ? `${number(stat.xpu_allocated_bytes / 1024 ** 3, 2)} GiB`
+              : recent?.vram != null
+                ? `${number(recent.vram as number, 2)} GiB`
+                : ''
+          }
           hint={
             `CPU ${number(recent?.cpu as number, 0)}% · RAM ${number(recent?.ram as number, 2)} GiB` +
             (recent?.gpu_watts != null ? ` · GPU ${number(recent.gpu_watts as number, 0)} W` : '')
@@ -1017,7 +1031,7 @@ export default function App() {
                 <small>新建独立目录，保存点不会覆盖其他训练。</small>
               </label>
             )}
-            {creating && (
+            {!state?.running && (
               <label className="field">
                 训练设备
                 <select
@@ -1031,6 +1045,7 @@ export default function App() {
                       ? 'GPU（ROCm）'
                       : 'GPU（CUDA / ROCm 自动）'}
                   </option>
+                  <option value="xpu">Intel GPU（XPU）</option>
                   <option value="cpu">CPU</option>
                 </select>
               </label>

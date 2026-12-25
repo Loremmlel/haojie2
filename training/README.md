@@ -83,6 +83,20 @@ training/.venv/Scripts/python.exe -B -c "import torch; print(torch.__version__, 
 
 Linux 对应使用 `training/.venv/bin/python`。规则库默认为 `artifacts/native-target/release/haojie_native.dll` 或 `libhaojie_native.so`，自定义路径用 `HAOJIE_ENGINE`。CPU 功能验收可显式选择 `--device cpu`。
 
+### Intel XPU
+
+使用带 XPU 支持的 PyTorch 和匹配的 Intel 驱动。Windows 上已用 Intel Arc 130T、PyTorch 2.14.0+xpu 跑通真实训练、换边评测、控制台和跨设备续训。保留 `cuda` 作为 CUDA / ROCm 的默认设备。需要 Intel GPU 时显式选择。
+
+```powershell
+training/.venv/Scripts/python.exe -B -m training.haojie web --root artifacts/xpu-runs --backend xpu
+training/.venv/Scripts/python.exe -B -m training.haojie run --directory artifacts/xpu-demo --device xpu --updates 8
+training/.venv/Scripts/python.exe -B -m training.haojie run --directory artifacts/xpu-demo --resume --device xpu
+```
+
+`evaluate` 和 `training.tests.bench_pipeline` 也接受 `--device xpu`。训练台可在停止后切换续训设备，跨厂商使用同一控制台时保留 `--backend auto`。XPU 用 Eager、异步推理流与融合 AdamW，沿用 BF16 主干和 FP32 主权重、动量及损失。检查点分开保存 `xpu_rng` 和 `cuda_rng`，旧检查点缺少 XPU 随机状态时按原种子初始化。跨设备不承诺浮点结果逐位相同。
+
+启动时检查 XPU 可用性和实际 BF16 矩阵乘法。驱动未报告原生支持时标为 `bf16_mode=compatible`，不自动套用硬件预设。BF16 不可用时直接报错。可选安装 `pyzes` 以读取驱动提供的利用率、瓦数和显存。缺测显示空值，核显无独立显存读数时另标进程张量占用。
+
 ## 运行与恢复
 
 升级时先保存停止，退出旧控制台服务，按上文更新依赖并重建原生库，再启动新版服务并核对顶部版本。冻结小批调度在原生库内生效，沿用 v9.6 搜索版本。命令行和控制台启动的训练进程会独占运行目录。控制台手动继续时在取得锁后移除 `STOP`。进程退出自动释放锁，保留的 `.training.lock` 文件无需手动清理。以下命令在仓库根目录运行，新建用空目录，续训使用原目录。
@@ -115,7 +129,7 @@ training/.venv/Scripts/python.exe -B -m training.haojie web --port 8765
 
 用 `export-run` 导出的交接包按同一保存点生成 `run/status.json` 和历史模型清单，解压后可在控制台选择该训练。旧包缺少状态文件时先用命令行 `--resume` 运行并正常保存。`average-weights` 仅选取保存点对手池列出的历史模型，忽略其他分支留在磁盘上的归档。
 
-默认每 600 秒写入一次检查点。旧训练目录原默认的 3600 秒在继续时自动迁移。通过训练台启动的 CUDA 和 ROCm 训练支持[无人值守恢复](../docs/ai/TRAINING-WEB.md)。明确的 GPU 故障或设备任务卡死后，控制服务等待 60 秒，在独立进程中检查保存点和 GPU，通过后自动续训。每个目录一小时内最多两次，可在控制台取消。关闭浏览器不影响恢复，须保持控制服务运行。单独调用 `run` 只负责保护退出。
+默认每 600 秒写入一次检查点。旧训练目录原默认的 3600 秒在继续时自动迁移。通过训练台启动的 CUDA、ROCm 和 XPU 训练支持[无人值守恢复](../docs/ai/TRAINING-WEB.md)。明确的 GPU 故障或设备任务卡死后，控制服务等待 60 秒，在独立进程中检查保存点和 GPU，通过后自动续训。每个目录一小时内最多两次，可在控制台取消。关闭浏览器不影响恢复，须保持控制服务运行。单独调用 `run` 只负责保护退出。
 
 控制台和 `run` 共用[内存保护与异常退出](../docs/ai/TRAINING-RUNTIME.md)。32 GiB Windows 主机上，训练进程私有提交达到 24 GiB、系统可提交余量降到 4 GiB 或异常收尾超过 10 秒时，守护进程终止训练，详情见训练目录下的 `failed-memory.json`。恢复时选原目录继续，进度以最近完整的 `checkpoint.pt` 为准。
 

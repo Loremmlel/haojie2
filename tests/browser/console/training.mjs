@@ -64,10 +64,16 @@ try {
     '初始连接',
   );
   await page.locator('#workers').fill('2');
+  if (process.env.HAOJIE_BACKEND === 'xpu') {
+    assert.equal(await page.locator('#device').inputValue(), 'xpu');
+  }
   await page.locator('#games_per_worker').fill('2');
   await page.locator('#batch').fill('2');
   await page.locator('summary').filter({ hasText: /^搜索/ }).click();
   await page.locator('#simulations').fill('4');
+  // 缩容断言要求四个槽都已开局，不能让课程池在第一份中盘出现前预留空槽。
+  await page.locator('summary').filter({ hasText: '对局与目标' }).click();
+  await page.locator('#course_fraction').fill('0');
   await page.locator('summary').filter({ hasText: '保存与停止' }).click();
   await page.locator('#chunk_commands').fill('1');
   await page.locator('#seconds').fill('90');
@@ -80,6 +86,11 @@ try {
   await page.getByRole('button', { name: '开始训练' }).click();
   await wait(async () => (await state()).stats.updates >= 2, '真实 GPU 学习');
   const before = await state();
+  assert.equal(before.stats.active_games, 4);
+  if (process.env.HAOJIE_BACKEND === 'xpu') {
+    assert.equal(before.stats.backend, 'xpu');
+    assert.ok(['native', 'compatible'].includes(before.stats.bf16_mode));
+  }
   assert.equal(before.config.deep_value_mix, 0.75);
   assert.equal(before.stats.training_version, trainingVersion);
   assert.equal(before.stats.search_version, searchVersion);
