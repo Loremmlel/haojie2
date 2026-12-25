@@ -11,6 +11,7 @@ import torch
 
 from training.haojie.model import collate_states
 from training.haojie.runtime.compute import GRADIENT_LIMIT
+from training.haojie.runtime.config import Config, DEVICES
 from training.haojie.runtime.storage import Replay, unpack_state
 from training.tests.probe_gradients import batches, learner, load_games, read_game, replay_games
 
@@ -212,7 +213,7 @@ if __name__ == "__main__":
     parser.add_argument("--arrival", type=int, default=59)
     parser.add_argument("--lr-factor", type=float, default=1.)
     parser.add_argument("--qkv-limit", type=float, help="第一层 QKV 每个样本的反向范数上限，省略时关闭")
-    parser.add_argument("--device", default="cuda", choices=["cuda", "cpu"])
+    parser.add_argument("--device", choices=DEVICES, default=Config.device)
     parser.add_argument("--split", choices=["dev", "test"], default="dev")
     parser.add_argument("--trials", nargs="+", choices=TRIALS,
                         default=["base", "floor", "budget4", "budget_ply4"])

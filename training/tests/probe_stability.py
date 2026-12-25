@@ -7,6 +7,7 @@ from pathlib import Path
 import numpy as np
 
 from training.haojie.runtime.compute import GRADIENT_LIMIT
+from training.haojie.runtime.config import Config, DEVICES
 from training.tests.probe_gradients import batches, learner, replay_games
 from training.tests.probe_value_ablation import Trial, evaluate, report, validation
 
@@ -102,7 +103,7 @@ if __name__ == "__main__":
     parser.add_argument("--seed", type=int, default=211)
     parser.add_argument("--batches", type=int, default=384)
     parser.add_argument("--arrival", type=int, default=74)
-    parser.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
+    parser.add_argument("--device", choices=DEVICES, default=Config.device)
     parser.add_argument("--split", choices=("dev", "test", "held"), default="dev")
     parser.add_argument("--spans", type=int, choices=tuple(STOCK), nargs="+", default=[0, 6, 8],
                         help="0 使用 v9.9 双席，其他值为每席对应的终局数")

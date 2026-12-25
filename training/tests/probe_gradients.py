@@ -9,7 +9,7 @@ import numpy as np
 import torch
 
 from training.haojie.runtime.compute import Compute, GRADIENT_LIMIT, POLICY_ENTROPY
-from training.haojie.runtime.config import Config
+from training.haojie.runtime.config import Config, DEVICES
 from training.haojie.runtime.storage import Replay
 
 
@@ -175,7 +175,7 @@ def main():
     parser.add_argument("--qkv-limit", type=float, help="覆盖第一层 QKV 范数上限，0 关闭")
     parser.add_argument("--unit-weight", action="store_true", help="自然真值逐行权重为 1，复算 v9.7")
     parser.add_argument("--legacy-rotation", action="store_true", help="按 v9.8 的额度和席位轮转")
-    parser.add_argument("--device", choices=["cpu", "cuda"], default="cuda")
+    parser.add_argument("--device", choices=DEVICES, default=Config.device)
     args = parser.parse_args()
     if (min(args.batches, args.inventory, args.arrival) < 1
             or args.first_games is not None and args.first_games < 1

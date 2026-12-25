@@ -183,7 +183,9 @@ training/.venv/Scripts/python.exe -B -m training.tests.probe_replay --directory 
 training/.venv/Scripts/python.exe -B -m training.tests.probe_calibration --directory artifacts/selfplay-v9 --version v9.6 --holdout-updates 480000
 ```
 
-- `probe_pairs` 冻结双方，按给定实际局种逐对换边。默认 16 模拟、2 ply、叶温度 1.5，默认设备 CUDA。每份候选各限 300 秒，设 0 可不限时。单候选按完成对计分，多候选只比较共同完成的种子。没有共同对时得分留空。CPU 全预算对局可能很慢。
+`probe_pairs`、`probe_gradients`、`probe_value_ablation`、`probe_stability` 和 `probe_consequences` 共用训练设备选项。默认 `cuda`，Intel GPU 传 `--device xpu`，CPU 传 `--device cpu`。
+
+- `probe_pairs` 冻结双方，按给定实际局种逐对换边。默认 16 模拟、2 ply、叶温度 1.5。每份候选各限 300 秒，设 0 可不限时。单候选按完成对计分，多候选只比较共同完成的种子。没有共同对时得分留空。CPU 全预算对局可能很慢。
 - `probe_deployment` 只在 CPU 内存副本上用 FP32 进行小规模策略读出拟合。每个自对弈种子在前十个单方回合随机抽起始回合，之后取首次可比较的部署。按原策略抽两格，再从剩余合法格均匀补两格。三条独立模拟随机带各自在同牌同模式四个落点间共享。按冻结网络逐前缀贪心走到 t+2 或真终局，另记局部四次多选决策的读数。96 条命令内未到达的整组剔除。前两条带生成软目标，末一条只验收。末三分之一局面留出。全域对照用实测格先验加权均值补全，条件对照只归一四格，组合对照均分两项损失。此处无树继承和正式搜索的额外复核。`delta_q` 表示留出四格上相对冻结读出的平均估值增量，`vs_full` 是相对全域对照的逐局差，`legal_tv` 是全合法域概率变化。三者均不计为棋力。无输出权重，不覆盖检查点。
 - `probe_horizons` 分析单一连续分支的 `value-monitor.jsonl`。v9.5 默认按 30 万步切分，后续版本默认不切分。指定切分时，两侧都须有完整标准自对弈自然终局。未切分时，跨版本接手局的真实配对另列。分别输出用回合均值重建的对照及日志中真实抽样的配对误差。遇到同版重复局号或回退时先按原保存点分支分别分析。
 - `probe_replay` 用自然终局和截断到达步号重放抽局，比较默认 32 行批次的重复、等待时间和单局集中程度。按实际并发设置 `--active`，默认 64。

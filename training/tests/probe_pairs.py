@@ -9,7 +9,7 @@ import torch
 
 from training.haojie.evaluation import history_summary, load, paired_summary, play_frozen_pairs
 from training.haojie.model import device_for_bf16
-from training.haojie.runtime.config import Config, SEARCH_VERSION
+from training.haojie.runtime.config import Config, DEVICES, SEARCH_VERSION
 
 
 def summarize(rows, games):
@@ -39,7 +39,7 @@ def main(argv=None):
     parser.add_argument("--reference", type=Path, required=True)
     parser.add_argument("--candidates", type=Path, nargs="+", required=True)
     parser.add_argument("--seeds", type=int, nargs="+", required=True, help="实际对局种子，每个种子换边两局")
-    parser.add_argument("--device", choices=("cuda", "cpu"), default="cuda")
+    parser.add_argument("--device", choices=DEVICES, default=Config.device)
     parser.add_argument("--simulations", type=int, default=Config.simulations)
     parser.add_argument("--depth", type=int, default=Config.depth)
     parser.add_argument("--max-commands", type=int, default=Config.max_commands)

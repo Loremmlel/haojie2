@@ -30,16 +30,24 @@ class ProbePairsTests(unittest.TestCase):
         self.assertEqual(summary["truncations"], {"wall_clock": 1})
 
     def test_same_seeds_native_cpu_and_no_output_files(self):
+        self.check_mirrors("cpu")
+
+    @unittest.skipUnless(hasattr(torch, "xpu") and torch.xpu.is_available(), "需要 Intel XPU")
+    def test_xpu_mirrors_use_the_selected_device_without_writing_weights(self):
+        self.check_mirrors("xpu")
+
+    def check_mirrors(self, device):
         with tempfile.TemporaryDirectory() as folder, redirect_stdout(io.StringIO()) as output:
             paths = [Path(folder) / name for name in ("reference.pt", "a.pt", "b.pt")]
             for path in paths:
                 torch.save(Network(tiny_config()).state_dict(), path)
             with patch("torch.save", side_effect=AssertionError("评测不得回写权重")):
                 main(["--reference", str(paths[0]), "--candidates", *map(str, paths[1:]),
-                      "--seeds", "19", "71", "--device", "cpu", "--max-commands", "1",
+                      "--seeds", "19", "71", "--device", device, "--max-commands", "1",
                       "--simulations", "1"])
             self.assertEqual(set(Path(folder).iterdir()), set(paths))
         rows = list(map(json.loads, output.getvalue().splitlines()))
+        self.assertEqual(rows[0]["device"], device)
         self.assertEqual(rows[0]["seconds"], 300)
         for path in paths[1:]:
             games = [r for r in rows if r.get("candidate") == str(path) and r["event"] == "game"]

@@ -13,6 +13,7 @@ import torch
 
 from training.haojie.model import collate_states
 from training.haojie.runtime import compute
+from training.haojie.runtime.config import Config, DEVICES
 from training.haojie.runtime.storage import Replay, _unpack_bf16_step, unpack_state
 from training.tests.probe_gradients import batches, learner, load_games, read_game, replay_games
 from training.tests.probe_value_ablation import evaluate, report, validation
@@ -225,7 +226,7 @@ if __name__ == "__main__":
     parser.add_argument("--rounds", type=int, nargs=2, default=(30, 32))
     variants = ["base", "retain", "focus", "combined", "mild"]
     parser.add_argument("--variants", nargs="+", choices=variants, default=variants)
-    parser.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
+    parser.add_argument("--device", choices=DEVICES, default=Config.device)
     args = parser.parse_args()
     if (args.batches < 1 or args.stock < 1 or args.variants[0] != "base"
             or not 1 <= args.rounds[0] <= args.rounds[1]):
