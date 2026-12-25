@@ -480,18 +480,32 @@ mod tests {
         assert_eq!(decision["target"], 39);
         let states = Arc::downgrade(&bundle);
         let options = Arc::downgrade(&labels[0].options);
+        let target = Arc::downgrade(&labels[0].target);
         let relation_ptr = bundle.relations.as_ptr();
         let id_ptr = labels[0].options.ids.as_ptr();
+        let target_ptr = labels[0].target.as_ptr();
         drop((bundle, labels));
+        let records = CArray::from_array(&batch.arrays[31]);
+        assert_eq!((records.len, records.shape), (0, [0, STATE_WIDTH, 0]));
+        let record_ids = CArray::from_array(&batch.arrays[35]);
+        assert_eq!((record_ids.len, record_ids.shape), (0, [0, 3, 0]));
         let relations = CArray::from_array(&batch.arrays[33]);
         assert_eq!(relations.data, relation_ptr.cast());
         assert_eq!(relations.shape, [1, 1, RELATION_WIDTH]);
         let ids = CArray::from_array(&batch.arrays[37]);
         assert_eq!(ids.data, id_ptr.cast());
-        assert_eq!((ids.integer, ids.ndim, ids.shape), (1, 2, [1, ACTION_IDS, 0]));
+        assert_eq!(
+            (ids.integer, ids.ndim, ids.shape),
+            (1, 2, [1, ACTION_IDS, 0])
+        );
         assert_eq!(CArray::from_array(&batch.arrays[38]).shape, [0, 4, 0]);
+        let policy = CArray::from_array(&batch.arrays[39]);
+        assert_eq!(policy.data, target_ptr.cast());
+        assert_eq!((policy.integer, policy.ndim, policy.len), (0, 1, 1));
+        assert!(target.upgrade().is_some());
         drop(batch);
         assert!(states.upgrade().is_none() && options.upgrade().is_none());
+        assert!(target.upgrade().is_none());
     }
 
     #[test]
