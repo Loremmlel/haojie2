@@ -85,7 +85,14 @@ Linux 对应使用 `training/.venv/bin/python`。规则库默认为 `artifacts/n
 
 ### Intel XPU
 
-使用带 XPU 支持的 PyTorch 和匹配的 Intel 驱动。Windows 上已用 Intel Arc 130T、PyTorch 2.14.0+xpu 跑通真实训练、换边评测、控制台和跨设备续训。保留 `cuda` 作为 CUDA / ROCm 的默认设备。需要 Intel GPU 时显式选择。
+Windows 上已用 Intel Arc 130T、PyTorch 2.14.0+xpu 跑通真实训练、换边评测、控制台和跨设备续训。先按 [PyTorch 的 Intel GPU 说明](https://docs.pytorch.org/docs/2.14/notes/get_start_xpu.html#installation)安装匹配的驱动。新建虚拟环境时，把上文的 CUDA 软件源安装命令换成下面第一行，其余依赖和原生库照常安装。已有 XPU 环境可直接执行第二行，检查设备、BF16 矩阵乘法和运行模式。
+
+```powershell
+training/.venv/Scripts/python.exe -B -m pip install "torch>=2.12" --index-url https://download.pytorch.org/whl/xpu
+training/.venv/Scripts/python.exe -B -c "from training.haojie.backends.pytorch import device_for_bf16, runtime_info; print(runtime_info(device_for_bf16('xpu')))"
+```
+
+默认设备仍为 CUDA / ROCm 的 `cuda`。Intel GPU 可选择启动训练台，或直接在独立目录里运行、续训。
 
 ```powershell
 training/.venv/Scripts/python.exe -B -m training.haojie web --root artifacts/xpu-runs --backend xpu
@@ -97,7 +104,7 @@ training/.venv/Scripts/python.exe -B -m training.haojie run --directory artifact
 
 XPU 推理打包时用已量化的公开实体行计算存活、手牌掩码和棋盘坐标，和原始输入共用一次上传。纯价值批省略坐标计算。CPU、CUDA、ROCm 与训练前向仍在原设备使用同一组公式。比较剖析结果时，主机上的计算记在 `inference.state.native_pack`。
 
-启动时检查 XPU 可用性和实际 BF16 矩阵乘法。驱动未报告原生支持时标为 `bf16_mode=compatible`，不自动套用硬件预设。BF16 不可用时直接报错。可选安装 `pyzes` 以读取驱动提供的利用率、瓦数和显存。缺测显示空值，核显无独立显存读数时另标进程张量占用。
+驱动未报告原生支持时标为 `bf16_mode=compatible`，不自动套用硬件预设。BF16 不可用时直接报错。可用 `training/.venv/Scripts/python.exe -B -m pip install pyzes` 开启驱动提供的利用率、瓦数和显存读数。缺测显示空值，核显无独立显存读数时另标进程张量占用。Windows 内存保护同时检查进程私有内存和全系统剩余可提交内存，核显张量占用不能代替这两项。
 
 ## 运行与恢复
 
