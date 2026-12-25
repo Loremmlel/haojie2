@@ -17,7 +17,7 @@ from .settings import defaults, validate
 from . import recovery
 from ..runtime.backup import DriveBackupMirror
 from ..runtime.evaluation import read_evaluation
-from ..backends import cuda, rocm
+from ..backends import cuda, rocm, xpu
 from ..runtime.config import HOT_FIELDS, cpu_limit, resume_settings
 from ..runtime.memory_guard import host_memory_bytes, sample
 from ..runtime.profile_log import append_sample
@@ -265,7 +265,7 @@ class Controller:
                 hw_overrides = self._resolve_hardware_overrides(hardware_preset)
                 merged_config = {**hw_overrides, **(config or {})}
                 values = (
-                    validate(merged_config, self.config)
+                    validate(merged_config, self.config, resume=True)
                     if resume
                     else validate({**self.base_defaults, **merged_config})
                 )
@@ -387,10 +387,13 @@ class Controller:
                 if data.get("event") == "started":
                     self.trainer_pid = data.get("pid")
                     driver = data.get("backend")
-                    self.gpu_sampler = {"cuda": cuda.sample_gpu, "rocm": rocm.sample_gpu}.get(driver)
+                    self.gpu_sampler = {
+                        "cuda": cuda.sample_gpu, "rocm": rocm.sample_gpu, "xpu": xpu.sample_gpu,
+                    }.get(driver)
                     if driver:
                         self.logs.append(
                             f"计算后端 {driver} · PyTorch {data.get('torch_version')} · {data.get('graph_mode')}"
+                            + (" · BF16 兼容执行" if data.get("bf16_mode") == "compatible" else "")
                         )
                     initial = dict(updates=data.get("updates", 0), completed=data.get("completed", 0))
                     started = time.monotonic()
@@ -473,7 +476,7 @@ class Controller:
                 and not stopping
                 and not config
                 and failure in ("cuda", "cuda_stall")
-                and self.config["device"] == "cuda"
+                and self.config["device"] != "cpu"
             ):
                 path = self.directory(self.name)
                 if not (path / "STOP").exists():

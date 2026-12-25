@@ -53,8 +53,11 @@ class Executor(Compute):
             self.restore_optimizer(initial["optimizer"], legacy=Network.legacy_key(initial["model"]))
         if initial["torch_rng"] is not None:
             torch.set_rng_state(initial["torch_rng"])
-        if self.device.type == "cuda" and initial["cuda_rng"] is not None:
-            torch.cuda.set_rng_state_all(initial["cuda_rng"])
+        # 两类设备的随机状态格式不同，跨设备续训不能互相加载。
+        self.device_rng = {key: initial.get(key) for key in ("cuda_rng", "xpu_rng")}
+        rng = self.device_rng.get(f"{self.device.type}_rng")
+        if rng is not None:
+            self.device_api.set_rng_state_all(rng)
         self.stats = {k: initial["stats"].get(k, 0) for k in GPU_KEYS if k != "loss"}
         self.inference_models, self.bindings = {}, {}
         self.spare = []
@@ -211,6 +214,8 @@ class Executor(Compute):
                                 disk_reads=self.weights.disk_reads),
             "live_temp_versions": len(self.active_versions() - self.weights.history),
         }
+        if self.device.type == "xpu":
+            result["xpu_allocated_bytes"] = api.memory_allocated(self.device)
         if include_learning or advance_interval:
             result["learning"] = self.learning_metrics.report(advance=advance_interval)
         if self.state_graphs is not None:
@@ -240,13 +245,13 @@ class Executor(Compute):
                 return [cpu(v) for v in value]
             return value
 
+        if self.device_api is not None:
+            self.device_rng[f"{self.device.type}_rng"] = self.device_api.get_rng_state_all()
         return {
             "model": cpu(self.model.state_dict()),
             "optimizer": cpu(self.optimizer_snapshot()),
             "torch_rng": torch.get_rng_state(),
-            "cuda_rng": (
-                torch.cuda.get_rng_state_all() if self.device.type == "cuda" else None
-            ),
+            **self.device_rng,
             "stats": self.report(include_learning=True),
             "weights": self.weights.snapshot(self.live_versions()),
         }
@@ -505,7 +510,7 @@ class Local(DeviceQueue):
 
 
 class TorchExecution:
-    """PyTorch 独占设备，统一服务 CUDA、ROCm 和 CPU 的推理波与学习控制。"""
+    """PyTorch 独占设备，统一服务 CUDA、ROCm、XPU 和 CPU 的推理波与学习控制。"""
 
     def __init__(self, directory, config, initial):
         self.executor = Executor(directory, config, initial)

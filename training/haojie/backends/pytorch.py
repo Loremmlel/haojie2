@@ -16,9 +16,11 @@ def torch_version():
     return version
 
 
-def accelerator():
+def accelerator(device_type="cuda"):
     # 以实际加载的 PyTorch 构建为准，显卡型号与硬件预设只决定资源分配。
-    if torch.version.hip:
+    if device_type == "xpu":
+        from . import xpu as driver
+    elif torch.version.hip:
         from . import rocm as driver
     else:
         from . import cuda as driver
@@ -34,23 +36,33 @@ def accelerator():
 def device_for_bf16(name):
     torch_version()
     device = torch.device(name)
-    if device.type == "cuda":
-        driver = accelerator()
-        if not torch.cuda.is_available():
+    if device.type in ("cuda", "xpu"):
+        driver = accelerator(device.type)
+        api = getattr(torch, device.type, None)
+        if api is None or not api.is_available():
             raise RuntimeError(f"{driver.NAME.upper()} 设备不可用，CPU 验收可选择 --device cpu")
-        with torch.cuda.device(device):
-            if not driver.supports_bf16(torch):
+        with api.device(device):
+            if device.type == "xpu":
+                # 部分核显能执行 BF16，但驱动没有报告原生转换指令。只接受实际 BF16 运算。
+                if not api.is_bf16_supported():
+                    raise RuntimeError("当前 Intel XPU 无法执行 BF16")
+                _check_product(device)
+            elif not driver.supports_bf16(torch):
                 raise RuntimeError("训练与推理要求硬件原生 BF16")
+    elif device.type != "cpu":
+        raise ValueError(f"不支持的训练设备 {name}")
     return device
 
 
 def runtime_info(device, config=None):
     info = dict(backend="cpu", torch_version=str(torch.__version__), graph_mode="eager")
-    if device.type == "cuda":
-        driver = accelerator()
+    if device.type in ("cuda", "xpu"):
+        driver = accelerator(device.type)
         version = torch_version()
         info["backend"] = driver.NAME
-        if driver.NAME == "rocm":
+        if driver.NAME == "xpu":
+            info["bf16_mode"] = "native" if driver.supports_bf16(torch) else "compatible"
+        elif driver.NAME == "rocm":
             info.update(hip_version=torch.version.hip, **driver.graph_policy(torch, device, config))
         elif os.environ.get("HAOJIE_CUDA_GRAPH") != "0":
             info["graph_mode"] = driver.graph_mode(torch, version)
@@ -110,10 +122,15 @@ class WorkspacePool:
                 torch.mm(a, b, out=out)
 
 
-def check_device():
-    device = device_for_bf16("cuda")
+def _check_product(device):
     x = torch.ones((32, 32), device=device, dtype=torch.bfloat16)
     product = x @ x
-    torch.cuda.synchronize(device)
-    if not (product == 32).all().item():
+    torch.get_device_module(device).synchronize(device)
+    if product.dtype != torch.bfloat16 or not (product == 32).all().item():
         raise RuntimeError("BF16 矩阵乘法结果异常")
+
+
+def check_device(name="cuda"):
+    device = device_for_bf16(name)
+    if device.type == "cuda":
+        _check_product(device)

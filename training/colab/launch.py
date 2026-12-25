@@ -63,7 +63,7 @@ def build_command(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="浩劫多显卡高并发启动器")
-    parser.add_argument("--backend", choices=("auto", "cuda", "rocm"),
+    parser.add_argument("--backend", choices=("auto", "cuda", "rocm", "xpu"),
                         help="校验 PyTorch GPU 后端，默认按镜像自动识别")
     parser.add_argument("--run-name", default="colab-run", help="运行目录名")
     parser.add_argument(

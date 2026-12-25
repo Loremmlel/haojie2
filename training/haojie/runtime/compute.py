@@ -477,7 +477,7 @@ class Compute(Inference):
                 dict(params=exempt, weight_decay=0.0),
             ],
             lr=self.config.learning_rate,
-            fused=self.device.type == "cuda",
+            fused=self.device_api is not None,
         )
 
     def optimizer_snapshot(self):
@@ -512,7 +512,7 @@ class Compute(Inference):
             restored[name] = saved
         adamw = dict(state["adamw"])
         adamw["param_groups"] = [
-            dict(g, fused=self.device.type == "cuda", lr=self.config.learning_rate, param_names=group)
+            dict(g, fused=self.device_api is not None, lr=self.config.learning_rate, param_names=group)
             for g, group in zip(adamw["param_groups"], names, strict=True)
         ]
         if legacy:

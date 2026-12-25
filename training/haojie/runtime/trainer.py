@@ -83,6 +83,7 @@ class Trainer:
             if any(getattr(config, k) != getattr(saved_config, k) for k in ARCH_FIELDS):
                 raise ValueError("续训架构必须与检查点一致")
             self.initial = {k: saved[k] for k in self.initial}
+            self.initial["xpu_rng"] = saved.get("xpu_rng")
             self.saved_workers = saved["workers"]
             previous_search = saved.get("search_version", "v9")
             if previous_search not in ("v9", "v9.1", "v9.1.1", "v9.1.2", "v9.2", "v9.3", "v9.4", "v9.5", SEARCH_VERSION):
@@ -430,6 +431,7 @@ class Trainer:
             published=self.published,
             next_game=self.next_game,
             **{k: frozen[k] for k in ("model", "optimizer", "weights", "torch_rng", "cuda_rng")},
+            xpu_rng=frozen.get("xpu_rng"),
         )
 
     def write_checkpoint(self, payload):

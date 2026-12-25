@@ -1,5 +1,6 @@
 """训练后端选择、跨框架控制队列与容器资源边界。"""
 
+import io
 import os
 from pathlib import Path
 from queue import Empty
@@ -10,15 +11,91 @@ from unittest.mock import patch
 
 import torch
 
-from training.haojie.backends import DeviceQueue, cuda, pytorch, rocm
+from training.haojie.backends import DeviceQueue, cuda, pytorch, rocm, xpu
 from training.haojie.runtime import memory_guard, presets
 from training.haojie.runtime.config import Config
 from training.haojie.runtime.pipeline import Coordinator
 from training.haojie.runtime.trainer import Trainer
 from training.haojie.web.settings import validate
+from training.tests.helpers import equal_tree, tiny_trainer_config
 
 
 class BackendTests(unittest.TestCase):
+    def test_xpu_compatibility_is_explicit_and_never_claims_native_support(self):
+        props = SimpleNamespace(name="Intel Arc", total_memory=16 << 30)
+        with (
+            patch.dict(os.environ, HAOJIE_BACKEND="xpu"),
+            patch.object(torch, "xpu", create=True) as api,
+            patch.object(pytorch, "_check_product") as verify,
+        ):
+            api.get_device_properties.return_value = props
+            api.is_bf16_supported.side_effect = lambda including_emulation=True: including_emulation
+            hw = presets.detect_hardware()
+            self.assertEqual((hw.backend, hw.gpu_name), ("xpu", "Intel Arc"))
+            self.assertFalse(hw.bf16_supported)
+            self.assertIsNone(presets.preset_catalog(hw)["recommended_preset"])
+            with self.assertRaisesRegex(RuntimeError, "原生 BF16"):
+                presets.select_profile(hw)
+            device = pytorch.device_for_bf16("xpu")
+            verify.assert_called_once_with(device)
+            info = pytorch.runtime_info(device)
+            self.assertEqual((info["backend"], info["bf16_mode"], info["graph_mode"]),
+                             ("xpu", "compatible", "eager"))
+            self.assertEqual(validate({"device": "xpu"})["device"], "xpu")
+            with self.assertRaisesRegex(RuntimeError, "不匹配"):
+                pytorch.device_for_bf16("cuda")
+            api.is_bf16_supported.side_effect = None
+            api.is_bf16_supported.return_value = False
+            with self.assertRaisesRegex(RuntimeError, "BF16"):
+                pytorch.device_for_bf16("xpu")
+            api.is_available.return_value = False
+            with self.assertRaisesRegex(RuntimeError, "设备不可用"):
+                pytorch.device_for_bf16("xpu")
+
+    def test_xpu_optional_sensors_and_device_loss(self):
+        with patch.object(torch, "xpu", create=True) as api:
+            api.utilization.return_value = 37.5
+            api.power_draw.return_value = 9.2
+            api.device_memory_used.side_effect = RuntimeError("no memory sensor")
+            self.assertEqual(xpu.sample_gpu(), dict(gpu=37.5, gpu_watts=9.2))
+            api.utilization.side_effect = ImportError("pyzes")
+            api.power_draw.side_effect = ImportError("pyzes")
+            self.assertEqual(xpu.sample_gpu(), {})
+        for name in ("ZE_RESULT_ERROR_DEVICE_LOST", "UR_RESULT_ERROR_DEVICE_LOST"):
+            self.assertTrue(memory_guard.cuda_fault(RuntimeError(name)))
+        self.assertFalse(memory_guard.cuda_fault(RuntimeError("XPU out of memory")))
+
+    @unittest.skipUnless(hasattr(torch, "xpu") and torch.xpu.is_available(), "需要 Intel XPU")
+    def test_xpu_learning_and_device_random_state_survive_resume(self):
+        from training.haojie.runtime.gpu import Executor
+
+        config = tiny_trainer_config(device="xpu", batch=1, updates=1, seconds=45,
+                                     max_commands=4, warmup=0, games_per_worker=2)
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.dict(os.environ, HAOJIE_BACKEND="xpu"),
+            patch("sys.stdout", io.StringIO()),
+        ):
+            trainer = Trainer(directory, config)
+            trainer.run()
+            restored = Trainer(directory, config, resume=True)
+            self.assertEqual(restored.stats["updates"], 1)
+            self.assertEqual(restored.stats["backend"], "xpu")
+            self.assertIsNone(restored.initial["cuda_rng"])
+            self.assertTrue(restored.initial["xpu_rng"])
+            # 用与建模不同的随机流，避免测试仅因两次初始化使用同一种子而通过。
+            torch.xpu.manual_seed_all(987)
+            expected = torch.xpu.get_rng_state_all()
+            initial = dict(restored.initial, xpu_rng=expected, published=restored.published,
+                           history=[row["version"] for row in restored.pool.entries], stats=restored.stats)
+            executor = Executor(directory, config, initial)
+            self.assertEqual(executor.device.type, "xpu")
+            self.assertTrue(all(p.dtype == torch.bfloat16 for p in executor.model.parameters()))
+            snapshot = executor.snapshot()
+            equal_tree(snapshot["xpu_rng"], expected, exact=True)
+            equal_tree(snapshot["optimizer"], restored.initial["optimizer"], exact=True)
+            equal_tree(snapshot["model"], restored.initial["model"], exact=True)
+
     def test_amd_detection_selects_its_own_backend_and_hardware_preset(self):
         props = SimpleNamespace(name="AMD Instinct MI300X", total_memory=192 << 30,
                                 gcnArchName="gfx942:sramecc+:xnack-")

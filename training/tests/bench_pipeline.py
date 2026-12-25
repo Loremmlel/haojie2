@@ -25,7 +25,7 @@ from training.haojie.runtime.storage import atomic_json
 from training.tests.helpers import equal_tree
 
 
-def starting_positions(saved, *, midgame=False, commands=8, simulations=4):
+def starting_positions(saved, *, midgame=False, commands=8, simulations=4, device=None):
     import torch
     from training.haojie.native import Environment
     from training.haojie.evaluation import FrozenNetworks
@@ -38,7 +38,7 @@ def starting_positions(saved, *, midgame=False, commands=8, simulations=4):
     config = Config(
         workers=1,
         games_per_worker=16,
-        device=original.device,
+        device=device or original.device,
         simulations=simulations,
         slow_search_fraction=1,
         course_fraction=0,
@@ -292,11 +292,11 @@ def execute(args):
         fixture = pickle.loads(Path(args.midgame).read_bytes())
         starts, replay = fixture["starts"], fixture["replay"]
     else:
-        starts, replay = starting_positions(saved)
+        starts, replay = starting_positions(saved, device=args.device)
     updates = args.tasks * args.commands // args.batch
     config = Config(
         **{field: getattr(original_config, field) for field in ARCH_FIELDS},
-        device=original_config.device,
+        device=args.device or original_config.device,
         seed=original_config.seed,
         afterstate_turn=original_config.afterstate_turn,
         horizon_depth=original_config.horizon_depth,
@@ -490,7 +490,7 @@ def execute(args):
         trainer.game, trainer.event = game, event
         progress(True)
         if not args.capture:
-            backend = "cpu" if config.device == "cpu" else "rocm" if torch.version.hip else "cuda"
+            backend = "rocm" if config.device == "cuda" and torch.version.hip else config.device
             sampler = subprocess.Popen(
                 [
                     sys.executable,
@@ -542,6 +542,8 @@ def execute(args):
                         for k in ("model", "optimizer", "torch_rng", "cuda_rng")
                     },
                 )
+                if config.device == "xpu":
+                    reference["xpu_rng"] = frozen["xpu_rng"]
                 if args.save_numerics:
                     with Path(numerical).open("xb") as stream:
                         torch.save(reference, stream)
@@ -710,16 +712,16 @@ def sample(directory, backend):
     try:
         while not (directory / "STOP-MONITOR").exists():
             at = time.perf_counter()
-            if backend == "rocm":
-                from training.haojie.backends.rocm import sample_gpu
+            if backend in ("rocm", "xpu"):
+                from training.haojie.backends import rocm, xpu
 
                 try:
-                    reading = sample_gpu()
+                    reading = (rocm if backend == "rocm" else xpu).sample_gpu()
                     gpu = dict(
-                        active_percent=reading["gpu"],
-                        memory_used_mib=1024 * reading["vram"],
+                        active_percent=reading.get("gpu"),
+                        memory_used_mib=1024 * reading["vram"] if "vram" in reading else None,
                         watts=reading.get("gpu_watts"),
-                    )
+                    ) if reading else None
                 except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
                     gpu = None
             while not output.empty():
@@ -853,8 +855,11 @@ def sample(directory, backend):
 
 
 def main():
+    from training.haojie.runtime.config import DEVICES
+
     parser = argparse.ArgumentParser()
     parser.add_argument("--checkpoint")
+    parser.add_argument("--device", choices=DEVICES, help="覆盖基准使用的设备，保留检查点原件")
     parser.add_argument("--output", default="artifacts/training-benchmark")
     parser.add_argument("--tasks", type=int, default=256)
     parser.add_argument("--commands", type=int, default=8)
@@ -888,7 +893,7 @@ def main():
     parser.add_argument("--feedback")
     parser.add_argument("--capture", action="store_true")
     parser.add_argument("--sample")
-    parser.add_argument("--sample-backend", choices=("cpu", "cuda", "rocm"), default="cuda")
+    parser.add_argument("--sample-backend", choices=(*DEVICES, "rocm"), default="cuda")
     args = parser.parse_args()
     if (args.save_numerics or args.compare_numerics) and not (
         args.execute and args.feedback and args.midgame
@@ -903,7 +908,7 @@ def main():
         if args.commands < 1 or (args.simulations is not None and args.simulations < 1):
             parser.error("中盘来源命令和模拟次数须为正")
         starts, replay = starting_positions(
-            saved, midgame=True, commands=args.commands, simulations=args.simulations or 4
+            saved, midgame=True, commands=args.commands, simulations=args.simulations or 4, device=args.device
         )
         with Path(args.prepare_midgame).open("xb") as stream:
             pickle.dump(dict(starts=starts, replay=replay), stream)
@@ -977,7 +982,7 @@ def main():
         ]
         if capture:
             command.append("--capture")
-        for key in ("midgame", "games_per_worker", "simulations", "inference_batch"):
+        for key in ("midgame", "games_per_worker", "simulations", "inference_batch", "device"):
             if (value := getattr(args, key)) is not None:
                 command.extend(["--" + key.replace("_", "-"), str(value)])
         environment = {**os.environ, "HAOJIE_PROFILE": str(int(profile))}

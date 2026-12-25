@@ -69,14 +69,14 @@ class ProfilingTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "midgame.pkl"
             argv = ["bench_pipeline", "--checkpoint", "v9.pt", "--prepare-midgame", str(path),
-                    "--commands", "1", "--simulations", "2"]
+                    "--commands", "1", "--simulations", "2", "--device", "xpu"]
             with (
                 patch("sys.argv", argv),
                 patch("torch.load", return_value={}),
                 patch.object(bench_pipeline, "starting_positions", return_value=([], [])) as prepare,
             ):
                 bench_pipeline.main()
-                prepare.assert_called_once_with({}, midgame=True, commands=1, simulations=2)
+                prepare.assert_called_once_with({}, midgame=True, commands=1, simulations=2, device="xpu")
                 self.assertTrue(path.is_file())
 
     def test_graph_reuse_excludes_captures_and_fallbacks(self):

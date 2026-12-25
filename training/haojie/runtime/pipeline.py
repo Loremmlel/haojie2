@@ -588,7 +588,7 @@ def run(trainer, *, backend_factory=None):
     # 诊断只描述本次启动；恢复模型时不沿用上次运行的分段计数。
     for key in ("profile_gpu", "profile_native", "profile_coordinator", "model_cache", "device_load",
                 "inference_mix", "paired_requests", "cuda_graphs", "backend", "torch_version",
-                "hip_version", "graph_mode", "graph_probe", "graph_fallback"):
+                "hip_version", "bf16_mode", "xpu_allocated_bytes", "graph_mode", "graph_probe", "graph_fallback"):
         trainer.stats.pop(key, None)
     started = time.perf_counter()
     initial = trainer.initial
@@ -605,7 +605,7 @@ def run(trainer, *, backend_factory=None):
     )
     progress = getattr(trainer.memory_guard, "progress", None)
     if progress is not None:
-        progress.cuda = trainer.config.device == "cuda"
+        progress.cuda = trainer.config.device != "cpu"
         progress.commands = trainer.stats["commands"]
         progress.updates = trainer.stats["updates"]
         progress.phase = LOADING

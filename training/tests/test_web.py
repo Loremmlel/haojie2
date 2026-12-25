@@ -127,6 +127,11 @@ class WebTests(unittest.TestCase):
             validate({"width": 255})
         with self.assertRaises(ValueError):
             validate({"heads": 4}, defaults())
+        with self.assertRaisesRegex(ValueError, "先保存停止"):
+            validate({"device": "xpu"}, defaults())
+        self.assertEqual(validate({"device": "xpu"}, defaults(), resume=True)["device"], "xpu")
+        with self.assertRaisesRegex(ValueError, "网络架构"):
+            validate({"device": "xpu", "width": 512}, defaults(), resume=True)
         self.assertEqual(validate({"warmup": 0})["warmup"], 0)
         for changes in (
             {"batch": float("nan")},

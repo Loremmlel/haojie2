@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import os
 import re
 
 from .config import cpu_limit
@@ -130,7 +131,7 @@ def system_ram_gib() -> float:
     return host_memory_bytes() / (1024**3)
 
 
-def detect_hardware(*, allow_missing: bool = False) -> HardwareInfo:
+def detect_hardware(*, allow_missing: bool = False, device: str | None = None) -> HardwareInfo:
     vcpus = cpu_limit()
     ram_gib = system_ram_gib()
     try:
@@ -140,13 +141,21 @@ def detect_hardware(*, allow_missing: bool = False) -> HardwareInfo:
         if allow_missing:
             return HardwareInfo("", 0.0, False, vcpus, ram_gib, "cpu")
         raise
-    if not torch.cuda.is_available():
+    requested = os.environ.get("HAOJIE_BACKEND", "auto").lower()
+    if device is None:
+        # 控制台可以展示核显能力。运行入口仍需显式选择 XPU。
+        use_xpu = requested == "xpu" or (
+            allow_missing and requested == "auto" and not torch.cuda.is_available()
+        )
+        device = "xpu" if use_xpu else "cuda"
+    api = getattr(torch, device, None) if device in ("cuda", "xpu") else None
+    if api is None or not api.is_available():
         if allow_missing:
             return HardwareInfo("", 0.0, False, vcpus, ram_gib, "cpu")
-        raise RuntimeError("未检测到可用 GPU，请检查 CUDA 或 ROCm 镜像及设备分配。")
+        raise RuntimeError("未检测到可用 GPU，请检查 CUDA、ROCm 或 XPU 构建及设备分配。")
     torch_version()
-    driver = accelerator()
-    props = torch.cuda.get_device_properties(torch.cuda.current_device())
+    driver = accelerator(device)
+    props = api.get_device_properties(api.current_device())
     gpu_name = (props.name or "").strip()
     if driver.NAME == "rocm" and not gpu_name:
         # 魔搭的 HIP 镜像可能只返回架构和显存，产品名为空。
@@ -450,6 +459,8 @@ def select_profile(
     include_session_defaults: bool = True,
 ) -> tuple[str, dict]:
     if not hw.bf16_supported:
+        if hw.backend == "xpu":
+            raise RuntimeError("Intel XPU 未报告原生 BF16，兼容模式请显式指定 --device xpu 并省略硬件预设")
         raise RuntimeError(
             f"当前 GPU ({hw.gpu_name or '无'}) 不支持硬件原生 BF16（例如 T4）；"
             "请切换到支持原生 BF16 的显卡（如 A10 / MI300X / L4 / A100）。"

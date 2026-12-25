@@ -5,6 +5,8 @@ import os
 from dataclasses import dataclass, fields
 from pathlib import Path
 
+DEVICES = ("cuda", "xpu", "cpu")
+
 
 def cpu_limit():
     affinity = (
@@ -261,5 +263,5 @@ class Config:
             or self.history_evaluation_games % 2
         ):
             raise ValueError("混合比例和自举权重须在 0 到 1 内，历史评测局数须为偶数")
-        if self.device not in ("cuda", "cpu"):
-            raise ValueError("设备仅支持 cuda 或 cpu")
+        if self.device not in DEVICES:
+            raise ValueError("设备仅支持 cuda、xpu 或 cpu")

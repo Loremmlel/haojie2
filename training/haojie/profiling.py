@@ -232,6 +232,8 @@ class TraceWindow:
             activities = [torch.profiler.ProfilerActivity.CPU]
             if self.device.type == "cuda":
                 activities.append(torch.profiler.ProfilerActivity.CUDA)
+            elif self.device.type == "xpu":
+                activities.append(torch.profiler.ProfilerActivity.XPU)
             self.profiler = torch.profiler.profile(
                 activities=activities,
                 record_shapes=False,
@@ -277,7 +279,7 @@ class TraceWindow:
             if self.completed_loops < 32 and self.last_completed_iteration != self.calls
             else None,
             "partial": self.completed_loops < 32,
-            "activities": ["cpu", "cuda"] if self.device.type == "cuda" else ["cpu"],
+            "activities": ["cpu", self.device.type] if self.device.type != "cpu" else ["cpu"],
             "scope": "independent trace; profiler stop includes its own flush",
         }
         self.path.with_suffix(".meta.json").write_text(

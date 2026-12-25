@@ -47,7 +47,7 @@ def main():
     evaluate.add_argument(
         "--seconds", type=float, default=0, help="限时并行完成配对，超时记录 unknown"
     )
-    evaluate.add_argument("--device", default="cuda")
+    evaluate.add_argument("--device")
     evaluation_round = commands.add_parser(
         "evaluate-round", help="运行一轮三档配对评测"
     )
@@ -114,12 +114,18 @@ def main():
     )
     for command in (run, evaluate, evaluation_round, web):
         command.add_argument(
-            "--backend", choices=("auto", "cuda", "rocm"),
+            "--backend", choices=("auto", "cuda", "rocm", "xpu"),
             help="GPU 后端默认随 PyTorch 构建选择，显式指定时检查匹配性，不写入检查点",
         )
     args = parser.parse_args()
     if getattr(args, "backend", None):
         os.environ["HAOJIE_BACKEND"] = args.backend
+    default_xpu = os.environ.get("HAOJIE_BACKEND", "").lower() == "xpu"
+    if args.command in ("run", "evaluate") and args.device is None:
+        if default_xpu:
+            args.device = "xpu"
+        elif args.command == "evaluate":
+            args.device = Config.device
     if args.command == "run":
         from .runtime.memory_guard import MemoryGuard, training_writer
 
@@ -145,7 +151,7 @@ def execute(parser, args, guard=None):
         if args.hardware_preset:
             from .runtime.presets import detect_hardware, select_profile
 
-            hw = detect_hardware()
+            hw = detect_hardware(device=args.device)
             profile_name, preset_values = select_profile(
                 hw, args.hardware_preset, include_session_defaults=False
             )
@@ -209,6 +215,8 @@ def execute(parser, args, guard=None):
                 f"已加载硬件预设默认配置：{profile_name} / {args.model_preset} / {args.search_mode}",
                 flush=True,
             )
+        if os.environ.get("HAOJIE_BACKEND", "").lower() == "xpu":
+            overrides = dict(overrides or {}, device="xpu")
         serve(
             args.root,
             args.port,

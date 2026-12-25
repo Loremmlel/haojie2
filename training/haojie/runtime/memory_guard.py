@@ -54,10 +54,12 @@ def training_writer(directory, *, clear_stop=False):
 
 
 def cuda_fault(error):
-    # CUDA 与 HIP 共用现有恢复协议。显存不足、越界断言和规则错误不触发重试。
+    # GPU 后端共用现有恢复协议。显存不足、越界断言和规则错误不触发重试。
     if not isinstance(error, RuntimeError):
         return False
     text = str(error).lower()
+    if "ze_result_error_device_lost" in text or "ur_result_error_device_lost" in text:
+        return True
     return ("cuda" in text or "hip error" in text or "hiperror" in text) and any(token in text for token in (
         "the launch timed out", "unspecified launch failure", "an illegal memory access",
         "device has been lost", "device is lost", "driver shutting down",

@@ -39,7 +39,7 @@ def _check_device(path, config, result):
         from ..runtime.trainer import Trainer
 
         trainer = Trainer(path, Config(**config), resume=True)
-        check_device()
+        check_device(trainer.config.device)
         error = reason(sample(), limits.limit, limits.reserve)
         if error:
             raise RuntimeError(error)
@@ -58,7 +58,7 @@ def probe(path, config, cancel):
     ctx = multiprocessing.get_context("spawn")
     reader, writer = ctx.Pipe(duplex=False)
     child = ctx.Process(target=_check_device, args=(path, config, writer), daemon=True,
-                        name="haojie-cuda-probe")
+                        name="haojie-device-probe")
     child.start()
     writer.close()
     deadline = time.monotonic() + PROBE_TIMEOUT

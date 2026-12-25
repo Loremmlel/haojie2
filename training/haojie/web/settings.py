@@ -2,7 +2,7 @@
 
 import math
 from dataclasses import asdict
-from ..runtime.config import ARCH_FIELDS, Config, HOT_FIELDS
+from ..runtime.config import ARCH_FIELDS, DEVICES, Config, HOT_FIELDS
 
 # 名称、分组和范围只描述可操作参数，最终组合约束由 Config 检查。
 FIELDS = [
@@ -276,7 +276,7 @@ FIELDS = [
     ),
     ("seed", "训练随机种子", "新训练初始化", 0, 2**32 - 1, 1, "仅新建时可调整"),
 ]
-INITIAL = {"seed", "device", "warmup", "warmup_games", "warmup_positions", *ARCH_FIELDS}
+INITIAL = {"seed", "warmup", "warmup_games", "warmup_positions", *ARCH_FIELDS}
 
 
 def defaults():
@@ -301,7 +301,7 @@ def schema():
     ]
 
 
-def validate(values, previous=None):
+def validate(values, previous=None, *, resume=False):
     base = defaults()
     unknown = set(values) - set(base)
     if unknown:
@@ -323,10 +323,12 @@ def validate(values, previous=None):
             )
         if field["integer"]:
             config[field["key"]] = int(value)
-    if config["device"] not in ("cuda", "cpu"):
-        raise ValueError("设备仅支持 cuda 或 cpu")
+    if config["device"] not in DEVICES:
+        raise ValueError("设备仅支持 cuda、xpu 或 cpu")
+    if previous and not resume and config["device"] != previous.get("device", base["device"]):
+        raise ValueError("请先保存停止，再选择续训设备")
     if previous and any(config[k] != previous.get(k, base[k]) for k in INITIAL):
-        raise ValueError("网络架构、随机种子、设备和冷启动开关仅能在新建训练时修改")
+        raise ValueError("网络架构、随机种子和冷启动开关仅能在新建训练时修改")
     if config["workers"] * config["games_per_worker"] > 2048:
         raise ValueError("并行对局总数不能超过 2048")
     Config(**config).validate()
