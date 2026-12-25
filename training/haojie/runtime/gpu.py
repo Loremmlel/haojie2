@@ -209,7 +209,9 @@ class Executor(Compute):
                 bucket_switches=self.bucket_switches,
             )
             result["cuda_graphs"]["frozen"] = dict(**frozen.report(), switches=self.frozen_switches)
-        if self.profile.enabled:
+        if self.profile.enabled and (include_learning or advance_interval):
+            result["backend"] = self.device.type
+            result["graph_mode"] = "cuda-graph" if self.state_graphs is not None else "eager"
             result["profile_gpu"] = self.profile.report()
         return result
 
@@ -263,7 +265,8 @@ class InferenceWaves:
         event, complete, batch = self.pending[slot]
         with batch:
             if event is not None and not event.query():
-                event.synchronize()
+                with self.executor.profile.stage("inference.wait_ready"):
+                    event.synchronize()
             with self.executor.profile.stage("inference.reply"):
                 complete()
         del self.pending[slot]

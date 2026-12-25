@@ -8,25 +8,183 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
+import torch
+
 from training.haojie.profiling import Profile, TraceWindow
 from training.haojie.runtime import pipeline
+from training.haojie.runtime.profile_log import ProfileLog
 
 
 class ProfilingTests(unittest.TestCase):
+    def test_benchmark_without_nvidia_smi_still_collects_cpu(self):
+        from training.tests import bench_pipeline
+
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            bench_pipeline.atomic_json(
+                directory / "monitor.json",
+                dict(full_at=bench_pipeline.time.perf_counter() - 10, live=1, capacity=1, backlog=1),
+            )
+            with (
+                patch.object(bench_pipeline.shutil, "which", return_value=None),
+                patch.object(bench_pipeline, "start_windows_gpu_memory", side_effect=OSError),
+                patch.object(bench_pipeline.time, "sleep", lambda _: (directory / "STOP-MONITOR").touch()),
+            ):
+                bench_pipeline.sample(directory, "cuda")
+            data = json.loads((directory / "utilization.json").read_text())
+            self.assertEqual(data["steady_samples"], 1)
+            self.assertEqual(data["gpu"]["active_percent"], bench_pipeline.summarize([]))
+
+    def test_windows_gpu_memory_only_sums_training_pids_and_preserves_missing_counters(self):
+        from training.tests.bench_pipeline import process_gpu_memory
+
+        counters = [
+            {"InstanceName": "pid_71_luid_a", "Path": r"\Shared Usage", "CookedValue": 30},
+            {"InstanceName": "pid_71_luid_b", "Path": r"\shared usage", "CookedValue": 40},
+            {"InstanceName": "pid_71_luid_a", "Path": r"\Dedicated Usage", "CookedValue": 0},
+            {"InstanceName": "pid_712_luid_a", "Path": r"\Shared Usage", "CookedValue": 12},
+        ]
+        result = process_gpu_memory(counters, {71})
+        self.assertEqual((result["shared_bytes"], result["dedicated_bytes"]), (70, 0))
+        self.assertIsNone(process_gpu_memory(counters, {712})["dedicated_bytes"])
+        self.assertIsNone(process_gpu_memory(None, {71}))
+
+    def test_batch_costs_use_request_wait_and_separately_sampled_streams(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = ProfileLog(Path(tmp), {"updates": 0})
+            queues = {
+                "published": {"sizes": {"8": 50, "64": 50}, "wait_ns": 90_000_000},
+                "frozen_small": {"sizes": {"1": 2, "3": 8}, "wait_ns": 10_000_000},
+            }
+            streams = {
+                "published": {"count": 4, "stream_elapsed_seconds": .008},
+                "frozen_small": {"count": 1, "stream_elapsed_seconds": .005},
+            }
+            stats = dict(
+                updates=10,
+                inference_mix={"frozen_small": dict(batches=10, requests=26)},
+                profile_native={"batching": {"groups": queues}},
+                profile_gpu={
+                    "sampling": {"state": {"every": 32}},
+                    "inference_streams": streams,
+                    "observations": {"state.service_us.frozen_small": {"count": 9, "sum": 20250}},
+                },
+            )
+            first = log.snapshot(stats, 5, "running")["interval"]
+            self.assertEqual(first["inference_every"], 32)
+            published = first["batch"]["published"]
+            self.assertEqual((published["p50"], published["p95"]), (8, 64))
+            small = first["batch"]["frozen_small"]
+            self.assertEqual((small["batches"], small["requests"]), (10, 26))
+            self.assertEqual((small["timed_batches"], small["device_ms"]), (1, 5))
+            self.assertEqual((small["delivered"], small["service_ms"]), (9, 20.25))
+            self.assertEqual((small["device_share"], small["queue_share"]), (.2, .1))
+            queues["published"]["sizes"]["64"] += 1
+            queues["frozen_small"]["sizes"]["1"] += 1
+            queues["frozen_small"]["wait_ns"] += 2_000_000
+            streams["published"].update(count=5, stream_elapsed_seconds=.011)
+            stats["profile_gpu"]["observations"]["state.service_us.frozen_small"].update(count=11, sum=24000)
+            report = log.snapshot(stats, 35, "running")
+            second = report["interval"]["batch"]
+            self.assertEqual(second["frozen_small"]["delivered"], 2)
+            self.assertEqual(second["frozen_small"]["service_ms"], 3.75)
+            self.assertEqual(second["frozen_small"]["sizes"], {1: 1})
+            self.assertEqual(second["frozen_small"]["queue_ms"], 2)
+            self.assertEqual(second["published"]["device_ms"], 3)
+            # 小批没有完成计时，不能填 0% 或把当前版标成占满设备。
+            self.assertNotIn("device_share", second["published"])
+            self.assertNotIn("device_share", second["frozen_small"])
+            # 合并分布后第 51 批落到 64，不能平均两个区间的中位数。
+            total = report["cumulative"]["batch"]
+            self.assertEqual(total["published"]["p50"], 64)
+            small = total["frozen_small"]
+            self.assertEqual((small["batches"], small["requests"]), (11, 27))
+            self.assertEqual((small["delivered"], small["service_ms"]), (11, 24))
+            self.assertAlmostEqual(small["queue_share"], 12 / 102, places=6)
+            self.assertAlmostEqual(small["device_share"], 55 / (55 + 101 * 11 / 5), places=6)
+
+    def test_sampling_uses_each_groups_own_submission_index(self):
+        with patch.dict(os.environ, HAOJIE_PROFILE="sample"):
+            profile = Profile()
+        for index in range(33):
+            self.assertEqual(profile.select("state", profile.inference_every, index=index),
+                             index in (0, 32))
+        self.assertTrue(profile.select("state", profile.inference_every, index=0))
+        self.assertEqual(profile.sampling["state"]["sample_calls"], 3)
+        with patch.dict(os.environ, HAOJIE_PROFILE="1"):
+            self.assertEqual(Profile().inference_every, 1)
+
+    def test_interval_totals_events_and_restart(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            stats = dict(updates=500, commands=3000, inference_queue_seconds=8.0)
+            log = ProfileLog(root, stats)
+            worker = {"phases": {"decoder": dict(calls=7, exclusive_ns=1500000)}}
+            stats.update(
+                updates=510, commands=3100, inference_queue_seconds=8.5,
+                profile_native={"workers": [worker, worker], "every": 17, "batching": {"calls": 10}},
+                profile_gpu={"stream_stages": {"forward": dict(count=2, stream_elapsed_seconds=.01)}},
+                inference_mix={"published": dict(batches=5, requests=90)},
+                cuda_graphs={"state": dict(batches=5, reuse=4, shape={"real_pairs": 21}),
+                             "frozen": {"switches": 3}},
+            )
+            first = log.snapshot(stats, 5, "running")["interval"]
+            self.assertEqual(first["rust_every"], 17)
+            self.assertEqual(first["queue"]["calls"], 10)
+            self.assertEqual(first["rust"]["decoder"], dict(count=14, ms=3))
+            self.assertEqual(first["stream"]["forward"], dict(count=2, ms=10))
+            self.assertEqual(first["graph"]["real_pairs"], 21)
+            self.assertEqual(first["graph"]["switches"], 3)
+            self.assertEqual(first["updates"], 10)
+            self.assertEqual(first["inference_queue_seconds"], .5)
+            with patch("time.perf_counter", return_value=2.5), patch("time.time", return_value=10):
+                log.event("publish", 2, 511)
+            self.assertIs(log.snapshot(stats, 10, "running")["interval"], first)
+            stats["inference_mix"]["published"].update(batches=8, requests=120)
+            second = log.snapshot(stats, 35, "running")
+            self.assertEqual(second["interval"]["batch"]["published"], dict(batches=3, requests=30))
+            self.assertEqual(second["interval"]["rust"], {})
+            total = second["cumulative"]
+            self.assertEqual((total["seconds"], total["updates"], total["commands"]), (35, 10, 100))
+            self.assertEqual(total["batch"]["published"], dict(batches=8, requests=120))
+            self.assertEqual(total["rust"], first["rust"])
+            self.assertEqual(second["events"][0]["ms"], 500)
+            self.assertEqual(second["events"][0]["time"], 9.5)
+            log.snapshot(stats, 36, "saved")
+            new = ProfileLog(root, dict(updates=510))
+            restarted = new.snapshot({"updates": 513}, 3, "saved")
+            self.assertFalse(restarted["events"])
+            self.assertEqual(restarted["cumulative"]["updates"], 3)
+            self.assertFalse(restarted["cumulative"]["batch"])
+            rows = [json.loads(line) for line in log.path.read_text().splitlines()]
+            self.assertEqual(len(rows), 5)
+            self.assertTrue(all("cumulative" not in row for row in rows))
+            self.assertNotEqual(rows[0]["session"], rows[-1]["session"])
+            self.assertEqual(rows[-1]["updates"], 3)
+            self.assertEqual(rows[-2]["seconds"], 1)
+
+    def test_profile_write_failure_is_visible_and_nonfatal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = ProfileLog(Path(tmp), {})
+            log.path.mkdir()
+            report = log.snapshot({"updates": 1}, 5, "running")
+            self.assertTrue(report["error"])
+            self.assertEqual(report["interval"]["updates"], 1)
+
     def test_midgame_fixture_obeys_short_source_budget(self):
         from training.tests import bench_pipeline
 
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "midgame.pkl"
             argv = ["bench_pipeline", "--checkpoint", "v9.pt", "--prepare-midgame", str(path),
-                    "--commands", "1", "--simulations", "2"]
+                    "--commands", "1", "--simulations", "2", "--device", "cpu"]
             with (
                 patch("sys.argv", argv),
                 patch("torch.load", return_value={}),
                 patch.object(bench_pipeline, "starting_positions", return_value=([], [])) as prepare,
             ):
                 bench_pipeline.main()
-                prepare.assert_called_once_with({}, midgame=True, commands=1, simulations=2)
+                prepare.assert_called_once_with({}, midgame=True, commands=1, simulations=2, device="cpu")
                 self.assertTrue(path.is_file())
 
     def test_graph_reuse_excludes_captures_and_fallbacks(self):
@@ -93,9 +251,12 @@ class ProfilingTests(unittest.TestCase):
             for context in (7, 8, 7):
                 values += 1
                 expected.append(values.copy())
-                _, finish = record.infer(Stub(), make(context, compact=context == 8), asynchronous=True)
-                finish()
+                with patch("training.tests.bench_pipeline.time.perf_counter", side_effect=[1, 1.125]):
+                    _, finish = record.infer(Stub(), make(context, compact=context == 8), asynchronous=True)
+                    self.assertEqual(len(record.service_ms), len(expected) - 1)
+                    finish()
             record.finish(1)
+            self.assertEqual(record.service_ms, [125.] * 3)
             values[:] = 3
             for asynchronous in (False, True):
                 # 同轮预取的两条回应分批逆序到达，仍应逐位置匹配，并检查缺失的行。
@@ -117,6 +278,7 @@ class ProfilingTests(unittest.TestCase):
                         with self.assertRaisesRegex(AssertionError, "数量不匹配"):
                             replay.finish(1)
                 replay.finish(1)
+                self.assertEqual(len(replay.service_ms), len(expected))
                 with self.assertRaisesRegex(AssertionError, "多余"):
                     replay.infer(Stub(), make(8), asynchronous=False)
 
@@ -131,7 +293,10 @@ class ProfilingTests(unittest.TestCase):
             writer = GameBuffer(dict(id=0))
             writer.sample(empty_bundle(), [], 1, 1)
             writer.transition(dict(ply=1, winner=1, metrics=[0.] * 4))
-            fixed_learning(trainer, [writer.flush()], updates=2)
+            source = [writer.flush()]
+            fixed_learning(trainer, source, updates=2, paced=True)
+            self.assertEqual(trainer.credit, 0)
+            fixed_learning(trainer, source, updates=2)
             trainer.comparisons.append(dict(bundle=empty_bundle(), decisions=[]))
             for remaining in (32, 0):
                 self.assertGreaterEqual(trainer.credit, trainer.config.batch)
@@ -157,7 +322,7 @@ class ProfilingTests(unittest.TestCase):
             profile = Profile()
             self.assertFalse(profile.select("encode", 32, 4))
             profile.observe("batch", 16)
-            with profile.stage("encode", cuda=True):
+            with profile.stage("encode", cuda=True, batch_group="frozen_small"):
                 pass
             report = profile.report()
         self.assertEqual(report["host_stages"], {})
@@ -233,11 +398,12 @@ class ProfilingTests(unittest.TestCase):
             ),
         ):
             profile = Profile()
-            with profile.stage("encode", cuda=True):
+            with profile.stage("encode", cuda=True, batch_group="frozen_small"):
                 pass
             waiting = profile.report()
             self.assertEqual(waiting["pending_events"], 1)
             self.assertEqual(waiting["stream_stages"], {})
+            self.assertEqual(waiting["inference_streams"], {})
             start.elapsed_time.assert_not_called()
             completed = profile.report()
             self.assertEqual(completed["pending_events"], 0)
@@ -245,6 +411,8 @@ class ProfilingTests(unittest.TestCase):
                 completed["stream_stages"]["encode"],
                 {"count": 1, "stream_elapsed_seconds": 0.0125},
             )
+            self.assertEqual(completed["inference_streams"]["frozen_small"],
+                             completed["stream_stages"]["encode"])
             self.assertEqual(profile.report(), completed)
         start.record.assert_called_once_with()
         end.record.assert_called_once_with()

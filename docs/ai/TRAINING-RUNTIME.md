@@ -4,6 +4,8 @@
 
 Rust 工作线程各自拥有棋局、模拟 PCG64 与搜索树。默认 8×8 局，神经请求可挂起并让出线程。Python 设备执行器独占学习网络、FP32 主权重、AdamW 与冻结推理网络。协调线程管理内存回放、训练额度、归档和保存。独立评测通过同一设备队列提交工作。
 
+Rust 把实体与附属记录直接写入各自的连续缓冲，收齐实体后再统一缩放引用。普通学习样本和内部比较共用不可变的局面、候选和监督目标。原生记录批持有这些数组直到 Python 确认接收，空记录也保留列数。见[关系编码](../../native/engine/src/learning/encoding/relations.rs)、[记录交接](../../native/engine/src/learning/pool/records.rs)和[前缀监督](../../native/engine/src/learning/search/supervision.rs)。
+
 ## 搜索与随机数
 
 单格来源的 U28 战术扫描若已取得一条最短路，且起点到敌方基地的整个最短路矩形内没有敌方或中立占位，则只按原顺序检查能命中同一基地的首条路线。多格来源、绕行或有其他可能受击者时继续逐路检查。该优化只作用于战术提议，策略前缀仍可选其他合法路径。
@@ -119,8 +121,8 @@ GPU 诊断以槽、版本、批量、实体和记录维度定位在途状态批�
 
 `cuda_graphs.state` 按本进程状态批计数。首次遇到同一桶走 Eager 并计 `fallback.cold`，第二次才捕获。淘汰后重新预热。`reuse_rate = reuse / batches` 包含所有回退的分母，`first`、`recapture`、`eviction` 分别计首次捕获、重捕与淘汰。`shape` 只对成功走图的批次累加有效实体、记录、关系对及对应桶容量。
 
-`HAOJIE_PROFILE=1` 开启诊断，默认关闭。Rust 线程本地计数器记录阶段调用数、包含/排除子段的 wall 纳秒，Windows 另记录 QueryThreadCycleTime CPU 周期。Python 分别记录 GPU 主线程及协调线程的 wall/thread CPU 时间，嵌套阶段扣除子段。线程 wall 含调度等待，累计时间不作为整局墙钟百分比。
+训练台默认以 `HAOJIE_PROFILE=sample` 启动训练，命令行直训默认关闭。显式设为 `0` 可关闭。抽样时每个 Rust 工作线程每推进 17 次采集 1 次，整次嵌套调用共用同一个决定，不消耗棋局随机数。CUDA 前向按当前版、冻结小批和冻结大批分别从首批起每 32 批计时 1 次。`HAOJIE_PROFILE=1` 逐次采集 Rust 推进和每批推理前向。两种模式都每 8 个学习批次采集一次学习流时间。
 
-CUDA Events 对状态前向每 32 批、训练每 8 批抽样，只 query 已完成事件，不增加逐段 synchronize。流区间可能含主机提交间隙，按 stream_elapsed_seconds 单列。原生诊断另含出队原因、锁/条件变量等待、队列年龄和批量。GPU 记录实际实体、记录和关系对数。`compute` 仅按已交付根估计前向负载，`inference_queue_requests` 还包含在途根已发出的请求。
+Rust 线程本地计数器记录调用数和包含、排除子段的耗时，Windows 另记录 CPU 周期。Python 分开记录 GPU 主线程及协调线程的墙钟与线程 CPU 时间。CUDA 事件只查询已完成的区间，无需逐段同步。流区间可能含主机提交间隙。队列在实际出队、绑定版本后逐请求累计等待，回包耗时从提交开始算到原生回填前。多个在途批可能重叠。原生诊断另含出队原因、锁和条件变量等待。GPU 记录实际实体、记录和关系对数。`compute` 仅按已交付根估计前向负载，`inference_queue_requests` 还包含在途根已发出的请求。
 
 `HAOJIE_TRACE=<路径>` 在 GPU 循环第 64–95 次采集 32 个完整循环，`HAOJIE_TRACE_START_SECONDS` 可改用延迟开始。trace 和开始/结束计数独立落盘，用于区分 kernel、copy、同步及提交 API，含 profiler 开销的运行不进入吞吐对照。外部 CPU/GPU 采样与命令见[运行说明](../../training/README.md#验证与基准)。

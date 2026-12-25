@@ -226,22 +226,25 @@ class Inference:
         self.profile.observe("state.elements", d.entities)
         self.profile.observe("state.records", d.records)
         self.profile.observe("state.attention_pairs", d.pairs)
-        sampled = self.profile.select("state", 32, b)
         # 提交时固定计费形状。异步回填前可能已有新版本发布。
         use_bucket = use_main = False
+        group = index = None
         values_only = getattr(batch, "values_only", False)
         if self.batch_mix is not None:
             group = ("published" if d.version == self.published else
                      "frozen_small" if b <= SMALL_FROZEN_BATCH else "frozen_large")
             counts = self.batch_mix[group]
+            index = counts["batches"]
             counts["batches"] += 1
             counts["requests"] += b
             use_bucket = group != "frozen_small" and self.state_graphs is not None
             use_main = group == "published" and use_bucket
+        sampled = self.profile.select("state", self.profile.inference_every, b, index=index)
         result = None
         with self.profile.stage(
             "inference.state.network_submit",
             cuda=sampled and self.device.type == "cuda",
+            batch_group=group,
         ):
             if self.graphs_enabled and not d.graph_b:
                 (self.state_graphs.stats if use_main else self.frozen_stats).miss("shape")
@@ -303,6 +306,10 @@ class Inference:
         self.profile.collect()
 
         def finish():
+            if self.profile.enabled and group is not None:
+                # 异步批在回填前才算就绪，不同在途批的等待时间可能重叠。
+                elapsed_us = round((time.perf_counter() - start) * 1e6)
+                self.profile.observe(f"state.service_us.{group}", elapsed_us)
             # 只按本次实际提交的图桶或原批尺寸计费，回填时不重新判断发布版本。
             batch.reply(array, head, graphed and use_bucket)
 

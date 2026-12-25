@@ -900,10 +900,15 @@ class StorageTests(unittest.TestCase):
 
             archive = Path(tmp) / "transfer.zip"
             (Path(tmp) / "status.json").write_text('{"updates":999}', encoding="utf-8")
+            # 运行时导出只带上已写完的剖析行，不把下一条的半行带到另一台机器。
+            (Path(tmp) / "profile.jsonl").write_bytes(b'{"updates":4}\n{"updates":')
+            (Path(tmp) / "profile-resources.jsonl").write_bytes(b'{"gpu":0}\n')
             info = export_run(tmp, archive)
             self.assertEqual(info["format"], b["format"])
             with zipfile.ZipFile(archive) as z:
                 self.assertIn("run/checkpoint.pt", z.namelist())
+                self.assertEqual(z.read("run/profile.jsonl"), b'{"updates":4}\n')
+                self.assertEqual(z.read("run/profile-resources.jsonl"), b'{"gpu":0}\n')
                 status = json.loads(z.read("run/status.json"))
                 self.assertEqual(status["updates"], b["stats"]["updates"])
                 self.assertEqual(status["config"], b["config"])

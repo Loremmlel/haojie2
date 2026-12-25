@@ -4,11 +4,13 @@ import argparse
 import copy
 from contextlib import ExitStack
 from dataclasses import asdict
+from functools import partial
 import json
 import os
 from pathlib import Path
 import pickle
 import queue
+import shutil
 import statistics
 import subprocess
 import sys
@@ -23,7 +25,7 @@ from training.haojie.runtime.storage import atomic_json
 from training.tests.helpers import equal_tree
 
 
-def starting_positions(saved, *, midgame=False, commands=8, simulations=4):
+def starting_positions(saved, *, midgame=False, commands=8, simulations=4, device=None):
     import torch
     from training.haojie.native import Environment
     from training.haojie.evaluation import FrozenNetworks
@@ -36,7 +38,7 @@ def starting_positions(saved, *, midgame=False, commands=8, simulations=4):
     config = Config(
         workers=1,
         games_per_worker=16,
-        device=original.device,
+        device=device or original.device,
         simulations=simulations,
         slow_search_fraction=1,
         course_fraction=0,
@@ -173,13 +175,14 @@ class Feedback:
                     self.values.setdefault((case, step, value[0][2]), []).append(value)
         self.positions = Counter()
         self.received = Counter()
+        self.service_ms = []
         offsets = Counter()
         original = executor_class.infer
 
         def controlled(executor, batch, *, asynchronous=False):
-            send = batch.reply
-
-            def apply_feedback(outputs, head, graphed=False):
+            def apply_feedback(send, outputs, head, graphed=False):
+                # 原始 D2H 已就绪，尚未查表替换反馈。异步批在回填时结算，不能只量提交。
+                self.service_ms.append((time.perf_counter() - submitted) * 1000)
                 from training.haojie.native import ENTITY_WIDTH, POLICY_WIDTH
 
                 for row in batch.rows[: batch.count]:
@@ -217,7 +220,8 @@ class Feedback:
                             ent[:], rec[:] = a, b
                 send(outputs, head, graphed)
 
-            batch.reply = apply_feedback
+            batch.reply = partial(apply_feedback, batch.reply)
+            submitted = time.perf_counter()
             return original(executor, batch, asynchronous=asynchronous)
 
         self.infer = controlled
@@ -252,7 +256,7 @@ def records(count, buffered, *, exact=False):
     return {"cases": cases}
 
 
-def fixed_learning(trainer, replay, updates):
+def fixed_learning(trainer, replay, updates, *, paced=False):
     from training.haojie.runtime.storage import Replay
 
     class FixedReplay(Replay):
@@ -264,10 +268,10 @@ def fixed_learning(trainer, replay, updates):
             pass
 
     trainer.replay = FixedReplay(games=replay)
-    # 在线比较随搜索完成次序到达，不能改变冻结源学习内容或消耗预付信用。
+    # 在线比较随搜索完成次序到达，不能改变冻结源学习内容或占用固定预算。
     trainer.comparisons = deque(maxlen=0)
     trainer.replay_rng = np.random.default_rng(818031)
-    trainer.credit = updates * trainer.config.batch
+    trainer.credit = 0 if paced else updates * trainer.config.batch
 
 
 def execute(args):
@@ -290,10 +294,16 @@ def execute(args):
         fixture = pickle.loads(Path(args.midgame).read_bytes())
         starts, replay = fixture["starts"], fixture["replay"]
     else:
-        starts, replay = starting_positions(saved)
+        starts, replay = starting_positions(saved, device=args.device)
     updates = args.tasks * args.commands // args.batch
     config = Config(
-        device=original_config.device,
+        width=original_config.width,
+        layers=original_config.layers,
+        heads=original_config.heads,
+        device=args.device or original_config.device,
+        seed=original_config.seed,
+        value_temperature=original_config.value_temperature,
+        temperature=original_config.temperature,
         simulations=args.simulations or original_config.simulations,
         slow_search_fraction=1,
         course_fraction=0,
@@ -346,15 +356,21 @@ def execute(args):
         commands = {}
         if numerical:
             consume = pipeline.Coordinator.consume
+            init = NativePool.__init__
+
+            def audited(pool, config, **kwargs):
+                init(pool, config, **{**kwargs, "audit": True})
 
             def observe_commands(coordinator, rows):
                 for row in rows:
                     sample = row.get("sample")
                     commands.setdefault(row["game"]["id"], []).append(
-                        (row["command"], sample["version"] if sample else None)
+                        (row["command"], sample["version"] if sample else None,
+                         row["audit"]["rng_after"])
                     )
                 return consume(coordinator, rows)
 
+            patches.enter_context(patch.object(NativePool, "__init__", audited))
             patches.enter_context(
                 patch.object(pipeline.Coordinator, "consume", observe_commands)
             )
@@ -366,7 +382,6 @@ def execute(args):
         trainer.initial["weights"] = {0: saved["model"]}
         history = None
         if args.midgame:
-            from shutil import copyfile
             from training.haojie.runtime.storage import Weights
 
             source_models = Path(args.checkpoint).parent / "models"
@@ -383,10 +398,10 @@ def execute(args):
             if entry:
                 history = entry["version"]
                 filename = f"model-{history:08d}.pt"
-                copyfile(source_models / filename, trainer.models / filename)
+                shutil.copyfile(source_models / filename, trainer.models / filename)
                 trainer.pool.entries = [entry.copy()]
 
-        fixed_learning(trainer, replay, updates)
+        fixed_learning(trainer, replay, updates, paced=args.pace_learning)
         last_progress = None
         changed_at = time.perf_counter()
 
@@ -458,18 +473,24 @@ def execute(args):
 
         old_event = trainer.event
         buffered = {}
+        window = []
 
         def event(message):
             credit = trainer.credit
             old_event(message)
             if message["type"] == "done":
-                game_seconds.append(
-                    time.perf_counter() - assigned_at.pop(message["game"]["id"])
-                )
+                now = time.perf_counter()
+                game_seconds.append(now - assigned_at.pop(message["game"]["id"]))
                 buffered[message["game"]["id"]] = copy.deepcopy(message["data"])
-                # 基准的学习量固定，真实终局奖励仍通过冻结源回放进入学习。
-                trainer.credit = credit
+                # 即使提前自然结束，仍按任务预算释放信用，保持总更新数和冻结学习源不变。
+                trainer.credit = credit + (args.commands if args.pace_learning else 0)
                 state["completed"] += 1
+                # 去掉一轮并发量的预热和收尾。只在协调线程记边界，不干预补局次序。
+                if args.tasks >= 3 * capacity and state["completed"] in (capacity, args.tasks - capacity):
+                    window.append((
+                        now, trainer.stats["commands"], len(feedback.service_ms),
+                        trainer.stats["updates"], trainer.stats["supervised_samples"],
+                    ))
                 progress(state["completed"] == args.tasks)
 
         trainer.game, trainer.event = game, event
@@ -483,6 +504,8 @@ def execute(args):
                     "training.tests.bench_pipeline",
                     "--sample",
                     str(output),
+                    "--sample-backend",
+                    config.device,
                 ],
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
@@ -492,6 +515,8 @@ def execute(args):
             elapsed = time.perf_counter() - started
             if trainer.stats["updates"] != updates:
                 raise AssertionError("学习更新数量改变")
+            if trainer.credit:
+                raise AssertionError(f"固定作业剩余学习信用 {trainer.credit}")
             feedback.finish(args.tasks)
             signature = records(args.tasks, buffered, exact=bool(numerical))
             signature["learning_rng"] = trainer.replay_rng.bit_generator.state
@@ -517,6 +542,7 @@ def execute(args):
                 reference = dict(
                     signature=signature,
                     commands=commands,
+                    game_rng=trainer.rng.bit_generator.state,
                     loss=trainer.stats["loss"],
                     **{
                         k: frozen[k]
@@ -533,16 +559,17 @@ def execute(args):
                         exact=True,
                     )
             result = {
-                "backend": "native",
-                "profile_enabled": os.environ.get("HAOJIE_PROFILE", "0") == "1",
+                "profile_enabled": os.environ.get("HAOJIE_PROFILE") in ("1", "sample"),
                 "trace_path": os.environ.get("HAOJIE_TRACE"),
                 "config": asdict(config),
                 "workers": config.workers,
                 "games_per_worker": config.games_per_worker,
                 "training_batch": config.batch,
+                "pace_learning": args.pace_learning,
                 "tasks": args.tasks,
                 "seconds": elapsed,
                 **trainer.stats,
+                "backend": "native",
                 "commands_per_second": trainer.stats["commands"] / elapsed,
                 "requests_per_second": trainer.stats["inference_queue_requests"]
                 / elapsed,
@@ -562,12 +589,32 @@ def execute(args):
                 ),
                 "trained_samples_per_second": trainer.stats["trained_samples"]
                 / elapsed,
+                "supervised_per_second": trainer.stats["supervised_samples"] / elapsed,
+                "natural_games_per_hour": trainer.stats["completed"] * 3600 / elapsed,
+                "inference_service_ms": summarize(feedback.service_ms),
+                "mean_queue_ms": trainer.stats.get("inference_queue_seconds", 0) * 1000
+                / max(1, trainer.stats["inference_queue_requests"]),
             }
+            if len(window) == 2:
+                (t0, c0, b0, u0, s0), (t1, c1, b1, u1, s1) = window
+                result["steady_selfplay"] = {
+                    "seconds": t1 - t0,
+                    "commands": c1 - c0,
+                    "commands_per_second": (c1 - c0) / (t1 - t0),
+                    "updates": u1 - u0,
+                    "supervised_samples": s1 - s0,
+                    "supervised_per_second": (s1 - s0) / (t1 - t0),
+                    "batches": b1 - b0,
+                    "inference_service_ms": summarize(feedback.service_ms[b0:b1]),
+                }
             atomic_json(output / "result.json", result)
+            if trainer.profile_log and trainer.profile_log.path.is_file():
+                shutil.copyfile(trainer.profile_log.path, output / "profile.jsonl")
         finally:
             (output / "STOP-MONITOR").touch()
             if sampler is not None:
-                sampler.wait(timeout=15)
+                if sampler.wait(timeout=15) and sys.exc_info()[0] is None:
+                    raise RuntimeError("外部基准采样失败")
 
 
 def summarize(values):
@@ -623,7 +670,7 @@ def process_gpu_memory(counters, pids):
     return result
 
 
-def sample(directory):
+def sample(directory, backend):
     import psutil
 
     directory = Path(directory)
@@ -634,13 +681,15 @@ def sample(directory):
         "--format=csv,noheader,nounits",
         "--loop-ms=500",
     ]
-    process = subprocess.Popen(
-        command,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
-        text=True,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-    )
+    process = None
+    if backend == "cuda" and shutil.which(command[0]):
+        process = subprocess.Popen(
+            command,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
 
     def read_gpu():
         for line in process.stdout:
@@ -667,8 +716,9 @@ def sample(directory):
             except ValueError:
                 pass
 
-    reader = threading.Thread(target=read_gpu, daemon=True)
-    reader.start()
+    if process is not None:
+        threading.Thread(target=read_gpu, daemon=True).start()
+    memory_pending = os.name == "nt" and backend == "cuda"
     memory_process = None
     memory_output = queue.Queue()
 
@@ -689,18 +739,25 @@ def sample(directory):
             while not memory_output.empty():
                 memory_counters = memory_output.get()
             state = read_json(directory / "monitor.json")
-            if os.name == "nt" and state["full_at"] and memory_process is None:
-                # CUDA 初始化后才枚举计数器，避免遗漏新出现的训练 PID 实例。
-                memory_process = start_windows_gpu_memory()
-                threading.Thread(target=read_gpu_memory, daemon=True).start()
+            if memory_pending and state["full_at"]:
+                # 设备初始化后再枚举 PID。缺少 PowerShell 或性能计数器不应中断其他采样。
+                memory_pending = False
+                try:
+                    memory_process = start_windows_gpu_memory()
+                except OSError:
+                    pass
+                if memory_process is not None:
+                    threading.Thread(target=read_gpu_memory, daemon=True).start()
             roles = [read_json(p) for p in (directory / "roles").glob("*.json")]
             processes = {}
+            rss = 0
             for role in roles:
                 pid = role["pid"]
                 if pid not in processes:
                     try:
                         p = psutil.Process(pid)
                         times = p.cpu_times()
+                        rss += p.memory_info().rss
                         processes[pid] = (
                             times.user + times.system,
                             {t.id: t.user_time + t.system_time for t in p.threads()},
@@ -738,6 +795,7 @@ def sample(directory):
                     "steady": steady,
                     "state": state,
                     "gpu": gpu,
+                    "rss_mib": rss / 1024**2 if processes else None,
                     "windows_gpu_memory": process_gpu_memory(
                         memory_counters, {r["pid"] for r in roles}
                     ),
@@ -750,16 +808,19 @@ def sample(directory):
             )
             time.sleep(max(0, 0.5 - (time.perf_counter() - at)))
     finally:
-        process.terminate()
-        process.wait(timeout=5)
+        if process is not None:
+            process.terminate()
+            process.wait(timeout=5)
         if memory_process is not None:
             if memory_process.poll() is None:
                 memory_process.terminate()
             memory_process.wait(timeout=5)
-    active = [r for r in rows if r["steady"] and r["gpu"] is not None]
+    active = [r for r in rows if r["steady"]]
     names = {name for r in active for name in r["thread_cores"]}
     report = {
         "samples": rows,
+        "backend": backend,
+        "rss_mib": summarize([r["rss_mib"] for r in rows]),
         "steady_samples": len(active),
         "steady_seconds": len(active) * 0.5,
         "whole_run_gpu_percent": summarize(
@@ -769,7 +830,7 @@ def sample(directory):
             (
                 r["gpu"]["memory_free_mib"]
                 for r in rows
-                if r["gpu"] and r["gpu"]["memory_free_mib"] is not None
+                if r["gpu"] and r["gpu"].get("memory_free_mib") is not None
             ),
             default=None,
         ),
@@ -778,7 +839,7 @@ def sample(directory):
             for name in names
         },
         "gpu": {
-            name: summarize([r["gpu"][name] for r in active])
+            name: summarize([r["gpu"].get(name) for r in active if r["gpu"]])
             for name in (
                 "active_percent",
                 "memory_active_percent",
@@ -809,8 +870,11 @@ def sample(directory):
 
 
 def main():
+    devices = ("cpu", "cuda")
+
     parser = argparse.ArgumentParser()
     parser.add_argument("--checkpoint")
+    parser.add_argument("--device", choices=devices, help="覆盖基准使用的设备，保留检查点原件")
     parser.add_argument("--output", default="artifacts/training-benchmark")
     parser.add_argument("--tasks", type=int, default=256)
     parser.add_argument("--commands", type=int, default=8)
@@ -837,6 +901,10 @@ def main():
         help="逐项核对确定性基准的命令、监督和学习状态",
     )
     parser.add_argument("--batch", type=int, default=16)
+    parser.add_argument(
+        "--pace-learning", action="store_true",
+        help="每完成一局按固定命令预算释放学习信用，默认在开局前预付全部信用",
+    )
     comparison = parser.add_mutually_exclusive_group()
     comparison.add_argument("--compare-workers", type=int, nargs=2, metavar=("A", "B"))
     comparison.add_argument("--compare-profile", action="store_true")
@@ -844,6 +912,7 @@ def main():
     parser.add_argument("--feedback")
     parser.add_argument("--capture", action="store_true")
     parser.add_argument("--sample")
+    parser.add_argument("--sample-backend", choices=devices, default="cuda")
     args = parser.parse_args()
     if (args.save_numerics or args.compare_numerics) and not (
         args.execute and args.feedback and args.midgame
@@ -858,13 +927,13 @@ def main():
         if args.commands < 1 or (args.simulations is not None and args.simulations < 1):
             parser.error("中盘来源命令和模拟次数须为正")
         starts, replay = starting_positions(
-            saved, midgame=True, commands=args.commands, simulations=args.simulations or 4
+            saved, midgame=True, commands=args.commands, simulations=args.simulations or 4, device=args.device
         )
         with Path(args.prepare_midgame).open("xb") as stream:
             pickle.dump(dict(starts=starts, replay=replay), stream)
         return
     if args.sample:
-        sample(args.sample)
+        sample(args.sample, args.sample_backend)
         return
     if args.compare_profile:
         args.workers, args.batch = 8, 16
@@ -932,7 +1001,9 @@ def main():
         ]
         if capture:
             command.append("--capture")
-        for key in ("midgame", "games_per_worker", "simulations", "inference_batch"):
+        if args.pace_learning:
+            command.append("--pace-learning")
+        for key in ("midgame", "games_per_worker", "simulations", "inference_batch", "device"):
             if (value := getattr(args, key)) is not None:
                 command.extend(["--" + key.replace("_", "-"), str(value)])
         environment = {**os.environ, "HAOJIE_PROFILE": str(int(profile))}

@@ -20,6 +20,7 @@ from .storage import GameBuffer, atomic_json
 from .memory_guard import FINISHING, LOADING, SAVING, TRAINING, cuda_fault, sample
 from .config import HOT_FIELDS, SEARCH_FIELDS, SEARCH_VERSION, TRAINING_VERSION
 from .trainer import DEFAULT_STEP_LIMIT
+from .profile_log import ProfileLog
 
 
 class Coordinator:
@@ -49,6 +50,8 @@ class Coordinator:
         self.gpu_failure = None
         self.thread_id = None
         self.profile = Profile()
+        if self.profile.enabled:
+            trainer.profile_log = ProfileLog(trainer.directory, self.initial)
         self.local = Local(pool, getattr(trainer.memory_guard, "progress", None))
         self.progress = self.local.progress
         self.checkpoint_writer = ThreadPoolExecutor(
@@ -428,6 +431,12 @@ class Coordinator:
         self.checkpoint_future = self.checkpoint_writer.submit(
             trainer.write_checkpoint, payload
         )
+        if trainer.profile_log:
+            trainer.profile_log.event(
+                "checkpoint" if background else "stop", started, trainer.stats["updates"],
+                pause_ms=round(pause_seconds * 1000, 2),
+                prepare_ms=round(timing["checkpoint_prepare_seconds"] * 1000, 2),
+            )
         if not background:
             self.finish_checkpoint(block=True)
 
@@ -570,7 +579,7 @@ class Coordinator:
 def run(trainer):
     # 诊断只描述本次启动；恢复模型时不沿用上次运行的分段计数。
     for key in ("profile_gpu", "profile_native", "profile_coordinator", "model_cache", "device_load",
-                "inference_mix", "paired_requests"):
+                "inference_mix", "paired_requests", "cuda_graphs", "backend", "graph_mode"):
         trainer.stats.pop(key, None)
     started = time.perf_counter()
     initial = trainer.initial

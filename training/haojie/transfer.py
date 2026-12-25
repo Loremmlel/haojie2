@@ -11,6 +11,7 @@ import numpy as np
 import torch
 
 from .runtime.config import Config
+from .runtime.profile_log import PROFILE_FILES
 
 
 def export_run(directory, output):
@@ -57,6 +58,14 @@ def export_run(directory, output):
                 if key in saved:
                     status[key] = saved[key]
             archive.writestr("run/status.json", json.dumps(status, ensure_ascii=False, allow_nan=False))
+            for name in PROFILE_FILES:
+                profile = directory / name
+                if profile.is_symlink() or not profile.is_file():
+                    continue
+                with profile.open("rb") as src, archive.open("run/" + name, "w") as dst:
+                    for line in src:
+                        if line.endswith(b"\n"):
+                            dst.write(line)
             for item in saved["pool"]:
                 name = f"models/model-{item['version']:08d}.pt"
                 archive.write(directory / name, "run/" + name)
