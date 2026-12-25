@@ -11,6 +11,8 @@ type BatchStats = {
   timed_batches?: number;
   device_ms?: number;
   device_share?: number;
+  delivered?: number;
+  service_ms?: number;
 };
 type Interval = {
   time: number;
@@ -125,6 +127,7 @@ export function RuntimeProfile({ data, points }: { data: Report; points: Point[]
                 <th>平均批量</th>
                 <th>前向 ms</th>
                 <th>排队 ms</th>
+                <th>回包 ms/批</th>
               </tr>
             </thead>
             <tbody>
@@ -158,12 +161,21 @@ export function RuntimeProfile({ data, points }: { data: Report; points: Point[]
                     {number(row.queue_ms, 2)}
                     <small>{share(row.queue_share)}</small>
                   </td>
+                  <td>
+                    {number(
+                      row.delivered && row.service_ms != null
+                        ? row.service_ms / row.delivered
+                        : null,
+                      2,
+                    )}
+                    <small>{row.delivered ? `${number(row.delivered, 0)} 批` : '无数据'}</small>
+                  </td>
                 </tr>
               ))}
             </tbody>
           </table>
           <p className="eval-foot">
-            平均批量下方为 P50 / P95。排队累计每个请求的等待。
+            批量下方为 P50 / P95。排队按请求累加。回包为每批从提交到可回填的均值，不含排队。
             {(interval.inference_every ?? 1) > 1
               ? `每组每 ${interval.inference_every} 批计时一次，前向显示实测和，耗时占比按各组批数估算。`
               : '前向统计已完成的设备流计时。'}

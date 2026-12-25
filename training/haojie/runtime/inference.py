@@ -108,6 +108,10 @@ class Inference:
         self.profile.collect()
 
         def finish():
+            if self.profile.enabled and group is not None:
+                # 异步批在回填前才算结果就绪。不同波次可以重叠，不能作为设备占用相加。
+                elapsed_us = round((time.perf_counter() - start) * 1e6)
+                self.profile.observe(f"state.service_us.{group}", elapsed_us)
             if values_only:
                 batch.reply_values(array, head, padded)
             else:

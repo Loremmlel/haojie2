@@ -29,8 +29,13 @@ class ProfilingTests(unittest.TestCase):
             }
             stats = dict(
                 updates=10,
+                inference_mix={"frozen_small": dict(batches=10, requests=26)},
                 profile_native={"batching": {"groups": queues}},
-                profile_gpu={"sampling": {"state": {"every": 32}}, "inference_streams": streams},
+                profile_gpu={
+                    "sampling": {"state": {"every": 32}},
+                    "inference_streams": streams,
+                    "observations": {"state.service_us.frozen_small": {"count": 9, "sum": 20250}},
+                },
             )
             first = log.snapshot(stats, 5, "running")["interval"]
             self.assertEqual(first["inference_every"], 32)
@@ -39,12 +44,16 @@ class ProfilingTests(unittest.TestCase):
             small = first["batch"]["frozen_small"]
             self.assertEqual((small["batches"], small["requests"]), (10, 26))
             self.assertEqual((small["timed_batches"], small["device_ms"]), (1, 5))
+            self.assertEqual((small["delivered"], small["service_ms"]), (9, 20.25))
             self.assertEqual((small["device_share"], small["queue_share"]), (.2, .1))
             queues["published"]["sizes"]["64"] += 1
             queues["frozen_small"]["sizes"]["1"] += 1
             queues["frozen_small"]["wait_ns"] += 2_000_000
             streams["published"].update(count=5, stream_elapsed_seconds=.011)
+            stats["profile_gpu"]["observations"]["state.service_us.frozen_small"].update(count=11, sum=24000)
             second = log.snapshot(stats, 35, "running")["interval"]["batch"]
+            self.assertEqual(second["frozen_small"]["delivered"], 2)
+            self.assertEqual(second["frozen_small"]["service_ms"], 3.75)
             self.assertEqual(second["frozen_small"]["sizes"], {1: 1})
             self.assertEqual(second["frozen_small"]["queue_ms"], 2)
             self.assertEqual(second["published"]["device_ms"], 3)

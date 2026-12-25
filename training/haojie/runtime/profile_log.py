@@ -26,9 +26,14 @@ def _counters(stats):
     counters = Counter()
     for key in ("commands", "updates", "trained_samples", "inference_queue_seconds"):
         counters[key] = stats.get(key, 0)
+    observations = stats.get("profile_gpu", {}).get("observations", {})
     for group, row in stats.get("inference_mix", {}).items():
         for key in ("batches", "requests"):
             counters["batch", group, key] = row[key]
+        service = observations.get(f"state.service_us.{group}")
+        if service:
+            counters["batch", group, "delivered"] = service["count"]
+            counters["batch", group, "service_ms"] = service["sum"] / 1000
     graphs = stats.get("cuda_graphs", {})
     state = graphs.get("state", {})
     for key in ("reuse", "batches", "capture_wall_seconds"):

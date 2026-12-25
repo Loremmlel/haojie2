@@ -105,6 +105,8 @@ let state = {
             device_share: 0.075,
             queue_ms: 60,
             queue_share: 0.04,
+            delivered: 4,
+            service_ms: 9.5,
           },
         },
         graph: { batches: 20, reuse: 19, bucket_pairs: 100, real_pairs: 35 },
@@ -405,6 +407,7 @@ try {
   const frozen = batches.getByRole('row', { name: /冻结小批/ });
   assert.match(await frozen.innerText(), /计时 1 批\s+5\s+20%\s+10\s+1\.2%/);
   assert.match(await frozen.innerText(), /2 \/ 3\s+1\.25\s+7\.5%\s+60\s+4%/);
+  assert.match(await frozen.innerText(), /2\.38\s+4 批/);
   assert.match(await batches.getByRole('row', { name: /当前版/ }).innerText(), /32 \/ 64/);
   assert.match(await profile.locator('..').innerText(), /平均排队 1\.85 ms/);
   const phases = page.getByRole('table', { name: '运行时阶段耗时' });
