@@ -206,12 +206,86 @@ pub(super) fn attributes(s: &State, catalog: &Catalog, kinds: &KindIds) -> Vec<[
 }
 
 type Row = [f32; STATE_WIDTH];
+
+// 直接写入网络所需的两块连续内存。映射仍按公开观察的原始顺序编号，负数指向附属记录。
+struct Rows {
+    states: Vec<Row>,
+    records: Vec<Row>,
+    owners: Vec<i32>,
+    state_ids: Vec<i32>,
+    record_ids: Vec<i32>,
+    mapping: Vec<i32>,
+}
+
+impl Rows {
+    fn new(s: &State) -> Self {
+        let n = 3 + s.units.len() + s.hands[1].len() + s.hands[2].len() + s.pending.len();
+        Self {
+            states: Vec::with_capacity(n),
+            records: Vec::with_capacity(n),
+            owners: Vec::with_capacity(n),
+            state_ids: Vec::with_capacity(n * 3),
+            record_ids: Vec::with_capacity(n * 3),
+            mapping: Vec::with_capacity(n * 2),
+        }
+    }
+
+    fn push(&mut self, row: Row) {
+        let ids = [row[0] as i32, row[1] as i32, self.mapping.len() as i32];
+        if self.mapping.is_empty() || matches!(row[0], 1. | 2. | 3.) {
+            self.mapping.push(self.states.len() as i32);
+            self.state_ids.extend(ids);
+            self.states.push(row);
+        } else {
+            self.mapping.push(-(self.records.len() as i32) - 1);
+            // 基地或单位的子记录紧跟所属实体，其余记录归全局槽。
+            self.owners.push(if row[4] == 0. {
+                0
+            } else {
+                self.states.len() as i32 - 1
+            });
+            self.record_ids.extend(ids);
+            self.records.push(row);
+        }
+    }
+
+    fn in_order(&self) -> impl Iterator<Item = &Row> {
+        self.mapping.iter().map(|&i| {
+            if i < 0 {
+                &self.records[(-i - 1) as usize]
+            } else {
+                &self.states[i as usize]
+            }
+        })
+    }
+
+    fn finish(mut self, relations: Vec<f32>) -> (Vec<i32>, Bundle) {
+        // 几何与跨行引用使用未缩放的身份编号，只在交给网络前缩放一次。
+        for row in self.states.iter_mut().chain(&mut self.records) {
+            for v in &mut row[3..11] {
+                *v /= 256.;
+            }
+        }
+        let n = self.states.len();
+        let bundle = Bundle {
+            states: self.states.into_flattened(),
+            records: self.records.into_flattened(),
+            owners: self.owners,
+            state_ids: self.state_ids,
+            record_ids: self.record_ids,
+            relations,
+            relation_shape: [n, RELATION_WIDTH],
+        };
+        (self.mapping, bundle)
+    }
+}
+
 struct Encoder<'a> {
     catalog: &'a Catalog,
     kinds: &'a KindIds,
     queries: &'a mut crate::inspection::Queries,
     viewer: usize,
-    rows: Vec<Row>,
+    rows: Rows,
     identities: HashMap<String, usize>,
     indices: HashMap<String, usize>,
 }
@@ -259,7 +333,9 @@ impl Encoder<'_> {
     }
     fn push(&mut self, row: Row, id: &str) {
         if !id.is_empty() {
-            self.indices.entry(id.to_owned()).or_insert(self.rows.len());
+            self.indices
+                .entry(id.to_owned())
+                .or_insert(self.rows.mapping.len());
         }
         self.rows.push(row);
     }
@@ -454,7 +530,7 @@ fn detailed(
     catalog: &Catalog,
     kinds: &KindIds,
     queries: &mut crate::inspection::Queries,
-) -> Result<(Vec<Row>, HashMap<String, usize>), String> {
+) -> Result<(Rows, HashMap<String, usize>), String> {
     let s = view.position();
     let viewer = view.viewer;
     let mut e = Encoder {
@@ -462,7 +538,7 @@ fn detailed(
         kinds,
         queries,
         viewer,
-        rows: Vec::with_capacity(s.units.len() * 3 + 32),
+        rows: Rows::new(s),
         identities: HashMap::default(),
         indices: HashMap::default(),
     };
@@ -479,10 +555,10 @@ fn detailed(
     .into_iter()
     .enumerate()
     {
-        scalar(&mut e.rows[0], i, Some(n));
+        scalar(&mut e.rows.states[0], i, Some(n));
     }
-    e.rows[0][116] = (s.ply / 256.) as f32;
-    e.rows[0][117] = (s.ply.rem_euclid(16.) / 16.) as f32;
+    e.rows.states[0][116] = (s.ply / 256.) as f32;
+    e.rows.states[0][117] = (s.ply.rem_euclid(16.) / 16.) as f32;
     for side in [viewer, 3 - viewer] {
         let id = crate::geometry::base_id(side);
         let mut row = e.row(1., Some(side), id, "", side);
@@ -608,7 +684,7 @@ fn detailed(
         e.push(row, "");
         e.unit(&r.source, &parent, i, s, s.unit(&r.source.id));
     }
-    e.rows[0][9] = e.reference(s.transit_unit_id.as_deref().unwrap_or(""));
+    e.rows.states[0][9] = e.reference(s.transit_unit_id.as_deref().unwrap_or(""));
     Ok((e.rows, e.indices))
 }
 
@@ -618,6 +694,33 @@ pub const RELATION_WIDTH: usize = 16;
 mod tests {
     use super::*;
     use crate::model::{Point, Reaction};
+
+    #[test]
+    fn split_rows_keep_wire_order_and_scale_references_only_at_finish() {
+        let (_, state) = crate::runtime::play_state(87);
+        let mut rows = Rows::new(&state);
+        let mut source = Vec::new();
+        for (role, parent) in [(0., 0.), (1., 0.), (5., 1.), (13., 0.), (2., 7.), (8., 2.)] {
+            let mut row = [0.; STATE_WIDTH];
+            row[0] = role;
+            row[3] = 9.;
+            row[4] = parent;
+            row[11] = 1.;
+            source.push(row);
+            rows.push(row);
+        }
+        assert!(rows.in_order().eq(&source));
+        let (mapping, bundle) = rows.finish(vec![0.; 9 * RELATION_WIDTH]);
+        assert_eq!(mapping, [0, 1, -1, -2, 2, -3]);
+        assert_eq!(bundle.owners, [1, 0, 2]);
+        assert_eq!(bundle.state_ids, [0, 0, 0, 1, 0, 1, 2, 0, 4]);
+        assert_eq!(bundle.record_ids, [5, 0, 2, 13, 0, 3, 8, 0, 5]);
+        for data in [&bundle.states, &bundle.records] {
+            for row in data.as_chunks::<STATE_WIDTH>().0 {
+                assert_eq!((row[3], row[11]), (9. / 256., 1.));
+            }
+        }
+    }
 
     #[test]
     fn classic_attributes_and_exact_area_footprint() {
@@ -908,53 +1011,16 @@ impl Compact {
     ) -> Result<(Self, Bundle), String> {
         let _scope = timing::scope(Phase::StateEncoding);
         let public = state.position();
-        let (raw, indices) = detailed(state, catalog, kinds, queries)?;
-        let entities: Vec<_> = raw
-            .iter()
-            .enumerate()
-            .filter(|(i, r)| *i == 0 || [1., 2., 3.].contains(&r[0]))
-            .map(|(i, _)| i)
-            .collect();
-        let mut max_ident = 0usize;
-        let mut mapping = vec![0; raw.len()];
-        for (i, r) in entities.iter().enumerate() {
-            mapping[*r] = i as i32;
-            let id = raw[*r][3] as usize;
-            if id > max_ident {
-                max_ident = id;
-            }
-        }
+        let (rows, indices) = detailed(state, catalog, kinds, queries)?;
+        let entities = &rows.states;
+        let max_ident = entities.iter().map(|r| r[3] as usize).max().unwrap_or(0);
         // 用稠密数组按身份号直接下标查找，替换 SipHash HashMap。
         let mut identities = vec![None; max_ident + 1];
         for (i, r) in entities.iter().enumerate() {
             // 跨实体引用优先指向在场实体；同 ID 的反应快照各有自己的附属记录。
-            let id = raw[*r][3] as usize;
+            let id = r[3] as usize;
             if id > 0 && identities[id].is_none() {
                 identities[id] = Some(i);
-            }
-        }
-        let rec_cap = raw.len().saturating_sub(entities.len());
-        let mut records = Vec::with_capacity(rec_cap * STATE_WIDTH);
-        let mut owners = Vec::with_capacity(rec_cap);
-        let mut record_ids = Vec::with_capacity(rec_cap * 3);
-        let scaled = |mut row: Row| {
-            for v in &mut row[3..11] {
-                *v /= 256.;
-            }
-            row
-        };
-        {
-            let mut parent = 0;
-            for (i, row) in raw.iter().enumerate() {
-                if i == 0 || matches!(row[0], 1. | 2. | 3.) {
-                    parent = mapping[i];
-                    continue;
-                }
-                mapping[i] = -(owners.len() as i32) - 1;
-                records.extend_from_slice(&scaled(*row));
-                record_ids.extend([row[0] as i32, row[1] as i32, i as i32]);
-                // 基地与单位的子记录紧随所属行，其余记录归全局槽。
-                owners.push(if row[4] == 0. { 0 } else { parent });
             }
         }
         let geometry_scope = timing::scope(Phase::Geometry);
@@ -962,8 +1028,7 @@ impl Compact {
         let mut units = Vec::with_capacity(entities.len());
         let mut unit_index = 0;
         let viewer = crate::runtime::viewer(public);
-        for index in &entities {
-            let row = &raw[*index];
+        for row in entities {
             if row[0] == 1. {
                 let owner = if row[2] > 0. { viewer } else { 3 - viewer };
                 targets.push(Some(TargetRef {
@@ -1014,10 +1079,10 @@ impl Compact {
         };
         let mut previous = None;
         let mut owner = None;
-        for (idx, r) in raw.iter().enumerate() {
+        for (idx, r) in rows.in_order().enumerate() {
             match r[0] as usize {
                 // 反应来源可以与在场单位同 ID。子记录归属紧邻的快照实体。
-                1 | 2 => owner = Some(mapping[idx] as usize),
+                1 | 2 => owner = Some(rows.mapping[idx] as usize),
                 11 => {
                     link(resolve(r[9]), resolve(r[10]), 8, 1.);
                     link(resolve(r[5]), resolve(r[9]), 9, 1.);
@@ -1028,7 +1093,7 @@ impl Compact {
                 7 => link(owner, resolve(r[6]), 13, 1.),
                 13 => {
                     // 每条反应记录紧邻它的独立来源快照。位 0 指目标，位 1 指队列下一项。
-                    let snapshot = Some(mapping[idx + 1] as usize);
+                    let snapshot = Some(rows.mapping[idx + 1] as usize);
                     link(snapshot, resolve(r[6]), 15, 1.);
                     link(previous, snapshot, 15, 2.);
                     previous = snapshot;
@@ -1095,8 +1160,8 @@ impl Compact {
                 }
             }
         }
-        let sides: Vec<f32> = entities.iter().map(|&idx| raw[idx][2]).collect();
-        let groups: Vec<f32> = entities.iter().map(|&idx| raw[idx][7]).collect();
+        let sides: Vec<f32> = entities.iter().map(|row| row[2]).collect();
+        let groups: Vec<f32> = entities.iter().map(|row| row[7]).collect();
         let mut attacks = Vec::with_capacity(n);
         for i in 0..n {
             let attributes = units[i].map(|u| queries.attributes(public, u, catalog));
@@ -1234,18 +1299,7 @@ impl Compact {
             }
         }
         drop(geometry_scope);
-        let bundle = Bundle {
-            states: entities.iter().flat_map(|i| scaled(raw[*i])).collect(),
-            state_ids: entities
-                .iter()
-                .flat_map(|&i| [raw[i][0] as i32, raw[i][1] as i32, i as i32])
-                .collect(),
-            record_ids,
-            records,
-            owners,
-            relations,
-            relation_shape: [columns, channels],
-        };
+        let (mapping, bundle) = rows.finish(relations);
         Ok((
             Self {
                 indices,
