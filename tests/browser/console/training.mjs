@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { launchBrowser, testContext } from '../support/harness.mjs';
@@ -171,6 +171,23 @@ try {
   assert.equal(final.stats.device_load.eval_limit, 0.12);
   assert.ok(final.stats.model_cache.builds > 0);
   assert.ok(final.history.some((p) => p.active_versions > 0 && p.cache_requests > 0));
+  if (['1', 'sample'].includes(process.env.HAOJIE_PROFILE ?? 'sample')) {
+    const file = join(directory, final.run, 'profile-resources.jsonl');
+    const rows = (await readFile(file, 'utf8')).trim().split('\n').map(JSON.parse);
+    assert.ok(
+      rows.some((r) =>
+        final.history.some(
+          (p) =>
+            r.time === p.t &&
+            p.status_time > 0 &&
+            p.status_time <= p.t &&
+            r.status_time === p.status_time &&
+            r.commands === p.commands &&
+            r.updates === p.updates,
+        ),
+      ),
+    );
+  }
   assert.ok(final.stats.compute.encodes_per_command >= 1);
   if (process.platform === 'win32') {
     assert.ok(final.stats.memory.private > 0 && final.stats.memory.commit_free > 0);

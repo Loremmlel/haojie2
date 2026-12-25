@@ -4,6 +4,9 @@ export type Point = {
   id: number;
   t: number;
   gap?: boolean;
+  status_time?: number;
+  commands?: number;
+  updates?: number;
   [key: string]: number | boolean | null | undefined;
 };
 export type Series = { key: string; label: string; color: string };

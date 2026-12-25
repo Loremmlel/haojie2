@@ -600,10 +600,18 @@ class Controller:
                     and time.time() - self.last_status <= 15
                     and self.state == "running"
                 )
+                profile = self.stats.get("runtime_profile")
                 if fresh:
                     resources.update(self.rates)
                     resources.update(self.stats.get("device_load", {}))
                     resources["replay"] = self.stats.get("replay_bytes", 0) / 1024**3
+                    if profile:
+                        # 设备读数与状态上报不同时。跨过采样时刻的两份状态才能用于判断进度。
+                        resources.update(
+                            status_time=self.last_status,
+                            commands=self.stats.get("commands"),
+                            updates=self.stats.get("updates"),
+                        )
                     if self.stats.get("updates") != self.loss_update:
                         loss = self.stats.get("loss", {})
                         resources.update(
@@ -613,7 +621,6 @@ class Controller:
                         )
                         self.loss_update = self.stats.get("updates")
                 self._point(resources)
-                profile = self.stats.get("runtime_profile")
                 if not profile or not self.name:
                     continue
                 path = self.directory(self.name) / "profile-resources.jsonl"
@@ -621,7 +628,7 @@ class Controller:
                 record = dict(session=profile["session"], time=point["t"])
                 for key in (
                     "cpu", "gpu", "gpu_watts", "vram_busy", "vram_bandwidth",
-                    "ram", "vram", "cps", "sps", "mean_batch",
+                    "ram", "vram", "cps", "sps", "mean_batch", "status_time", "commands", "updates",
                 ):
                     if point.get(key) is not None:
                         record[key] = point[key]

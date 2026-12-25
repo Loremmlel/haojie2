@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import { memoryActivity, number, readSample, type Point } from './charts';
 
 type Stages = Record<string, { count: number; ms: number }>;
@@ -88,11 +88,54 @@ function stages(data: Stages, limit: number) {
     .slice(0, limit);
 }
 
+function progressAround(point: Point, next?: Point) {
+  if (!next || next.gap || next.t - point.t > 15) return null;
+  const before = point.status_time;
+  const after = next.status_time;
+  if (before == null || after == null || before > point.t || after <= point.t || after > next.t)
+    return null;
+  if (after - before > 15) return null;
+  if (
+    point.commands == null ||
+    next.commands == null ||
+    point.updates == null ||
+    next.updates == null ||
+    next.commands < point.commands ||
+    next.updates < point.updates
+  )
+    return null;
+  return {
+    seconds: after - before,
+    commands: next.commands - point.commands,
+    updates: next.updates - point.updates,
+  };
+}
+
+/** 只统计驱动实测的零值。相邻资源点可能复用同一份状态，不能据此推断停顿。 */
+export function gpuZeroSamples(points: Point[], start: number, end: number) {
+  const latest: { time: number; progress: ReturnType<typeof progressAround> }[] = [];
+  let samples = 0;
+  let zeros = 0;
+  for (let i = points.length - 1; i >= 0; i--) {
+    const point = points[i];
+    if (point.gap || point.t <= start || point.t > end || !Number.isFinite(point.gpu)) continue;
+    samples++;
+    if (point.gpu !== 0) continue;
+    zeros++;
+    if (latest.length < 5)
+      latest.push({ time: point.t, progress: progressAround(point, points[i + 1]) });
+  }
+  return { samples, zeros, latest };
+}
+
 export function RuntimeProfile({ data, points }: { data: Report; points: Point[] }) {
   const [scope, setScope] = useState('interval');
   const { events, error } = data;
   const cumulative = scope === 'cumulative' && data.cumulative != null;
   const interval = cumulative ? data.cumulative : data.interval;
+  const end = interval?.time ?? 0;
+  const start = end - (interval?.seconds ?? 0);
+  const activity = useMemo(() => gpuZeroSamples(points, start, end), [points, start, end]);
   if (!interval) return null;
   const { batch, graph, rust, host, stream, seconds } = interval;
   const sources = Object.entries(batch);
@@ -245,6 +288,42 @@ export function RuntimeProfile({ data, points }: { data: Report; points: Point[]
           : '未收到 Rust 计时，请检查原生库版本。'}
         主机与 Rust 计独占耗时，设备流计抽样区间，可能含提交间隙。各组时间可重叠。
       </p>
+      {activity.zeros > 0 && (
+        <div className="evaluation-table">
+          <p className="eval-foot">
+            GPU 原始读数为 0% · {activity.zeros} / {activity.samples} 次采样
+          </p>
+          <table aria-label="GPU 零值附近的训练进度">
+            <thead>
+              <tr>
+                <th>采样时间</th>
+                <th>上报间隔 s</th>
+                <th>命令增量</th>
+                <th>更新增量</th>
+                <th>邻近事件</th>
+              </tr>
+            </thead>
+            <tbody>
+              {activity.latest.map(({ time, progress }) => {
+                const adjacent = events.find((e) => Math.abs(e.time - time) <= 3);
+                return (
+                  <tr key={time}>
+                    <th scope="row">{clock(time)}</th>
+                    <td>{number(progress?.seconds)}</td>
+                    <td>{number(progress?.commands, 0)}</td>
+                    <td>{number(progress?.updates, 0)}</td>
+                    <td>{adjacent ? labels[adjacent.event] : '—'}</td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+          <p className="eval-foot">
+            最多列出最近五个零值。增量取采样前后两份上报，缺测显示「—」。邻近事件取最近八次发布和保存中在前后
+            3 秒内开始的事件，时间接近不能确认因果。
+          </p>
+        </div>
+      )}
       {events.length > 0 && (
         <div className="evaluation-table">
           <table aria-label="最近发布与保存">

@@ -10,6 +10,7 @@ import socket
 from unittest.mock import Mock, patch
 import tempfile
 import threading
+import time
 import unittest
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
@@ -29,19 +30,26 @@ class WebTests(unittest.TestCase):
             control.name = "probe"
             path = control.directory(control.name)
             path.mkdir()
-            control.stats = {"runtime_profile": {"session": "probe-session"}}
+            control.stats = {"runtime_profile": {"session": "probe-session"}, "commands": 87, "updates": 0}
+            control.state = "running"
+            control.last_status = reported = time.time()
             control.gpu_sampler = lambda: {"gpu": 0, "gpu_watts": 310, "vram_busy": 0}
             control.process = Mock(pid=123)
             control.process.poll.return_value = None
             with (
-                patch.object(control.closing, "wait", side_effect=[False, True]),
+                patch.object(control.closing, "wait", side_effect=[False, True, False, True]),
                 patch("psutil.Process", side_effect=OSError),
             ):
                 control._sample_loop()
+                control.last_status -= 60
+                control._sample_loop()
             control.process = None
             control.close()
-            row = json.loads((path / "profile-resources.jsonl").read_text())
+            row, stale = map(json.loads, (path / "profile-resources.jsonl").read_text().splitlines())
             self.assertEqual(row["session"], "probe-session")
+            self.assertEqual((row["status_time"], row["commands"], row["updates"]), (reported, 87, 0))
+            self.assertFalse({"status_time", "commands", "updates"}.intersection(stale))
+            self.assertEqual(stale["gpu"], 0)
             self.assertEqual(row["gpu"], 0)
             self.assertEqual(row["gpu_watts"], 310)
             self.assertEqual(row["vram_busy"], 0)

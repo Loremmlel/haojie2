@@ -53,13 +53,16 @@ const history = Array.from({ length: 120 }, (_, i) => ({
   cache_misses: i === 119 ? 26 : 135,
   id: i + 1,
   t: now - (119 - i) * 5,
+  status_time: now - (119 - i) * 5 - 1,
+  commands: 5000 + i * 120,
+  updates: 1602 + i * 2,
   policy: 3.4 - i * 0.012 + Math.sin(i * 2) * 0.22,
   value: 0.9 - i * 0.003 + Math.sin(i * 1.7) * 0.08,
   aux: 0.3 - i * 0.001,
   cps: 25 + Math.sin(i * 0.13) * 3 + Math.sin(i * 3) * 5,
   sps: 12 + Math.sin(i * 0.13) * 2 + Math.sin(i * 2) * 3,
   cpu: 48 + Math.sin(i * 0.2) * 10,
-  gpu: 65 + Math.sin(i * 0.15) * 18,
+  gpu: i === 118 ? 0 : 65 + Math.sin(i * 0.15) * 18,
   vram_busy: 42,
   gpu_watts: 312,
   ram: 2.3 + i * 0.003,
@@ -115,7 +118,10 @@ let state = {
         host: { 'inference.wait_ready': { count: 10, ms: 150 } },
         stream: { 'training.backward': { count: 8, ms: 200 } },
       },
-      events: [{ event: 'checkpoint', time: now, ms: 77, updates: 1800 }],
+      events: [
+        { event: 'checkpoint', time: now, ms: 77, updates: 1840 },
+        { event: 'publish', time: now - 5, ms: 14, updates: 1838 },
+      ],
       error: null,
     },
     updates: 1840,
@@ -437,6 +443,8 @@ try {
   const events = page.getByRole('table', { name: '最近发布与保存' });
   assert.match(await events.innerText(), /自动保存/);
   assert.match(await events.innerText(), /显存忙碌 42%/);
+  const zeros = page.getByRole('table', { name: 'GPU 零值附近的训练进度' });
+  assert.deepEqual(await cells(zeros, /权重发布/), ['5', '120', '2', '权重发布']);
   const profileRange = page.getByRole('combobox', { name: '剖析范围' });
   await profileRange.selectOption('cumulative');
   const total = page.getByRole('table', { name: '本次启动推理批量' });
