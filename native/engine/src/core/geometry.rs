@@ -116,6 +116,15 @@ impl Clone for Target {
     }
 }
 impl Target {
+    pub(crate) fn base(owner: usize) -> Self {
+        Self {
+            id: base_id(owner).into(),
+            owner,
+            at: base_point(owner),
+            unit: None,
+        }
+    }
+
     pub fn from(u: &Unit) -> Self {
         Self {
             id: u.id.clone(),
@@ -144,12 +153,7 @@ impl Target {
 pub fn targets(s: &State) -> Vec<Target> {
     s.pieces()
         .map(Target::from)
-        .chain((1..=2).map(|owner| Target {
-            id: format!("base-{owner}"),
-            owner,
-            at: base_point(owner),
-            unit: None,
-        }))
+        .chain((1..=2).map(Target::base))
         .collect()
 }
 /// 当前目标持有只读 Rc 句柄；写入自动分离，规则需要冻结的死亡/反击快照仍由规则入口创建。
@@ -163,12 +167,7 @@ pub fn find_target(s: &State, id: &str) -> Option<Target> {
         "base-2" => 2,
         _ => return None,
     };
-    Some(Target {
-        id: id.into(),
-        owner,
-        at: base_point(owner),
-        unit: None,
-    })
+    Some(Target::base(owner))
 }
 pub(crate) fn base_id(owner: usize) -> &'static str {
     match owner {
