@@ -1,5 +1,7 @@
 //! C ABI 仅交接批次描述和连续数组；控制与完整命令记录允许低频 JSON。
-use super::{Array, Control, Pool, RecordBatch, Take};
+use super::records::{Array, RecordBatch};
+use super::{Control, Pool, Take};
+use crate::learning::encoding::{ACTION_FEATURES, ACTION_IDS, STATE_WIDTH};
 use crate::learning::search::Reply;
 use serde_json::json;
 use std::{
@@ -28,19 +30,38 @@ impl Default for CArray {
     }
 }
 impl CArray {
-    fn from_array(array: &Array) -> Self {
+    fn view<T>(values: &[T], integer: usize, dimensions: &[usize]) -> Self {
         let mut shape = [0; 3];
-        shape[..array.shape.len()].copy_from_slice(&array.shape);
-        let (data, len, integer) = match &array.values {
-            super::Values::Floats(v) => (v.as_ptr().cast(), v.len(), 0),
-            super::Values::Integers(v) => (v.as_ptr().cast(), v.len(), 1),
-        };
+        shape[..dimensions.len()].copy_from_slice(dimensions);
         Self {
-            data,
-            len,
+            data: values.as_ptr().cast(),
+            len: values.len(),
             integer,
-            ndim: array.shape.len(),
+            ndim: dimensions.len(),
             shape,
+        }
+    }
+
+    fn from_array(array: &Array) -> Self {
+        let floats = |v: &[f32], shape: &[usize]| Self::view(v, 0, shape);
+        let ints = |v: &[i32], shape: &[usize]| Self::view(v, 1, shape);
+        match array {
+            Array::States(b) => floats(&b.states, &[b.states.len() / STATE_WIDTH, STATE_WIDTH]),
+            Array::Records(b) => floats(&b.records, &[b.owners.len(), STATE_WIDTH]),
+            Array::Owners(b) => ints(&b.owners, &[b.owners.len()]),
+            Array::Relations(b) => {
+                let [columns, channels] = b.relation_shape;
+                floats(
+                    &b.relations,
+                    &[b.states.len() / STATE_WIDTH, columns, channels],
+                )
+            }
+            Array::StateIds(b) => ints(&b.state_ids, &[b.states.len() / STATE_WIDTH, 3]),
+            Array::RecordIds(b) => ints(&b.record_ids, &[b.owners.len(), 3]),
+            Array::Features(o, count) => floats(&o.features, &[*count, ACTION_FEATURES]),
+            Array::Ids(o, count) => ints(&o.ids, &[*count, ACTION_IDS]),
+            Array::Paths(o) => ints(&o.paths, &[o.paths.len() / 4, 4]),
+            Array::Target(t) => floats(t, &[t.len()]),
         }
     }
 }
@@ -413,6 +434,66 @@ mod tests {
     use super::*;
     use serde_json::Value;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn record_views_keep_columns_alive_across_samples_and_comparisons() {
+        use crate::learning::{
+            encoding::{Bundle, Options, RELATION_WIDTH},
+            pool::records::{Record, policy_arrays},
+            search::Supervision,
+        };
+        let bundle = Arc::new(Bundle {
+            states: vec![1.; STATE_WIDTH],
+            records: vec![],
+            owners: vec![],
+            state_ids: vec![0; 3],
+            record_ids: vec![],
+            relations: vec![2.; RELATION_WIDTH],
+            relation_shape: [1, RELATION_WIDTH],
+        });
+        let labels = [Supervision {
+            options: Arc::new(Options {
+                features: vec![1.; ACTION_FEATURES],
+                ids: vec![0; ACTION_IDS],
+                paths: vec![],
+            }),
+            target: vec![1.].into(),
+            weight: 1.,
+            kl: 0.,
+            tv: 0.,
+            deployment: false,
+        }];
+        let row = || {
+            let mut arrays = vec![];
+            let sample = policy_arrays(&mut arrays, &bundle, &labels);
+            let comparison = policy_arrays(&mut arrays, &bundle, &labels);
+            Record {
+                metadata: json!({"sample":sample,"comparison":comparison}),
+                arrays,
+            }
+        };
+        let batch = RecordBatch::assemble(vec![row(), row()]).unwrap();
+        let meta: Value = serde_json::from_slice(&batch.metadata).unwrap();
+        assert_eq!(meta[1]["sample"]["bundle"], json!([20, 21, 22, 23, 24, 25]));
+        let decision = &meta[1]["comparison"]["decisions"][0];
+        assert_eq!(decision["options"], json!([36, 37, 38]));
+        assert_eq!(decision["target"], 39);
+        let states = Arc::downgrade(&bundle);
+        let options = Arc::downgrade(&labels[0].options);
+        let relation_ptr = bundle.relations.as_ptr();
+        let id_ptr = labels[0].options.ids.as_ptr();
+        drop((bundle, labels));
+        let relations = CArray::from_array(&batch.arrays[33]);
+        assert_eq!(relations.data, relation_ptr.cast());
+        assert_eq!(relations.shape, [1, 1, RELATION_WIDTH]);
+        let ids = CArray::from_array(&batch.arrays[37]);
+        assert_eq!(ids.data, id_ptr.cast());
+        assert_eq!((ids.integer, ids.ndim, ids.shape), (1, 2, [1, ACTION_IDS, 0]));
+        assert_eq!(CArray::from_array(&batch.arrays[38]).shape, [0, 4, 0]);
+        drop(batch);
+        assert!(states.upgrade().is_none() && options.upgrade().is_none());
+    }
+
     #[test]
     fn empty_buffers_slots_and_null_handles_have_defined_results() {
         unsafe {

@@ -1,5 +1,6 @@
 //! 逐局搜索和正式提交；随机数、手工计划与根版本归所属工作线程所有。
-use super::{Array, Config, Record};
+use super::Config;
+use super::records::{Record, policy_arrays};
 use crate::{
     learning::{
         ffi::{Bundle, Host, Info},
@@ -21,20 +22,6 @@ type LearningSample = (Info, Arc<Bundle>, Vec<Supervision>, i64);
 // 策反保留棋子 ID。辅助监督跟踪原阵营的留存，身份仅交给回放，不进入网络或搜索。
 fn retention_key(u: &crate::model::Unit) -> Option<String> {
     (u.side() != 0 && u.live()).then(|| format!("{}:{}", u.owner, u.id))
-}
-
-fn policy_arrays(arrays: &mut Vec<Array>, bundle: &Bundle, labels: &[Supervision]) -> Value {
-    let start = arrays.len();
-    arrays.extend(Array::bundle(bundle));
-    let mut decisions = vec![];
-    for label in labels {
-        let i = arrays.len();
-        let count = label.target.len();
-        arrays.extend(Array::options(&label.options, count));
-        arrays.push(Array::floats(&label.target, vec![count]));
-        decisions.push(json!({"options":[i,i+1,i+2],"target":i+3,"weight":label.weight}));
-    }
-    json!({"bundle":(start..start+6).collect::<Vec<_>>(),"decisions":decisions})
 }
 
 pub enum Advanced {

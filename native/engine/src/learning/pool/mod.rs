@@ -4,13 +4,15 @@ mod ffi;
 pub(crate) mod interrupt;
 mod lane;
 mod packing;
+mod records;
 
 use crate::learning::{
-    ffi::{Bundle, Options},
+    ffi::Bundle,
     search::{DEFAULT_STEP_LIMIT, Reply, Request},
     timing::{self, Phase},
 };
 use lane::{Advanced, Lane};
+use records::{Record, RecordBatch};
 use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
@@ -23,55 +25,6 @@ use std::{
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
-
-#[derive(Clone)]
-enum Values {
-    Floats(Arc<[f32]>),
-    Integers(Arc<[i32]>),
-}
-
-#[derive(Clone)]
-pub struct Array {
-    values: Values,
-    shape: Vec<usize>,
-}
-impl Array {
-    fn floats(v: &Arc<[f32]>, shape: Vec<usize>) -> Self {
-        Self {
-            values: Values::Floats(v.clone()),
-            shape,
-        }
-    }
-    fn ints(v: &Arc<[i32]>, shape: Vec<usize>) -> Self {
-        Self {
-            values: Values::Integers(v.clone()),
-            shape,
-        }
-    }
-    fn bundle(b: &Bundle) -> Vec<Self> {
-        let n = b.states.len() / 128;
-        let m = b.owners.len();
-        vec![
-            Self::floats(&b.states, vec![n, 128]),
-            Self::floats(&b.records, vec![m, 128]),
-            Self::ints(&b.owners, vec![m]),
-            Self::floats(
-                &b.relations,
-                vec![n, b.relation_shape[0], b.relation_shape[1]],
-            ),
-            Self::ints(&b.state_ids, vec![n, 3]),
-            Self::ints(&b.record_ids, vec![m, 3]),
-        ]
-    }
-    fn options(o: &Options, n: usize) -> Vec<Self> {
-        use crate::learning::encoding::{ACTION_FEATURES, ACTION_IDS};
-        vec![
-            Self::floats(&o.features, vec![n, ACTION_FEATURES]),
-            Self::ints(&o.ids, vec![n, ACTION_IDS]),
-            Self::ints(&o.paths, vec![o.paths.len() / 4, 4]),
-        ]
-    }
-}
 
 struct Temperature(AtomicU64);
 impl Temperature {
@@ -194,10 +147,6 @@ impl Config {
     }
 }
 
-struct Record {
-    metadata: Value,
-    arrays: Vec<Array>,
-}
 struct RequestEnvelope {
     id: u64,
     lane: usize,
@@ -608,13 +557,6 @@ fn worker(
     }
 }
 
-#[derive(Default)]
-struct RecordBatch {
-    metadata: Vec<u8>,
-    arrays: Vec<Array>,
-    count: usize,
-}
-
 pub struct Pool {
     config: Arc<Config>,
     shared: Arc<Shared>,
@@ -972,29 +914,7 @@ impl Pool {
         let count = maximum.min(queues.records.len());
         let records: Vec<_> = queues.records.drain(..count).collect();
         drop(queues);
-        let mut metadata = vec![];
-        for mut record in records {
-            let offset = held.arrays.len();
-            for field in ["sample", "comparison"] {
-                let Some(sample) = record.metadata.get_mut(field).filter(|s| !s.is_null()) else {
-                    continue;
-                };
-                for index in sample["bundle"].as_array_mut().unwrap() {
-                    *index = json!(index.as_u64().unwrap() as usize + offset);
-                }
-                for decision in sample["decisions"].as_array_mut().unwrap() {
-                    for index in decision["options"].as_array_mut().unwrap() {
-                        *index = json!(index.as_u64().unwrap() as usize + offset);
-                    }
-                    decision["target"] =
-                        json!(decision["target"].as_u64().unwrap() as usize + offset);
-                }
-            }
-            held.arrays.extend(record.arrays);
-            metadata.push(record.metadata);
-        }
-        held.metadata = serde_json::to_vec(&metadata).map_err(|e| e.to_string())?;
-        held.count = count;
+        *held = RecordBatch::assemble(records)?;
         Ok(count)
     }
 }
@@ -1308,7 +1228,7 @@ mod wave_tests {
             let mut item = queued(id, key, start + Duration::from_micros(id));
             let bundle = Arc::get_mut(&mut item.request.bundle).unwrap();
             bundle.relation_shape[0] = if id < 16 { 60 } else { 90 };
-            bundle.owners = vec![0; 80].into();
+            bundle.owners = vec![0; 80];
             q_mid.requests.entry(key).or_default().push_back(item);
         }
         let mut held = vec![];
@@ -1325,7 +1245,7 @@ mod wave_tests {
             let mut item = queued(id, key, start + Duration::from_micros(id));
             let bundle = Arc::get_mut(&mut item.request.bundle).unwrap();
             bundle.relation_shape[0] = 72;
-            bundle.owners = vec![0; if heavy { 260 } else { 40 }].into();
+            bundle.owners = vec![0; if heavy { 260 } else { 40 }];
             q.requests.entry(key).or_default().push_back(item);
         }
         held.clear();
@@ -1347,7 +1267,7 @@ mod wave_tests {
             } else {
                 80
             };
-            bundle.owners = vec![0; 64].into();
+            bundle.owners = vec![0; 64];
             q_out.requests.entry(-1).or_default().push_back(item);
         }
         held.clear();

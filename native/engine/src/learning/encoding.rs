@@ -712,19 +712,20 @@ mod tests {
 
 #[derive(Default)]
 pub struct Options {
-    pub features: Arc<[f32]>,
-    pub ids: Arc<[i32]>,
+    pub features: Vec<f32>,
+    pub ids: Vec<i32>,
     // 每个实际路径点携带候选号、坐标和路径顺序。
-    pub paths: Arc<[i32]>,
+    pub paths: Vec<i32>,
 }
 
+// 以整个编码为共享单位。搜索、推理和回放都只读，避免每列再分配并复制进独立的 Arc。
 pub struct Bundle {
-    pub states: Arc<[f32]>,
-    pub records: Arc<[f32]>,
-    pub owners: Arc<[i32]>,
-    pub state_ids: Arc<[i32]>,
-    pub record_ids: Arc<[i32]>,
-    pub relations: Arc<[f32]>,
+    pub states: Vec<f32>,
+    pub records: Vec<f32>,
+    pub owners: Vec<i32>,
+    pub state_ids: Vec<i32>,
+    pub record_ids: Vec<i32>,
+    pub relations: Vec<f32>,
     pub relation_shape: [usize; 2],
 }
 
@@ -1239,10 +1240,10 @@ impl Compact {
                 .iter()
                 .flat_map(|&i| [raw[i][0] as i32, raw[i][1] as i32, i as i32])
                 .collect(),
-            record_ids: record_ids.into(),
-            records: records.into(),
-            owners: owners.into(),
-            relations: relations.into(),
+            record_ids,
+            records,
+            owners,
+            relations,
             relation_shape: [columns, channels],
         };
         Ok((
@@ -1469,9 +1470,9 @@ impl Compact {
             }
         }
         Ok(Options {
-            features: features.into(),
-            ids: ids.into(),
-            paths: paths.into(),
+            features,
+            ids,
+            paths,
         })
     }
 }

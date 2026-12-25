@@ -424,12 +424,12 @@ mod tests {
         // 核对放宽后的 graph_n / graph_m 上限与越界置零。
         let make_sized = |n: usize, m: usize| -> RequestEnvelope {
             let bundle = std::sync::Arc::new(crate::learning::ffi::Bundle {
-                states: vec![0.0; n * 128].into(),
-                records: vec![0.0; m * 128].into(),
-                owners: vec![0; m].into(),
-                state_ids: vec![0; n * 3].into(),
-                record_ids: vec![0; m * 3].into(),
-                relations: vec![0.0; n * n * RELATION_WIDTH].into(),
+                states: vec![0.0; n * 128],
+                records: vec![0.0; m * 128],
+                owners: vec![0; m],
+                state_ids: vec![0; n * 3],
+                record_ids: vec![0; m * 3],
+                relations: vec![0.0; n * n * RELATION_WIDTH],
                 relation_shape: [n, RELATION_WIDTH],
             });
             RequestEnvelope {
