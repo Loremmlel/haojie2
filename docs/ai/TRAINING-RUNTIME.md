@@ -142,7 +142,9 @@ GPU 诊断以槽、版本、批量、实体和记录维度定位在途状态批�
 
 `cuda_graphs.state` 按本进程状态批计数。首次遇到同一桶走 Eager 并计 `fallback.cold`，第二次才捕获。淘汰后重新预热。`reuse_rate = reuse / batches` 包含所有回退的分母，`first`、`recapture`、`eviction` 分别计首次捕获、重捕与淘汰。`shape` 只对成功走图的批次累加有效实体、记录、关系对及对应桶容量。
 
-`HAOJIE_PROFILE=1` 开启诊断，默认关闭。Rust 线程本地计数器记录阶段调用数、包含/排除子段的 wall 纳秒，Windows 另记录 QueryThreadCycleTime CPU 周期。Python 分别记录 GPU 主线程及协调线程的 wall/thread CPU 时间，嵌套阶段扣除子段。线程 wall 含调度等待，累计时间不作为整局墙钟百分比。
+训练台启动的子进程默认使用 `HAOJIE_PROFILE=sample`，每个 Rust 工作线程每 17 次推进计时一次，完整保留该次推进的嵌套阶段，不采工作线程等待和控制段。选择只依赖线程内计数，不使用对局或搜索随机流。`HAOJIE_PROFILE=1` 记录全部 Rust 阶段，含控制与等待。`HAOJIE_PROFILE=0` 关闭剖析。直接运行命令行时默认关闭。
+
+Rust 线程本地计数器记录阶段调用数、包含/排除子段的 wall 纳秒，Windows 另记录 QueryThreadCycleTime CPU 周期。Python 分别记录 GPU 主线程及协调线程的 wall/thread CPU 时间，嵌套阶段扣除子段。线程 wall 含调度等待，累计时间不作为整局墙钟百分比。原始累计值保留在 `status.json` 的 `profile_native`、`profile_gpu` 和 `profile_coordinator`。区间日志见[训练台运行时剖析](TRAINING-WEB.md#运行时剖析)。
 
 CUDA Events 对状态前向每 32 批、训练每 8 批抽样，只 query 已完成事件，不增加逐段 synchronize。流区间可能含主机提交间隙，按 stream_elapsed_seconds 单列。原生诊断另含出队原因、锁/条件变量等待、队列年龄和批量。GPU 记录实际实体、记录和关系对数。`compute` 仅按已交付根估计前向负载，`inference_queue_requests` 还包含在途根已发出的请求。
 

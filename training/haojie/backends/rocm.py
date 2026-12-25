@@ -16,7 +16,16 @@ def sample_gpu():
     cards = list(Path("/sys/class/drm").glob("card[0-9]*/device/gpu_busy_percent"))
     if len(cards) == 1:
         used = cards[0].with_name("mem_info_vram_used")
-        return dict(gpu=float(cards[0].read_text()), vram=int(used.read_text()) / 1024**3)
+        sample = dict(gpu=float(cards[0].read_text()), vram=int(used.read_text()) / 1024**3)
+        # 容器可能只挂载利用率节点。功率读数缺失时保留原始采样。
+        for hwmon in (cards[0].parent / "hwmon").glob("hwmon*"):
+            for sensor in ("power1_average", "power1_input"):
+                try:
+                    sample["gpu_watts"] = int((hwmon / sensor).read_text()) / 1e6
+                    return sample
+                except (OSError, ValueError):
+                    continue
+        return sample
     result = subprocess.run(
         ["rocm-smi", "-d", "0", "--showuse", "--showmeminfo", "vram", "--json"],
         capture_output=True, text=True, timeout=3, check=True,

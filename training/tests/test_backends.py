@@ -110,8 +110,15 @@ class BackendTests(unittest.TestCase):
             busy = Path(root) / "gpu_busy_percent"
             busy.write_text("64\n")
             busy.with_name("mem_info_vram_used").write_text(str(5 << 30))
-            with patch.object(Path, "glob", return_value=[busy]):
+            hwmon = busy.parent / "hwmon" / "hwmon0"
+            hwmon.mkdir(parents=True)
+            with patch.object(rocm, "Path", return_value=SimpleNamespace(glob=lambda _: [busy])):
                 self.assertEqual(rocm.sample_gpu(), dict(gpu=64, vram=5))
+                (hwmon / "power1_input").write_text("321500000")
+                (hwmon / "power1_average").write_text("unavailable")
+                self.assertEqual(rocm.sample_gpu()["gpu_watts"], 321.5)
+                (hwmon / "power1_average").write_text("300000000")
+                self.assertEqual(rocm.sample_gpu()["gpu_watts"], 300)
 
     def test_container_quota_is_shared_by_presets_and_memory_guard(self):
         with (

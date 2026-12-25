@@ -60,6 +60,7 @@ const history = Array.from({ length: 120 }, (_, i) => ({
   sps: 12 + Math.sin(i * 0.13) * 2 + Math.sin(i * 2) * 3,
   cpu: 48 + Math.sin(i * 0.2) * 10,
   gpu: 65 + Math.sin(i * 0.15) * 18,
+  gpu_watts: 312,
   ram: 2.3 + i * 0.003,
   private: 4.1 + i * 0.005,
   vram: 2.6 + Math.sin(i * 0.05) * 0.1,
@@ -74,6 +75,22 @@ let state = {
   config: schema.defaults,
   stats: {
     device_load: deviceLoad,
+    runtime_profile: {
+      interval: {
+        time: now,
+        seconds: 30,
+        backend: 'rocm',
+        graph_mode: 'hip-graph',
+        rust_every: 17,
+        batch: { published: { batches: 20, requests: 800 } },
+        graph: { batches: 20, reuse: 19, bucket_pairs: 100, real_pairs: 35 },
+        rust: { decoder: { count: 1250, ms: 250 }, worker_wait: { count: 1, ms: 2000 } },
+        host: { 'inference.wait_ready': { count: 10, ms: 150 } },
+        stream: { 'training.backward': { count: 8, ms: 200 } },
+      },
+      events: [{ event: 'checkpoint', time: now, ms: 77, updates: 1800 }],
+      error: null,
+    },
     updates: 1840,
     memory: { private: 4.7 * 1024 ** 3, commit_free: 16.25 * 1024 ** 3 },
     compute: {
@@ -329,6 +346,7 @@ try {
   );
   assert.match(await page.getByLabel('核心运行指标').innerText(), /开局 100 · 分叉 28 · 截断 16/);
   assert.match(await page.getByLabel('核心运行指标').innerText(), /本次有效 9\.6\/秒 · 80\.5%/);
+  assert.match(await page.getByLabel('核心运行指标').innerText(), /GPU 312 W/);
   assert.match(await page.locator('.chart-panel').last().innerText(), /系统可提交余量 16\.25 GiB/);
   assert.equal(await page.getByRole('button', { name: /私有提交/ }).count(), 1);
   const curriculumBox = await page.getByLabel('训练阶段').boundingBox();
@@ -357,6 +375,23 @@ try {
   const valuesTable = page.getByRole('table', { name: '价值损失与梯度范数' });
   const cells = (table, name) =>
     table.getByRole('row', { name }).getByRole('cell').allTextContents();
+  const profile = page.locator('summary').filter({ hasText: '运行时剖析' });
+  await profile.click();
+  const phases = page.getByRole('table', { name: '运行时阶段耗时' });
+  assert.deepEqual(await cells(phases, /动作解码/), ['1,250', '250', '0.2']);
+  assert.deepEqual(await cells(phases, /反向与梯度复制/), ['8', '200', '25']);
+  assert.equal(await phases.getByText(/worker_wait/).count(), 0);
+  assert.match(await page.getByRole('table', { name: '最近发布与保存' }).innerText(), /自动保存/);
+  if (screenshotDir) {
+    await mkdir(screenshotDir, { recursive: true });
+    await page
+      .locator('details')
+      .filter({ has: profile })
+      .screenshot({
+        path: join(screenshotDir, 'fixture-profile.png'),
+      });
+  }
+  await profile.click();
   assert.match(await learning.innerText(), /最近 10 步 · 裁剪 20%/);
   assert.equal(await counts.count(), 0);
   await learning.focus();
