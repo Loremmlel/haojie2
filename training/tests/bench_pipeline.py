@@ -725,6 +725,7 @@ def sample(directory, backend):
 
     if process is not None:
         threading.Thread(target=read_gpu, daemon=True).start()
+    memory_pending = os.name == "nt" and backend in ("cuda", "xpu")
     memory_process = None
     memory_output = queue.Queue()
 
@@ -759,10 +760,15 @@ def sample(directory, backend):
             while not memory_output.empty():
                 memory_counters = memory_output.get()
             state = read_json(directory / "monitor.json")
-            if backend == "cuda" and os.name == "nt" and state["full_at"] and memory_process is None:
-                # CUDA 初始化后才枚举计数器，避免遗漏新出现的训练 PID 实例。
-                memory_process = start_windows_gpu_memory()
-                threading.Thread(target=read_gpu_memory, daemon=True).start()
+            if memory_pending and state["full_at"]:
+                # 设备初始化后再枚举 PID。缺少 PowerShell 或性能计数器不应中断其他采样。
+                memory_pending = False
+                try:
+                    memory_process = start_windows_gpu_memory()
+                except OSError:
+                    pass
+                if memory_process is not None:
+                    threading.Thread(target=read_gpu_memory, daemon=True).start()
             roles = [read_json(p) for p in (directory / "roles").glob("*.json")]
             processes = {}
             rss = 0

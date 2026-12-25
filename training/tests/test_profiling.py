@@ -32,14 +32,30 @@ class ProfilingTests(unittest.TestCase):
                 )
                 with (
                     patch.object(driver, "sample_gpu", return_value={"gpu": 0, metric: 42}),
+                    patch.object(bench_pipeline, "start_windows_gpu_memory", side_effect=OSError) as start,
                     patch.object(bench_pipeline.time, "sleep", lambda _: (directory / "STOP-MONITOR").touch()),
                 ):
                     bench_pipeline.sample(directory, driver.NAME)
+                self.assertEqual(start.call_count, int(os.name == "nt" and driver is xpu))
                 data = json.loads((directory / "utilization.json").read_text())
                 self.assertEqual(data["steady_samples"], 1)
                 self.assertEqual(data["gpu"]["active_percent"]["mean"], 0)
                 self.assertEqual(data["gpu"]["memory_active_percent"], bench_pipeline.summarize([busy]))
                 self.assertEqual(data["gpu"]["memory_bandwidth_percent"], bench_pipeline.summarize([bandwidth]))
+
+    def test_windows_gpu_memory_only_sums_training_pids_and_preserves_missing_counters(self):
+        from training.tests.bench_pipeline import process_gpu_memory
+
+        counters = [
+            {"InstanceName": "pid_71_luid_a", "Path": r"\Shared Usage", "CookedValue": 30},
+            {"InstanceName": "pid_71_luid_b", "Path": r"\shared usage", "CookedValue": 40},
+            {"InstanceName": "pid_71_luid_a", "Path": r"\Dedicated Usage", "CookedValue": 0},
+            {"InstanceName": "pid_712_luid_a", "Path": r"\Shared Usage", "CookedValue": 12},
+        ]
+        result = process_gpu_memory(counters, {71})
+        self.assertEqual((result["shared_bytes"], result["dedicated_bytes"]), (70, 0))
+        self.assertIsNone(process_gpu_memory(counters, {712})["dedicated_bytes"])
+        self.assertIsNone(process_gpu_memory(None, {71}))
 
     def test_batch_costs_use_request_wait_and_separately_sampled_streams(self):
         with tempfile.TemporaryDirectory() as tmp:

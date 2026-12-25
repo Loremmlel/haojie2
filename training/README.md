@@ -205,7 +205,7 @@ training/.venv/Scripts/python.exe -B -m training.tests.probe_calibration --direc
 
 ### 流水线基准
 
-工程回归与流水线基准使用正式库。
+工程回归与流水线基准使用正式库。Windows 下的 CUDA 和 XPU 基准会在设备初始化后，用 PowerShell 7 读取训练进程的共享和专用 GPU 内存。查看 `utilization.json` 的 `windows_gpu_memory`，只累加本次训练的进程实例。驱动没有计数器时保留空值。共享内存可能与进程驻留内存重叠，不能直接相加。
 
 ```powershell
 npm run native:test
