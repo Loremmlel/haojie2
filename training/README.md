@@ -95,6 +95,8 @@ training/.venv/Scripts/python.exe -B -m training.haojie run --directory artifact
 
 `evaluate` 和 `training.tests.bench_pipeline` 也接受 `--device xpu`。训练台可在停止后切换续训设备，跨厂商使用同一控制台时保留 `--backend auto`。XPU 用 Eager、异步推理流与融合 AdamW，沿用 BF16 主干和 FP32 主权重、动量及损失。检查点分开保存 `xpu_rng` 和 `cuda_rng`，旧检查点缺少 XPU 随机状态时按原种子初始化。跨设备不承诺浮点结果逐位相同。
 
+XPU 推理打包时用已量化的公开实体行计算存活、手牌掩码和棋盘坐标，和原始输入共用一次上传。纯价值批省略坐标计算。CPU、CUDA、ROCm 与训练前向仍在原设备使用同一组公式。比较剖析结果时，主机上的计算记在 `inference.state.native_pack`。
+
 启动时检查 XPU 可用性和实际 BF16 矩阵乘法。驱动未报告原生支持时标为 `bf16_mode=compatible`，不自动套用硬件预设。BF16 不可用时直接报错。可选安装 `pyzes` 以读取驱动提供的利用率、瓦数和显存。缺测显示空值，核显无独立显存读数时另标进程张量占用。
 
 ## 运行与恢复

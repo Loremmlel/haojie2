@@ -160,7 +160,8 @@ class ModelTests(unittest.TestCase):
                     first.score(*inputs, opts)
 
     def test_board_coordinates_and_relative_axes(self):
-        from training.haojie.local_policy import board_coordinates, relative_index
+        from training.haojie.entity_features import board_coordinates
+        from training.haojie.local_policy import relative_index
 
         states = torch.zeros(1, 9, 128, dtype=torch.bfloat16)
         roles = torch.zeros(1, 9, 3, dtype=torch.long)
@@ -866,7 +867,9 @@ class ModelTests(unittest.TestCase):
         batch = collate_options([options, options], "cpu")
         self.assertEqual(batch[3][:, 0].tolist(), [2, 2, 10, 10])
 
+    @torch.inference_mode()
     def test_native_packing_equals_python(self):
+        from training.haojie.entity_features import board_coordinates, value_masks
         from training.tests.probe_defense import public_board
 
         cfg = Config(workers=1, games_per_worker=2)
@@ -874,6 +877,9 @@ class ModelTests(unittest.TestCase):
         packer = PackedInputs(torch.device("cpu"), 2)
         gpu = PackedInputs(torch.device("cuda"), 2) if torch.cuda.is_available() else None
         head = FrozenHead(6, net.policy_weights())
+        device = torch.device("xpu" if hasattr(torch, "xpu") and torch.xpu.is_available() else "cpu")
+        prepared = PackedInputs(device, 2)
+        net.to(device)
         view = public_board(1, [1], [(1, 9, 2, 3, {"attacked": ["u1"]}), (2, 1, 4, 3, {})])
         view["siphons"] = [dict(id="s", sourceId="u0", owner=1, fromId="u1", toId="base-1")]
         with NativePool(cfg) as pool:
@@ -909,6 +915,22 @@ class ModelTests(unittest.TestCase):
                         strict=True,
                     ):
                         torch.testing.assert_close(x, y, atol=0, rtol=0)
+                    # 同槽先填纯价值批，再填策略批。两者都要与设备上独立计算的结果逐位相同。
+                    tensors, board = prepared.pack_with_board(batch, spatial=False)
+                    torch.testing.assert_close(
+                        net.evaluate_values(*tensors, board=board),
+                        net.evaluate_values(*tensors),
+                        atol=0, rtol=0,
+                    )
+                    if device.type == "xpu":
+                        torch.xpu.synchronize()
+                    inputs, board = prepared.pack_with_board(batch, spatial=True)
+                    states_in, ids, mask = inputs[0], inputs[5], inputs[1]
+                    expected = (*value_masks(states_in, ids, mask), board_coordinates(states_in, ids, mask))
+                    torch.testing.assert_close(tuple(board), expected, atol=0, rtol=0)
+                    torch.testing.assert_close(
+                        net.evaluate(*inputs, board=board), net.evaluate(*inputs), atol=0, rtol=0
+                    )
                     with self.assertRaisesRegex(ValueError, "版本"):
                         batch.reply(
                             np.zeros(batch.shape, np.float32),

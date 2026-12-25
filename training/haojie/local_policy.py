@@ -6,18 +6,6 @@ from torch import nn
 from .native import ACTION_FEATURES, KIND_COUNT
 
 
-def board_coordinates(states, ids, mask):
-    # 状态行的坐标为 log1p(x)/8。第一座基地始终属于观察方。
-    base = ids[..., 0] == 1
-    unit = (ids[..., 0] == 2) & (states[..., 4] == 0) & (states[..., 14] > 0)
-    xy = (states[..., 12:14].float().clamp(0, 0.5) * 8).expm1().round()
-    bases = torch.stack((torch.full_like(states[..., 8], 5), torch.where(states[..., 8] > 1.5 / 256, 13., 1.)), -1)
-    xy = torch.where(base[..., None], bases.float(), xy)
-    # 仅在传输中以负纵坐标标记中立占位。取位移时还原绝对坐标。
-    xy[..., 1] = torch.where(unit & (states[..., 2] == 0), -xy[..., 1], xy[..., 1])
-    return torch.where(((base | unit) & mask)[..., None], xy, 0).to(states.dtype)
-
-
 class LocalPolicy(nn.Module):
     def __init__(self, width):
         super().__init__()

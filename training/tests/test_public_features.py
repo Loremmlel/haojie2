@@ -5,7 +5,7 @@ import unittest
 import numpy as np
 import torch
 
-from training.haojie.local_policy import board_coordinates
+from training.haojie.entity_features import board_coordinates
 from training.haojie.model import Network, collate_states, collate_options
 from training.haojie.native import Environment
 from training.tests.helpers import legacy_inputs, tiny_config

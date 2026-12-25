@@ -9,7 +9,8 @@ from torch import nn
 from torch.nn import functional as F
 
 from .backends.pytorch import device_for_bf16
-from .local_policy import LocalPolicy, board_coordinates
+from .entity_features import board_coordinates, value_masks
+from .local_policy import LocalPolicy
 from .native import (
     STATE_WIDTH, ACTION_FEATURES, ACTION_IDS, ROLE_COUNT, KIND_COUNT,
     check_state_indices, kind_attributes, POLICY_WIDTH, RELATION_WIDTH,
@@ -240,6 +241,7 @@ class EntityWDLNetwork(nn.Module):
         relations,
         *,
         auxiliary=True,
+        board=None,
     ):
         kinds = self.kinds.weight + self.attributes(self.kind_table)
         x = self.embed(states, state_ids, kinds)
@@ -259,7 +261,7 @@ class EntityWDLNetwork(nn.Module):
         for block, layer_bias in zip(self.blocks, bias.unbind()):
             x = block(x, layer_bias)
         x = self.norm(x)
-        pooled = self.value_features(x, states, mask, state_ids)
+        pooled = self.value_features(x, states, mask, state_ids, board=board)
         return (x, local), self.value(pooled), self.auxiliary(x[:, 0]) if auxiliary else None
 
     def pool_records(self, x, local, record_mask, owners, record_ids):
@@ -283,15 +285,11 @@ class EntityWDLNetwork(nn.Module):
         pooled = (torch.bmm(weights, local) / counts).unflatten(1, (2, n))
         return x + pooled[:, 0] + pooled[:, 1]
 
-    def value_features(self, x, states, mask, state_ids):
-        live = (
-            mask
-            & (state_ids[..., 0] == 2)
-            & (states[..., 2] != 0)
-            & (states[..., 4] == 0)
-            & (states[..., 14] > 0)
-        )
-        hands = mask & (state_ids[..., 0] == 3)
+    def value_features(self, x, states, mask, state_ids, *, board=None):
+        if board is None:
+            live, hands = value_masks(states, state_ids, mask)
+        else:
+            live, hands = board.live, board.hands
         # 无存活单位时用有限下界，掩码清零后读出全零向量。多头按通道分片聚合，保持 4d 读出宽度。
         b, n, d = x.shape
         heads = self.config.value_heads
@@ -303,22 +301,22 @@ class EntityWDLNetwork(nn.Module):
         ).sum(1).reshape(b, d)
         return torch.cat((x[:, 0], masked_mean(x, live), masked_mean(x, hands), focused), -1)
 
-    def evaluate(self, *inputs):
-        context, logits, _ = self.encode(*inputs, auxiliary=False)
+    def evaluate(self, *inputs, board=None):
+        context, logits, _ = self.encode(*inputs, auxiliary=False, board=board)
         probabilities = logits.float().softmax(-1)
         return (
-            self.policy_context(context, inputs),
+            self.policy_context(context, inputs, board=board),
             probabilities[:, 0] - probabilities[:, 2],
             probabilities,
         )
 
-    def evaluate_values(self, *inputs):
+    def evaluate_values(self, *inputs, board=None):
         """全边界叶节点只计算 WDL 与期望价值，跳过策略上下文投影。"""
-        _, logits, _ = self.encode(*inputs, auxiliary=False)
+        _, logits, _ = self.encode(*inputs, auxiliary=False, board=board)
         probabilities = logits.float().softmax(-1)
         return probabilities[:, 0] - probabilities[:, 2], probabilities
 
-    def policy_context(self, context, inputs, *, spatial=True):
+    def policy_context(self, context, inputs, *, spatial=True, board=None):
         x, records = context
         extra = self.local_policy
         # 复用主干牌种嵌入，区分站在同一位置的不同单位。全局槽与基地不加牌种。
@@ -327,8 +325,8 @@ class EntityWDLNetwork(nn.Module):
         parts = [self.projection(x), extra.condition(mixed)]
         if spatial:
             # 限制局部键值的幅度，避免空间分支在小样本上压过来源与全局信息。
-            parts.extend((extra.kv(mixed).tanh() * 0.25,
-                          board_coordinates(inputs[0], inputs[5], inputs[1])))
+            xy = board.xy if board is not None else board_coordinates(inputs[0], inputs[5], inputs[1])
+            parts.extend((extra.kv(mixed).tanh() * 0.25, xy))
         return torch.cat(parts, -1), self.projection(records)
 
     @torch.no_grad()

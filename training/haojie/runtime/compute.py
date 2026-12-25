@@ -286,8 +286,13 @@ class Inference:
                 self.device, self.config.inference_batch, slots=slots
             )
             self.outputs = [None] * slots
+        values_only = d.boundaries == b and hasattr(batch, "reply_values")
+        board = None
         with self.profile.stage("inference.state.native_pack"):
-            tensors = self.packed_inputs.pack(batch, compact=self.graphs_enabled)
+            if self.device.type == "xpu" and not self.graphs_enabled:
+                tensors, board = self.packed_inputs.pack_with_board(batch, spatial=not values_only)
+            else:
+                tensors = self.packed_inputs.pack(batch, compact=self.graphs_enabled)
         self.profile.observe("state.batch", b)
         self.profile.observe("state.elements", d.entities)
         self.profile.observe("state.records", d.records)
@@ -372,7 +377,6 @@ class Inference:
                         if not self.fallback_graph(error, graphs):
                             raise
             graphed = result is not None
-            values_only = d.boundaries == b and hasattr(batch, "reply_values")
             if graphed:
                 graphs.stats.add_shape(
                     real_entities=d.entities, real_records=d.records, real_pairs=d.pairs
@@ -380,10 +384,10 @@ class Inference:
                 (entities, records), values, wdl = result
             elif values_only:
                 entities = records = None
-                values, wdl = model.evaluate_values(*PackedInputs.expand(tensors))
+                values, wdl = model.evaluate_values(*PackedInputs.expand(tensors), board=board)
             else:
                 (entities, records), values, wdl = model.evaluate(
-                    *PackedInputs.expand(tensors)
+                    *PackedInputs.expand(tensors), board=board
                 )
         with self.profile.stage("inference.state.return"):
             # 全边界叶节点批次只回传 [B, 4] 价值与 WDL，省去无用的策略上下文 D2H 拷贝。

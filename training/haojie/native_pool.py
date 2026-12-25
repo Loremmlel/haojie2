@@ -125,25 +125,39 @@ class PackedInputs:
         return tensors[:7] + (out,)
 
     def pack(self, batch, *, compact=False):
-        tensors = self._pack(batch)
-        links = batch.desc.links
-        rows = tensors[:8] + (tensors[8][:links], tensors[9][:links])
+        rows, _ = self._pack(batch)
         return rows if compact else self.expand(rows)
 
-    def _pack(self, batch):
-        import torch
+    def pack_with_board(self, batch, *, spatial):
+        """在同一锁页槽尾部填写前向只读特征，沿用原来的一次 H2D。"""
+        rows, board = self._pack(batch, with_board=True, spatial=spatial)
+        return self.expand(rows), board
 
+    def _pack(self, batch, *, with_board=False, spatial=True):
         b, d, slot = batch.count, batch.desc, batch.slot
-        n, m = d.n, d.m
         links = 1 << max(0, d.links - 1).bit_length() if d.links else 0
-        key = b, n, m, links
+        key = b, d.n, d.m, links, with_board
         pool = batch.owner()
         cached = self.views[slot].get(key)
-        if cached is not None:
-            host, buffers, device, tensors = cached
-            pool.check(pool.lib.hc_pool_pack(pool.handle, slot, buffers, len(buffers)))
-            device.copy_(host, non_blocking=True)
-            return tensors
+        if cached is None:
+            cached = self._allocate(slot, key)
+            if self.pinned:
+                if len(self.views[slot]) >= 512:
+                    self.views[slot].pop(next(iter(self.views[slot])))
+                self.views[slot][key] = cached
+        host, buffers, device, tensors, source, board = cached
+        pool.check(pool.lib.hc_pool_pack(pool.handle, slot, buffers, len(buffers)))
+        if source is not None:
+            states, ids, mask, features = source
+            features.fill(states, ids, mask, spatial=spatial)
+        device.copy_(host, non_blocking=self.pinned)
+        rows = tensors[:8] + (tensors[8][:d.links], tensors[9][:d.links])
+        return rows, board
+
+    def _allocate(self, slot, key):
+        import torch
+
+        b, n, m, links, with_board = key
         if key not in self.layout:
             bf, mask, ids = torch.bfloat16, torch.bool, torch.long
             layout = (
@@ -158,14 +172,17 @@ class PackedInputs:
                 (ids, (links,)),
                 (bf, (links, RELATION_WIDTH - 8)),
             )
+            native_count = len(layout)
+            if with_board:
+                layout += ((mask, (b, n)), (mask, (b, n)), (bf, (b, n, 2)))
             size, spans = 0, []
             for dtype, shape in layout:
                 count = math.prod(shape)
                 start = (size + 7) // 8 * 8
                 size = start + count * dtype.itemsize
                 spans.append((start, size, dtype, shape, count))
-            self.layout[key] = size, spans
-        size, spans = self.layout[key]
+            self.layout[key] = size, spans, native_count
+        size, spans, native_count = self.layout[key]
         if self.host[slot].numel() < size:
             self.views[slot].clear()
             self.host[slot] = torch.zeros(
@@ -173,28 +190,34 @@ class PackedInputs:
             )
         host = self.host[slot][:size]
         addr = host.data_ptr()
-        buffers = (Buffer * len(spans))(
-            *(Buffer(addr + lo, count) for lo, _, _, _, count in spans)
+        buffers = (Buffer * native_count)(
+            *(Buffer(addr + lo, count) for lo, _, _, _, count in spans[:native_count])
         )
-        pool.check(pool.lib.hc_pool_pack(pool.handle, slot, buffers, len(buffers)))
         if self.pinned:
             # 设备缓冲与锁页区共用双波槽的借用期，换大缓冲后旧地址的视图一并失效。
             buf = self.device_slots[slot]
             if buf is None or buf.numel() < size:
                 buf = self.device_slots[slot] = torch.empty_like(self.host[slot], device=self.device)
             device = buf[:size]
-            device.copy_(host, non_blocking=True)
         else:
-            device = host.clone()
-        tensors = tuple(
-            device[lo:hi].view(dtype).reshape(shape)
-            for lo, hi, dtype, shape, _ in spans
-        )
-        if self.pinned:
-            if len(self.views[slot]) >= 512:
-                self.views[slot].pop(next(iter(self.views[slot])))
-            self.views[slot][key] = host, buffers, device, tensors
-        return tensors
+            device = torch.empty_like(host)
+
+        def view(storage, span):
+            lo, hi, dtype, shape, _ = span
+            return storage[lo:hi].view(dtype).reshape(shape)
+
+        tensors = tuple(view(device, span) for span in spans[:native_count])
+        source = board = None
+        if with_board:
+            from .entity_features import BoardFeatures
+
+            extra = spans[native_count:]
+            source = (
+                view(host, spans[0]), view(host, spans[5]), view(host, spans[1]),
+                BoardFeatures(*(view(host, span) for span in extra)),
+            )
+            board = BoardFeatures(*(view(device, span) for span in extra))
+        return host, buffers, device, tensors, source, board
 
 
 class StateBatch:
