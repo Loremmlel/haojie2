@@ -1,13 +1,25 @@
 import { number, readSample, type Point } from './charts';
 
 type Stages = Record<string, { count: number; ms: number }>;
+type BatchStats = {
+  batches: number;
+  requests: number;
+  p50?: number;
+  p95?: number;
+  queue_ms?: number;
+  queue_share?: number;
+  timed_batches?: number;
+  device_ms?: number;
+  device_share?: number;
+};
 type Interval = {
   time: number;
   seconds: number;
   backend: string;
   graph_mode: string;
   rust_every: number;
-  batch: Record<string, { batches: number; requests: number }>;
+  inference_every?: number;
+  batch: Record<string, BatchStats>;
   graph: Record<string, number>;
   rust: Stages;
   host: Stages;
@@ -25,6 +37,7 @@ type Report = { interval: Interval | null; events: Event[]; error: string | null
 const clock = (time: number) =>
   new Date(time * 1000).toLocaleTimeString('zh-CN', { hour12: false });
 const ratio = (n: number, d: number) => (d ? number((100 * (n || 0)) / d) + '%' : '—');
+const share = (value?: number) => (value == null ? '—' : ratio(value, 1));
 const labels: Record<string, string> = {
   published: '当前版',
   frozen_small: '冻结小批',
@@ -71,7 +84,14 @@ export function RuntimeProfile({ data, points }: { data: Report; points: Point[]
   const { interval, events, error } = data;
   if (!interval) return null;
   const { batch, graph, rust, host, stream, seconds } = interval;
-  const requests = Object.values(batch).reduce((sum, row) => sum + row.requests, 0);
+  const sources = Object.entries(batch);
+  const batches = sources.reduce((sum, [, row]) => sum + (row.batches ?? 0), 0);
+  const requests = sources.reduce((sum, [, row]) => sum + (row.requests ?? 0), 0);
+  const queueMs = sources.every(([, row]) => row.queue_ms != null)
+    ? sources.reduce((sum, [, row]) => sum + (row.queue_ms ?? 0), 0)
+    : interval.inference_queue_seconds == null
+      ? null
+      : interval.inference_queue_seconds * 1000;
   const groups = [
     ['Rust', stages(rust, 5)],
     ['主机', stages(host, 4)],
@@ -92,31 +112,62 @@ export function RuntimeProfile({ data, points }: { data: Report; points: Point[]
       )}
       <p className="eval-foot">
         {interval.backend} · {clock(interval.time)} 前 {number(seconds)} 秒 · 平均排队{' '}
-        {number(requests ? ((interval.inference_queue_seconds ?? 0) * 1000) / requests : null, 2)}{' '}
-        ms
+        {number(requests && queueMs != null ? queueMs / requests : null, 2)} ms
       </p>
       {requests > 0 && (
         <div className="evaluation-table">
-          <table aria-label="区间推理批量">
+          <table className="batch-profile" aria-label="区间推理批量">
             <thead>
               <tr>
                 <th>请求来源</th>
                 <th>批次</th>
+                <th>请求</th>
                 <th>平均批量</th>
-                <th>请求占比</th>
+                <th>前向 ms</th>
+                <th>排队 ms</th>
               </tr>
             </thead>
             <tbody>
-              {Object.entries(batch).map(([name, row]) => (
+              {sources.map(([name, row]) => (
                 <tr key={name}>
-                  <th scope="row">{labels[name] ?? name}</th>
-                  <td>{number(row.batches, 0)}</td>
-                  <td>{number(row.requests / row.batches)}</td>
-                  <td>{ratio(row.requests, requests)}</td>
+                  <th scope="row">
+                    {labels[name] ?? name}
+                    <small>
+                      {row.timed_batches ? `计时 ${number(row.timed_batches, 0)} 批` : '未计时'}
+                    </small>
+                  </th>
+                  <td>
+                    {number(row.batches, 0)}
+                    <small>{ratio(row.batches, batches)}</small>
+                  </td>
+                  <td>
+                    {number(row.requests, 0)}
+                    <small>{ratio(row.requests, requests)}</small>
+                  </td>
+                  <td>
+                    {number(row.requests / row.batches)}
+                    <small>
+                      {number(row.p50)} / {number(row.p95)}
+                    </small>
+                  </td>
+                  <td>
+                    {number(row.device_ms, 2)}
+                    <small>{share(row.device_share)}</small>
+                  </td>
+                  <td>
+                    {number(row.queue_ms, 2)}
+                    <small>{share(row.queue_share)}</small>
+                  </td>
                 </tr>
               ))}
             </tbody>
           </table>
+          <p className="eval-foot">
+            平均批量下方为 P50 / P95。排队累计每个请求的等待。
+            {(interval.inference_every ?? 1) > 1
+              ? `每组每 ${interval.inference_every} 批计时一次，前向显示实测和，耗时占比按各组批数估算。`
+              : '前向统计已完成的设备流计时。'}
+          </p>
         </div>
       )}
       {graph.batches > 0 && (

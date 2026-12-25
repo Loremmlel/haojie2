@@ -670,6 +670,13 @@
 .learning-details .evaluation-table {
   margin-top: 6px;
 }
+.batch-profile small {
+  display: block;
+  margin-top: 2px;
+  font-size: 10px;
+  font-weight: 400;
+  color: var(--text-secondary);
+}
 .learning-details tr > :not(:first-child) {
   text-align: right;
 }

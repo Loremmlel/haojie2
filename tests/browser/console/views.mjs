@@ -82,7 +82,31 @@ let state = {
         backend: 'rocm',
         graph_mode: 'hip-graph',
         rust_every: 17,
-        batch: { published: { batches: 20, requests: 800 } },
+        inference_every: 32,
+        batch: {
+          published: {
+            batches: 20,
+            requests: 800,
+            p50: 32,
+            p95: 64,
+            timed_batches: 1,
+            device_ms: 3.854,
+            device_share: 0.925,
+            queue_ms: 1440,
+            queue_share: 0.96,
+          },
+          frozen_small: {
+            batches: 5,
+            requests: 10,
+            p50: 2,
+            p95: 3,
+            timed_batches: 1,
+            device_ms: 1.25,
+            device_share: 0.075,
+            queue_ms: 60,
+            queue_share: 0.04,
+          },
+        },
         graph: { batches: 20, reuse: 19, bucket_pairs: 100, real_pairs: 35 },
         rust: { decoder: { count: 1250, ms: 250 }, worker_wait: { count: 1, ms: 2000 } },
         host: { 'inference.wait_ready': { count: 10, ms: 150 } },
@@ -377,6 +401,12 @@ try {
     table.getByRole('row', { name }).getByRole('cell').allTextContents();
   const profile = page.locator('summary').filter({ hasText: '运行时剖析' });
   await profile.click();
+  const batches = page.getByRole('table', { name: '区间推理批量' });
+  const frozen = batches.getByRole('row', { name: /冻结小批/ });
+  assert.match(await frozen.innerText(), /计时 1 批\s+5\s+20%\s+10\s+1\.2%/);
+  assert.match(await frozen.innerText(), /2 \/ 3\s+1\.25\s+7\.5%\s+60\s+4%/);
+  assert.match(await batches.getByRole('row', { name: /当前版/ }).innerText(), /32 \/ 64/);
+  assert.match(await profile.locator('..').innerText(), /平均排队 1\.85 ms/);
   const phases = page.getByRole('table', { name: '运行时阶段耗时' });
   assert.deepEqual(await cells(phases, /动作解码/), ['1,250', '250', '0.2']);
   assert.deepEqual(await cells(phases, /反向与梯度复制/), ['8', '200', '25']);
