@@ -72,6 +72,7 @@ pub fn from_request(mut request: Value) -> Result<Catalog, String> {
     }
     Ok(Catalog {
         numbers: std::array::from_fn(|i| entries.get(&i.to_string()).cloned()),
+        named: std::array::from_fn(|i| entries.get(model::CatalogKind::NAMES[i]).cloned()),
         entries,
         combat,
         traits,
@@ -84,6 +85,21 @@ pub fn from_request(mut request: Value) -> Result<Catalog, String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn catalog_indices_match_the_loaded_rules_and_keep_extensions() {
+        let mut request: Value = serde_json::from_slice(RULES).unwrap();
+        let mut extra = request["catalog"][0].clone();
+        extra["id"] = json!("custom-kind");
+        request["catalog"].as_array_mut().unwrap().push(extra);
+        let catalog = from_request(request).unwrap();
+        for (key, entry) in &catalog.entries {
+            assert_eq!(entry.id.key_ref(), key.as_str());
+            assert!(std::ptr::eq(catalog.by_kind(&entry.id), entry.as_ref()));
+        }
+        let unknown = model::Kind::Text("missing-kind".into());
+        assert!(catalog.get_kind(&unknown).is_none());
+    }
 
     #[test]
     fn combat_rules_preserve_loaded_numbers_and_reject_missing_fields() {

@@ -6,7 +6,7 @@ use std::ops::{Deref, DerefMut};
 use std::rc::Rc;
 
 mod symbols;
-pub use symbols::{EffectKind, KindText, Phase, UnitMode};
+pub use symbols::{CatalogKind, EffectKind, KindText, Phase, UnitMode};
 mod records;
 pub use records::{
     Aura, Card, DamageRecord, Hazard, IceMark, List, ShrineChoice, ShrineDraft, Siphon, SummonOffer,
@@ -102,6 +102,7 @@ pub struct Definition {
 pub struct Catalog {
     pub entries: BTreeMap<String, Rc<Definition>>,
     pub numbers: [Option<Rc<Definition>>; 32],
+    pub named: [Option<Rc<Definition>>; CatalogKind::NAMES.len()],
     pub combat: crate::catalog::CombatRules,
     pub traits: crate::traits::TraitRules,
     pub pools: BTreeMap<String, Vec<Kind>>,
@@ -114,7 +115,7 @@ impl Deref for Catalog {
     }
 }
 impl Catalog {
-    /// 普通编号直接索引；文本编号借用查找，不再为每次属性查询生成 String。
+    /// 规则包内的数字和已登记名称均可直接索引，扩展编号仍按旧档的文本查询。
     pub fn by_kind(&self, k: &Kind) -> &Definition {
         self.get_kind(k).expect("规则包编号")
     }
@@ -123,6 +124,7 @@ impl Catalog {
             Kind::Number(n) if *n >= 0 && (*n as usize) < self.numbers.len() => {
                 self.numbers[*n as usize].as_deref()
             }
+            Kind::Text(KindText::Catalog(kind)) => self.named[*kind as usize].as_deref(),
             Kind::Text(s) => self.entries.get(s.as_ref()).map(Rc::as_ref),
             _ => self.entries.get(&k.key()).map(Rc::as_ref),
         }
