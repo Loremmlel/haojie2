@@ -10,6 +10,12 @@ type Id = Option<Rc<str>>;
 type SkillKey = (Id, Option<Kind>);
 type ChargeKey = (Id, Option<Kind>, Option<String>);
 
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum AttackGoal {
+    Preview,
+    Legality,
+}
+
 #[derive(Default)]
 pub struct Queries {
     pub attacks: geometry::AttackQuery,
@@ -114,51 +120,42 @@ impl Queries {
             .map_err(Clone::clone)
     }
 
-    /// 非穿透普通攻击通过 prepare_inspection 后不会再触发规则拒绝，可直接判定合法性。
-    pub(crate) fn attack_legal(
+    /// 两种查询共享攻击资格、模式投影与路径。可能穿透的攻击仍需检查后续规则拒绝。
+    pub(crate) fn inspect_attack(
         &mut self,
         s: &State,
-        actor: usize,
         c: &Command,
         catalog: &Catalog,
-    ) -> Result<Option<bool>, String> {
-        if !crate::options::permitted_command(s, actor, c) {
-            return Ok(Some(false));
-        }
-        match self.stage(s, c, catalog) {
-            Ok(()) => {}
-            Err(Failure::Invalid(_) | Failure::InvalidOwned(_)) => return Ok(Some(false)),
-            Err(Failure::Uncertain) => return Ok(None),
-            Err(Failure::Unsupported(r)) => {
-                return Err(format!("unsupported rule inspection: {r}"));
-            }
-        }
+        goal: AttackGoal,
+    ) -> Result<(), Failure> {
+        self.stage(s, c, catalog)?;
         let raw_attributes = &mut self.attributes;
         let attacks = &mut self.attacks;
-        let (u, attributes) = match self.attackers.entry(c.unit_id.clone()).or_insert_with(|| {
-            combat::projected_attacker(s, c, catalog, |raw| {
-                Rc::clone(raw_attributes.entry(raw as *const Unit).or_insert_with(|| {
-                    Rc::new(crate::stats::stats_with_attacks(s, raw, catalog, attacks))
-                }))
+        let (u, attributes) = self
+            .attackers
+            .entry(c.unit_id.clone())
+            .or_insert_with(|| {
+                combat::projected_attacker(s, c, catalog, |raw| {
+                    Rc::clone(raw_attributes.entry(raw as *const Unit).or_insert_with(|| {
+                        Rc::new(crate::stats::stats_with_attacks(s, raw, catalog, attacks))
+                    }))
+                })
             })
-        }) {
-            Ok(pair) => pair,
-            Err(Failure::Invalid(_) | Failure::InvalidOwned(_)) => return Ok(Some(false)),
-            Err(Failure::Uncertain) => return Ok(None),
-            Err(Failure::Unsupported(r)) => {
-                return Err(format!("unsupported rule inspection: {r}"));
-            }
-        };
+            .as_ref()
+            .map_err(Clone::clone)?;
         let deterministic_attacks = &self.deterministic_attacks;
-        match combat::prepare_inspection(s, c, u, catalog, &mut self.attacks, attributes, || {
+        let inspection = combat::prepare_inspection(s, c, u, catalog, attacks, attributes, || {
             *deterministic_attacks.get_or_init(|| combat::deterministic_attack_position(s))
-        }) {
-            Ok(None) => Ok(Some(true)),
-            Ok(Some(prepared)) if !prepared.can_pierce() && !u.piercing() => Ok(Some(true)),
-            Err(Failure::Invalid(_) | Failure::InvalidOwned(_)) => Ok(Some(false)),
-            Err(Failure::Uncertain) if !u.piercing() => Ok(Some(true)),
-            Ok(Some(_)) | Err(Failure::Uncertain) => Ok(None),
-            Err(Failure::Unsupported(r)) => Err(format!("unsupported rule inspection: {r}")),
+        });
+        let simple = goal == AttackGoal::Legality && !u.piercing();
+        match inspection {
+            Ok(None) => Ok(()),
+            Ok(Some(prepared)) if simple && !prepared.can_pierce() => Ok(()),
+            Err(Failure::Uncertain) if simple => Ok(()),
+            Err(error) => Err(error),
+            Ok(Some(prepared)) => {
+                combat::apply_prepared(s, c, catalog, true, Some(prepared)).map(|_| ())
+            }
         }
     }
 
@@ -212,6 +209,9 @@ impl Queries {
         )?))
     }
     pub fn inspect(&mut self, s: &State, c: &Command, catalog: &Catalog) -> Result<(), Failure> {
+        if c.kind == "attack" {
+            return self.inspect_attack(s, c, catalog, AttackGoal::Preview);
+        }
         self.stage(s, c, catalog)?;
         match c.kind.as_str() {
             "deploy" => {
@@ -258,44 +258,6 @@ impl Queries {
                 if crate::spells::prepare_inspection(s, c, catalog)? {
                     return Ok(());
                 }
-            }
-            "attack" => {
-                let raw_attributes = &mut self.attributes;
-                let attacks = &mut self.attacks;
-                let (u, attributes) =
-                    self.attackers
-                        .entry(c.unit_id.clone())
-                        .or_insert_with(|| {
-                            combat::projected_attacker(s, c, catalog, |raw| {
-                                Rc::clone(raw_attributes.entry(raw as *const Unit).or_insert_with(
-                                    || {
-                                        Rc::new(crate::stats::stats_with_attacks(
-                                            s, raw, catalog, attacks,
-                                        ))
-                                    },
-                                ))
-                            })
-                        })
-                        .as_ref()
-                        .map_err(Clone::clone)?;
-                // 同批预检复用模式选择原时点的属性；正式结算和连锁攻击仍按自身状态计算。
-                let Some(prepared) = combat::prepare_inspection(
-                    s,
-                    c,
-                    u,
-                    catalog,
-                    &mut self.attacks,
-                    attributes,
-                    || {
-                        *self
-                            .deterministic_attacks
-                            .get_or_init(|| combat::deterministic_attack_position(s))
-                    },
-                )?
-                else {
-                    return Ok(());
-                };
-                return combat::apply_prepared(s, c, catalog, true, Some(prepared)).map(|_| ());
             }
             "react" => {
                 if let Some(r) = s.pending.first().filter(|r| r.kind == "hut-spawn") {
@@ -403,6 +365,37 @@ mod tests {
                 let actual = queries.inspect(&s, &c, &catalog);
                 assert_eq!(format!("{actual:?}"), format!("{expected:?}"), "{id} {x:?}");
             }
+        }
+    }
+
+    #[test]
+    fn attack_legality_respects_permission_and_keeps_preview_random_boundaries() {
+        use crate::options;
+
+        for kind in ["1", "slayer", "9"] {
+            let (catalog, mut s) = play_state(19);
+            place_unit(&mut s, kind, 1, 3., 4., "source", &catalog);
+            place_unit(&mut s, "grave", 2, 3., 5., "front", &catalog);
+            place_unit(&mut s, "grave", 2, 3., 6., "rear", &catalog);
+            let mut attack = Command::new("attack");
+            attack.unit_id = Some("source".into());
+            let before = json!(s);
+            let mut q = Queries::default();
+            for name in ["front", "rear", "missing", "front"] {
+                attack.target_id = Some(name.into());
+                let denied = options::attack_legality(&s, 2, &attack, &catalog, &mut q).unwrap();
+                assert_eq!(denied, "invalid");
+                let legal = options::attack_legality(&s, 1, &attack, &catalog, &mut q).unwrap();
+                let status = options::inspect(&s, 1, &attack, &catalog, &mut q).unwrap();
+                assert_eq!(legal == "invalid", status == "invalid");
+                if kind == "1" && name == "front" {
+                    assert_eq!((legal, status), ("available", "uncertain"));
+                }
+                if kind == "slayer" {
+                    assert_eq!(legal, status);
+                }
+            }
+            assert_eq!(json!(s), before);
         }
     }
 

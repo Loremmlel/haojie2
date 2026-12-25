@@ -1,5 +1,5 @@
 //! 引擎命令说明，对应 TS commands/options；只表达规则资格与参数域。
-use crate::inspection::Queries;
+use crate::inspection::{AttackGoal, Queries};
 use crate::model::{AbilityUsage, Catalog, Command, Failure, Point, State, Unit, Winner};
 use crate::movement::{charge_kind, reserve};
 use crate::preparation::kind;
@@ -102,6 +102,20 @@ pub fn inspect(
         return Ok("invalid");
     }
     inspection_status(queries.inspect(s, c, catalog))
+}
+/// 仅用于确认攻击能否提交。需检查冲撞出口等后果时，调用方应使用完整预览。
+pub(crate) fn attack_legality(
+    s: &State,
+    actor: usize,
+    c: &Command,
+    catalog: &Catalog,
+    queries: &mut Queries,
+) -> Result<&'static str, String> {
+    debug_assert_eq!(c.kind.as_str(), "attack");
+    if !permitted_command(s, actor, c) {
+        return Ok("invalid");
+    }
+    inspection_status(queries.inspect_attack(s, c, catalog, AttackGoal::Legality))
 }
 fn inspection_status(result: Result<(), Failure>) -> Result<&'static str, String> {
     match result {

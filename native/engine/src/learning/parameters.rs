@@ -176,17 +176,16 @@ pub(super) fn legal(
     queries: &mut Queries,
 ) -> Result<bool, String> {
     let actor = crate::runtime::viewer(s);
-    if c.kind == "attack"
-        && !can_block_transit(s, c, catalog)
-        && let Some(result) = queries.attack_legal(s, actor, c, catalog)?
-    {
-        return Ok(result);
-    }
-    let status = options::inspect(s, actor, c, catalog, queries)?;
+    let check_exit = can_block_transit(s, c, catalog);
+    let status = if c.kind == "attack" && !check_exit {
+        options::attack_legality(s, actor, c, catalog, queries)?
+    } else {
+        options::inspect(s, actor, c, catalog, queries)?
+    };
     if status == "invalid" {
         return Ok(false);
     }
-    if can_block_transit(s, c, catalog) {
+    if check_exit {
         let mut result = crate::ai::distribution::Distribution::default();
         if !crate::ai::distribution::exact(s, c, 64, catalog, Some(&mut result))? {
             return Ok(false);
