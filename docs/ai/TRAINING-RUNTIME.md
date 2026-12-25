@@ -4,6 +4,8 @@
 
 Rust 工作线程各自拥有棋局、模拟 PCG64 与搜索树。默认 8×8 局，神经请求可挂起并让出线程。Python 设备执行器独占学习网络、FP32 主权重、AdamW 与冻结推理网络。协调线程管理内存回放、训练额度、归档和保存。独立评测通过同一设备队列提交工作。
 
+[搜索推进](../../native/engine/src/learning/search.rs)维护当前根的候选、选择和回传。[监督目标](../../native/engine/src/learning/search/supervision.rs)只读已评估的边和条件先验，按前缀首次出现的顺序归集质量、证败计数和到达概率。确定性胜招单独从合法路径生成标签。[正式样本交付](../../native/engine/src/learning/pool/records.rs)持有原生数组及其编码包，直至协调线程复制并确认。搜索不持有设备槽或回放文件。
+
 ## 执行后端
 
 训练调度器通过 [TrainingBackend 和 DeviceQueue](../../training/haojie/backends/__init__.py) 交接请求。默认的 [TorchExecution](../../training/haojie/runtime/gpu.py) 管理推理波、学习与评测流、设备事件和性能跟踪。模型数学、FP32 主权重、融合 AdamW、BF16 发布以及 Rust 策略头在两种 GPU 上共用。硬件档位只调并发与内存，不决定实际设备后端。
