@@ -57,6 +57,18 @@ impl<'a> TargetRef<'a> {
         })
     }
 
+    fn reached_by(
+        self,
+        field: &crate::geometry::PointAttackQuery,
+        source: &crate::model::Unit,
+    ) -> bool {
+        if self.unit.is_none() && self.owner == 3 - source.owner {
+            field.reaches_enemy_base()
+        } else {
+            self.footprint_iter().any(|p| field.has(p))
+        }
+    }
+
     fn to_target(self) -> crate::geometry::Target {
         if let Some(unit) = self.unit {
             crate::geometry::Target::from(unit)
@@ -1133,15 +1145,17 @@ impl Compact {
         let ordinary: Vec<bool> = targets
             .iter()
             .map(|t| {
-                t.and_then(|t| t.unit.map(|u| (t, u)))
-                    .is_some_and(|(t, target)| {
+                t.is_some_and(|t| match t.unit {
+                    None => public.unit(t.id).is_none(),
+                    Some(target) => {
                         !duplicate.contains(target.id.as_str())
                             && !target.id.starts_with("base-")
                             && (t.from_live_units
-                                || public.unit(&target.id).is_none_or(|v| {
-                                    v.at() == target.at() && v.size == target.size
-                                }))
-                    })
+                                || public
+                                    .unit(&target.id)
+                                    .is_none_or(|v| v.at() == target.at() && v.size == target.size))
+                    }
+                })
             })
             .collect();
         let blocked_by_owner = crate::geometry::PointAttackQuery::blocked_by_owner(public);
@@ -1197,7 +1211,9 @@ impl Compact {
                         let range = stats.range;
                         row[3] = (range / 100.) as f32;
                         if i != j && distance <= range {
-                            let is_ordinary = ordinary[j];
+                            // 反应快照可能与当前同名棋子的阵营或站位不同，基地仍走完整目标判断。
+                            let is_ordinary =
+                                ordinary[j] && (to.unit.is_some() || from.from_live_units);
                             let mut to_owned = None;
                             let reachable = if is_ordinary {
                                 let field = occupied.get_or_init(|| {
@@ -1213,7 +1229,7 @@ impl Compact {
                                         )
                                     }
                                 });
-                                to.footprint_iter().any(|p| field.has(p))
+                                to.reached_by(field, unit)
                             } else {
                                 let target = to_owned.get_or_insert_with(|| to.to_target());
                                 queries
@@ -1230,7 +1246,7 @@ impl Compact {
                                                 public, unit, range, true,
                                             )
                                         });
-                                        to.footprint_iter().any(|p| field.has(p))
+                                        to.reached_by(field, unit)
                                     } else {
                                         let target = to_owned.get_or_insert_with(|| to.to_target());
                                         crate::geometry::attack_path(

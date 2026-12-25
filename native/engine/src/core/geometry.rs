@@ -242,6 +242,7 @@ pub fn attack_path(
 /// 同一来源的纯落点共用一次广搜；敌方占位可作终点，敌方基地仍封锁。
 pub struct PointAttackQuery {
     reached: Bitboard,
+    enemy_base: bool,
 }
 impl PointAttackQuery {
     pub fn new(s: &State, u: &Unit, limit: f64) -> Self {
@@ -276,6 +277,7 @@ impl PointAttackQuery {
     pub(crate) fn from_blocked(blocked: Bitboard, u: &Unit, limit: f64) -> Self {
         let enemy_base = 1u128 << index(base_point(3 - u.owner));
         let mut reached = Bitboard::footprint(u, u.at());
+        let mut hits_base = reached.0 & enemy_base != 0;
         let mut frontier = reached;
         let mut depth = 0;
         // 这里只查询是否可达，同层四邻一起扩展。需要路径和方向的接口继续使用有序队列。
@@ -283,15 +285,24 @@ impl PointAttackQuery {
             if f64::from(depth) >= limit {
                 break;
             }
-            let next = frontier.neighbors().0 & !reached.0 & !enemy_base;
+            let adjacent = frontier.neighbors().0;
+            hits_base |= adjacent & enemy_base != 0;
+            let next = adjacent & !reached.0 & !enemy_base;
             reached.0 |= next;
             frontier = Bitboard(next & !blocked.0);
             depth += 1;
         }
-        Self { reached }
+        Self {
+            reached,
+            enemy_base: hits_base,
+        }
     }
     pub fn has(&self, to: Point) -> bool {
         inside(to) && self.reached.0 & (1u128 << index(to)) != 0
+    }
+    /// 敌方基地只在它自己是目标时可以抵达，不能作为穿行格或普通点目标。
+    pub(crate) fn reaches_enemy_base(&self) -> bool {
+        self.enemy_base
     }
 }
 
@@ -398,6 +409,14 @@ mod attack_query_tests {
                     let query = PointAttackQuery::new(&state, &source, limit);
                     let shared = PointAttackQuery::from_blocked(blocks[owner], &source, limit);
                     let pierce = PointAttackQuery::for_source(&state, &source, limit, true);
+                    let base = find_target(&state, base_id(3 - owner)).unwrap();
+                    for (field, piercing) in [(&query, false), (&shared, false), (&pierce, true)] {
+                        assert_eq!(
+                            field.reaches_enemy_base(),
+                            attack_path(&state, &source, &base, limit, None, piercing).is_some()
+                        );
+                        assert!(!field.has(base.at));
+                    }
                     for at in
                         all_cells().chain([Point { x: 0.0, y: 1.0 }, Point { x: 1.5, y: 2.0 }])
                     {
