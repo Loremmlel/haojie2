@@ -13,7 +13,7 @@ use super::{
 };
 use crate::model::Command;
 use indexmap::IndexMap;
-pub(crate) use repetition::{DeathProjection, Repetitions, repetition_key};
+pub(crate) use repetition::{RepetitionProjection, Repetitions, repetition_key};
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::sync::Arc;
 pub(crate) use tree::Tree;

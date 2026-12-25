@@ -602,6 +602,7 @@ impl Canonical for PublicKey<'_> {
             Some((self.viewer, self.serial)),
             &self.state.turns,
             &self.state.deaths,
+            &self.state.units,
         );
     }
 }
@@ -624,20 +625,21 @@ impl Canonical for LiveRows {
 
 impl Canonical for State {
     fn write(&self, out: &mut dyn Sink) {
-        self.write_fields(out, None, &self.turns, &self.deaths);
+        self.write_fields(out, None, &self.turns, &self.deaths, &self.units);
     }
 }
 impl State {
     pub(crate) fn write_with_deaths(&self, out: &mut dyn Sink, deaths: &dyn Canonical) {
-        self.write_fields(out, None, &self.turns, deaths);
+        self.write_fields(out, None, &self.turns, deaths, &self.units);
     }
     pub(crate) fn write_repetition_into(
         &self,
         out: &mut Vec<u8>,
         turns: &BTreeMap<String, f64>,
         deaths: &dyn Canonical,
+        units: &dyn Canonical,
     ) {
-        self.write_fields(out, None, turns, deaths);
+        self.write_fields(out, None, turns, deaths, units);
     }
     #[cfg(test)]
     pub(crate) fn repetition_bytes(
@@ -646,7 +648,7 @@ impl State {
         deaths: &dyn Canonical,
     ) -> Vec<u8> {
         let mut out = Vec::new();
-        self.write_fields(&mut out, None, turns, deaths);
+        self.write_fields(&mut out, None, turns, deaths, &self.units);
         out
     }
     // 阵亡记录只投影顶层数值 ply。嵌套值、未知字段和旧记录沿用原 JSON 规范顺序。
@@ -676,6 +678,7 @@ impl State {
         view: Option<(usize, u64)>,
         turns: &dyn Canonical,
         deaths: &dyn Canonical,
+        units: &dyn Canonical,
     ) {
         let serial = view.map_or(self.serial, |v| v.1);
         let live_rows = (view.is_some() || self.deploy_rows.is_null())
@@ -758,7 +761,7 @@ impl State {
                     present_field("transitUnitId", &self.transit_unit_id)
                 },
                 ("turns", Some(turns)),
-                field("units", &self.units),
+                ("units", Some(units)),
                 field("version", &self.version),
                 optional("winner", &winner),
             ],
