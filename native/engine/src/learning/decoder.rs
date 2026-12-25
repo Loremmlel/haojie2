@@ -1,6 +1,7 @@
 //! 来源、动作、参数的惰性合法解码树；参数前缀不是游戏状态或搜索深度。
 use crate::{
     inspection::Queries,
+    learning::timing::{self, Phase},
     model::{Catalog, Command, State},
     options::{self, Action, Step},
 };
@@ -100,7 +101,9 @@ impl Decoder {
         if s.mode.is_some() {
             return Err("decoder supports classic only".into());
         }
-        let actions = options::actions(s, crate::runtime::viewer(s), catalog, &mut self.queries)?;
+        let actions = timing::measure(Phase::Actions, || {
+            options::actions(s, crate::runtime::viewer(s), catalog, &mut self.queries)
+        })?;
         let steps = actions
             .iter()
             .map(|a| {
@@ -230,6 +233,7 @@ impl Decoder {
         if let Some(branches) = &self.completions[p.memo].branches {
             return Ok(branches.clone());
         }
+        let _scope = timing::scope(Phase::Parameters);
         let last = p.offset + 1 == self.steps[p.action].len();
         // 只有规则预检能完整判定时才跨同模板亡者共享落点，濒死施法仍逐条裁决。
         let revival = (last && self.actions[p.action].id == "revive")

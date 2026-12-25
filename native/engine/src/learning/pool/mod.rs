@@ -129,7 +129,7 @@ struct Config {
     value_temperature: f64,
     max_commands: u64,
     audit: bool,
-    profile: bool,
+    profile_every: usize,
 }
 impl Config {
     fn read(v: &Value) -> Result<Self, String> {
@@ -168,7 +168,11 @@ impl Config {
             value_temperature: v["value_temperature"].as_f64().unwrap_or(1.5),
             max_commands: v["max_commands"].as_u64().unwrap_or(20000),
             audit: v["audit"].as_bool().unwrap_or(false),
-            profile: std::env::var("HAOJIE_PROFILE").is_ok_and(|v| v == "1"),
+            profile_every: match std::env::var("HAOJIE_PROFILE").as_deref() {
+                Ok("1") => 1,
+                Ok("sample") => 17,
+                _ => 0,
+            },
         };
         if result.workers == 0
             || result.width == 0
@@ -365,7 +369,7 @@ fn worker(
     shared: Arc<Shared>,
     config: Arc<Config>,
 ) {
-    timing::initialize(config.profile);
+    timing::initialize(config.profile_every);
     let progress = &shared.workers[index];
     progress.bind();
     shared.tids[index].store(thread_id(), Ordering::Release);
@@ -794,7 +798,7 @@ impl Pool {
                     let queues = self.shared.queues.lock().unwrap_or_else(|e| e.into_inner());
                     (
                         self.shared.error.get().cloned(),
-                        self.config.profile.then(|| queues.batching.clone()),
+                        (self.config.profile_every > 0).then(|| queues.batching.clone()),
                     )
                 };
                 if let Some(error) = error {
@@ -812,8 +816,9 @@ impl Pool {
                     "wave_slots":self.config.wave_slots,
                     "paired_requests":self.shared.paired_requests.load(Ordering::Relaxed),
                     "queue_seconds":self.shared.queue_nanoseconds.load(Ordering::Relaxed) as f64 / 1e9,
-                    "profile":{"enabled":self.config.profile,"batching":batching,
-                        "workers":if self.config.profile {
+                    "profile":{"enabled":self.config.profile_every > 0,"batching":batching,
+                        "every":self.config.profile_every,
+                        "workers":if self.config.profile_every > 0 {
                             groups.iter().map(|g|g["profile"].clone()).collect::<Vec<_>>()
                         } else { vec![] }},
                     "threads":self.shared.tids.iter().map(|id|id.load(Ordering::Acquire)).collect::<Vec<_>>()}),
@@ -844,7 +849,7 @@ impl Pool {
         published: Option<i64>,
         mode: Take,
     ) -> Result<usize, String> {
-        let locking = self.config.profile.then(Instant::now);
+        let locking = (self.config.profile_every > 0).then(Instant::now);
         let mut held = self.request_batch(slot)?.lock().unwrap();
         if maximum == 0 {
             return Err("神经批量必须为正".into());
@@ -880,7 +885,7 @@ impl Pool {
                     queues.take_group(&plan, version, maximum.min(n), &mut held);
                 }
                 let count = held.len();
-                if self.config.profile {
+                if self.config.profile_every > 0 {
                     let age = held
                         .iter()
                         .map(|r| now.duration_since(r.at).as_nanos() as u64)
@@ -925,7 +930,7 @@ impl Pool {
                 );
                 return Ok(count);
             }
-            let waiting = self.config.profile.then(Instant::now);
+            let waiting = (self.config.profile_every > 0).then(Instant::now);
             queues = self
                 .shared
                 .changed

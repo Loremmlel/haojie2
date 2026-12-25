@@ -341,7 +341,7 @@ impl Host {
         p.decoder.tactics(s, &self.catalog)
     }
     pub(super) fn known_choice(&mut self, id: u64) -> Result<bool, String> {
-        let _scope = timing::scope(Phase::Decoder);
+        let _scope = timing::scope(Phase::ChoiceWitness);
         let p = self.positions.get_mut(&id).ok_or("缺少边界局面")?;
         p.decoder.known_choice(p.public.position(), &self.catalog)
     }
@@ -350,6 +350,7 @@ impl Host {
         id: u64,
         want_labels: bool,
     ) -> Result<Option<Vec<(usize, usize)>>, String> {
+        let _scope = timing::scope(Phase::ImmediateWin);
         let p = self.positions.get_mut(&id).ok_or("缺少内部局面")?;
         let s = p.public.position();
         let Some(command) = super::decoder::immediate_win(s, &self.catalog, &mut p.decoder.queries)

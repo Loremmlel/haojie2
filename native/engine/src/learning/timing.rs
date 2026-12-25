@@ -24,8 +24,13 @@ pub enum Phase {
     OptionEncoding,
     Teacher,
     CommitRecord,
+    Actions,
+    Parameters,
+    ChoiceWitness,
+    ImmediateWin,
+    PackRelations,
 }
-const NAMES: [&str; 20] = [
+const NAMES: [&str; 25] = [
     "worker_active",
     "worker_control",
     "worker_wait",
@@ -46,6 +51,11 @@ const NAMES: [&str; 20] = [
     "option_encoding",
     "teacher",
     "commit_record",
+    "actions",
+    "parameters",
+    "choice_witness",
+    "immediate_win",
+    "pack_relations",
 ];
 
 #[derive(Clone, Copy, Default)]
@@ -64,7 +74,9 @@ struct Frame {
 }
 #[derive(Default)]
 struct Timing {
-    enabled: bool,
+    every: usize,
+    remaining: usize,
+    selected: bool,
     rows: [Row; NAMES.len()],
     stack: Vec<Frame>,
 }
@@ -73,12 +85,14 @@ thread_local! {
 }
 
 /// 只由池工作线程在启动时调用；不会统计池外的轨迹准备或兼容环境。
-pub fn initialize(enabled: bool) {
+pub fn initialize(every: usize) {
     TIMING.with_borrow_mut(|timing| {
         assert!(timing.stack.is_empty());
-        timing.enabled = enabled;
+        timing.every = every;
+        timing.remaining = 0;
+        timing.selected = every == 1;
         timing.rows = [Row::default(); NAMES.len()];
-        if enabled {
+        if every > 0 {
             timing.stack.reserve(32);
         }
     });
@@ -105,7 +119,24 @@ fn cpu_cycles() -> Option<u64> {
 #[inline]
 pub fn scope(phase: Phase) -> Option<Guard> {
     TIMING.with_borrow_mut(|timing| {
-        if !timing.enabled {
+        // 在一次推进的最外层抽样，保留整棵嵌套调用的独占时间，不使用对局随机流。
+        if timing.every > 1 {
+            match phase {
+                Phase::WorkerActive => {
+                    timing.selected = timing.remaining == 0;
+                    if timing.selected {
+                        timing.remaining = timing.every - 1;
+                    } else {
+                        timing.remaining -= 1;
+                    }
+                }
+                Phase::WorkerControl | Phase::WorkerWait | Phase::WorkerPaused => {
+                    timing.selected = false;
+                }
+                _ => {}
+            }
+        }
+        if !timing.selected {
             return None;
         }
         timing.stack.push(Frame {
@@ -157,7 +188,7 @@ impl Drop for Guard {
 /// 低频状态查询才生成 JSON；仅返回已结束作用域，当前 Inspect 不包含在内。
 pub fn snapshot() -> Value {
     TIMING.with_borrow(|timing| {
-        if !timing.enabled {
+        if timing.every == 0 {
             return Value::Null;
         }
         Value::Object(
@@ -184,7 +215,7 @@ mod tests {
 
     #[test]
     fn nested_scopes_partition_elapsed_without_counting_open_parent() {
-        initialize(true);
+        initialize(1);
         let outer = scope(Phase::Search);
         measure(Phase::PublicView, || std::hint::black_box(37));
         assert_eq!(snapshot()["search"]["calls"], 0);
@@ -206,12 +237,29 @@ mod tests {
                     + child["inclusive_cpu_cycles"].as_u64().unwrap()
             );
         }
-        initialize(false);
+        initialize(0);
+    }
+
+    #[test]
+    fn sampling_keeps_whole_worker_steps_and_excludes_controls() {
+        initialize(17);
+        for _ in 0..35 {
+            measure(Phase::WorkerActive, || {
+                measure(Phase::Search, || measure(Phase::Actions, || ()));
+            });
+            measure(Phase::WorkerControl, || measure(Phase::Actions, || ()));
+        }
+        let result = snapshot();
+        for name in ["worker_active", "search", "actions"] {
+            assert_eq!(result[name]["calls"], 3);
+        }
+        assert_eq!(result["worker_control"]["calls"], 0);
+        initialize(0);
     }
 
     #[test]
     fn disabled_scopes_have_no_frames_or_rows() {
-        initialize(false);
+        initialize(0);
         assert!(scope(Phase::Search).is_none());
         assert_eq!(measure(Phase::RuleApply, || 91), 91);
         TIMING.with_borrow(|timing| {
