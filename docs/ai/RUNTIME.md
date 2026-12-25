@@ -56,7 +56,9 @@ TS 的 `createStateKeys` 与 Rust 的 `SearchState` 都按只读搜索快照复�
 
 冲撞穿行时，手工 AI 和命令校验共用 TS `transitUnit` / Rust `movement::transit`，按公开的 `transitUnitId` 生成实际穿行者的续步，不受重叠棋子的排列影响；未决反应仍优先。
 
-批量移动预检和可选落点共用 TS `createMoveQuery` / Rust `move_contains`。普通移动按下、上、右、左建立可达场，预检只查询可达性，正式移动再还原路径。2×2 检查整块占位，冲撞仍须模拟伤害、弹出和能否离开重叠格。
+TS `inspectionQueries` 和 Rust `Queries` 都只服务一个只读局面。部署在同一占格索引上检查模板，返回的完整点域按行、列升序排列。Rust 的 `deployment_cells` 也用于证明是否存在落点，二号方可从末尾找见证。该见证只返回布尔值，不参与候选排序。
+
+批量移动预检和可选落点共用 TS `createMoveQuery` / Rust `Queries::move_source`。Rust 按来源缓存移动资格与可达场，由在场单位列表持有占格索引。行动者、坐标、模式与资源的报错优先级与正式移动一致。普通移动按下、上、右、左建立可达场，预检只查询可达性，正式移动再还原路径。2×2 检查整块占位，冲撞仍须模拟伤害、弹出和能否离开重叠格。
 
 TS `prepareCastPoints` 与 Rust `spells::points` 都先核实爆弹选择资格。无反制时，TS 用 `hasCastVictim` 逐点查询，Rust 在同一公开局面共用受击格列表。两端都让空区域直接通过，命中区域继续完整预检。结算仍按在场顺序和同一目标占格顺序生成伤害包，保留重叠目标，基地最后结算。
 

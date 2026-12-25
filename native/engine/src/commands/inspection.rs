@@ -16,13 +16,11 @@ pub struct Queries {
     // 只读原局面的实体地址作键；临时能力/模式投影不能写入这份属性缓存。
     attributes: HashMap<*const Unit, Rc<Stats>>,
     transit: OnceCell<Option<String>>,
-    actors: HashMap<Id, Result<Unit, Failure>>,
     moves: HashMap<Id, Result<movement::MoveSource, Failure>>,
     attackers: HashMap<Id, Result<(Unit, Rc<Stats>), Failure>>,
     charges: HashMap<ChargeKey, Result<(), Failure>>,
     skills: HashMap<SkillKey, Result<abilities::SkillInspection, Failure>>,
     deployments: HashMap<Id, Result<Unit, Failure>>,
-    placement: OnceCell<geometry::PlacementQuery>,
     hut: OnceCell<Vec<Point>>,
     deterministic_attacks: OnceCell<bool>,
 }
@@ -50,11 +48,9 @@ impl Queries {
         s: &'a State,
         c: &Command,
         catalog: &'a Catalog,
-    ) -> Result<impl Iterator<Item = Point> + 'a, Failure> {
+    ) -> Result<impl DoubleEndedIterator<Item = Point> + 'a, Failure> {
         self.stage(s, c, catalog)?;
-        let query = self
-            .placement
-            .get_or_init(|| geometry::PlacementQuery::new(s));
+        let query = s.units.placement();
         let ghost = self
             .deployments
             .entry(c.card_id.clone())
@@ -94,63 +90,28 @@ impl Queries {
         c: &Command,
         catalog: &Catalog,
     ) -> Result<bool, Failure> {
-        self.stage(s, c, catalog)?;
-        let query = self
-            .placement
-            .get_or_init(|| geometry::PlacementQuery::new(s));
-        let ghost = self
-            .deployments
-            .entry(c.card_id.clone())
+        let mut cells = self.deployment_cells(s, c, catalog)?;
+        Ok(if s.active == 2 {
+            cells.next_back().is_some()
+        } else {
+            cells.next().is_some()
+        })
+    }
+
+    fn move_source(
+        &mut self,
+        s: &State,
+        c: &Command,
+        catalog: &Catalog,
+    ) -> Result<&movement::MoveSource, Failure> {
+        self.moves
+            .entry(c.unit_id.clone())
             .or_insert_with(|| {
-                let card = preparation::deploy_card(s, c, catalog)?;
-                Ok(crate::resolution::template(
-                    s,
-                    &card.kind.key(),
-                    s.active,
-                    Point { x: 1.0, y: 1.0 },
-                    "preview",
-                    catalog,
-                ))
+                let u = movement::actor(s, c, catalog)?;
+                movement::move_source(s, u.fork(), catalog)
             })
             .as_ref()
-            .map_err(Clone::clone)?;
-        let rows = query.rows_mask()[s.active];
-        let row_filter = !ghost.has("u27")
-            && ghost.size == 1.0
-            && catalog.by_kind(&ghost.kind).landmark.is_none()
-            && s.landmarks().is_empty();
-        let found = if s.active == 2 {
-            (1..=13).rev().any(|y| {
-                (!row_filter || rows & (1 << y) != 0)
-                    && (1..=9).any(|x| {
-                        query.can_deploy(
-                            s,
-                            ghost,
-                            Point {
-                                x: x as f64,
-                                y: y as f64,
-                            },
-                            catalog,
-                        )
-                    })
-            })
-        } else {
-            (1..=13).any(|y| {
-                (!row_filter || rows & (1 << y) != 0)
-                    && (1..=9).any(|x| {
-                        query.can_deploy(
-                            s,
-                            ghost,
-                            Point {
-                                x: x as f64,
-                                y: y as f64,
-                            },
-                            catalog,
-                        )
-                    })
-            })
-        };
-        Ok(found)
+            .map_err(Clone::clone)
     }
 
     /// 非穿透普通攻击通过 prepare_inspection 后不会再触发规则拒绝，可直接判定合法性。
@@ -242,22 +203,13 @@ impl Queries {
                 .map_err(|error| error.clone())?
                 .points(c, catalog);
         }
-        let query = self
-            .placement
-            .get_or_init(|| geometry::PlacementQuery::new(s));
-        let u = self
-            .actors
-            .entry(c.unit_id.clone())
-            .or_insert_with(|| movement::actor(s, c, catalog).map(Unit::fork))
-            .as_ref()
-            .map_err(Clone::clone)?;
-        let source = self
-            .moves
-            .entry(c.unit_id.clone())
-            .or_insert_with(|| movement::move_source(s, u.fork(), catalog))
-            .as_ref()
-            .map_err(Clone::clone)?;
-        Ok(Some(movement::move_points(s, source, catalog, query)?))
+        let source = self.move_source(s, c, catalog)?;
+        Ok(Some(movement::move_points(
+            s,
+            source,
+            catalog,
+            s.units.placement(),
+        )?))
     }
     pub fn inspect(&mut self, s: &State, c: &Command, catalog: &Catalog) -> Result<(), Failure> {
         self.stage(s, c, catalog)?;
@@ -279,23 +231,13 @@ impl Queries {
                     .clone();
             }
             "move" => {
-                let u = self
-                    .actors
-                    .entry(c.unit_id.clone())
-                    .or_insert_with(|| movement::actor(s, c, catalog).map(Unit::fork))
-                    .as_ref()
-                    .map_err(Clone::clone)?;
-                let to = crate::shrines::point(c)?;
-                let query = self
-                    .placement
-                    .get_or_init(|| geometry::PlacementQuery::new(s));
-                let source = self
-                    .moves
-                    .entry(c.unit_id.clone())
-                    .or_insert_with(|| movement::move_source(s, u.fork(), catalog))
-                    .as_ref()
-                    .map_err(Clone::clone)?;
-                if movement::move_contains(s, source, to, catalog, query)? {
+                let to = crate::shrines::point(c).or_else(|error| {
+                    // 正式入口先检查行动者，再检查坐标，最后才验证移动模式和资源。
+                    movement::actor(s, c, catalog)?;
+                    Err(error)
+                })?;
+                let source = self.move_source(s, c, catalog)?;
+                if movement::move_contains(s, source, to, catalog, s.units.placement())? {
                     return Ok(());
                 }
             }
@@ -404,10 +346,65 @@ impl Queries {
 }
 
 #[cfg(test)]
-mod raw_attribute_tests {
+mod tests {
     use super::*;
     use crate::runtime::{place_unit, play_state};
     use serde_json::json;
+
+    #[test]
+    fn deployment_witness_and_enumeration_match_individual_inspection_for_both_sides() {
+        for side in [1, 2] {
+            let (catalog, mut s) = play_state(172);
+            s.active = side;
+            s.hands[side].push(serde_json::from_value(json!({"id":"card","kind":1})).unwrap());
+            let mut deploy = Command::new("deploy");
+            deploy.card_id = Some("card".into());
+            for blocked in [false, true] {
+                if blocked {
+                    for (i, p) in geometry::all_cells().enumerate() {
+                        place_unit(&mut s, "1", side, p.x, p.y, &format!("u{i}"), &catalog);
+                    }
+                }
+                let mut queries = Queries::default();
+                let expected: Vec<_> = geometry::all_cells()
+                    .filter(|p| {
+                        let mut candidate = deploy.clone();
+                        candidate.x = Some(p.x);
+                        candidate.y = Some(p.y);
+                        preparation::prepare_deploy(&s, &candidate, &catalog).is_ok()
+                    })
+                    .collect();
+                assert_eq!(expected.is_empty(), blocked);
+                assert_eq!(
+                    queries.has_deployment_cell(&s, &deploy, &catalog).unwrap(),
+                    !blocked
+                );
+                let cells = queries.deployment_cells(&s, &deploy, &catalog).unwrap();
+                assert_eq!(cells.collect::<Vec<_>>(), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn move_preview_keeps_actor_coordinate_and_mode_error_order_after_enumeration() {
+        let (catalog, mut s) = play_state(173);
+        place_unit(&mut s, "1", 1, 4., 4., "mover", &catalog);
+        place_unit(&mut s, "1", 1, 5., 4., "busy", &catalog).mode = "attack".into();
+        place_unit(&mut s, "1", 2, 6., 4., "other", &catalog);
+        let mut queries = Queries::default();
+        for id in ["mover", "busy", "other", "missing"] {
+            let mut c = Command::new("move");
+            c.unit_id = Some(id.into());
+            assert_eq!(queries.points(&s, &c, &catalog).is_ok(), id == "mover");
+            for x in [None, Some(4.5), Some(4.)] {
+                c.x = x;
+                c.y = Some(5.);
+                let expected = movement::prepare_move(&s, &c, &catalog).map(|_| ());
+                let actual = queries.inspect(&s, &c, &catalog);
+                assert_eq!(format!("{actual:?}"), format!("{expected:?}"), "{id} {x:?}");
+            }
+        }
+    }
 
     #[test]
     fn raw_attributes_share_root_and_attack_without_crossing_state_or_projection() {
