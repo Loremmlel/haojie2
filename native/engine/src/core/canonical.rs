@@ -8,6 +8,17 @@ use std::{collections::BTreeMap, rc::Rc};
 
 pub trait Sink {
     fn put(&mut self, bytes: &[u8]);
+
+    // 一次动态派发写一个字段。搜索摘要依赖每次 put 的边界，不能把相邻片段直接拼接。
+    fn tagged(&mut self, tag: u8, payload: [u8; 8]) {
+        self.put(&[tag]);
+        self.put(&payload);
+    }
+
+    fn text(&mut self, value: &str) {
+        self.tagged(3, (value.len() as u64).to_le_bytes());
+        self.put(value.as_bytes());
+    }
 }
 impl Sink for Vec<u8> {
     fn put(&mut self, bytes: &[u8]) {
@@ -44,13 +55,11 @@ pub fn hash(value: &impl Canonical) -> String {
     format!("{:x}", Sha256::digest(bytes(value)))
 }
 fn size(out: &mut dyn Sink, tag: u8, size: usize) {
-    out.put(&[tag]);
-    out.put(&(size as u64).to_le_bytes());
+    out.tagged(tag, (size as u64).to_le_bytes());
 }
 impl Canonical for str {
     fn write(&self, out: &mut dyn Sink) {
-        size(out, 3, self.len());
-        out.put(self.as_bytes());
+        out.text(self);
     }
 }
 impl Canonical for String {
@@ -70,8 +79,7 @@ impl Canonical for f64 {
             out.put(&[0]);
             return;
         }
-        out.put(&[2]);
-        out.put(&(if *self == 0.0 { 0.0 } else { *self }).to_le_bytes());
+        out.tagged(2, (if *self == 0.0 { 0.0 } else { *self }).to_le_bytes());
     }
 }
 macro_rules! numbers {
@@ -780,6 +788,38 @@ mod tests {
 
     fn same(state: &State) {
         assert_eq!(hash(state), hash(&serde_json::to_value(state).unwrap()));
+    }
+
+    #[test]
+    fn canonical_segments_keep_tag_length_and_payload_separate() {
+        #[derive(Default)]
+        struct Segments(Vec<Vec<u8>>);
+
+        impl Sink for Segments {
+            fn put(&mut self, bytes: &[u8]) {
+                self.0.push(bytes.to_vec());
+            }
+        }
+
+        let mut segments = Segments::default();
+        json!({"棋": [-0.0, ""]}).write(&mut segments);
+        assert_eq!(
+            segments.0,
+            [
+                vec![5],
+                1u64.to_le_bytes().to_vec(),
+                vec![3],
+                3u64.to_le_bytes().to_vec(),
+                "棋".as_bytes().to_vec(),
+                vec![4],
+                2u64.to_le_bytes().to_vec(),
+                vec![2],
+                0f64.to_le_bytes().to_vec(),
+                vec![3],
+                0u64.to_le_bytes().to_vec(),
+                vec![],
+            ]
+        );
     }
 
     #[test]
