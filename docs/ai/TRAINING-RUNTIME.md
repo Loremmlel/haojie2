@@ -146,6 +146,8 @@ GPU 诊断以槽、版本、批量、实体和记录维度定位在途状态批�
 
 Rust 线程本地计数器记录阶段调用数、包含/排除子段的 wall 纳秒，Windows 另记录 QueryThreadCycleTime CPU 周期。Python 分别记录 GPU 主线程及协调线程的 wall/thread CPU 时间，嵌套阶段扣除子段。线程 wall 含调度等待，累计时间不作为整局墙钟百分比。原始累计值保留在 `status.json` 的 `profile_native`、`profile_gpu` 和 `profile_coordinator`。区间日志见[训练台运行时剖析](TRAINING-WEB.md#运行时剖析)。
 
-CUDA Events 对状态前向每 32 批、训练每 8 批抽样，只 query 已完成事件，不增加逐段 synchronize。流区间可能含主机提交间隙，按 stream_elapsed_seconds 单列。原生诊断另含出队原因、锁/条件变量等待、队列年龄和批量。GPU 记录实际实体、记录和关系对数。`compute` 仅按已交付根估计前向负载，`inference_queue_requests` 还包含在途根已发出的请求。
+CUDA、HIP 和 XPU 的设备事件只在完成后读取，不做逐段同步。`sample` 将状态前向分为当前版、冻结小批（1–3 个请求）、冻结大批，组内每 32 批计时一次，`1` 对每批前向计时。两种模式下学习每 8 批抽样。前向事件从网络提交开始至网络返回，包含可能的图捕获和主机发射间隙，不含前置打包和结果回传。设备阶段与分组复用同一对事件，分别记录在 `profile_gpu.stream_stages` 和 `profile_gpu.inference_streams`。组别在提交时确定。
+
+原生诊断包含出队原因、锁与条件变量等待、队列年龄和批量。`profile_native.batching.groups` 按最终出队的版本和批量记录每种实际批大小的次数及逐请求等待纳秒和。被归还队列的请求保留原始入队时刻。GPU 记录实际实体、记录和关系对数。`compute` 仅按已交付根估计前向负载，`inference_queue_requests` 还包含在途根已发出的请求。
 
 `HAOJIE_TRACE=<路径>` 在 GPU 循环第 64–95 次采集 32 个完整循环，`HAOJIE_TRACE_START_SECONDS` 可改用延迟开始。trace 和开始/结束计数独立落盘，用于区分 kernel、copy、同步及提交 API，含 profiler 开销的运行不进入吞吐对照。外部 CPU/GPU 采样与命令见[运行说明](../../training/README.md#验证与基准)。

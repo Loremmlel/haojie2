@@ -171,7 +171,7 @@ struct Queues {
     // 只提示调度，不参与根版本绑定，也不把不同版本拼到同一波。
     frozen_reuse: Option<i64>,
     wake_requests: bool,
-    batching: Batching,
+    batching: batching::Report,
 }
 
 #[derive(Default)]
@@ -180,26 +180,6 @@ struct RecordQueue {
     wake_records: bool,
 }
 
-/// 只在诊断开启时累加；出队原因互斥，直方图末桶为 32 个及以上。
-#[derive(Clone, Default, serde::Serialize)]
-struct Batching {
-    calls: u64,
-    empty: u64,
-    wake: u64,
-    prefetch: u64,
-    drain: u64,
-    full: u64,
-    age_deadline: u64,
-    caller_deadline: u64,
-    lock_ns: u64,
-    wait_ns: u64,
-    available: u64,
-    taken: u64,
-    remaining: u64,
-    oldest_age_ns: u64,
-    oldest_age_max_ns: u64,
-    sizes: [u64; 32],
-}
 struct Shared {
     queues: Mutex<Queues>,
     changed: Condvar,
@@ -827,49 +807,21 @@ impl Pool {
                     queues.take_group(&plan, version, maximum.min(n), &mut held);
                 }
                 let count = held.len();
-                if self.config.profile_every > 0 {
-                    let age = held
-                        .iter()
-                        .map(|r| now.duration_since(r.at).as_nanos() as u64)
-                        .max()
-                        .unwrap_or(0);
+                let wait_ns = if self.config.profile_every > 0 {
                     let wake = queues.wake_requests;
-                    let row = &mut queues.batching;
-                    row.calls += 1;
-                    row.available += available as u64;
-                    row.taken += count as u64;
-                    row.remaining += (available - count) as u64;
-                    row.oldest_age_ns += age;
-                    row.oldest_age_max_ns = row.oldest_age_max_ns.max(age);
-                    if count == 0 {
-                        row.empty += 1;
-                    } else {
-                        row.sizes[count.min(32) - 1] += 1;
-                    }
-                    if flush {
-                        row.drain += 1;
-                    } else if wake && count == 0 {
-                        row.wake += 1;
-                    } else if mode == Take::Prefetch && count > 0 {
-                        row.prefetch += 1;
-                    } else if count >= plan.threshold {
-                        row.full += 1;
-                    } else if count > 0 {
-                        row.age_deadline += 1;
-                    } else {
-                        row.caller_deadline += 1;
-                    }
-                }
+                    queues.batching.record(&plan, &held, now, available, wake)
+                } else {
+                    held.iter()
+                        .map(|r| now.duration_since(r.at).as_nanos() as u64)
+                        .sum()
+                };
                 queues.wake_requests = false;
                 self.shared
                     .requests_taken
                     .fetch_add(count as u64, Ordering::Relaxed);
-                self.shared.queue_nanoseconds.fetch_add(
-                    held.iter()
-                        .map(|r| now.duration_since(r.at).as_nanos() as u64)
-                        .sum(),
-                    Ordering::Relaxed,
-                );
+                self.shared
+                    .queue_nanoseconds
+                    .fetch_add(wait_ns, Ordering::Relaxed);
                 return Ok(count);
             }
             let waiting = (self.config.profile_every > 0).then(Instant::now);
@@ -978,6 +930,32 @@ mod wave_tests {
             at,
             replied: false,
         }
+    }
+
+    #[test]
+    fn queue_profile_sums_each_request_and_keeps_exact_group_sizes() {
+        let now = Instant::now();
+        let plan = batching::Plan::new(9, 64, 128, Take::Wait, true);
+        let mut report = batching::Report::default();
+        for (version, size) in [(9, 40), (7, 3), (7, 4), (7, 0)] {
+            let batch: Vec<_> = (1..=size)
+                .map(|id| queued(id, version, now - Duration::from_micros(id)))
+                .collect();
+            let wait = report.record(&plan, &batch, now, batch.len(), false);
+            assert_eq!(wait, size * (size + 1) * 500);
+        }
+        let data = serde_json::to_value(report).unwrap();
+        assert_eq!(data["empty"], 1);
+        assert_eq!(data["sizes"][31], 1);
+        assert_eq!(data["groups"]["published"]["sizes"], json!({"40":1}));
+        assert_eq!(
+            data["groups"]["frozen_small"],
+            json!({"sizes":{"3":1},"wait_ns":6000})
+        );
+        assert_eq!(
+            data["groups"]["frozen_large"],
+            json!({"sizes":{"4":1},"wait_ns":10000})
+        );
     }
 
     #[test]

@@ -2,6 +2,7 @@
 
 from collections import Counter, deque
 import json
+import math
 import time
 from uuid import uuid4
 
@@ -43,6 +44,13 @@ def _counters(stats):
     batching = native.get("batching") or {}
     for key in ("lock_ns", "wait_ns", "calls", "empty", "age_deadline", "full", "prefetch"):
         counters["queue", key] = batching.get(key, 0)
+    for group, row in batching.get("groups", {}).items():
+        counters["batch", group, "queue_ms"] = row["wait_ns"] / 1e6
+        for size, count in row["sizes"].items():
+            counters["sizes", group, int(size)] = count
+    for group, row in stats.get("profile_gpu", {}).get("inference_streams", {}).items():
+        counters["batch", group, "timed_batches"] = row["count"]
+        counters["batch", group, "device_ms"] = row["stream_elapsed_seconds"] * 1000
     for source in ("profile_gpu", "profile_coordinator"):
         report = stats.get(source, {})
         for name, row in report.get("host_stages", {}).items():
@@ -52,6 +60,39 @@ def _counters(stats):
             counters["stream", name, "count"] = row["count"]
             counters["stream", name, "ms"] = row["stream_elapsed_seconds"] * 1000
     return counters
+
+
+def _batch_metrics(groups, histograms, every):
+    """等待按出队请求计，前向按完成事件计。跨区间仍在飞的事件留给下一次采集。"""
+    for name, sizes in histograms.items():
+        row = groups.setdefault(name, {})
+        # 采用同一原生队列快照的分母，避免与设备线程的状态更新时刻相差一批。
+        batches = sum(sizes.values())
+        row.update(sizes=sizes, batches=batches, requests=sum(n * count for n, count in sizes.items()))
+        total = 0
+        for n, count in sorted(sizes.items()):
+            total += count
+            if total >= math.ceil(batches * .5):
+                row.setdefault("p50", n)
+            if total >= math.ceil(batches * .95):
+                row["p95"] = n
+                break
+    if not histograms:
+        return
+    total_wait = sum(row.get("queue_ms", 0) for row in groups.values())
+    measured = {}
+    for name, row in groups.items():
+        if total_wait:
+            row["queue_share"] = round(row.get("queue_ms", 0) / total_wait, 6)
+        timed = row.get("timed_batches", 0)
+        if timed:
+            # 分层抽样按各组实际批数还原，避免低频小批首样本在总时间中过重。
+            factor = row.get("batches", 0) / timed if every > 1 else 1
+            measured[name] = row.get("device_ms", 0) * factor
+    total_ms = sum(measured.values())
+    if total_ms and all(name in measured for name in histograms):
+        for name, ms in measured.items():
+            groups[name]["device_share"] = round(ms / total_ms, 6)
 
 
 class ProfileLog:
@@ -85,9 +126,12 @@ class ProfileLog:
             delta = current - self.previous
             self.previous, self.elapsed = current, elapsed
             rows = {"rust": {}, "host": {}, "stream": {}, "batch": {}, "graph": {}, "queue": {}}
+            histograms = {}
             for key, value in delta.items():
                 if isinstance(key, str):
                     rows[key] = value
+                elif key[0] == "sizes":
+                    histograms.setdefault(key[1], {})[key[2]] = value
                 elif len(key) == 2:
                     rows[key[0]][key[1]] = round(value, 6)
                 else:
@@ -95,9 +139,13 @@ class ProfileLog:
                     row = rows[group].setdefault(name, {} if group == "batch" else {"ms": 0})
                     row[field] = round(value, 3)
             native = stats.get("profile_native") or {}
+            sampling = stats.get("profile_gpu", {}).get("sampling", {})
+            every = sampling.get("state", {}).get("every", 1)
+            _batch_metrics(rows["batch"], histograms, every)
             self.latest = dict(
                 time=time.time(), seconds=round(seconds, 3), status=status,
                 backend=stats.get("backend"), graph_mode=stats.get("graph_mode"),
+                inference_every=every,
                 rust_every=native.get("every", int(bool(native.get("enabled")))),
                 end_updates=stats["updates"], **rows,
             )

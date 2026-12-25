@@ -222,8 +222,8 @@ foreach ($budget in 16,4) {
 }
 ```
 
-使用 `--execute --feedback <文件>` 可运行单组，`--save-numerics <文件>` 与 `--compare-numerics <文件>` 分别记录、核对确定性 CUDA 下的正式命令、监督、随机状态、网络与完整优化器状态。普通吞吐使用正常的 CUDA 算子。独立剖析可在真实检查点副本上设置 `HAOJIE_PROFILE=1`、`HAOJIE_TRACE=<trace.json>` 后运行限时续训。
+使用 `--execute --feedback <文件>` 可运行单组，`--save-numerics <文件>` 与 `--compare-numerics <文件>` 分别记录、核对相同设备确定性模式下的正式命令、监督、随机状态、网络与完整优化器状态。普通吞吐使用正常的设备算子。独立剖析可在真实检查点副本上设置 `HAOJIE_PROFILE=1`、`HAOJIE_TRACE=<trace.json>` 后运行限时续训。单组基准也会在输出目录保留开启采集时生成的 `profile.jsonl`。
 
-只测 Rust 搜索时使用 `python -B -m training.tests.bench_native <可信检查点路径> --commands 64 --trials 4`。基准读取在途环境，重建单工作线程搜索，使用固定策略与价值反馈，不写回保存点。每局至多执行指定条数的命令。用 `HAOJIE_PROFILE=1` 查看独占耗时，关闭计时后对照各轮总耗时，先核对命令摘要和请求数。该基准包含 Python 回填开销，不能推算 GPU 整体训练速度。
+只测 Rust 搜索时使用 `python -B -m training.tests.bench_native <可信检查点路径> --commands 64 --warmups 1 --trials 4`。基准读取在途环境，重建单工作线程搜索，使用固定策略与价值反馈，不写回保存点。每局至多执行指定条数的命令。用 `HAOJIE_PROFILE=1` 查看独占耗时，关闭计时后对照各轮总耗时，先核对命令摘要、自然终局数和请求数。该基准包含 Python 回填开销，不能推算 GPU 整体训练速度。
 
 学习步使用 Eager。CUDA Graph 与 HIP Graph 共用发布版推理分桶，高显存预设对冻结版本使用独立图桶，统计见 `cuda_graphs.frozen_bucket`。训练用 Python 桥与原生库须匹配，批量 ABI 改动后需要重新构建原生库。详见[状态图](../docs/ai/TRAINING-RUNTIME.md#状态图)与[冻结推理与评测实测](../docs/ai/history/INFERENCE.md)。

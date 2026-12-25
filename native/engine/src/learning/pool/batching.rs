@@ -1,5 +1,6 @@
 //! 只在同一实际版本内拼批。未绑定的新根直到真正出队才取得发布号。
 use super::{Queues, RequestEnvelope, Take, packing};
+use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 const BATCH_WAIT: Duration = Duration::from_millis(2);
@@ -20,6 +21,90 @@ const MIN_LARGE_HIGH: usize = 16;
 const SHAPE_TIERS_HIGH: [(usize, usize); 2] = [(packing::GRAPH_MAX_N, 192), (48, 128)];
 // 与训练端 SMALL_FROZEN_BATCH 一致。更大的冻结批借主图，不覆盖小批槽。
 const SMALL_FROZEN_BATCH: usize = 3;
+
+#[derive(Clone, Default, serde::Serialize)]
+struct BatchGroup {
+    wait_ns: u64,
+    sizes: BTreeMap<usize, u64>,
+}
+
+/// 出队原因互斥。兼容旧版总直方图的 32+ 末桶，各来源另存实际批量。
+#[derive(Clone, Default, serde::Serialize)]
+pub(super) struct Report {
+    calls: u64,
+    empty: u64,
+    wake: u64,
+    prefetch: u64,
+    drain: u64,
+    full: u64,
+    age_deadline: u64,
+    caller_deadline: u64,
+    pub lock_ns: u64,
+    pub wait_ns: u64,
+    available: u64,
+    taken: u64,
+    remaining: u64,
+    oldest_age_ns: u64,
+    oldest_age_max_ns: u64,
+    sizes: [u64; 32],
+    groups: BTreeMap<&'static str, BatchGroup>,
+}
+
+impl Report {
+    // 在归还离群请求和首次根绑定之后计费。返回请求等待总和，不能用最老请求代替整批。
+    pub fn record(
+        &mut self,
+        plan: &Plan,
+        held: &[RequestEnvelope],
+        now: Instant,
+        available: usize,
+        wake: bool,
+    ) -> u64 {
+        let count = held.len();
+        let mut wait = 0;
+        let mut oldest = 0;
+        for request in held {
+            let age = now.duration_since(request.at).as_nanos() as u64;
+            wait += age;
+            oldest = oldest.max(age);
+        }
+        self.calls += 1;
+        self.available += available as u64;
+        self.taken += count as u64;
+        self.remaining += (available - count) as u64;
+        self.oldest_age_ns += oldest;
+        self.oldest_age_max_ns = self.oldest_age_max_ns.max(oldest);
+        if let Some(first) = held.first() {
+            self.sizes[count.min(32) - 1] += 1;
+            let name = if first.model == plan.published {
+                "published"
+            } else if count <= SMALL_FROZEN_BATCH {
+                "frozen_small"
+            } else {
+                "frozen_large"
+            };
+            let group = self.groups.entry(name).or_default();
+            group.wait_ns += wait;
+            *group.sizes.entry(count).or_default() += 1;
+        } else {
+            self.empty += 1;
+        }
+        if plan.mode == Take::Drain {
+            self.drain += 1;
+        } else if wake && count == 0 {
+            self.wake += 1;
+        } else if plan.mode == Take::Prefetch && count > 0 {
+            self.prefetch += 1;
+        } else if count >= plan.threshold {
+            self.full += 1;
+        } else if count > 0 {
+            self.age_deadline += 1;
+        } else {
+            self.caller_deadline += 1;
+        }
+        wait
+    }
+}
 
 pub(super) struct Plan {
     published: i64,

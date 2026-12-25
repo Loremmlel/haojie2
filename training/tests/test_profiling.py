@@ -16,6 +16,53 @@ from training.haojie.runtime.profile_log import ProfileLog
 
 
 class ProfilingTests(unittest.TestCase):
+    def test_batch_costs_use_request_wait_and_separately_sampled_streams(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = ProfileLog(Path(tmp), {"updates": 0})
+            queues = {
+                "published": {"sizes": {"8": 50, "64": 50}, "wait_ns": 90_000_000},
+                "frozen_small": {"sizes": {"1": 2, "3": 8}, "wait_ns": 10_000_000},
+            }
+            streams = {
+                "published": {"count": 4, "stream_elapsed_seconds": .008},
+                "frozen_small": {"count": 1, "stream_elapsed_seconds": .005},
+            }
+            stats = dict(
+                updates=10,
+                profile_native={"batching": {"groups": queues}},
+                profile_gpu={"sampling": {"state": {"every": 32}}, "inference_streams": streams},
+            )
+            first = log.snapshot(stats, 5, "running")["interval"]
+            self.assertEqual(first["inference_every"], 32)
+            published = first["batch"]["published"]
+            self.assertEqual((published["p50"], published["p95"]), (8, 64))
+            small = first["batch"]["frozen_small"]
+            self.assertEqual((small["batches"], small["requests"]), (10, 26))
+            self.assertEqual((small["timed_batches"], small["device_ms"]), (1, 5))
+            self.assertEqual((small["device_share"], small["queue_share"]), (.2, .1))
+            queues["published"]["sizes"]["64"] += 1
+            queues["frozen_small"]["sizes"]["1"] += 1
+            queues["frozen_small"]["wait_ns"] += 2_000_000
+            streams["published"].update(count=5, stream_elapsed_seconds=.011)
+            second = log.snapshot(stats, 35, "running")["interval"]["batch"]
+            self.assertEqual(second["frozen_small"]["sizes"], {1: 1})
+            self.assertEqual(second["frozen_small"]["queue_ms"], 2)
+            self.assertEqual(second["published"]["device_ms"], 3)
+            # 小批没有完成计时，不能填 0% 或把当前版标成占满设备。
+            self.assertNotIn("device_share", second["published"])
+            self.assertNotIn("device_share", second["frozen_small"])
+
+    def test_sampling_uses_each_groups_own_submission_index(self):
+        with patch.dict(os.environ, HAOJIE_PROFILE="sample"):
+            profile = Profile()
+        for index in range(33):
+            self.assertEqual(profile.select("state", profile.inference_every, index=index),
+                             index in (0, 32))
+        self.assertTrue(profile.select("state", profile.inference_every, index=0))
+        self.assertEqual(profile.sampling["state"]["sample_calls"], 3)
+        with patch.dict(os.environ, HAOJIE_PROFILE="1"):
+            self.assertEqual(Profile().inference_every, 1)
+
     def test_interval_totals_events_and_restart(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -234,7 +281,7 @@ class ProfilingTests(unittest.TestCase):
             profile = Profile()
             self.assertFalse(profile.select("encode", 32, 4))
             profile.observe("batch", 16)
-            with profile.stage("encode", device_api=torch.cuda):
+            with profile.stage("encode", device_api=torch.cuda, batch_group="frozen_small"):
                 pass
             report = profile.report()
         self.assertEqual(report["host_stages"], {})
@@ -310,11 +357,12 @@ class ProfilingTests(unittest.TestCase):
             ),
         ):
             profile = Profile()
-            with profile.stage("encode", device_api=torch.cuda):
+            with profile.stage("encode", device_api=torch.cuda, batch_group="frozen_small"):
                 pass
             waiting = profile.report()
             self.assertEqual(waiting["pending_events"], 1)
             self.assertEqual(waiting["stream_stages"], {})
+            self.assertEqual(waiting["inference_streams"], {})
             start.elapsed_time.assert_not_called()
             completed = profile.report()
             self.assertEqual(completed["pending_events"], 0)
@@ -322,6 +370,8 @@ class ProfilingTests(unittest.TestCase):
                 completed["stream_stages"]["encode"],
                 {"count": 1, "stream_elapsed_seconds": 0.0125},
             )
+            self.assertEqual(completed["inference_streams"]["frozen_small"],
+                             completed["stream_stages"]["encode"])
             self.assertEqual(profile.report(), completed)
         start.record.assert_called_once_with()
         end.record.assert_called_once_with()

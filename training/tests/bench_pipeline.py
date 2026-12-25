@@ -589,6 +589,8 @@ def execute(args):
                 / max(1, trainer.stats["inference_queue_requests"]),
             }
             atomic_json(output / "result.json", result)
+            if trainer.profile_log and trainer.profile_log.path.is_file():
+                shutil.copyfile(trainer.profile_log.path, output / "profile.jsonl")
         finally:
             (output / "STOP-MONITOR").touch()
             if sampler is not None:

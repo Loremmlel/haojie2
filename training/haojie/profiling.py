@@ -74,10 +74,13 @@ class Profile:
     """每个实例只由所属线程使用；嵌套主机段同时记录包含和排除子段的时间。"""
 
     def __init__(self):
-        self.enabled = os.environ.get("HAOJIE_PROFILE") in ("1", "sample")
+        mode = os.environ.get("HAOJIE_PROFILE")
+        self.enabled = mode in ("1", "sample")
+        self.inference_every = 1 if mode == "1" else 32
         self.annotate = False
         self.host_stages = {}
         self.stream_stages = {}
+        self.inference_streams = {}
         self.sampling = {}
         self.pending = []
         self.stack = []
@@ -96,12 +99,12 @@ class Profile:
         key = str(bucket)
         row["histogram"][key] = row["histogram"].get(key, 0) + 1
 
-    def stage(self, name, device_api=None):
+    def stage(self, name, device_api=None, *, batch_group=None):
         if not self.enabled and not self.annotate:
             return nullcontext()
-        return Stage(self, name, device_api if self.enabled else None)
+        return Stage(self, name, device_api if self.enabled else None, batch_group)
 
-    def select(self, kind, every, items=1):
+    def select(self, kind, every, items=1, *, index=None):
         if not self.enabled:
             return False
         value = self.sampling.setdefault(
@@ -114,7 +117,7 @@ class Profile:
                 "sample_items": 0,
             },
         )
-        selected = value["total_calls"] % every == 0
+        selected = (value["total_calls"] if index is None else index) % every == 0
         value["total_calls"] += 1
         value["total_items"] += items
         if selected:
@@ -126,15 +129,19 @@ class Profile:
         if not self.pending:
             return
         waiting = []
-        for name, start, end in self.pending:
-            if end.query():
-                value = self.stream_stages.setdefault(
-                    name, {"count": 0, "stream_elapsed_seconds": 0.0}
-                )
+        for pending in self.pending:
+            name, start, end, group = pending
+            if not end.query():
+                waiting.append(pending)
+                continue
+            elapsed = start.elapsed_time(end) / 1000
+            # 同一对已完成事件同时计入阶段和提交时的模型分组，不再插入额外同步点。
+            for table, key in ((self.stream_stages, name), (self.inference_streams, group)):
+                if key is None:
+                    continue
+                value = table.setdefault(key, {"count": 0, "stream_elapsed_seconds": 0.0})
                 value["count"] += 1
-                value["stream_elapsed_seconds"] += start.elapsed_time(end) / 1000
-            else:
-                waiting.append((name, start, end))
+                value["stream_elapsed_seconds"] += elapsed
         self.pending = waiting
 
     def report(self):
@@ -142,6 +149,7 @@ class Profile:
         return {
             "host_stages": copy.deepcopy(self.host_stages),
             "stream_stages": copy.deepcopy(self.stream_stages),
+            "inference_streams": copy.deepcopy(self.inference_streams),
             "sampling": copy.deepcopy(self.sampling),
             "pending_events": len(self.pending),
             "observations": copy.deepcopy(self.observations),
@@ -150,14 +158,16 @@ class Profile:
 
 
 class Stage:
-    def __init__(self, profile, name, device_api):
+    def __init__(self, profile, name, device_api, batch_group):
         self.profile, self.name, self.device_api = profile, name, device_api
+        self.batch_group = batch_group
         self.child_wall = self.child_cpu = 0.0
         self.annotation = None
 
     def __enter__(self):
         if self.profile.annotate:
-            self.annotation = torch.profiler.record_function("haojie." + self.name)
+            suffix = "." + self.batch_group if self.batch_group else ""
+            self.annotation = torch.profiler.record_function("haojie." + self.name + suffix)
             self.annotation.__enter__()
         if self.profile.enabled:
             self.wall, self.cpu = time.perf_counter(), time.thread_time()
@@ -171,7 +181,7 @@ class Stage:
     def __exit__(self, *error):
         if self.device_api is not None:
             self.end.record()
-            self.profile.pending.append((self.name, self.start, self.end))
+            self.profile.pending.append((self.name, self.start, self.end, self.batch_group))
         if self.profile.enabled:
             wall, cpu = time.perf_counter() - self.wall, time.thread_time() - self.cpu
             self.profile.stack.pop()

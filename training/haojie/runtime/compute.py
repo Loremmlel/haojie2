@@ -292,10 +292,10 @@ class Inference:
         self.profile.observe("state.elements", d.entities)
         self.profile.observe("state.records", d.records)
         self.profile.observe("state.attention_pairs", d.pairs)
-        sampled = self.profile.select("state", 32, b)
         # 提交时固定计费形状。异步回填前可能已有新版本发布。
         use_bucket = False
         group = None
+        group_index = None
         dedicated_frozen_enabled = (
             self.state_graphs is not None
             and getattr(self.config, "max_graphs", 72) >= 128
@@ -304,6 +304,7 @@ class Inference:
             group = ("published" if d.version == self.published else
                      "frozen_small" if b <= SMALL_FROZEN_BATCH else "frozen_large")
             counts = self.batch_mix[group]
+            group_index = counts["batches"]
             counts["batches"] += 1
             counts["requests"] += b
             # 高显存启用独立冻结分桶槽后，frozen_small 一并走分桶（graph_b=4），
@@ -312,10 +313,13 @@ class Inference:
                 (group != "frozen_small" or dedicated_frozen_enabled)
                 and self.state_graphs is not None
             )
+        # 三类请求分别抽样，避免小批在混合流中恰好总落到采样间隔之外。
+        sampled = self.profile.select("state", self.profile.inference_every, b, index=group_index)
         result = None
         with self.profile.stage(
             "inference.state.network_submit",
             device_api=self.device_api if sampled else None,
+            batch_group=group,
         ):
             if self.graphs_enabled and not d.graph_b:
                 if group in ("frozen_small", "frozen_large") and dedicated_frozen_enabled:
