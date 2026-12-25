@@ -147,8 +147,13 @@ def detect_hardware(*, allow_missing: bool = False) -> HardwareInfo:
     torch_version()
     driver = accelerator()
     props = torch.cuda.get_device_properties(torch.cuda.current_device())
+    gpu_name = (props.name or "").strip()
+    if driver.NAME == "rocm" and not gpu_name:
+        # 魔搭的 HIP 镜像可能只返回架构和显存，产品名为空。
+        arch = (getattr(props, "gcnArchName", "") or "").split(":")[0].strip()
+        gpu_name = arch or "ROCm GPU"
     return HardwareInfo(
-        gpu_name=props.name,
+        gpu_name=gpu_name,
         vram_gib=props.total_memory / (1024**3),
         bf16_supported=bool(driver.supports_bf16(torch)),
         vcpus=vcpus,
@@ -159,7 +164,7 @@ def detect_hardware(*, allow_missing: bool = False) -> HardwareInfo:
 
 def infer_profile_name(hw: HardwareInfo) -> str:
     upper = (hw.gpu_name or "").upper()
-    if "MI300X" in upper or (hw.backend == "rocm" and "GFX942" in upper and hw.vram_gib >= 170):
+    if "MI300X" in upper or (hw.backend == "rocm" and hw.vram_gib >= 170):
         return "mi300x"
     if re.search(r"\bA10G?\b", upper):
         return "a10"

@@ -37,6 +37,14 @@ jobs:
           python-version: '3.12'
       # 仅构建训练所需运行库；此工作流不运行引擎测试或 TS/Rust 规则差分。
       - run: cargo build --locked --release --lib --manifest-path native/engine/Cargo.toml --target-dir artifacts/native-target
+      - name: 检查 Linux 训练库可在 ROCm 初始化后动态加载
+        if: runner.os == 'Linux'
+        run: |
+          dynamic=$(readelf -dW artifacts/native-target/release/libhaojie_native.so)
+          if grep -q STATIC_TLS <<< "$dynamic"; then
+            echo "::error::训练库依赖静态 TLS，可能在 PyTorch 初始化后加载失败"
+            exit 1
+          fi
       - run: python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
       - run: python -m pip install -r training/requirements.txt
       - run: python -B -m unittest discover -s training/tests -v

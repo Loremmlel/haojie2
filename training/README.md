@@ -8,6 +8,8 @@
 
 第 5 节按当前实例生成带 `--allowed-origin` 的训练台命令和 [DSW 代理链接](https://help.aliyun.com/zh/pai/use-cases/responsible-ai-error-analysis)。复制两行命令到魔搭终端执行，待服务启动后点击「打开浩劫训练台」。默认端口为 8765，缺少地域变量时按杭州生成。换实例后重新生成命令和链接。
 
+若旧版启动时报 `cannot allocate memory in static TLS block`，请退出旧训练台，更新代码后重新运行第 1、2、3、5 节。第 3 节重建使用动态 TLS 的原生库，第 5 节在 GPU 初始化后验证属性表为 `(128, 16)`。ROCm 未返回产品名时显示架构或 `ROCm GPU`，显存至少 170 GiB 时自动采用 `mi300x` 预设。
+
 笔记本默认从中科大或南京大学镜像下载 CPython，pip 和 uv 使用清华 PyPI 镜像，rustup、Rust 工具链与 Cargo 使用 RsProxy。可在第 1 节修改 `PYPI_INDEX` 和 `USE_RSPROXY`，无需修改系统配置。
 
 如需续训，先在 Colab 正常停止并等同步完成。从 Google Drive 的 `haojie/runs/` 下载单个完整训练目录的 ZIP，或使用 `export-run` 导出的交接包。将文件上传为 `/mnt/workspace/transfer.zip`，设置 `IMPORT_RUN = True`，运行笔记本第 1、4 节。Drive 目录按 `checkpoint.pt` 定位，同目录的状态、历史模型和两份训练日志一同导入。交接包额外核对 `transfer.json` 的步数与模型清单。两种来源都保留已有的手工 AI 棋谱和两类评测结果，兼容没有评测记录的旧包。

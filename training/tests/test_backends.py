@@ -39,6 +39,23 @@ class BackendTests(unittest.TestCase):
             catalog = presets.preset_catalog(hw)
             self.assertEqual(catalog["recommended_preset"], "mi300x")
             self.assertEqual(catalog["hardware"]["backend"], "rocm")
+            props.name = " "
+            for arch, label in (("gfx942:sramecc+:xnack-", "gfx942"), ("", "ROCm GPU")):
+                with self.subTest(arch=arch):
+                    props.gcnArchName = arch
+                    hw = presets.detect_hardware()
+                    self.assertEqual(hw.gpu_name, label)
+                    profile, cfg = presets.select_profile(hw)
+                    self.assertEqual(profile, "mi300x")
+                    self.assertEqual(
+                        (cfg["workers"], cfg["inference_batch"], cfg["batch"]),
+                        (20, 256, 128),
+                    )
+                    self.assertEqual(
+                        presets.preset_catalog(hw)["recommended_preset"], profile
+                    )
+            props.total_memory = 16 << 30
+            self.assertEqual(presets.select_profile(presets.detect_hardware())[0], "home-12g")
             props.gcnArchName = "gfx900"
             self.assertFalse(presets.detect_hardware().bf16_supported)
             with patch.dict(os.environ, HAOJIE_BACKEND="cuda"):
