@@ -242,14 +242,13 @@ impl Rows {
         }
     }
 
-    fn push(&mut self, row: Row) {
+    fn push(&mut self, row: Row) -> i32 {
         let ids = [row[0] as i32, row[1] as i32, self.mapping.len() as i32];
-        if self.mapping.is_empty() || matches!(row[0], 1. | 2. | 3.) {
-            self.mapping.push(self.states.len() as i32);
+        let index = if self.mapping.is_empty() || matches!(row[0], 1. | 2. | 3.) {
             self.state_ids.extend(ids);
             self.states.push(row);
+            self.states.len() as i32 - 1
         } else {
-            self.mapping.push(-(self.records.len() as i32) - 1);
             // 基地或单位的子记录紧跟所属实体，其余记录归全局槽。
             self.owners.push(if row[4] == 0. {
                 0
@@ -258,7 +257,10 @@ impl Rows {
             });
             self.record_ids.extend(ids);
             self.records.push(row);
-        }
+            -(self.records.len() as i32)
+        };
+        self.mapping.push(index);
+        index
     }
 
     fn in_order(&self) -> impl Iterator<Item = &Row> {
@@ -271,7 +273,7 @@ impl Rows {
         })
     }
 
-    fn finish(mut self, relations: Vec<f32>) -> (Vec<i32>, Bundle) {
+    fn finish(mut self, relations: Vec<f32>) -> Bundle {
         // 几何与跨行引用使用未缩放的身份编号，只在交给网络前缩放一次。
         for row in self.states.iter_mut().chain(&mut self.records) {
             for v in &mut row[3..11] {
@@ -279,7 +281,7 @@ impl Rows {
             }
         }
         let n = self.states.len();
-        let bundle = Bundle {
+        Bundle {
             states: self.states.into_flattened(),
             records: self.records.into_flattened(),
             owners: self.owners,
@@ -287,9 +289,14 @@ impl Rows {
             record_ids: self.record_ids,
             relations,
             relation_shape: [n, RELATION_WIDTH],
-        };
-        (self.mapping, bundle)
+        }
     }
+}
+
+// 引用号按首次提及分配，动作下标按首次实际出现的行填写。外部来源沿用全局槽 0。
+struct Identity {
+    reference: f32,
+    index: i32,
 }
 
 struct Encoder<'a> {
@@ -298,8 +305,7 @@ struct Encoder<'a> {
     queries: &'a mut crate::inspection::Queries,
     viewer: usize,
     rows: Rows,
-    identities: HashMap<String, usize>,
-    indices: HashMap<String, usize>,
+    identities: HashMap<String, Identity>,
 }
 
 impl Encoder<'_> {
@@ -316,12 +322,18 @@ impl Encoder<'_> {
         if id.is_empty() {
             return 0.;
         }
-        if let Some(&known) = self.identities.get(id) {
-            return known as f32;
+        if let Some(known) = self.identities.get(id) {
+            return known.reference;
         }
-        let index = self.identities.len() + 1;
-        self.identities.insert(id.into(), index);
-        index as f32
+        let reference = (self.identities.len() + 1) as f32;
+        self.identities.insert(
+            id.into(),
+            Identity {
+                reference,
+                index: 0,
+            },
+        );
+        reference
     }
     fn kind(&self, key: &str) -> f32 {
         self.kinds.get(key).copied().unwrap_or(0) as f32
@@ -344,12 +356,13 @@ impl Encoder<'_> {
         row
     }
     fn push(&mut self, row: Row, id: &str) {
+        let index = self.rows.push(row);
         if !id.is_empty() {
-            self.indices
-                .entry(id.to_owned())
-                .or_insert(self.rows.mapping.len());
+            let entry = self.identities.get_mut(id).expect("实体行必须先登记引用");
+            if entry.index == 0 {
+                entry.index = index;
+            }
         }
-        self.rows.push(row);
     }
     fn json_row(
         &mut self,
@@ -542,7 +555,7 @@ fn detailed(
     catalog: &Catalog,
     kinds: &KindIds,
     queries: &mut crate::inspection::Queries,
-) -> Result<(Rows, HashMap<String, usize>), String> {
+) -> Result<(Rows, HashMap<String, Identity>), String> {
     let s = view.position();
     let viewer = view.viewer;
     let mut e = Encoder {
@@ -552,7 +565,6 @@ fn detailed(
         viewer,
         rows: Rows::new(s),
         identities: HashMap::default(),
-        indices: HashMap::default(),
     };
     e.rows.push([0.; STATE_WIDTH]);
     for (i, n) in [
@@ -697,7 +709,7 @@ fn detailed(
         e.unit(&r.source, &parent, i, s, s.unit(&r.source.id));
     }
     e.rows.states[0][9] = e.reference(s.transit_unit_id.as_deref().unwrap_or(""));
-    Ok((e.rows, e.indices))
+    Ok((e.rows, e.identities))
 }
 
 pub const RELATION_WIDTH: usize = 16;
@@ -722,8 +734,8 @@ mod tests {
             rows.push(row);
         }
         assert!(rows.in_order().eq(&source));
-        let (mapping, bundle) = rows.finish(vec![0.; 9 * RELATION_WIDTH]);
-        assert_eq!(mapping, [0, 1, -1, -2, 2, -3]);
+        assert_eq!(rows.mapping, [0, 1, -1, -2, 2, -3]);
+        let bundle = rows.finish(vec![0.; 9 * RELATION_WIDTH]);
         assert_eq!(bundle.owners, [1, 0, 2]);
         assert_eq!(bundle.state_ids, [0, 0, 0, 1, 0, 1, 2, 0, 4]);
         assert_eq!(bundle.record_ids, [5, 0, 2, 13, 0, 3, 8, 0, 5]);
@@ -792,11 +804,17 @@ mod tests {
                 crate::resolution::template(&s, kind, owner, Point { x, y: 5. }, id, &catalog);
             s.units.push(unit);
         }
+        s.units[0].attacked.push("enemy".into());
+        s.units[0].attacked.push("missing".into());
         let mut snap = s.units[2].fork();
         snap.owner = 2;
         s.pending.push(Reaction::new("reflect", &snap, 5.));
         let view = crate::runtime::public_view(&s, 2).unwrap();
-        let (_, bundle) = Compact::new(&view, &catalog).unwrap();
+        let (compact, bundle) = Compact::new(&view, &catalog).unwrap();
+        assert_eq!(compact.indices["enemy"].index, 4);
+        assert_eq!(compact.indices["missing"].index, 0);
+        assert_eq!(compact.indices["neutral"].index, 5);
+        assert_eq!(compact.indices["reaction-0"].index, 0);
         let (rows, _) = bundle.states.as_chunks::<STATE_WIDTH>();
         let sides = [
             (0., 0.),
@@ -820,6 +838,8 @@ mod tests {
         assert_eq!(rows[1][3], 1. / 256.);
         assert_ne!(rows[6][4], 0.);
         let (records, _) = bundle.records.as_chunks::<STATE_WIDTH>();
+        assert_eq!(records[0][6], rows[4][3]);
+        assert_ne!(records[1][6], 0.);
         let reaction = records.iter().find(|r| r[0] == 13.).unwrap();
         assert_eq!((reaction[2], reaction[11]), (1., 1.));
     }
@@ -845,9 +865,8 @@ pub struct Bundle {
 }
 
 pub struct Compact {
-    indices: HashMap<String, usize>,
+    indices: HashMap<String, Identity>,
     kinds: KindIds,
-    mapping: Vec<i32>,
     attacks: Vec<f64>,
 }
 
@@ -1300,12 +1319,11 @@ impl Compact {
             }
         }
         drop(geometry_scope);
-        let (mapping, bundle) = rows.finish(relations);
+        let bundle = rows.finish(relations);
         Ok((
             Self {
                 indices,
                 kinds: Arc::clone(kinds),
-                mapping,
                 attacks,
             },
             bundle,
@@ -1358,10 +1376,7 @@ impl Compact {
     ) -> Result<Options, String> {
         let _scope = timing::scope(Phase::OptionEncoding);
         let s = view.position();
-        let index = |id: Option<&str>| {
-            id.and_then(|s| self.indices.get(s))
-                .map_or(0, |&i| self.mapping[i])
-        };
+        let index = |id: Option<&str>| id.and_then(|s| self.indices.get(s)).map_or(0, |r| r.index);
         let kind =
             |k: &crate::model::Kind| self.kinds.get(k.key_ref().as_ref()).copied().unwrap_or(0);
         let mut features = Vec::with_capacity(count * ACTION_FEATURES);
