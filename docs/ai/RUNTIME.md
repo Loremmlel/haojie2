@@ -38,7 +38,7 @@ TS 外部快照与内部拥有型局面分开；工作分支按写入需要分�
 | 无评分合法参数域           | `src/ai/classic/options.ts`                  | `commands/options.rs`                                         |
 | 合法参数展开               | `src/ai/classic/parameters.ts`               | `learning/parameters.rs`                                      |
 | 分层合法参数解码           | `src/ai/classic/decoder.ts`                  | `learning/decoder.rs`                                         |
-| 实体关系几何               | `src/ai/classic/relations.ts`                | `learning/encoding.rs`                                        |
+| 实体关系几何               | `src/ai/classic/relations.ts`                | `learning/encoding/relations.rs`                              |
 | 公开张量编码与进程内接口   | 新训练专用                                   | `learning/encoding.rs`、`ffi.rs`，`training/haojie/native.py` |
 | 神经网络 PUCT 与搜索 RNG   | 新训练专用                                   | `learning/search.rs`、`random.rs`                             |
 | 固定线程池与批量请求       | 新训练专用                                   | `learning/pool/`、`training/haojie/native_pool.py`            |
