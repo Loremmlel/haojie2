@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { launchBrowser, testContext } from '../support/harness.mjs';
@@ -68,6 +68,9 @@ try {
   await page.locator('#batch').fill('2');
   await page.locator('summary').filter({ hasText: /^搜索/ }).click();
   await page.locator('#simulations').fill('4');
+  // 缩容断言要求四个槽都已开局，不能让课程池在第一份中盘出现前预留空槽。
+  await page.locator('summary').filter({ hasText: '对局与目标' }).click();
+  await page.locator('#course_fraction').fill('0');
   await page.locator('summary').filter({ hasText: '保存与停止' }).click();
   await page.locator('#chunk_commands').fill('1');
   await page.locator('#seconds').fill('90');
@@ -80,6 +83,7 @@ try {
   await page.getByRole('button', { name: '开始训练' }).click();
   await wait(async () => (await state()).stats.updates >= 2, '真实 GPU 学习');
   const before = await state();
+  assert.equal(before.stats.active_games, 4);
   assert.equal(before.config.deep_value_mix, 0.75);
   assert.equal(before.stats.training_version, trainingVersion);
   assert.equal(before.stats.search_version, searchVersion);
@@ -160,6 +164,23 @@ try {
   assert.equal(final.stats.device_load.eval_limit, 0.12);
   assert.ok(final.stats.model_cache.builds > 0);
   assert.ok(final.history.some((p) => p.active_versions > 0 && p.cache_requests > 0));
+  if (['1', 'sample'].includes(process.env.HAOJIE_PROFILE ?? 'sample')) {
+    const file = join(directory, final.run, 'profile-resources.jsonl');
+    const rows = (await readFile(file, 'utf8')).trim().split('\n').map(JSON.parse);
+    assert.ok(
+      rows.some((r) =>
+        final.history.some(
+          (p) =>
+            r.time === p.t &&
+            p.status_time > 0 &&
+            p.status_time <= p.t &&
+            r.status_time === p.status_time &&
+            r.commands === p.commands &&
+            r.updates === p.updates,
+        ),
+      ),
+    );
+  }
   assert.ok(final.stats.compute.encodes_per_command >= 1);
   if (process.platform === 'win32') {
     assert.ok(final.stats.memory.private > 0 && final.stats.memory.commit_free > 0);

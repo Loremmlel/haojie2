@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Chart, number, readSample, type Point, type Series } from './charts';
+import { Chart, memoryActivity, number, readSample, type Point, type Series } from './charts';
 import { DeviceLoad } from './DeviceLoad';
+import { RuntimeProfile } from './RuntimeProfile';
 import { Evaluation, type EvaluationStatus } from './Evaluation';
 import { LearningDiagnostics, ValueMonitor } from './ValueMonitor';
 
@@ -324,6 +325,13 @@ export default function App() {
     const start = (recent?.t ?? 0) - range;
     return points.filter((p) => p.t >= start);
   }, [points, recent, range]);
+  const resourceSeries = useMemo(
+    () =>
+      activePoints.some((p) => typeof p.vram_busy === 'number')
+        ? [...utilization, memoryActivity]
+        : utilization,
+    [activePoints],
+  );
   const stat = state?.stats || {};
   const commitFree =
     typeof recent?.commit_free === 'number'
@@ -537,7 +545,10 @@ export default function App() {
           label="GPU / 显存"
           value={recent?.gpu != null ? `${number(recent.gpu as number, 0)}%` : '—'}
           unit={recent?.vram != null ? `${number(recent.vram as number, 2)} GiB` : ''}
-          hint={`CPU ${number(recent?.cpu as number, 0)}% · RAM ${number(recent?.ram as number, 2)} GiB`}
+          hint={
+            `CPU ${number(recent?.cpu as number, 0)}% · RAM ${number(recent?.ram as number, 2)} GiB` +
+            (recent?.gpu_watts != null ? ` · GPU ${number(recent.gpu_watts as number, 0)} W` : '')
+          }
         />
       </section>
 
@@ -639,7 +650,7 @@ export default function App() {
               subtitle="CPU / 整卡 GPU"
               unit="%"
               ceiling={100}
-              series={utilization}
+              series={resourceSeries}
               {...chartProps('utilization')}
             />
             <Chart
@@ -660,6 +671,7 @@ export default function App() {
 
         <section className="overview-pane" aria-label="回放、价值监控、评测与运行记录">
           {stat.device_load && <DeviceLoad sample={load} cursorTime={cursorTime} />}
+          {stat.runtime_profile && <RuntimeProfile data={stat.runtime_profile} points={points} />}
           {stat.replay_sources && (
             <section className="evaluation replay-card" aria-labelledby="replay-heading">
               <div className="evaluation-heading">

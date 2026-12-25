@@ -53,13 +53,18 @@ const history = Array.from({ length: 120 }, (_, i) => ({
   cache_misses: i === 119 ? 26 : 135,
   id: i + 1,
   t: now - (119 - i) * 5,
+  status_time: now - (119 - i) * 5 - 1,
+  commands: 5000 + i * 120,
+  updates: 1602 + i * 2,
   policy: 3.4 - i * 0.012 + Math.sin(i * 2) * 0.22,
   value: 0.9 - i * 0.003 + Math.sin(i * 1.7) * 0.08,
   aux: 0.3 - i * 0.001,
   cps: 25 + Math.sin(i * 0.13) * 3 + Math.sin(i * 3) * 5,
   sps: 12 + Math.sin(i * 0.13) * 2 + Math.sin(i * 2) * 3,
   cpu: 48 + Math.sin(i * 0.2) * 10,
-  gpu: 65 + Math.sin(i * 0.15) * 18,
+  gpu: i === 118 ? 0 : 65 + Math.sin(i * 0.15) * 18,
+  vram_busy: 42,
+  gpu_watts: 312,
   ram: 2.3 + i * 0.003,
   private: 4.1 + i * 0.005,
   vram: 2.6 + Math.sin(i * 0.05) * 0.1,
@@ -74,6 +79,51 @@ let state = {
   config: schema.defaults,
   stats: {
     device_load: deviceLoad,
+    runtime_profile: {
+      interval: {
+        time: now,
+        seconds: 30,
+        backend: 'cuda',
+        graph_mode: 'cuda-graph',
+        rust_every: 17,
+        inference_every: 32,
+        batch: {
+          published: {
+            batches: 20,
+            requests: 800,
+            p50: 32,
+            p95: 64,
+            timed_batches: 1,
+            device_ms: 3.854,
+            device_share: 0.925,
+            queue_ms: 1440,
+            queue_share: 0.96,
+          },
+          frozen_small: {
+            batches: 5,
+            requests: 10,
+            p50: 2,
+            p95: 3,
+            timed_batches: 1,
+            device_ms: 1.25,
+            device_share: 0.075,
+            queue_ms: 60,
+            queue_share: 0.04,
+            delivered: 4,
+            service_ms: 9.5,
+          },
+        },
+        graph: { batches: 20, reuse: 19, bucket_pairs: 100, real_pairs: 35 },
+        rust: { decoder: { count: 1250, ms: 250 }, worker_wait: { count: 1, ms: 2000 } },
+        host: { 'inference.wait_ready': { count: 10, ms: 150 } },
+        stream: { 'training.backward': { count: 8, ms: 200 } },
+      },
+      events: [
+        { event: 'checkpoint', time: now, ms: 77, updates: 1840 },
+        { event: 'publish', time: now - 5, ms: 14, updates: 1838 },
+      ],
+      error: null,
+    },
     updates: 1840,
     memory: { private: 4.7 * 1024 ** 3, commit_free: 16.25 * 1024 ** 3 },
     compute: {
@@ -268,6 +318,23 @@ let state = {
     ],
   },
 };
+const recent = state.stats.runtime_profile.interval;
+state.stats.runtime_profile.cumulative = {
+  ...recent,
+  seconds: 900,
+  batch: {
+    published: { ...recent.batch.published, batches: 200, requests: 8000, queue_ms: 14400 },
+    frozen_small: {
+      ...recent.batch.frozen_small,
+      batches: 50,
+      requests: 100,
+      delivered: 50,
+      service_ms: 175,
+      queue_ms: 600,
+    },
+  },
+  rust: { decoder: { count: 10000, ms: 3500 } },
+};
 const browser = await launchBrowser();
 try {
   const errors = [],
@@ -329,6 +396,9 @@ try {
   );
   assert.match(await page.getByLabel('核心运行指标').innerText(), /开局 100 · 分叉 28 · 截断 16/);
   assert.match(await page.getByLabel('核心运行指标').innerText(), /本次有效 9\.6\/秒 · 80\.5%/);
+  assert.match(await page.getByLabel('核心运行指标').innerText(), /GPU 312 W/);
+  assert.equal(await page.getByRole('button', { name: /显存忙碌.*42/ }).count(), 1);
+  assert.equal(await page.getByRole('button', { name: /带宽占用/ }).count(), 0);
   assert.match(await page.locator('.chart-panel').last().innerText(), /系统可提交余量 16\.25 GiB/);
   assert.equal(await page.getByRole('button', { name: /私有提交/ }).count(), 1);
   const curriculumBox = await page.getByLabel('训练阶段').boundingBox();
@@ -357,6 +427,42 @@ try {
   const valuesTable = page.getByRole('table', { name: '价值损失与梯度范数' });
   const cells = (table, name) =>
     table.getByRole('row', { name }).getByRole('cell').allTextContents();
+  const profile = page.locator('summary').filter({ hasText: '运行时剖析' });
+  await profile.click();
+  const batches = page.getByRole('table', { name: '区间推理批量' });
+  const frozen = batches.getByRole('row', { name: /冻结小批/ });
+  assert.match(await frozen.innerText(), /计时 1 批\s+5\s+20%\s+10\s+1\.2%/);
+  assert.match(await frozen.innerText(), /2 \/ 3\s+1\.25\s+7\.5%\s+60\s+4%/);
+  assert.match(await frozen.innerText(), /2\.38\s+4 批/);
+  assert.match(await batches.getByRole('row', { name: /当前版/ }).innerText(), /32 \/ 64/);
+  assert.match(await profile.locator('..').innerText(), /平均排队 1\.85 ms/);
+  const phases = page.getByRole('table', { name: '运行时阶段耗时' });
+  assert.deepEqual(await cells(phases, /动作解码/), ['1,250', '250', '0.2']);
+  assert.deepEqual(await cells(phases, /反向与梯度复制/), ['8', '200', '25']);
+  assert.equal(await phases.getByText(/worker_wait/).count(), 0);
+  const events = page.getByRole('table', { name: '最近发布与保存' });
+  assert.match(await events.innerText(), /自动保存/);
+  assert.match(await events.innerText(), /显存忙碌 42%/);
+  const zeros = page.getByRole('table', { name: 'GPU 零值附近的训练进度' });
+  assert.deepEqual(await cells(zeros, /权重发布/), ['5', '120', '2', '权重发布']);
+  const profileRange = page.getByRole('combobox', { name: '剖析范围' });
+  await profileRange.selectOption('cumulative');
+  const total = page.getByRole('table', { name: '本次启动推理批量' });
+  assert.match(await total.getByRole('row', { name: /冻结小批/ }).innerText(), /3\.5\s+50 批/);
+  assert.match(await profile.innerText(), /本次启动 · cuda-graph · 9 请求\/秒/);
+  assert.deepEqual(await cells(phases, /动作解码/), ['10,000', '3,500', '0.35']);
+  await profileRange.selectOption('interval');
+  assert.match(await frozen.innerText(), /2\.38\s+4 批/);
+  if (screenshotDir) {
+    await mkdir(screenshotDir, { recursive: true });
+    await page
+      .locator('details')
+      .filter({ has: profile })
+      .screenshot({
+        path: join(screenshotDir, 'fixture-profile.png'),
+      });
+  }
+  await profile.click();
   assert.match(await learning.innerText(), /最近 10 步 · 裁剪 20%/);
   assert.equal(await counts.count(), 0);
   await learning.focus();
@@ -606,6 +712,7 @@ try {
   );
   assert.equal(await page.getByRole('button', { name: '开始训练', exact: true }).isEnabled(), true);
   assert.equal(await page.locator('.trend-line').count(), 0);
+  assert.equal(await page.getByRole('button', { name: /显存忙碌|带宽占用/ }).count(), 0);
   await page.getByRole('alert').filter({ hasText: '合成评测失败' }).waitFor();
   assert.match(await historical.innerText(), /历史对弈已关闭/);
   console.log(

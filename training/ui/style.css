@@ -670,6 +670,23 @@
 .learning-details .evaluation-table {
   margin-top: 6px;
 }
+.profile-range {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.profile-range select {
+  padding: 3px 6px;
+}
+.batch-profile small,
+.profile-sensors small {
+  display: block;
+  margin-top: 2px;
+  font-size: 10px;
+  font-weight: 400;
+  color: var(--text-secondary);
+}
 .learning-details tr > :not(:first-child) {
   text-align: right;
 }

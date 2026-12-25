@@ -3,9 +3,11 @@
 from dataclasses import asdict
 import io
 import json
+import os
 from unittest.mock import Mock, patch
 import tempfile
 import threading
+import time
 import unittest
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
@@ -17,6 +19,40 @@ from training.haojie.web.settings import defaults, schema, validate
 
 
 class WebTests(unittest.TestCase):
+    def test_profile_sample_preserves_zero_gpu_and_omits_unknown_cpu(self):
+        with tempfile.TemporaryDirectory() as folder:
+            with patch.object(Controller, "_sample_loop"):
+                control = Controller(folder)
+                control.sampler.join()
+            control.name = "probe"
+            path = control.directory(control.name)
+            path.mkdir()
+            control.stats = {"runtime_profile": {"session": "probe-session"}, "commands": 87, "updates": 0}
+            control.state = "running"
+            control.last_status = reported = time.time()
+            control.process = Mock(pid=123)
+            control.process.poll.return_value = None
+            with (
+                patch.object(control.closing, "wait", side_effect=[False, True, False, True]),
+                patch("psutil.Process", side_effect=OSError),
+                patch("subprocess.run", return_value=Mock(stdout="0, [N/A], 0, 310")),
+            ):
+                control._sample_loop()
+                control.last_status -= 60
+                control._sample_loop()
+            control.process = None
+            control.close()
+            row, stale = map(json.loads, (path / "profile-resources.jsonl").read_text().splitlines())
+            self.assertEqual(row["session"], "probe-session")
+            self.assertEqual((row["status_time"], row["commands"], row["updates"]), (reported, 87, 0))
+            self.assertFalse({"status_time", "commands", "updates"}.intersection(stale))
+            self.assertEqual(stale["gpu"], 0)
+            self.assertEqual(row["gpu"], 0)
+            self.assertEqual(row["gpu_watts"], 310)
+            self.assertEqual(row["vram_busy"], 0)
+            self.assertNotIn("vram", row)
+            self.assertNotIn("cpu", row)
+
     def test_only_manual_launch_requests_stop_cleanup_in_training_process(self):
         with tempfile.TemporaryDirectory() as folder, patch.object(Controller, "_sample_loop"):
             control = Controller(folder)
@@ -25,11 +61,15 @@ class WebTests(unittest.TestCase):
             path.mkdir()
             stop = path / "STOP"
             stop.touch()
-            with patch("subprocess.Popen") as launch, patch.object(Controller, "_read"):
+            with patch("subprocess.Popen") as launch, patch.object(Controller, "_read"), patch.dict(os.environ):
+                os.environ.pop("HAOJIE_PROFILE", None)
                 for automatic in (False, True):
                     control._launch("run", defaults(), True, automatic=automatic)
                     control.reader.join()
                     self.assertEqual("--clear-stop" in launch.call_args.args[0], not automatic)
+                    self.assertEqual(launch.call_args.kwargs["env"]["HAOJIE_PROFILE"],
+                                     "0" if automatic else "sample")
+                    os.environ["HAOJIE_PROFILE"] = "0"
                     self.assertTrue(stop.exists())
             control.process = None
 

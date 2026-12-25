@@ -3,6 +3,7 @@
 from collections import deque
 from datetime import datetime
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -18,6 +19,7 @@ from . import recovery
 from ..runtime.evaluation import read_evaluation
 from ..runtime.config import HOT_FIELDS, resume_settings
 from ..runtime.memory_guard import sample
+from ..runtime.profile_log import append_sample
 
 
 class Controller:
@@ -44,6 +46,7 @@ class Controller:
         self.rates = {}
         self.loss_update = None
         self.processes = {}
+        self.resource_error = None
         self.sampler = threading.Thread(
             target=self._sample_loop, daemon=True, name="training-monitor"
         )
@@ -232,6 +235,8 @@ class Controller:
             command.append("--resume")
         for key, value in config.items():
             command.extend(["--" + key.replace("_", "-"), str(value)])
+        env = {**os.environ, "PYTHONIOENCODING": "utf-8"}
+        env.setdefault("HAOJIE_PROFILE", "sample")
         process = subprocess.Popen(
             command,
             cwd=Path(__file__).resolve().parents[3],
@@ -241,9 +246,11 @@ class Controller:
             text=True,
             encoding="utf-8",
             errors="replace",
-            env={**os.environ, "PYTHONIOENCODING": "utf-8"},
+            env=env,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
+        self.resource_error = None
+        self.stats.pop("runtime_profile", None)
         self.process, self.name, self.config = process, name, config
         self.trainer_pid = None
         self.state, self.message = "starting", "正在加载训练环境和模型…"
@@ -455,7 +462,7 @@ class Controller:
                 result = subprocess.run(
                     [
                         "nvidia-smi",
-                        "--query-gpu=utilization.gpu,memory.used",
+                        "--query-gpu=utilization.gpu,memory.used,utilization.memory,power.draw",
                         "--format=csv,noheader,nounits",
                         "-i",
                         "0",
@@ -463,11 +470,19 @@ class Controller:
                     capture_output=True,
                     text=True,
                     timeout=3,
+                    check=True,
                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 )
-                gpu, used = [float(v.strip()) for v in result.stdout.strip().split(",")]
-                resources.update(gpu=gpu, vram=used / 1024)
-            except (OSError, ValueError, subprocess.TimeoutExpired):
+                # 显存忙碌率按读写时间计。功率等字段缺测时仍保留其余读数和真实的零值。
+                fields = ("gpu", "vram", "vram_busy", "gpu_watts")
+                for key, raw in zip(fields, result.stdout.strip().split(",")):
+                    try:
+                        value = float(raw)
+                    except ValueError:
+                        continue
+                    if math.isfinite(value) and value >= 0 and (key not in ("gpu", "vram_busy") or value <= 100):
+                        resources[key] = value / 1024 if key == "vram" else value
+            except (OSError, subprocess.SubprocessError):
                 pass
             with self.lock:
                 if process is not self.process or process.poll() is not None:
@@ -477,10 +492,18 @@ class Controller:
                     and time.time() - self.last_status <= 15
                     and self.state == "running"
                 )
+                profile = self.stats.get("runtime_profile")
                 if fresh:
                     resources.update(self.rates)
                     resources.update(self.stats.get("device_load", {}))
                     resources["replay"] = self.stats.get("replay_bytes", 0) / 1024**3
+                    if profile:
+                        # 设备读数与状态上报不同时。跨过采样时刻的两份状态才能用于判断进度。
+                        resources.update(
+                            status_time=self.last_status,
+                            commands=self.stats.get("commands"),
+                            updates=self.stats.get("updates"),
+                        )
                     if self.stats.get("updates") != self.loss_update:
                         loss = self.stats.get("loss", {})
                         resources.update(
@@ -490,6 +513,24 @@ class Controller:
                         )
                         self.loss_update = self.stats.get("updates")
                 self._point(resources)
+                if not profile or not self.name:
+                    continue
+                path = self.directory(self.name) / "profile-resources.jsonl"
+                point = self.history[-1]
+                record = dict(session=profile["session"], time=point["t"])
+                for key in (
+                    "cpu", "gpu", "gpu_watts", "vram_busy",
+                    "ram", "vram", "cps", "sps", "mean_batch", "status_time", "commands", "updates",
+                ):
+                    if point.get(key) is not None:
+                        record[key] = point[key]
+            # 资源采样单独写入，不在控制锁内等待磁盘。
+            error = append_sample(path, record)
+            with self.lock:
+                if process is self.process and error != self.resource_error:
+                    self.resource_error = error
+                    if error:
+                        self.logs.append(f"资源采样写入失败：{error}")
 
     def close(self):
         self.closing.set()
