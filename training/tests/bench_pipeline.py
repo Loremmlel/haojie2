@@ -747,6 +747,8 @@ def sample(directory, backend):
                     reading = (rocm if backend == "rocm" else xpu).sample_gpu()
                     gpu = dict(
                         active_percent=reading.get("gpu"),
+                        memory_active_percent=reading.get("vram_busy"),
+                        memory_bandwidth_percent=reading.get("vram_bandwidth"),
                         memory_used_mib=1024 * reading["vram"] if "vram" in reading else None,
                         watts=reading.get("gpu_watts"),
                     ) if reading else None
@@ -856,6 +858,7 @@ def sample(directory, backend):
             for name in (
                 "active_percent",
                 "memory_active_percent",
+                "memory_bandwidth_percent",
                 "watts",
                 "sm_mhz",
                 "temperature",

@@ -3,18 +3,24 @@
 import os
 import subprocess
 
+from .sensors import add_reading
+
 NAME = "cuda"
 
 
 def sample_gpu():
     result = subprocess.run(
-        ["nvidia-smi", "--query-gpu=utilization.gpu,memory.used",
+        ["nvidia-smi", "--query-gpu=utilization.gpu,memory.used,utilization.memory,power.draw",
          "--format=csv,noheader,nounits", "-i", "0"],
         capture_output=True, text=True, timeout=3, check=True,
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
-    gpu, used = map(float, result.stdout.strip().split(","))
-    return dict(gpu=gpu, vram=used / 1024)
+    # utilization.memory 是采样期内显存发生读写的时间比例，不能按峰值带宽解释。
+    fields = ("gpu", "vram", "vram_busy", "gpu_watts")
+    sample = {}
+    for key, value in zip(fields, result.stdout.strip().split(",")):
+        add_reading(sample, key, value, 1024 if key == "vram" else 1)
+    return sample
 
 
 def supports_bf16(torch):

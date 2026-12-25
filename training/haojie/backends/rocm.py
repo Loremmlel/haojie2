@@ -8,6 +8,8 @@ from pathlib import Path
 import subprocess
 import sys
 
+from .sensors import add_reading
+
 NAME = "rocm"
 
 
@@ -15,23 +17,47 @@ def sample_gpu():
     # 单卡容器优先从内核直接读数，避免每个采样周期启动管理工具。
     cards = list(Path("/sys/class/drm").glob("card[0-9]*/device/gpu_busy_percent"))
     if len(cards) == 1:
-        used = cards[0].with_name("mem_info_vram_used")
-        sample = dict(gpu=float(cards[0].read_text()), vram=int(used.read_text()) / 1024**3)
-        # 容器可能只挂载利用率节点。功率读数缺失时保留原始采样。
+        sample = {}
+        # 容器可能只挂载部分 sysfs 节点，显存读写活跃度和已分配容量分列。
+        for key, node, divisor in (
+            ("gpu", "gpu_busy_percent", 1),
+            ("vram_busy", "mem_busy_percent", 1),
+            ("vram", "mem_info_vram_used", 1024**3),
+        ):
+            try:
+                add_reading(sample, key, cards[0].with_name(node).read_text(), divisor)
+            except OSError:
+                continue
         for hwmon in (cards[0].parent / "hwmon").glob("hwmon*"):
             for sensor in ("power1_average", "power1_input"):
                 try:
-                    sample["gpu_watts"] = int((hwmon / sensor).read_text()) / 1e6
-                    return sample
-                except (OSError, ValueError):
+                    add_reading(sample, "gpu_watts", (hwmon / sensor).read_text(), 1e6)
+                except OSError:
                     continue
+                if "gpu_watts" in sample:
+                    return sample
         return sample
-    result = subprocess.run(
-        ["rocm-smi", "-d", "0", "--showuse", "--showmeminfo", "vram", "--json"],
-        capture_output=True, text=True, timeout=3, check=True,
-    )
+    command = ["rocm-smi", "-d", "0", "--showuse", "--showmeminfo", "vram", "--json"]
+    try:
+        result = subprocess.run(
+            [*command, "--showmemuse", "--showpower"],
+            capture_output=True, text=True, timeout=3, check=True,
+        )
+    except subprocess.CalledProcessError:
+        # 旧版工具不接受可选计数器时，仍保留原先的整卡和容量读数。
+        result = subprocess.run(command, capture_output=True, text=True, timeout=3, check=True)
     card = json.loads(result.stdout)["card0"]
-    return dict(gpu=float(card["GPU use (%)"]), vram=int(card["VRAM Total Used Memory (B)"]) / 1024**3)
+    if not isinstance(card, dict):
+        return {}
+    sample = {}
+    add_reading(sample, "gpu", card.get("GPU use (%)"))
+    add_reading(sample, "vram", card.get("VRAM Total Used Memory (B)"), 1024**3)
+    add_reading(sample, "vram_busy", card.get("GPU Memory Read/Write Activity (%)"))
+    for kind in ("Average", "Current"):
+        add_reading(sample, "gpu_watts", card.get(f"{kind} Graphics Package Power (W)"))
+        if "gpu_watts" in sample:
+            break
+    return sample
 
 
 def supports_bf16(torch):

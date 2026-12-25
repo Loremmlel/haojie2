@@ -52,7 +52,17 @@
 
 「回包 ms/批」按实际可回填的批次计算均值，从进入推理开始，包含版本查找、输入打包、前向、结果回传和异步等待，排队另计。跨区间返回的批次计入回填区间，保留提交时的版本分组。多波次可以重叠，不能把回包耗时相加当作 GPU 忙碌时间。日志保存区间的 `service_ms` 和 `delivered`，累计微秒分布见 `profile_gpu.observations.state.service_us.<来源>`。
 
-最近八次发布和保存按开始时间列出。发布计协调线程等待发布返回的时间，保存计暂停、排空和准备快照的时间，后台写盘耗时另见 `checkpoint_write_seconds`。邻近 GPU 取事件开始前后 3 秒内最近的训练台原始采样，缺测为「—」。仅时间相近不足以确认因果。单卡 ROCm 环境在内核提供功率读数时显示瓦数，优先取平均功率，其次取瞬时功率。
+最近八次发布和保存按开始时间列出。发布计协调线程等待发布返回的时间，保存计暂停、排空和准备快照的时间，后台写盘耗时另见 `checkpoint_write_seconds`。邻近 GPU 和显存活动取事件开始前后 3 秒内最近的原始采样。单点读数为零或时间相近都不足以确认训练中断。功率以瓦计，ROCm 优先取平均功率，缺测时取瞬时功率。
+
+「计算资源」按所选时段内实际存在的读数增加曲线。没有传感器时不生成读数，实测零值保留。三类指标的分母不同。
+
+| 训练台与日志 | 测量口径 |
+| --- | --- |
+| 显存忙碌 `vram_busy` | [AMDGPU](https://docs.kernel.org/gpu/amdgpu/thermal.html#busy-percent) 的 `mem_busy_percent` 或 ROCm SMI 的读写活动率。[NVIDIA](https://docs.nvidia.com/deploy/nvidia-smi/index.html#utilization) 的 `utilization.memory` 为采样期内设备显存有读写的时间比例。两者均不能当作峰值带宽占比。 |
+| 带宽占用 `vram_bandwidth` | [PyTorch XPU](https://docs.pytorch.org/docs/2.14/generated/torch.xpu.memory_usage.html) 按字节计数差、采样时长和驱动报告的峰值带宽计算。部分核显没有该计数器。 |
+| 显存 `vram` | 设备已使用容量，以 GiB 计。进程张量、系统剩余可提交内存另行标注。 |
+
+流水线基准的 `utilization.json` 分别使用 `memory_active_percent` 和 `memory_bandwidth_percent`。配合时间线中的内核、拷贝和主机提交耗时判断瓶颈。单凭功率、整卡利用率或显存占用率，无法确定矩阵单元是否饱和。
 
 训练目录的 `profile.jsonl` 逐行记录区间和事件，`profile-resources.jsonl` 记录训练台约每 5 秒取得的资源和吞吐样本。用 `session` 区分每次启动，用 Unix 秒 `time` 对齐时间轴。区间以结束时刻标记，事件以开始时刻标记，区间差分只保留正增量。两份日志随训练台异步备份和交接包迁移，不参与检查点恢复。关闭剖析或改为全量采集见[分段诊断口径](TRAINING-RUNTIME.md#分段诊断口径)。
 

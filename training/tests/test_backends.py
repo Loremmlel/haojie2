@@ -1,9 +1,11 @@
 """训练后端选择、跨框架控制队列与容器资源边界。"""
 
 import io
+import json
 import os
 from pathlib import Path
 from queue import Empty
+import subprocess
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -57,9 +59,14 @@ class BackendTests(unittest.TestCase):
             api.utilization.return_value = 37.5
             api.power_draw.return_value = 9.2
             api.device_memory_used.side_effect = RuntimeError("no memory sensor")
+            api.memory_usage.side_effect = RuntimeError("no bandwidth sensor")
             self.assertEqual(xpu.sample_gpu(), dict(gpu=37.5, gpu_watts=9.2))
+            api.memory_usage.side_effect = None
+            api.memory_usage.return_value = 62.25
+            self.assertEqual(xpu.sample_gpu(), dict(gpu=37.5, gpu_watts=9.2, vram_bandwidth=62.25))
             api.utilization.side_effect = ImportError("pyzes")
             api.power_draw.side_effect = ImportError("pyzes")
+            api.memory_usage.return_value = float("nan")
             self.assertEqual(xpu.sample_gpu(), {})
         for name in ("ZE_RESULT_ERROR_DEVICE_LOST", "UR_RESULT_ERROR_DEVICE_LOST"):
             self.assertTrue(memory_guard.cuda_fault(RuntimeError(name)))
@@ -201,6 +208,40 @@ class BackendTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "不匹配"):
                     pytorch.accelerator()
 
+    def test_cuda_read_write_activity_survives_missing_power_and_memory_size(self):
+        with patch.object(cuda.subprocess, "run") as run:
+            run.return_value.stdout = "90, 5120, 0, 61.2\n"
+            self.assertEqual(cuda.sample_gpu(), dict(gpu=90, vram=5, vram_busy=0, gpu_watts=61.2))
+            self.assertIn("utilization.memory", run.call_args.args[0][1])
+            run.return_value.stdout = "[N/A], Not Supported, 23, [N/A]\n"
+            self.assertEqual(cuda.sample_gpu(), dict(vram_busy=23))
+            run.return_value.stdout = "inf, 256, 115, -1\n"
+            self.assertEqual(cuda.sample_gpu(), dict(vram=.25))
+
+    def test_rocm_smi_distinguishes_memory_allocation_and_activity(self):
+        card = {
+            "GPU use (%)": "100",
+            "GPU Memory Allocated (VRAM%)": "90",
+            "GPU Memory Read/Write Activity (%)": "13",
+            "VRAM Total Used Memory (B)": 6 << 30,
+            "Current Graphics Package Power (W)": "310.5",
+        }
+        with (
+            patch.object(rocm, "Path", return_value=SimpleNamespace(glob=lambda _: [])),
+            patch.object(rocm.subprocess, "run") as run,
+        ):
+            run.return_value.stdout = json.dumps({"card0": card})
+            self.assertEqual(rocm.sample_gpu(), dict(gpu=100, vram=6, vram_busy=13, gpu_watts=310.5))
+            self.assertIn("--showmemuse", run.call_args.args[0])
+            del card["GPU Memory Read/Write Activity (%)"]
+            card["Current Graphics Package Power (W)"] = "N/A"
+            run.side_effect = [
+                subprocess.CalledProcessError(1, "rocm-smi"),
+                SimpleNamespace(stdout=json.dumps({"card0": card})),
+            ]
+            self.assertEqual(rocm.sample_gpu(), dict(gpu=100, vram=6))
+            self.assertNotIn("--showmemuse", run.call_args.args[0])
+
     def test_rocm_sampler_converts_bytes_to_gib(self):
         with tempfile.TemporaryDirectory() as root:
             busy = Path(root) / "gpu_busy_percent"
@@ -210,6 +251,11 @@ class BackendTests(unittest.TestCase):
             hwmon.mkdir(parents=True)
             with patch.object(rocm, "Path", return_value=SimpleNamespace(glob=lambda _: [busy])):
                 self.assertEqual(rocm.sample_gpu(), dict(gpu=64, vram=5))
+                busy.with_name("mem_busy_percent").write_text("33\n")
+                busy.with_name("mem_info_vram_used").unlink()
+                self.assertEqual(rocm.sample_gpu(), dict(gpu=64, vram_busy=33))
+                busy.with_name("mem_busy_percent").write_text("unavailable")
+                self.assertEqual(rocm.sample_gpu(), dict(gpu=64))
                 (hwmon / "power1_input").write_text("321500000")
                 (hwmon / "power1_average").write_text("unavailable")
                 self.assertEqual(rocm.sample_gpu()["gpu_watts"], 321.5)

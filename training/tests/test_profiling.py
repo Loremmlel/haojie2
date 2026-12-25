@@ -16,6 +16,31 @@ from training.haojie.runtime.profile_log import ProfileLog
 
 
 class ProfilingTests(unittest.TestCase):
+    def test_benchmark_keeps_memory_activity_and_bandwidth_in_separate_columns(self):
+        from training.haojie.backends import rocm, xpu
+        from training.tests import bench_pipeline
+
+        for driver, metric, busy, bandwidth in (
+            (rocm, "vram_busy", 42, None),
+            (xpu, "vram_bandwidth", None, 42),
+        ):
+            with self.subTest(backend=driver.NAME), tempfile.TemporaryDirectory() as tmp:
+                directory = Path(tmp)
+                bench_pipeline.atomic_json(
+                    directory / "monitor.json",
+                    dict(full_at=bench_pipeline.time.perf_counter() - 10, live=1, capacity=1, backlog=1),
+                )
+                with (
+                    patch.object(driver, "sample_gpu", return_value={"gpu": 0, metric: 42}),
+                    patch.object(bench_pipeline.time, "sleep", lambda _: (directory / "STOP-MONITOR").touch()),
+                ):
+                    bench_pipeline.sample(directory, driver.NAME)
+                data = json.loads((directory / "utilization.json").read_text())
+                self.assertEqual(data["steady_samples"], 1)
+                self.assertEqual(data["gpu"]["active_percent"]["mean"], 0)
+                self.assertEqual(data["gpu"]["memory_active_percent"], bench_pipeline.summarize([busy]))
+                self.assertEqual(data["gpu"]["memory_bandwidth_percent"], bench_pipeline.summarize([bandwidth]))
+
     def test_batch_costs_use_request_wait_and_separately_sampled_streams(self):
         with tempfile.TemporaryDirectory() as tmp:
             log = ProfileLog(Path(tmp), {"updates": 0})

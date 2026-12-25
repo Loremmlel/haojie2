@@ -30,7 +30,7 @@ class WebTests(unittest.TestCase):
             path = control.directory(control.name)
             path.mkdir()
             control.stats = {"runtime_profile": {"session": "probe-session"}}
-            control.gpu_sampler = lambda: {"gpu": 0, "gpu_watts": 310}
+            control.gpu_sampler = lambda: {"gpu": 0, "gpu_watts": 310, "vram_busy": 0}
             control.process = Mock(pid=123)
             control.process.poll.return_value = None
             with (
@@ -44,6 +44,8 @@ class WebTests(unittest.TestCase):
             self.assertEqual(row["session"], "probe-session")
             self.assertEqual(row["gpu"], 0)
             self.assertEqual(row["gpu_watts"], 310)
+            self.assertEqual(row["vram_busy"], 0)
+            self.assertNotIn("vram_bandwidth", row)
             self.assertNotIn("cpu", row)
 
     def test_only_manual_launch_requests_stop_cleanup_in_training_process(self):

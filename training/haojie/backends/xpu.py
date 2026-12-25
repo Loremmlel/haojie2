@@ -1,5 +1,7 @@
 """Intel XPU 的精度检查、梯度裁剪和监控。控制台加载模块时不初始化设备。"""
 
+from .sensors import add_reading
+
 NAME = "xpu"
 
 
@@ -29,11 +31,12 @@ def sample_gpu():
         ("gpu", "utilization", 1),
         ("gpu_watts", "power_draw", 1),
         ("vram", "device_memory_used", 1024**3),
+        # XPU 按传输字节和设备峰值算带宽占比，单独保存，不能混进读写忙碌率。
+        ("vram_bandwidth", "memory_usage", 1),
     ):
         try:
             value = getattr(torch.xpu, sensor)()
         except (ImportError, AttributeError, OSError, RuntimeError):
             continue
-        if value >= 0:
-            result[key] = value / scale
+        add_reading(result, key, value, scale)
     return result

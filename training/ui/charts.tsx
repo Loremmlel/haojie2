@@ -9,6 +9,12 @@ export type Point = {
 export type Series = { key: string; label: string; color: string };
 type Sample = { t: number; raw: number; value: number } | null;
 
+// 驱动提供的读写忙碌时间与相对峰值带宽不可互换，跨设备续训也分开画线。
+export const memoryActivity: Series[] = [
+  { key: 'vram_busy', label: '显存忙碌', color: 'var(--gold)' },
+  { key: 'vram_bandwidth', label: '带宽占用', color: 'var(--ink)' },
+];
+
 /** 按真实时间间隔平滑；缺测和运行边界不连接。 */
 export function smooth(points: Point[], key: string, seconds: number): Sample[] {
   const result: Sample[] = [];

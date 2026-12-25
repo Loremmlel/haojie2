@@ -619,7 +619,10 @@ class Controller:
                 path = self.directory(self.name) / "profile-resources.jsonl"
                 point = self.history[-1]
                 record = dict(session=profile["session"], time=point["t"])
-                for key in ("cpu", "gpu", "gpu_watts", "ram", "vram", "cps", "sps", "mean_batch"):
+                for key in (
+                    "cpu", "gpu", "gpu_watts", "vram_busy", "vram_bandwidth",
+                    "ram", "vram", "cps", "sps", "mean_batch",
+                ):
                     if point.get(key) is not None:
                         record[key] = point[key]
             # 资源采样单独写入，不在控制锁内等待磁盘。

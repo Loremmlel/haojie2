@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Chart, number, readSample, type Point, type Series } from './charts';
+import { Chart, memoryActivity, number, readSample, type Point, type Series } from './charts';
 import { DeviceLoad } from './DeviceLoad';
 import { RuntimeProfile } from './RuntimeProfile';
 import { Evaluation, type EvaluationStatus } from './Evaluation';
@@ -444,6 +444,13 @@ export default function App() {
     const start = (recent?.t ?? 0) - range;
     return points.filter((p) => p.t >= start);
   }, [points, recent, range]);
+  const resourceSeries = useMemo(
+    () => [
+      ...utilization,
+      ...memoryActivity.filter(({ key }) => activePoints.some((p) => typeof p[key] === 'number')),
+    ],
+    [activePoints],
+  );
   const stat = state?.stats || {};
   const xpu = draft.device === 'xpu';
   const compatibleBf16 =
@@ -786,7 +793,7 @@ export default function App() {
               subtitle="CPU / 整卡 GPU"
               unit="%"
               ceiling={100}
-              series={utilization}
+              series={resourceSeries}
               {...chartProps('utilization')}
             />
             <Chart

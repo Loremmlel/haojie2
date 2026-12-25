@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { number, readSample, type Point } from './charts';
+import { memoryActivity, number, readSample, type Point } from './charts';
 
 type Stages = Record<string, { count: number; ms: number }>;
 type BatchStats = {
@@ -259,7 +259,7 @@ export function RuntimeProfile({ data, points }: { data: Report; points: Point[]
             <tbody>
               {events.map((event) => {
                 const point = readSample(points, event.time);
-                const gpu = point && Math.abs(point.t - event.time) <= 3 ? point.gpu : null;
+                const nearby = point && Math.abs(point.t - event.time) <= 3 ? point : null;
                 return (
                   <tr key={event.time}>
                     <th scope="row">{clock(event.time)}</th>
@@ -267,7 +267,17 @@ export function RuntimeProfile({ data, points }: { data: Report; points: Point[]
                       {labels[event.event]} · {number(event.updates, 0)}
                     </td>
                     <td>{number(event.ms)}</td>
-                    <td>{typeof gpu === 'number' ? number(gpu, 0) + '%' : '—'}</td>
+                    <td className="profile-sensors">
+                      {typeof nearby?.gpu === 'number' ? number(nearby.gpu, 0) + '%' : '—'}
+                      {memoryActivity.map(({ key, label }) => {
+                        const value = nearby?.[key];
+                        return typeof value === 'number' ? (
+                          <small key={key}>
+                            {label} {number(value, 0)}%
+                          </small>
+                        ) : null;
+                      })}
+                    </td>
                   </tr>
                 );
               })}

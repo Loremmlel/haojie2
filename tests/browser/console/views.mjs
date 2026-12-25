@@ -60,6 +60,7 @@ const history = Array.from({ length: 120 }, (_, i) => ({
   sps: 12 + Math.sin(i * 0.13) * 2 + Math.sin(i * 2) * 3,
   cpu: 48 + Math.sin(i * 0.2) * 10,
   gpu: 65 + Math.sin(i * 0.15) * 18,
+  vram_busy: 42,
   gpu_watts: 312,
   ram: 2.3 + i * 0.003,
   private: 4.1 + i * 0.005,
@@ -390,6 +391,8 @@ try {
   assert.match(await page.getByLabel('核心运行指标').innerText(), /开局 100 · 分叉 28 · 截断 16/);
   assert.match(await page.getByLabel('核心运行指标').innerText(), /本次有效 9\.6\/秒 · 80\.5%/);
   assert.match(await page.getByLabel('核心运行指标').innerText(), /GPU 312 W/);
+  assert.equal(await page.getByRole('button', { name: /显存忙碌.*42/ }).count(), 1);
+  assert.equal(await page.getByRole('button', { name: /带宽占用/ }).count(), 0);
   assert.match(await page.locator('.chart-panel').last().innerText(), /系统可提交余量 16\.25 GiB/);
   assert.equal(await page.getByRole('button', { name: /私有提交/ }).count(), 1);
   const curriculumBox = await page.getByLabel('训练阶段').boundingBox();
@@ -431,7 +434,9 @@ try {
   assert.deepEqual(await cells(phases, /动作解码/), ['1,250', '250', '0.2']);
   assert.deepEqual(await cells(phases, /反向与梯度复制/), ['8', '200', '25']);
   assert.equal(await phases.getByText(/worker_wait/).count(), 0);
-  assert.match(await page.getByRole('table', { name: '最近发布与保存' }).innerText(), /自动保存/);
+  const events = page.getByRole('table', { name: '最近发布与保存' });
+  assert.match(await events.innerText(), /自动保存/);
+  assert.match(await events.innerText(), /显存忙碌 42%/);
   const profileRange = page.getByRole('combobox', { name: '剖析范围' });
   await profileRange.selectOption('cumulative');
   const total = page.getByRole('table', { name: '本次启动推理批量' });
@@ -701,6 +706,7 @@ try {
   );
   assert.equal(await page.getByRole('button', { name: '开始训练', exact: true }).isEnabled(), true);
   assert.equal(await page.locator('.trend-line').count(), 0);
+  assert.equal(await page.getByRole('button', { name: /显存忙碌|带宽占用/ }).count(), 0);
   await page.getByRole('alert').filter({ hasText: '合成评测失败' }).waitFor();
   assert.match(await historical.innerText(), /历史对弈已关闭/);
   console.log(
