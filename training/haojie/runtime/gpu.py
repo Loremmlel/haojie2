@@ -11,7 +11,7 @@ from ..backends import DeviceQueue
 from ..profiling import TraceWindow
 from .compute import Compute, validate_weights
 from .memory_guard import Progress, cuda_fault
-from .state_graph import StateGraphs, frozen_slot
+from .state_graph import frozen_slot
 from .storage import Weights
 
 GPU_KEYS = (
@@ -72,20 +72,10 @@ class Executor(Compute):
             cache_bytes=config.weights_cache_mib * 1024**2,
             resident=self.inference_models,
         )
-        self.init_graphs(self.model, training=True)
+        self.init_inference(self.model, training=True)
         if initial["optimizer"] is None:
             self.publish(self.published)
-        # 续训时发布版可能落后于学习器，图槽从实际发布权重初始化。
-        published_model = self.inference_model(self.published)
-        try:
-            self.state_graphs = StateGraphs.create(
-                published_model, self.device, max_graphs=config.max_graphs,
-            )
-        except RuntimeError as error:
-            if not self.fallback_graph(error):
-                raise
-        if self.state_graphs is not None:
-            self.bucket_version = self.published
+        self.graphs.initialize_published(self.published, self.inference_model(self.published))
         self.queued_requests = initial["stats"].get("inference_queue_requests", 0)
 
     def active_versions(self):
@@ -182,11 +172,7 @@ class Executor(Compute):
         slot = self._slot()
         torch._foreach_copy_(slot._frozen_parameters, tuple(self.model.parameters()))
         self.inference_models[version] = slot
-        # 下一批再按根版本切换，发布时可能仍有旧根排队。
-        if self.bucket_version == version:
-            self.bucket_version = None
-        if self.frozen_bucket_version == version:
-            self.frozen_bucket_version = None
+        self.graphs.invalidate(version)
         self.prune_models()
 
     def report(self, *, include_learning=False, advance_interval=False):
@@ -198,7 +184,7 @@ class Executor(Compute):
         )
         result = {
             **self.stats,
-            **self.runtime,
+            **self.graphs.runtime,
             "inference_queue_requests": self.queued_requests,
             "inference_mix": {k: dict(v) for k, v in self.batch_mix.items()},
             "cuda_peak_bytes": (
@@ -218,19 +204,8 @@ class Executor(Compute):
             result["xpu_allocated_bytes"] = api.memory_allocated(self.device)
         if include_learning or advance_interval:
             result["learning"] = self.learning_metrics.report(advance=advance_interval)
-        if self.state_graphs is not None:
-            frozen = self.frozen_stats
-            result["cuda_graphs"] = dict(
-                state=self.state_graphs.stats.report(self.frozen_bucket_stats, frozen),
-                bucket_switches=self.bucket_switches,
-                frozen_bucket_switches=self.frozen_bucket_switches,
-            )
-            result["cuda_graphs"]["frozen"] = dict(**frozen.report(), switches=self.frozen_switches)
-            if self.frozen_bucket_graphs is not None or self.frozen_bucket_switches:
-                result["cuda_graphs"]["frozen_bucket"] = dict(
-                    **self.frozen_bucket_stats.report(),
-                    switches=self.frozen_bucket_switches,
-                )
+        if self.graphs.primary.cache is not None:
+            result["cuda_graphs"] = self.graphs.report()
         if self.profile.enabled and (include_learning or advance_interval):
             result["profile_gpu"] = self.profile.report()
         return result
@@ -517,7 +492,7 @@ class TorchExecution:
         self.trace = None
 
     def describe(self):
-        return {**self.executor.model.description(), **self.executor.runtime}
+        return {**self.executor.model.description(), **self.executor.graphs.runtime}
 
     def connect(self, pool, progress):
         self.local = Local(pool, progress)
@@ -538,7 +513,7 @@ class TorchExecution:
     def diagnostic(self):
         return dict(
             learning=self.local.updating is not None,
-            graphs=self.executor.state_graphs is not None,
+            graphs=self.executor.graphs.primary.cache is not None,
             batches=self.waves.diagnostic(),
         )
 

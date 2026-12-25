@@ -1050,7 +1050,6 @@ class PipelineTests(unittest.TestCase):
                         break
 
     def test_frozen_slot_oom_keeps_eager_available(self):
-        from training.haojie.profiling import GraphStats
         from training.haojie.runtime.gpu import Executor
 
         with tempfile.TemporaryDirectory() as directory:
@@ -1058,11 +1057,13 @@ class PipelineTests(unittest.TestCase):
                 model=None, optimizer=None, torch_rng=None, stats={},
                 published=1, history=[], weights={},
             ))
-            self.assertIsNone(ex.state_graphs)
-            ex.state_graphs = SimpleNamespace(model=ex.model, stats=GraphStats())
-            with patch("training.haojie.runtime.compute.StateGraphs", side_effect=torch.cuda.OutOfMemoryError) as create:
+            self.assertIsNone(ex.graphs.primary.cache)
+            ex.graphs.runtime["graph_mode"] = "cuda-graph"
+            ex.graphs.primary.cache = SimpleNamespace(model=ex.model, stats=ex.graphs.primary.stats)
+            with patch("training.haojie.runtime.graph_router.StateGraphs", side_effect=torch.cuda.OutOfMemoryError) as create:
                 for version in (2, 3):
-                    self.assertIsNone(ex.bind_frozen_graphs(version, ex.model))
+                    desc = SimpleNamespace(version=version, graph_b=4)
+                    self.assertIsNone(ex.graphs.evaluate(ex.model, (), desc, 1, "frozen_small"))
             create.assert_called_once()
             self.assertEqual(ex.report()["cuda_graphs"]["state"]["fallback"], {"frozen_oom": 2})
 
@@ -1085,7 +1086,7 @@ class PipelineTests(unittest.TestCase):
                 published=3, history=[1, 2],
                 weights={1: old, 2: new},
             ))
-            if ex.state_graphs is None:
+            if ex.graphs.primary.cache is None:
                 self.skipTest("已禁用 CUDA Graph")
             tensors = collate_states([empty_bundle(8)], ex.device)
             ex.packed_inputs = Mock()
@@ -1129,10 +1130,10 @@ class PipelineTests(unittest.TestCase):
             self.assertEqual(stats["frozen"]["reuse"], 3)
             self.assertEqual(ex.cache["builds"], 1)
             self.assertGreater(ex.cache["evictions"], 3)
-            self.assertEqual(ex.frozen_graphs.max_graphs, 144)
-            self.assertEqual(list(ex.frozen_graphs.buckets), [(1, 8, 0)])
+            self.assertEqual(ex.graphs.exact.cache.max_graphs, 144)
+            self.assertEqual(list(ex.graphs.exact.cache.buckets), [(1, 8, 0)])
             # 大批借用已有图桶。只留一份缓存权重，两波都提交完再反序回填。
-            first = ex.frozen_graphs
+            first = ex.graphs.exact.cache
             big = collate_states([empty_bundle(8)] * 4, ex.device)
             ex.packed_inputs.pack.return_value = big
             for versions in ((2, 4), (1, 2), (4, 1)):
@@ -1158,16 +1159,16 @@ class PipelineTests(unittest.TestCase):
                     self.assertEqual(head.version, batch.desc.version)
                     np.testing.assert_array_equal(values, ref.cpu().numpy())
             self.assertEqual(ex.published, 4)
-            self.assertEqual(ex.bucket_version, 1)
+            self.assertEqual(ex.graphs.primary.version, 1)
             self.assertEqual(ex.report()["inference_mix"], {
                 "published": {"batches": 5, "requests": 11},
                 "frozen_small": {"batches": 5, "requests": 5},
                 "frozen_large": {"batches": 4, "requests": 16},
             })
-            self.assertEqual(ex.state_graphs.captures, 1)
-            self.assertEqual(ex.frozen_version, 3)
-            self.assertIs(ex.bind_frozen_graphs(3, ex.inference_model(3)), first)
-            self.assertEqual(ex.frozen_switches, 4)
+            self.assertEqual(ex.graphs.primary.cache.captures, 1)
+            self.assertEqual(ex.graphs.exact.version, 3)
+            self.assertIs(ex.graphs.exact.cache, first)
+            self.assertEqual(ex.graphs.exact.switches, 4)
             self.assertEqual(ex.report()["cuda_graphs"]["frozen"]["batches"], 5)
 
     def test_gpu_failure_records_original_error_without_checkpoint(self):

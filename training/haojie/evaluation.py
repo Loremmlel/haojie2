@@ -13,7 +13,7 @@ import torch
 from .model import Network, device_for_bf16
 from .native_pool import NativePool
 from .profiling import Profile
-from .runtime.compute import Inference
+from .runtime.inference import Inference
 from .runtime.config import CHECKPOINT_FORMAT, SEARCH_VERSION, Config
 from .runtime.evaluation import SCHEDULED_OPPONENTS, read_evaluation, round_status
 from .runtime.storage import atomic_json, replace_saved_file
@@ -208,19 +208,18 @@ class FrozenNetworks(Inference):
         self.profile = Profile()
         self.stats = Counter()
         self.models = [model.eval() for model in models]
-        self.init_graphs(self.models[0] if self.models else None)
+        self.init_inference(self.models[0] if self.models else None)
 
     def inference_model(self, version):
         return self.models[version]
 
     def report(self):
         return dict(
-            **self.runtime,
+            **self.graphs.runtime,
             batches=self.stats["inference_batches"],
             encodes=self.stats["inference_roots"] + self.stats["inference_values"],
             inference_seconds=self.stats["inference_seconds"],
-            graphs=(dict(**self.frozen_stats.report(), switches=self.frozen_switches)
-                    if self.graphs_enabled else None),
+            graphs=self.graphs.exact.report() if self.graphs.enabled else None,
         )
 
 

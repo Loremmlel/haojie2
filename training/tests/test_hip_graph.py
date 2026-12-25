@@ -84,14 +84,43 @@ class StartupTests(unittest.TestCase):
 
 
 class ReplayTests(unittest.TestCase):
+    def test_bucket_oom_does_not_retry_and_primary_oom_propagates(self):
+        from training.haojie.profiling import GraphStats
+        from training.haojie.runtime.graph_router import GraphRouter
+
+        model = Network(tiny_config()).eval()
+        router = GraphRouter(torch.device("cpu"), tiny_trainer_config(max_graphs=256), model, training=True)
+        router.runtime["graph_mode"] = "hip-graph"
+        desc = SimpleNamespace(version=2, n=8, m=0, graph_b=4, graph_n=8, graph_m=0,
+                               entities=32, records=0, pairs=256)
+        with patch("training.haojie.runtime.graph_router.StateGraphs") as factory:
+            primary = factory.create.return_value = Mock(stats=GraphStats())
+            router.initialize_published(3, model)
+            frozen = factory.return_value = Mock(model=model)
+            frozen.evaluate.side_effect = torch.cuda.OutOfMemoryError
+            # 首次执行时槽失效，本批 Eager。后续大批复用主槽，不能再次申请失效的槽。
+            self.assertIsNone(router.evaluate(model, (), desc, 4, "frozen_large"))
+            primary.evaluate.assert_not_called()
+            replay = router.evaluate(model, (), desc, 4, "frozen_large")
+            self.assertIs(replay.owner, primary)
+            self.assertTrue(replay.padded)
+            factory.assert_called_once()
+            primary.publish.assert_called_once_with(model)
+            self.assertEqual(router.report()["frozen_bucket"]["fallback"], {"frozen_oom": 1})
+            self.assertEqual(router.report()["state"]["shape"]["real_pairs"], 256)
+            router.invalidate(2)
+            primary.evaluate.side_effect = torch.cuda.OutOfMemoryError
+            with self.assertRaises(torch.cuda.OutOfMemoryError):
+                router.evaluate(model, (), desc, 4, "published")
+            self.assertEqual(primary.publish.call_count, 2)
+
     @torch.inference_mode()
     def test_new_shape_capture_failure_retries_current_batch_without_swallowing_device_faults(self):
         model = Network(tiny_config()).eval()
         runner = FrozenNetworks(tiny_trainer_config(), [model])
-        runner.runtime.update(backend="rocm", graph_mode="hip-graph", graph_probe="passed")
-        runner.graphs_enabled = True
-        slot = runner.frozen_graphs = Mock(model=model)
-        runner.frozen_version = 0
+        runner.graphs.runtime.update(backend="rocm", graph_mode="hip-graph", graph_probe="passed")
+        slot = runner.graphs.exact.cache = Mock(model=model)
+        runner.graphs.exact.version = 0
         dense = collate_states([empty_bundle(8)], runner.device)
         packed = dense[:7] + (dense[7][..., :8], torch.empty(0, dtype=torch.long), torch.empty(0, 8))
         runner.packed_inputs = Mock()
@@ -103,7 +132,7 @@ class ReplayTests(unittest.TestCase):
             slot.evaluate.side_effect = RuntimeError(reason)
             with self.assertRaisesRegex(RuntimeError, reason):
                 runner.infer(batch)
-            self.assertTrue(runner.graphs_enabled)
+            self.assertTrue(runner.graphs.enabled)
         slot.evaluate.side_effect = RuntimeError("hipErrorStreamCaptureUnsupported")
         with (
             patch.object(torch.cuda, "stream", return_value=nullcontext()),
@@ -115,8 +144,8 @@ class ReplayTests(unittest.TestCase):
             batch.reply.assert_not_called()
             runner.infer(batch)
             sync.assert_called_once_with(runner.device)
-        self.assertFalse(runner.graphs_enabled)
-        self.assertIsNone(runner.frozen_graphs)
+        self.assertFalse(runner.graphs.enabled)
+        self.assertIsNone(runner.graphs.exact.cache)
         self.assertEqual(runner.report()["graph_mode"], "eager")
         self.assertIn("CaptureUnsupported", runner.report()["graph_fallback"])
         runner.infer(batch)

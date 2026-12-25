@@ -62,6 +62,8 @@ v9 使用 `kind-table` 从原生库一次取得 66 种公开规则属性，按�
 
 ### 状态图
 
+[推理交付](../../training/haojie/runtime/inference.py)固定提交时的模型头、分组和输出槽，整批结果拷入独立缓冲后释放图输出。异步回填沿用当时的版本和补齐标记。[图槽管理](../../training/haojie/runtime/graph_router.py)选择主发布槽、冻结分桶槽或精确槽，处理换权、架构限制及显存不足。[单槽图缓存](../../training/haojie/runtime/state_graph.py)只管理该槽的参数地址、捕获流、回放和淘汰。学习目标、反向和优化器仍由 [Compute](../../training/haojie/runtime/compute.py) 持有。
+
 创建冻结槽时直接将参数绑定到独立的连续 BF16 视图。待恢复的版本保留 CPU 权重或归档引用，只有已发布和已绑定运行根的临时版本计入发布门槛。图统计的 `capture_attempts`、`capture_wall_seconds` 与 `max_capture_wall_seconds` 分别为捕获尝试次数、累计墙钟时间与最大单次停顿，包含预热、淘汰和显存不足回退。
 
 `HAOJIE_CUDA_GRAPH=0` 保留为两种 GPU 共用的关闭开关。`HAOJIE_HIP_GRAPH=0` 只关闭 ROCm 图和自检。Rust 先将实体与记录轴按 8 对齐。训练推理的权重槽和 `wave_slots` 个在途输入输出槽分开管理。

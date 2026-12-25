@@ -137,7 +137,7 @@ class Phase1ColabTests(unittest.TestCase):
         torch.testing.assert_close(out[:, :n2, :n2], ref, atol=0.0, rtol=0.0)
 
     def test_dual_state_graph_slot_eliminates_published_frozen_pingpong(self):
-        from training.haojie.runtime.compute import Inference
+        from training.haojie.runtime.inference import Inference
 
         class FakeSlot:
             def __init__(self, model, max_graphs=64):
@@ -187,15 +187,15 @@ class Phase1ColabTests(unittest.TestCase):
                 }
                 from training.haojie.profiling import Profile
                 self.profile = Profile()
-                self.init_graphs(training=True)
-                self.graphs_enabled = True
+                self.init_inference(training=True)
+                self.graphs.runtime["graph_mode"] = "cuda-graph"
                 self.models = {10: DummyModel("cfg"), 8: DummyModel("cfg")}
                 for ver, m in self.models.items():
                     m._frozen_head = SimpleNamespace(version=ver)
-                self.state_graphs = FakeSlot(self.models[10], max_graphs=256)
-                from training.haojie.profiling import GraphStats
-                self.state_graphs.stats = GraphStats()
-                self.bucket_version = 10
+                primary = self.graphs.primary
+                primary.cache = FakeSlot(self.models[10], max_graphs=256)
+                primary.cache.stats = primary.stats
+                primary.version = 10
                 self.packed_inputs = SimpleNamespace(
                     pack=lambda batch, compact=False: ((batch.count, batch.desc.n, batch.desc.m),) + (None,) * 7
                 )
@@ -207,7 +207,7 @@ class Phase1ColabTests(unittest.TestCase):
         from unittest.mock import patch
         inf = DummyInference()
         replies = []
-        with patch("training.haojie.runtime.compute.StateGraphs", FakeSlot):
+        with patch("training.haojie.runtime.graph_router.StateGraphs", FakeSlot):
             for ver in (10, 8, 10, 8, 10, 8):
                 batch = SimpleNamespace(
                     slot=0,
@@ -231,20 +231,20 @@ class Phase1ColabTests(unittest.TestCase):
             )
             inf.infer(small_batch, asynchronous=False)
         # published(10) 与冻结批(8)交替，主图槽换权应始终为 0，冻结分桶槽仅初始化 1 次且不建第三套精确槽。
-        self.assertEqual(inf.bucket_switches, 0)
-        self.assertEqual(inf.frozen_bucket_switches, 1)
-        self.assertEqual(inf.state_graphs.evals, 3)
-        self.assertEqual(inf.frozen_bucket_graphs.evals, 4)
-        self.assertEqual(inf.frozen_bucket_graphs.max_graphs, 192)
-        self.assertEqual(inf.frozen_bucket_graphs.keys[-1], (4, 48, 64))
-        self.assertIsNone(inf.frozen_graphs)
+        self.assertEqual(inf.graphs.primary.switches, 0)
+        self.assertEqual(inf.graphs.bucket.switches, 1)
+        self.assertEqual(inf.graphs.primary.cache.evals, 3)
+        self.assertEqual(inf.graphs.bucket.cache.evals, 4)
+        self.assertEqual(inf.graphs.bucket.cache.max_graphs, 192)
+        self.assertEqual(inf.graphs.bucket.cache.keys[-1], (4, 48, 64))
+        self.assertIsNone(inf.graphs.exact.cache)
         self.assertTrue(all(replies))
 
         # 若独立冻结分桶槽创建失败（OOM），frozen_small 回退精确小槽，仍不污染主图槽。
         inf_oom = DummyInference()
-        inf_oom.frozen_bucket_oom = True
+        inf_oom.graphs.bucket.oom = True
         oom_replies = []
-        with patch("training.haojie.runtime.compute.StateGraphs", FakeSlot):
+        with patch("training.haojie.runtime.graph_router.StateGraphs", FakeSlot):
             small_batch = SimpleNamespace(
                 slot=0,
                 count=2,
@@ -255,9 +255,9 @@ class Phase1ColabTests(unittest.TestCase):
                 reply=lambda arr, head, graphed: oom_replies.append(graphed),
             )
             inf_oom.infer(small_batch, asynchronous=False)
-        self.assertEqual(inf_oom.bucket_switches, 0)
-        self.assertIsNotNone(inf_oom.frozen_graphs)
-        self.assertEqual(inf_oom.frozen_graphs.keys, [(2, 40, 48)])
+        self.assertEqual(inf_oom.graphs.primary.switches, 0)
+        self.assertIsNotNone(inf_oom.graphs.exact.cache)
+        self.assertEqual(inf_oom.graphs.exact.cache.keys, [(2, 40, 48)])
         self.assertEqual(oom_replies, [False])
 
     def test_multi_slot_inference_waves_and_native_pool(self):

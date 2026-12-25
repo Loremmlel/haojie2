@@ -54,7 +54,7 @@ class EvaluationTests(unittest.TestCase):
         inputs = collate_states([empty_bundle(8)] * 5, torch.device("cuda"))
         for shared in (True, False):
             runner = FrozenNetworks(cfg, models, shared)
-            if not runner.graphs_enabled:
+            if not runner.graphs.enabled:
                 self.skipTest("已禁用 CUDA Graph")
             runner.packed_inputs = Mock()
             runner.packed_inputs.pack.return_value = inputs
@@ -71,14 +71,14 @@ class EvaluationTests(unittest.TestCase):
                 self.assertIs(head, model._frozen_head)
                 self.assertEqual(head.version, version)
                 torch.testing.assert_close(torch.from_numpy(values), expected.cpu(), rtol=0, atol=0)
-            self.assertEqual(runner.frozen_graphs.max_graphs, 48)
-            self.assertEqual(list(runner.frozen_graphs.buckets), [(5, 8, 0)])
+            self.assertEqual(runner.graphs.exact.cache.max_graphs, 48)
+            self.assertEqual(list(runner.graphs.exact.cache.buckets), [(5, 8, 0)])
             graph = runner.report()["graphs"]
             self.assertEqual((graph["reuse"], graph["switches"]), (2, 4))
             self.assertEqual(graph["fallback"], {"cold": 1, "architecture": 1})
-            with patch.object(runner.frozen_graphs, "evaluate", side_effect=torch.cuda.OutOfMemoryError):
+            with patch.object(runner.graphs.exact.cache, "evaluate", side_effect=torch.cuda.OutOfMemoryError):
                 runner.infer(batch)
-            self.assertIsNone(runner.frozen_graphs)
+            self.assertIsNone(runner.graphs.exact.cache)
             self.assertEqual(runner.report()["graphs"]["fallback"]["frozen_oom"], 1)
             torch.testing.assert_close(torch.from_numpy(batch.reply.call_args.args[0]), expected.cpu(), rtol=0, atol=0)
 

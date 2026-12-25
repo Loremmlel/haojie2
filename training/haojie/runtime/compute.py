@@ -1,14 +1,12 @@
-"""GPU 计算所有者；共用推理与学习数学，协调端仅持有 CPU 恢复状态。"""
+"""学习侧的网络初始化、监督目标、优化器与检查点数值约束。"""
 
 import time
 import math
 from itertools import chain
-from functools import cached_property
 
 import torch
 from torch.nn import functional as F
 
-from ..backends.pytorch import graph_fallback_reason, runtime_info
 from ..model import (
     ModelConfig,
     Network,
@@ -16,19 +14,16 @@ from ..model import (
     collate_options,
     device_for_bf16,
 )
-from ..profiling import GraphStats, Profile
+from ..native import check_option_indices
+from ..profiling import Profile
 from .config import default_qkv_grad_limit
-from .state_graph import StateGraphs
-from ..native import FrozenHead, check_option_indices
-from ..native_pool import PackedInputs
+from .inference import Inference
 
 # 只对普通策略行施加轻量熵正则，根胜招和内部证明均保持原监督。
 POLICY_ENTROPY = 0.002
 GRADIENT_LIMIT = 1.0
 # 只在裁剪后保留不足十分之一、且刷新本区间峰值时查看参数分布。
 SPIKE_NORM = GRADIENT_LIMIT * 10
-# 训练发布槽最小图桶是四行。更小的跨版本请求留在等形状槽。
-SMALL_FROZEN_BATCH = 3
 
 
 def unit_objective(errors, valid, sides, attacks):
@@ -165,271 +160,6 @@ def validate_checkpoint_state(payload):
         raise ValueError("主权重与模型结构不符")
     for weights in (model, *payload["weights"].values()):
         validate_weights(weights)
-
-
-class Inference:
-    """一次整批编码，按行回传 WDL、实体和记录投影。调用者管理借用槽。"""
-
-    @cached_property
-    def device_api(self):
-        # 执行器从初始化到销毁只绑定一个设备，CPU 路径不创建流和事件。
-        return None if self.device.type == "cpu" else torch.get_device_module(self.device)
-
-    def init_graphs(self, model=None, *, training=False):
-        # 共享评测线程只读模型元数据，不切换当前 GPU 或另建设备上下文。
-        device = next(model.parameters()).device if model is not None else self.device
-        self.graph_config = model.config if model is not None else None
-        self.runtime = runtime_info(device, self.graph_config)
-        self.graphs_enabled = self.runtime["graph_mode"] != "eager"
-        self.state_graphs = self.frozen_graphs = self.frozen_bucket_graphs = None
-        self.frozen_stats = GraphStats()
-        self.frozen_bucket_stats = GraphStats()
-        self.frozen_version = None
-        self.frozen_switches = 0
-        self.frozen_oom = False
-        # 高显存档（max_graphs >= 128）为冻结批分配独立分桶图槽，避免与 published 乒乓换权
-        # 以及精确形状小槽（frozen_graphs）在中后期大盘面下的 LRU 淘汰抖动。
-        self.frozen_bucket_version = None
-        self.frozen_bucket_switches = 0
-        self.frozen_bucket_oom = False
-        # 训练大批共用一套桶与固定参数地址。独立评测始终按实际形状执行。
-        self.bucket_version = None
-        self.bucket_switches = 0
-        # 统计每个进程实际提交的小批与请求数，避免把换权次数误作缓存未命中。
-        self.batch_mix = {
-            key: dict(batches=0, requests=0)
-            for key in ("published", "frozen_small", "frozen_large")
-        } if training else None
-        self.frozen_capacity = (
-            getattr(self.config, "frozen_capacity", 144) if training else 48
-        )
-
-    def fallback_graph(self, error, slot=None):
-        stream = slot.capture_stream if slot is not None else None
-        reason = graph_fallback_reason(self.runtime["graph_mode"], self.device, error, stream)
-        if reason is None:
-            return False
-        self.graphs_enabled = False
-        self.state_graphs = self.frozen_graphs = self.frozen_bucket_graphs = None
-        self.runtime.update(graph_mode="eager", graph_fallback=reason)
-        return True
-
-    def bind_frozen_bucket_graphs(self, version, model):
-        if self.frozen_bucket_graphs is None and not self.frozen_bucket_oom:
-            try:
-                capacity = max(
-                    64,
-                    int(getattr(self.config, "max_graphs", 72)) // 2,
-                    int(getattr(self.config, "frozen_capacity", 0)),
-                )
-                self.frozen_bucket_graphs = StateGraphs(model, max_graphs=capacity)
-                self.frozen_bucket_graphs.stats = self.frozen_bucket_stats
-                self.frozen_bucket_version = version
-                self.frozen_bucket_switches += 1
-            except torch.cuda.OutOfMemoryError:
-                self.frozen_bucket_oom = True
-            except RuntimeError as error:
-                if not self.fallback_graph(error):
-                    raise
-                return None
-        if self.frozen_bucket_graphs is None:
-            return None
-        if model.config != self.frozen_bucket_graphs.model.config:
-            return None
-        if version != self.frozen_bucket_version:
-            self.frozen_bucket_graphs.publish(model)
-            self.frozen_bucket_version = version
-            self.frozen_bucket_switches += 1
-        return self.frozen_bucket_graphs
-
-    def bind_frozen_graphs(self, version, model):
-        # 独立评测允许双方宽深不同，首批也只给通过验收的主模型架构建槽。
-        if self.graph_config is not None and model.config != self.graph_config:
-            self.frozen_stats.miss("architecture")
-            return None
-        if self.frozen_graphs is None and not self.frozen_oom:
-            try:
-                # 必须在执行推理的设备线程首次建图，评测线程不接触 CUDA。
-                self.frozen_graphs = StateGraphs(model, max_graphs=self.frozen_capacity)
-                self.frozen_graphs.stats = self.frozen_stats
-                self.frozen_version = version
-                self.frozen_switches += 1
-            except torch.cuda.OutOfMemoryError:
-                self.frozen_oom = True
-            except RuntimeError as error:
-                if not self.fallback_graph(error):
-                    raise
-                return None
-        if self.frozen_graphs is None:
-            self.frozen_stats.miss("frozen_oom")
-            return None
-        if version != self.frozen_version:
-            self.frozen_graphs.publish(model)
-            self.frozen_version = version
-            self.frozen_switches += 1
-        return self.frozen_graphs
-
-    @torch.inference_mode()
-    def infer(self, batch, *, asynchronous=False):
-        start = time.perf_counter()
-        d, b = batch.desc, batch.count
-        with self.profile.stage("inference.model_lookup"):
-            model = self.inference_model(d.version)
-            head = getattr(model, "_frozen_head", None)
-            if head is None or head.version != d.version:
-                head = model._frozen_head = FrozenHead(
-                    d.version, model.policy_weights()
-                )
-        if not hasattr(self, "packed_inputs"):
-            slots = getattr(self.config, "wave_slots", 2)
-            self.packed_inputs = PackedInputs(
-                self.device, self.config.inference_batch, slots=slots
-            )
-            self.outputs = [None] * slots
-        values_only = d.boundaries == b and hasattr(batch, "reply_values")
-        board = None
-        with self.profile.stage("inference.state.native_pack"):
-            if self.device.type == "xpu" and not self.graphs_enabled:
-                tensors, board = self.packed_inputs.pack_with_board(batch, spatial=not values_only)
-            else:
-                tensors = self.packed_inputs.pack(batch, compact=self.graphs_enabled)
-        self.profile.observe("state.batch", b)
-        self.profile.observe("state.elements", d.entities)
-        self.profile.observe("state.records", d.records)
-        self.profile.observe("state.attention_pairs", d.pairs)
-        # 提交时固定计费形状。异步回填前可能已有新版本发布。
-        use_bucket = False
-        group = None
-        group_index = None
-        dedicated_frozen_enabled = (
-            self.state_graphs is not None
-            and getattr(self.config, "max_graphs", 72) >= 128
-        )
-        if self.batch_mix is not None:
-            group = ("published" if d.version == self.published else
-                     "frozen_small" if b <= SMALL_FROZEN_BATCH else "frozen_large")
-            counts = self.batch_mix[group]
-            group_index = counts["batches"]
-            counts["batches"] += 1
-            counts["requests"] += b
-            # 高显存启用独立冻结分桶槽后，frozen_small 一并走分桶（graph_b=4），
-            # 消除精确形状小槽的第三套图池与频繁 LRU 淘汰重捕停顿。
-            use_bucket = (
-                (group != "frozen_small" or dedicated_frozen_enabled)
-                and self.state_graphs is not None
-            )
-        # 三类请求分别抽样，避免小批在混合流中恰好总落到采样间隔之外。
-        sampled = self.profile.select("state", self.profile.inference_every, b, index=group_index)
-        result = None
-        with self.profile.stage(
-            "inference.state.network_submit",
-            device_api=self.device_api if sampled else None,
-            batch_group=group,
-        ):
-            if self.graphs_enabled and not d.graph_b:
-                if group in ("frozen_small", "frozen_large") and dedicated_frozen_enabled:
-                    self.frozen_bucket_stats.miss("shape")
-                else:
-                    (self.state_graphs.stats if use_bucket else self.frozen_stats).miss("shape")
-            elif self.graphs_enabled:
-                dedicated_frozen = False
-                if use_bucket:
-                    graphs = None
-                    if (
-                        group in ("frozen_small", "frozen_large")
-                        and dedicated_frozen_enabled
-                    ):
-                        graphs = self.bind_frozen_bucket_graphs(d.version, model)
-                        dedicated_frozen = graphs is not None
-                    if graphs is None and group == "frozen_small" and self.graphs_enabled:
-                        # 独立冻结槽建槽失败时，小批回落到精确冻结槽而不污染主发布图槽。
-                        use_bucket = False
-                        graphs = self.bind_frozen_graphs(d.version, model)
-                        key = b, d.n, d.m
-                    else:
-                        if graphs is None and self.state_graphs is not None:
-                            graphs = self.state_graphs
-                            # 在途根仍绑定旧头。只改图槽内的 BF16 参数，不改变发布版本或根引用。
-                            if self.bucket_version != d.version:
-                                graphs.publish(model)
-                                self.bucket_version = d.version
-                                self.bucket_switches += 1
-                        key = d.graph_b, d.graph_n, d.graph_m
-                else:
-                    graphs = self.bind_frozen_graphs(d.version, model)
-                    key = b, d.n, d.m
-                if graphs is not None:
-                    try:
-                        result = graphs.evaluate(tensors, key, clone_context=False)
-                    except torch.cuda.OutOfMemoryError:
-                        # 冻结槽显存不足时回退，主槽异常仍上抛。
-                        if dedicated_frozen:
-                            self.frozen_bucket_graphs = graphs = None
-                            self.frozen_bucket_oom = True
-                            self.frozen_bucket_stats.miss("frozen_oom")
-                        elif use_bucket:
-                            raise
-                        else:
-                            self.frozen_graphs = graphs = None
-                            self.frozen_oom = True
-                            self.frozen_stats.miss("frozen_oom")
-                    except RuntimeError as error:
-                        if not self.fallback_graph(error, graphs):
-                            raise
-            graphed = result is not None
-            if graphed:
-                graphs.stats.add_shape(
-                    real_entities=d.entities, real_records=d.records, real_pairs=d.pairs
-                )
-                (entities, records), values, wdl = result
-            elif values_only:
-                entities = records = None
-                values, wdl = model.evaluate_values(*PackedInputs.expand(tensors), board=board)
-            else:
-                (entities, records), values, wdl = model.evaluate(
-                    *PackedInputs.expand(tensors), board=board
-                )
-        with self.profile.stage("inference.state.return"):
-            # 全边界叶节点批次只回传 [B, 4] 价值与 WDL，省去无用的策略上下文 D2H 拷贝。
-            flat = (
-                torch.cat((values[:, None], wdl), dim=1)
-                if values_only
-                else torch.cat(
-                    (values[:, None], wdl, entities.flatten(1), records.flatten(1)),
-                    dim=1,
-                )
-            )
-            if graphed:
-                graphs.mark_consumed()
-            ready = None
-            if asynchronous and self.device_api is not None:
-                host = self.outputs[batch.slot]
-                if host is None or host.numel() < flat.numel():
-                    host = self.outputs[batch.slot] = torch.empty(
-                        flat.numel(), pin_memory=True
-                    )
-                view = host[: flat.numel()].view(flat.shape)
-                view.copy_(flat, non_blocking=True)
-                ready = self.device_api.current_stream(self.device).record_event()
-                array = view.numpy()
-            else:
-                array = flat.cpu().numpy()
-        self.stats["inference_roots"] += b - d.boundaries
-        self.stats["inference_values"] += d.boundaries
-        self.stats["inference_batches"] += 1
-        self.stats["inference_seconds"] += time.perf_counter() - start
-        self.profile.collect()
-
-        def finish():
-            # 只按本次实际提交的图桶或原批尺寸计费，回填时不重新判断发布版本。
-            if values_only:
-                batch.reply_values(array, head, graphed and use_bucket)
-            else:
-                batch.reply(array, head, graphed and use_bucket)
-
-        if asynchronous:
-            return ready, finish
-        finish()
 
 
 class Compute(Inference):
