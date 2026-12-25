@@ -1,7 +1,7 @@
 //! 法术先校验全部参数，再反制、支付和结算。伤害来源保留基地身份，AOE 按覆盖格逐包处理。
 use crate::abilities::{target, unit};
 use crate::damage::{Source, area_damage, heal, kill, protected};
-use crate::geometry::{Target, base_point, cell_iter, inside};
+use crate::geometry::{Target, area_targets, base_point, cell_iter, inside};
 use crate::model::{Catalog, Command, Failure, Point, State, Unit, ensure, extra_number};
 use crate::preparation::{card, draw, remove_card};
 use crate::resolution::{Resolution, add_effect};
@@ -150,27 +150,13 @@ fn hits(k: &str, c: &Command, p: Point) -> bool {
         Some(p.x) == c.column
     }
 }
-fn enemies(s: &State, owner: usize) -> impl Iterator<Item = &Unit> {
-    s.pieces().filter(move |u| u.side() != owner)
-}
-
 fn enemy_cells(s: &State, owner: usize) -> impl Iterator<Item = Point> {
-    enemies(s, owner)
+    s.pieces()
+        .filter(move |u| u.side() != owner)
         .flat_map(|u| cell_iter(u, u.at()))
         .chain([base_point(3 - owner)])
 }
 
-fn victims(s: &State, owner: usize, k: &str, c: &Command) -> Vec<Target> {
-    // 只为命中的单位复制目标快照，保持在场顺序、重叠目标和最后结算的敌方基地。
-    let mut victims: Vec<_> = enemies(s, owner)
-        .filter(|u| cell_iter(u, u.at()).any(|p| hits(k, c, p)))
-        .map(Target::from)
-        .collect();
-    if hits(k, c, base_point(3 - owner)) {
-        victims.push(Target::base(3 - owner));
-    }
-    victims
-}
 /// 对应 TS hasCastVictim；只读存在性查询不构造拥有型目标和覆盖格数组。
 fn has_victim(s: &State, owner: usize, k: &str, c: &Command) -> bool {
     enemy_cells(s, owner).any(|p| hits(k, c, p))
@@ -288,7 +274,7 @@ fn resolve(
                 s.serial += 1;
                 s.hazards.push(hazard);
             }
-            let victims = victims(s, owner, k, c);
+            let victims: Vec<_> = area_targets(s, owner, |p| hits(k, c, p)).collect();
             area_damage(
                 s,
                 &victims,
@@ -421,8 +407,7 @@ mod tests {
                     .map(|t| t.id)
                     .collect();
                 assert_eq!(empty, expected.is_empty());
-                let actual: Vec<_> = victims(&state, owner, "8", &command)
-                    .into_iter()
+                let actual: Vec<_> = area_targets(&state, owner, |p| hits("8", &command, p))
                     .map(|t| t.id)
                     .collect();
                 assert_eq!(actual, expected);

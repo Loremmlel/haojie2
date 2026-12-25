@@ -156,6 +156,22 @@ pub fn targets(s: &State) -> Vec<Target> {
         .chain((1..=2).map(Target::base))
         .collect()
 }
+/// 先按占格过滤，再为命中者保留快照。顺序与 targets 一致，重叠单位各自计入。
+pub(crate) fn area_targets(
+    s: &State,
+    owner: usize,
+    hit: impl Fn(Point) -> bool + Copy,
+) -> impl Iterator<Item = Target> {
+    let units = s
+        .pieces()
+        .filter(move |u| u.side() != owner && cell_iter(u, u.at()).any(hit))
+        .map(Target::from);
+    let bases = (1..=2)
+        .filter(move |&side| side != owner && hit(base_point(side)))
+        .map(Target::base);
+    units.chain(bases)
+}
+
 /// 当前目标持有只读 Rc 句柄；写入自动分离，规则需要冻结的死亡/反击快照仍由规则入口创建。
 /// 保持普通棋子、地标、基地的查找顺序。
 pub fn find_target(s: &State, id: &str) -> Option<Target> {
