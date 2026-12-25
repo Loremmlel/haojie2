@@ -797,6 +797,26 @@ class ModelTests(unittest.TestCase):
             pooled[0], torch.cat((x[:, 0], x[:, 2], x[:, 5], x[:, 2]), -1)
         )
 
+    def test_empty_record_embeddings_keep_zero_gradients(self):
+        from training.tests.helpers import empty_bundle
+
+        devices = ["cpu"]
+        if hasattr(torch, "xpu") and torch.xpu.is_available():
+            devices.append("xpu")
+        for device in devices:
+            with self.subTest(device=device):
+                net = Network(tiny_config(32)).to(device).train()
+                inputs = collate_states([empty_bundle(3), empty_bundle(5)], device)
+                context, _, _ = net.encode(*inputs)
+                _, projected = net.policy_context(context, inputs, spatial=False)
+                self.assertEqual(projected.shape, (2, 0, 32))
+                projected.float().sum().backward()
+                # 即使本批没有记录，参与空投影的参数也应有零梯度，不能让 AdamW 跳过。
+                for layer in (net.roles, net.kinds, net.attributes, net.state, net.records, net.projection):
+                    for parameter in layer.parameters():
+                        self.assertIsNotNone(parameter.grad)
+                        self.assertEqual(parameter.grad.count_nonzero().item(), 0)
+
     def test_neutral_and_masked_records_do_not_change_pools(self):
         net = Network(tiny_config(32))
         x = torch.ones(1, 2, 32, dtype=torch.bfloat16)

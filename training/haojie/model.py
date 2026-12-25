@@ -223,6 +223,9 @@ class EntityWDLNetwork(nn.Module):
         )
 
     def embed(self, features, ids, kinds):
+        if features.device.type == "xpu" and features.shape[1] == 0:
+            # XPU 的空索引嵌入反向会访问末元素。空切片仍让两张表参与反向，保留零梯度。
+            return self.state(features[..., 2:]) + self.roles.weight[:0] + kinds[:0]
         return (
             self.state(features[..., 2:])
             + self.roles(ids[..., 0])
