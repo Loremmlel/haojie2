@@ -17,6 +17,8 @@ import {
   initializeShrines,
 } from '../setup/shrines';
 import {
+  reroll,
+  prepareReroll,
   chooseSummons,
   extraSummon,
   summon,
@@ -27,6 +29,7 @@ import { clockRestore, prepareClockRestore, shatter } from './shrine-effects';
 import { syncBanners, addUnit } from '../setup/deployment';
 import { allPieces, canDeployKind, hasTrait, hasWeapon } from '../core/traits';
 import { withRandomSource, type RandomSource } from '../core/random';
+import { equip, prepareEquip } from '../setup/equipment';
 import { synthesize } from '../setup/synthesis';
 import { normalizeLegacyGuards } from '../core/protection';
 import { clonePosition } from '../core/clone';
@@ -34,11 +37,6 @@ import { forkPosition, createPositionFork } from '../core/branch';
 import { definition } from '../catalog';
 import {
   chargeAction,
-  craft,
-  equip,
-  prepareEquip,
-  reroll,
-  prepareReroll,
   useSkill,
   cast,
   prepareCastInspection,
@@ -326,6 +324,7 @@ function transition<S extends GamePosition>(
   const next = withRandomSource(s, randomSource, () => {
     const ctx = resolution();
     switch (c.type) {
+      case 'craft':
       case 'synthesize':
         synthesize(s, c);
         break;
@@ -430,9 +429,6 @@ function transition<S extends GamePosition>(
         break;
       case 'equip':
         equip(s, c);
-        break;
-      case 'craft':
-        craft(s, c);
         break;
       default:
         throw new RuleError('无法识别的游戏命令。');

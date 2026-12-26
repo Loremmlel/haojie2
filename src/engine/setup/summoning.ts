@@ -1,7 +1,7 @@
 import { own } from '../runtime/position';
 import { COMBAT_RULES, definition, SUMMON_POOL, ULTIMATE_POOL } from '../catalog';
 import { aura, hasAura, hasTrait, passive } from '../core/traits';
-import { now, ensure, emit, random } from '../core/state';
+import { now, ensure, emit, random, findUnit } from '../core/state';
 import type { Card, Command, GamePosition, Kind, Player, Unit } from '../types';
 
 /** 新抽牌显式保存来源池；回退推断用于兼容现有 v2 存档。 */
@@ -208,4 +208,35 @@ export function extraSummon(s: GamePosition, c: Command) {
   const { ultimate, cost } = prepareExtraSummon(s, c);
   s.heads[s.active] -= cost;
   draw(s, s.active, 1, ultimate, c.chosenKind);
+}
+
+/** 改判在移除手牌、占用来源和抽牌前共用完整只读资格。 */
+export function prepareReroll(s: GamePosition, c: Command) {
+  const card = s.hands[s.active].find((v) => v.id === c.cardId);
+  ensure(card && card.summonedPly === s.ply, '改判仅限本回合刚召唤的牌。');
+  if (card.group)
+    ensure(
+      s.hands[s.active].filter((v) => v.group === card.group).length === 8,
+      '已有克隆部署，不可对半批军团改判。',
+    );
+  ensure(s.summonSlots === 0, '请先用完本回合的召唤次数，再选择改判。');
+  ensure(
+    rerollCommands(s, card).some((option) => option.unitId === c.unitId),
+    '需要一名本回合尚未改判的友方改判小法师，或前五回合刚抽到的自身。',
+  );
+  return { card, pool: summonPool(card)! };
+}
+export function reroll(s: GamePosition, c: Command) {
+  const { card, pool } = prepareReroll(s, c);
+  if (c.unitId) findUnit(s, c.unitId).rerollUsedPly = s.ply;
+  own(s, 'hands')[s.active] = s.hands[s.active].filter((v) =>
+    card.group ? v.group !== card.group : v.id !== card.id,
+  );
+  const cards = draw(s, s.active, 1, pool === 'ultimate', c.chosenKind);
+  for (const v of cards) v.rerolled = true;
+  emit(
+    s,
+    { type: 'skill', owner: s.active, text: '改判' },
+    `${definition(card.kind).name}重新召唤`,
+  );
 }

@@ -23,7 +23,7 @@ import { addUnit, demolish, rebuildLandmarks } from '../../src/engine/setup/depl
 import { addEffect, resetUnit } from '../../src/engine/core/state';
 import { materialValue } from '../../src/ai/evaluation/evaluate';
 import { damage, heal, kill, resolution } from '../../src/engine/commands/combat';
-import { captureClockFrame } from '../../src/engine/commands/shrine-effects';
+import { canRestoreClock, captureClockFrame } from '../../src/engine/commands/shrine-effects';
 import { installEquipment } from '../../src/engine/setup/equipment';
 import { add, card, fixture, pass, round, strike, unit } from '../helpers';
 function land(s: GameState, kind: Kind = 's1', p: Player = 1, x = 3, y = 6) {
@@ -298,6 +298,24 @@ test('3.0 strong seizure transfers equipment identity and genuinely exposes acqu
   assert.ok(validState(applyCommand(s, action.command)));
 });
 
+test('主动装备与强夺按实际持有者检查，强夺先取得新特性', () => {
+  const s = fixture(),
+    killer = add(s, 's5', 1, 3, 4),
+    victim = add(s, 19, 2, 3, 5);
+  installEquipment(victim, 's16', 'stolen-staff');
+  victim.hp = 5;
+  const equip = { type: 'equip', cardId: card(s, 's16'), targetId: killer.id } as const;
+  assert.equal(commandError(s, equip), '这件法杖仅限法师。');
+  const next = strike(s, killer, victim);
+  const holder = unit(next, killer.id);
+  assert.ok(holder.traits?.includes(19));
+  assert.equal(holder.equipmentIds?.s16, 'stolen-staff');
+  assert.equal(commandError(next, equip), null);
+  const replaced = applyCommand(next, equip);
+  assert.equal(unit(replaced, killer.id).equipmentIds?.s16, equip.cardId);
+  assert.equal(holder.equipmentIds?.s16, 'stolen-staff');
+});
+
 test('3.0 YYF and normal10 reject weapons and allied unit attack buffs in every rules mode', () => {
   for (const kind of [10, 's7'] as Kind[]) {
     const s = fixture(),
@@ -364,15 +382,18 @@ test('3.0 Clock restores previous-own-start life, position, operations and once-
   u.operations = 1;
   u.x = 4;
   const blocker = add(s, 1, 1, 3, 4);
+  assert.equal(canRestoreClock(s, u), false);
   assert.ok(commandError(s, { type: 'clock', targetId: u.id }));
   assert.equal(s.auras[1][0].usedPly, undefined);
   s.units = s.units.filter((v) => v.id !== blocker.id);
+  assert.equal(canRestoreClock(s, u), true);
   s = applyCommand(s, { type: 'clock', targetId: u.id });
   const back = unit(s, u.id);
   assert.equal(back.hp, 45);
   assert.equal(back.x, 3);
   assert.equal(back.onceUsed, false);
   assert.equal(back.operations, 0);
+  assert.equal(canRestoreClock(s, back), false);
   assert.ok(commandError(s, { type: 'clock', targetId: u.id }));
   assert.ok(validState(s));
   const fresh = fixture();
@@ -401,6 +422,7 @@ test('3.0 Clock cannot duplicate a returned physical shrine weapon', () => {
   u.equipment = [];
   u.equipmentIds = {};
   s.hands[1].push({ id: 'iron', kind: 's2', drawnAt: 3, summonedPly: s.ply });
+  assert.equal(canRestoreClock(s, u), false);
   assert.ok(commandError(s, { type: 'clock', targetId: u.id }));
   assert.equal(s.auras[1][0].usedPly, undefined);
 });

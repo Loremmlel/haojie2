@@ -5,19 +5,14 @@ import {
   withAbilityCharge,
   hasTrait,
   isLandmark,
-  isMage,
-  refusesWeapons,
   refusesConversion,
   isHookImmune,
   refusesFriendlyAttackBuff,
-  weaponHealth,
   bannerCount,
   allegiance,
 } from '../core/traits';
-import { installEquipment } from '../setup/equipment';
-import { synthesize } from '../setup/synthesis';
 import { eventActor, withEventFacts, type EventAction } from '../core/event-facts';
-import { validateChosenSummon, rerollCommands, summonPool, draw } from '../setup/summoning';
+import { validateChosenSummon, draw } from '../setup/summoning';
 import { COMBAT_RULES, definition } from '../catalog';
 import {
   areaDamage,
@@ -989,85 +984,5 @@ function resolveCast(s: GamePosition, c: Command, ctx: Resolution) {
       ultimate: definition(card.kind).tier === 'ultimate',
     },
     `施放${definition(card.kind).name}`,
-  );
-}
-export function equip(s: GamePosition, c: Command) {
-  return withEventFacts(
-    s,
-    () => ({
-      action: 'equip',
-      ability: s.hands[s.active].find((v) => v.id === c.cardId)?.kind,
-    }),
-    () => resolveEquip(s, c),
-  );
-}
-/** 装备全部拒绝条件均先只读验证；后续替换属性和手牌没有随机边界。 */
-export function prepareEquip(s: GamePosition, c: Command) {
-  const card = s.hands[s.active].find((v) => v.id === c.cardId);
-  ensure(card && definition(card.kind).weapon !== undefined, '请选择武器牌。');
-  const u = findUnit(s, c.targetId);
-  ensure(allegiance(s, u) === s.active && !isLandmark(u), '只能给非中立的友方随从装备武器。');
-  ensure(!refusesWeapons(u), '投石机与YYF不能装备武器。');
-  ensure(!['u5', 's16'].includes(String(card.kind)) || isMage(u), '这件法杖仅限法师。');
-  ensure(card.kind !== 'u28' || !isMage(u), '炎魔之心仅限非法师。');
-  ensure(
-    card.kind !== 'u28' || !u.chargedOnDeploy || u.deployedAt !== s.ply,
-    '冲锋随从部署当回合不能装备炎魔之心。',
-  );
-  const nextMax =
-    u.maxHp -
-    u.equipment.reduce<number>((n, k) => n + weaponHealth(k), 0) +
-    weaponHealth(card.kind);
-  ensure(nextMax > 0, '更换这件武器会使生命上限归零，不能装备。');
-  return { card, u };
-}
-function resolveEquip(s: GamePosition, c: Command) {
-  const { card, u } = prepareEquip(s, c);
-  installEquipment(u, card.kind, card.id);
-  own(s, 'hands')[s.active] = s.hands[s.active].filter((v) => v.id !== card.id);
-  emit(s, {
-    type: 'shield',
-    to: u,
-    owner: u.owner,
-    text: `装备 · ${definition(card.kind).name}`,
-    ultimate: true,
-  });
-}
-export function craft(s: GamePosition, c: Command) {
-  synthesize(s, {
-    ...c,
-    type: 'synthesize',
-    recipeId: 'firelord',
-    materialIds: c.cardIds,
-  });
-}
-/** 改判在移除手牌、占用来源和抽牌前共用完整只读资格。 */
-export function prepareReroll(s: GamePosition, c: Command) {
-  const card = s.hands[s.active].find((v) => v.id === c.cardId);
-  ensure(card && card.summonedPly === s.ply, '改判仅限本回合刚召唤的牌。');
-  if (card.group)
-    ensure(
-      s.hands[s.active].filter((v) => v.group === card.group).length === 8,
-      '已有克隆部署，不可对半批军团改判。',
-    );
-  ensure(s.summonSlots === 0, '请先用完本回合的召唤次数，再选择改判。');
-  ensure(
-    rerollCommands(s, card).some((option) => option.unitId === c.unitId),
-    '需要一名本回合尚未改判的友方改判小法师，或前五回合刚抽到的自身。',
-  );
-  return { card, pool: summonPool(card)! };
-}
-export function reroll(s: GamePosition, c: Command) {
-  const { card, pool } = prepareReroll(s, c);
-  if (c.unitId) findUnit(s, c.unitId).rerollUsedPly = s.ply;
-  own(s, 'hands')[s.active] = s.hands[s.active].filter((v) =>
-    card.group ? v.group !== card.group : v.id !== card.id,
-  );
-  const cards = draw(s, s.active, 1, pool === 'ultimate', c.chosenKind);
-  for (const v of cards) v.rerolled = true;
-  emit(
-    s,
-    { type: 'skill', owner: s.active, text: '改判' },
-    `${definition(card.kind).name}重新召唤`,
   );
 }

@@ -992,6 +992,10 @@ test('U28 炎魔之心与炎魔之王：装备限制、替换不叠加血量、�
     ids = [card(craft, 'u28'), card(craft, 'u28'), card(craft, 'u28')],
     start = { ...craft, phase: 'synthesis' as const, summonSlots: 2 },
     crafted = applyCommand(start, { type: 'craft', cardIds: ids, x: 2, y: 4 });
+  assert.deepEqual(
+    crafted,
+    applyCommand(start, { type: 'synthesize', recipeId: 'firelord', materialIds: ids, x: 2, y: 4 }),
+  );
   assert.equal(crafted.hands[1].length, 0);
   assert.equal(crafted.units[0].kind, 'firelord');
   assert.ok(commandError(crafted, { type: 'end' }));

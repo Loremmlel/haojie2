@@ -50,6 +50,47 @@ impl TraitRules {
             || (!v.silenced && self.has(v, &self.friendly_target))
     }
 }
+pub enum WeaponSource {
+    Card(f64),
+    Steal,
+}
+
+/// 主动装备与强夺共用持有资格。成功返回卸掉旧武器后的生命上限，供安装时先截断当前生命。
+pub fn prepare_weapon(
+    u: &Unit,
+    k: &Kind,
+    source: WeaponSource,
+    catalog: &crate::model::Catalog,
+) -> Result<f64, &'static str> {
+    if u.any(&["10", "s7"]) {
+        return Err("投石机与YYF不能装备武器。");
+    }
+    let mage = u.native_and_traits().any(|kind| catalog.by_kind(kind).mage);
+    if (k.is("u5") || k.is("s16")) && !mage {
+        return Err("这件法杖仅限法师。");
+    }
+    if k.is("u28") && mage {
+        return Err("炎魔之心仅限非法师。");
+    }
+    if let WeaponSource::Card(ply) = source
+        && k.is("u28")
+        && u.charged_on_deploy
+        && crate::model::extra_number(u, "deployedAt") == ply
+    {
+        return Err("冲锋随从部署当回合不能装备炎魔之心。");
+    }
+    let without = u.max_hp
+        - u.equipment
+            .iter()
+            .map(|old| catalog.traits.weapon_health(old))
+            .sum::<f64>();
+    if without + catalog.traits.weapon_health(k) > 0. {
+        Ok(without)
+    } else {
+        Err("更换这件武器会使生命上限归零，不能装备。")
+    }
+}
+
 pub fn install_weapon(
     u: &mut Unit,
     k: &Kind,

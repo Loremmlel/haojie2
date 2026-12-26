@@ -69,12 +69,18 @@ pub fn synthesize(
         s.phase == "synthesis" && s.pending.is_empty(),
         "合成仅限己方回合开始的合成窗口。",
     )?;
+    // 旧命令只替代配方与材料来源，共用同一份合成准备和结算。
+    let (recipe_id, material_ids) = if c.kind == "craft" {
+        (Some("firelord"), c.card_ids.as_deref())
+    } else {
+        (c.recipe_id.as_deref(), c.material_ids.as_deref())
+    };
     let recipe = catalog
         .recipes
         .iter()
-        .find(|r| r["id"].as_str() == c.recipe_id.as_deref())
+        .find(|r| r["id"].as_str() == recipe_id)
         .ok_or(Failure::Invalid("请选择有效的合成配方。"))?;
-    let ids = c.material_ids.as_deref().unwrap_or(&[]);
+    let ids = material_ids.unwrap_or(&[]);
     let result = kind(&recipe["result"]).key();
     let aura = catalog[&result].aura;
     let point = if aura {

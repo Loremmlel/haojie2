@@ -432,31 +432,18 @@ pub fn steal(
         }
     }
     killer.traits = Some(traits);
-    if let Some(k) = victim
-        .equipment
-        .first()
-        .cloned()
-        .filter(|_| !killer.any(&["10", "s7"]))
+    // 先继承，再按新持有者检查。武器不能转移时仍保留已取得的能力。
+    if let Some(k) = victim.equipment.first()
+        && let Ok(without) =
+            crate::traits::prepare_weapon(killer, k, crate::traits::WeaponSource::Steal, catalog)
     {
-        let without = killer.max_hp
-            - killer
-                .equipment
-                .iter()
-                .map(|k| catalog.traits.weapon_health(k))
-                .sum::<f64>();
-        let mage = killer.native_and_traits().any(|k| catalog.by_kind(k).mage);
-        if without + catalog.traits.weapon_health(&k) > 0.0
-            && (!(k.is("u5") || k.is("s16")) || mage)
-            && (!k.is("u28") || !mage)
-        {
-            let id = victim
-                .extra
-                .get("equipmentIds")
-                .and_then(|v| v.get(k.key()));
-            crate::traits::install_weapon(killer, &k, without, id, &catalog.traits);
-            victim.equipment.clear();
-            victim.extra.insert("equipmentIds".into(), json!({}));
-        }
+        let id = victim
+            .extra
+            .get("equipmentIds")
+            .and_then(|v| v.get(k.key()));
+        crate::traits::install_weapon(killer, k, without, id, &catalog.traits);
+        victim.equipment.clear();
+        victim.extra.insert("equipmentIds".into(), json!({}));
     }
     let event = json!({"type":"skill","from":victim.actor_event(),"to":killer.actor_event(),"owner":killer.owner,"text":"ZF·强夺 · 获得技能与武器"});
     ctx.emit(s, event, None);

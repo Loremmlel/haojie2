@@ -353,6 +353,18 @@ export function completeFixtures(): { name: string; job: Job }[] {
       { type: 'attack', unitId: u.id, targetId: victim.id },
     ]);
   }
+  {
+    const s = fixture(),
+      u = add(s, 's5', 1, 3, 4),
+      mage = add(s, 19, 2, 3, 5);
+    mage.equipment = ['s16'];
+    mage.equipmentIds = { s16: 'stolen-staff' };
+    mage.hp = 5;
+    const equip: Command = { type: 'equip', cardId: card(s, 's16'), targetId: u.id };
+    const attack: Command = { type: 'attack', unitId: u.id, targetId: mage.id };
+    push('weapon-holder-before-inheritance', s, [equip, attack]);
+    push('weapon-holder-after-inheritance', applyCommand(s, attack), [equip]);
+  }
   for (const active of [1, 2] as const) {
     const s = fixture();
     s.active = active;

@@ -66,9 +66,11 @@ export function synthesisDestinations(s: GamePosition, recipe: SynthesisRecipe, 
 }
 export function synthesize(s: GamePosition, c: Command) {
   ensure(s.phase === 'synthesis' && !s.pending.length, '合成仅限己方回合开始的合成窗口。');
-  const recipe = SYNTHESIS_RECIPES.find((r) => r.id === c.recipeId);
+  // 旧 craft 命令的材料字段与固定配方只在合成入口适配。
+  const recipeId = c.type === 'craft' ? 'firelord' : c.recipeId;
+  const recipe = SYNTHESIS_RECIPES.find((r) => r.id === recipeId);
   ensure(recipe, '请选择有效的合成配方。');
-  const ids = c.materialIds ?? [];
+  const ids = (c.type === 'craft' ? c.cardIds : c.materialIds) ?? [];
   const to = definition(recipe.result).aura ? { x: 0, y: 0 } : point(c.x, c.y);
   ensure(
     synthesisPlacement(s, recipe, ids, to),

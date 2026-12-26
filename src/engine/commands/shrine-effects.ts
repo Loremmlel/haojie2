@@ -4,6 +4,7 @@ import { cloneRuleData } from '../core/clone';
 import { definition } from '../catalog';
 import { attackPath, canPlace, targetById, topTarget, other } from '../core/geometry';
 import {
+  RuleError,
   asTarget,
   getStats,
   template,
@@ -101,29 +102,18 @@ function restoredUnit(s: GamePosition, u: Unit): Unit {
   if (u.group) restored.group = u.group;
   return restored;
 }
+function availableClock(s: GamePosition) {
+  const a = aura(s, s.active, 's10');
+  return s.phase === 'play' && a && a.usedPly !== s.ply ? a : undefined;
+}
 export function canRestoreClock(s: GamePosition, u: Unit): boolean {
-  if (
-    s.phase !== 'play' ||
-    s.pending.length ||
-    !hasAura(s, s.active, 's10') ||
-    aura(s, s.active, 's10')!.usedPly === s.ply ||
-    isShrine(u) ||
-    isLandmark(u)
-  )
-    return false;
+  if (s.pending.length || !availableClock(s)) return false;
   try {
-    const restored = restoredUnit(s, u);
-    if (!canPlace(s, restored, restored, false, [u.id])) return false;
-    return restored.equipment.every((k) => {
-      const id = definition(k).tier === 'shrine' ? restored.equipmentIds?.[k] : undefined;
-      return (
-        !id ||
-        (![...s.hands[1], ...s.hands[2]].some((c) => c.id === id) &&
-          !s.units.some((v) => v.id !== u.id && Object.values(v.equipmentIds ?? {}).includes(id)))
-      );
-    });
-  } catch {
-    return false;
+    prepareClockTarget(s, u);
+    return true;
+  } catch (error) {
+    if (error instanceof RuleError) return false;
+    throw error;
   }
 }
 export function clockRestore(s: GamePosition, c: Command, ctx: Resolution) {
@@ -146,9 +136,12 @@ export function clockRestore(s: GamePosition, c: Command, ctx: Resolution) {
 }
 /** 只读检查时钟资格和恢复落位；只构造独立目标副本，不修改光环次数或原局面。 */
 export function prepareClockRestore(s: GamePosition, c: Command) {
-  const a = aura(s, s.active, 's10');
-  ensure(s.phase === 'play' && a && a.usedPly !== s.ply, '时钟每个实际己方回合只能使用一次。');
+  const a = availableClock(s);
+  ensure(a, '时钟每个实际己方回合只能使用一次。');
   const u = findUnit(s, c.targetId);
+  return { a, u, restored: prepareClockTarget(s, u) };
+}
+function prepareClockTarget(s: GamePosition, u: Unit) {
   ensure(!isShrine(u) && !isLandmark(u), '时钟不能对神龛或地标生效。');
   const restored = restoredUnit(s, u);
   ensure(canPlace(s, restored, restored, false, [u.id]), '时钟原位置被占或不再合法；未消耗次数。');
@@ -162,7 +155,7 @@ export function prepareClockRestore(s: GamePosition, c: Command) {
       '原神龛武器已经转移，不能通过时钟复制。',
     );
   }
-  return { a, u, restored };
+  return restored;
 }
 export function canShatter(s: GamePosition, u: Unit): boolean {
   const a = aura(s, u.owner, 's9'),

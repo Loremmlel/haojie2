@@ -389,23 +389,9 @@ pub fn prepare_equip(
         u.side() == s.active && catalog.by_kind(&u.kind).landmark.is_none(),
         "只能给非中立的友方随从装备武器。",
     )?;
-    ensure(!u.any(&["10", "s7"]), "投石机与YYF不能装备武器。")?;
-    let mage = u.native_and_traits().any(|k| catalog.by_kind(k).mage);
-    ensure(!(k.is("u5") || k.is("s16")) || mage, "这件法杖仅限法师。")?;
-    ensure(!k.is("u28") || !mage, "炎魔之心仅限非法师。")?;
-    ensure(
-        !k.is("u28") || !u.charged_on_deploy || extra_number(u, "deployedAt") != s.ply,
-        "冲锋随从部署当回合不能装备炎魔之心。",
-    )?;
-    let without = u.max_hp
-        - u.equipment
-            .iter()
-            .map(|k| catalog.traits.weapon_health(k))
-            .sum::<f64>();
-    ensure(
-        without + catalog.traits.weapon_health(&k) > 0.0,
-        "更换这件武器会使生命上限归零，不能装备。",
-    )?;
+    let without =
+        crate::traits::prepare_weapon(u, &k, crate::traits::WeaponSource::Card(s.ply), catalog)
+            .map_err(Failure::Invalid)?;
     Ok((card, k, without))
 }
 fn equip(
@@ -614,13 +600,7 @@ pub fn apply(
         "clock" => crate::shrines::clock(s, c, catalog, ctx)?,
         "shatter" => crate::shrines::shatter(s, c, catalog, ctx)?,
         "end" => crate::lifecycle::end(s, catalog, ctx)?,
-        "synthesize" => crate::synthesis::synthesize(s, c, catalog, ctx)?,
-        "craft" => {
-            let mut command = c.clone();
-            command.recipe_id = Some("firelord".into());
-            command.material_ids = c.card_ids.clone();
-            crate::synthesis::synthesize(s, &command, catalog, ctx)?;
-        }
+        "synthesize" | "craft" => crate::synthesis::synthesize(s, c, catalog, ctx)?,
         "choose-shrine" => crate::shrines::choose(s, c, catalog, ctx)?,
         "finish-shrine-setup" => {
             prepare_phase(s, &c.kind)?;
