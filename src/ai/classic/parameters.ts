@@ -19,22 +19,35 @@ import { decisionOwner } from '../observation';
 import type { Observation } from '../types';
 import type { Command } from '../../engine/types';
 
-export type Step = SelectionStep | { kind: 'material' | 'chosen' };
+type Step = SelectionStep | { kind: 'material' | 'chosen' };
+type DomainAction = Omit<ClassicAction, 'steps'> & { steps: Step[] };
 /** 参数域共用于分层解码和差分参考，不包含神经网络评分。 */
 export function commandDomain(observation: Observation) {
   if (observation.mode) throw new Error('训练只支持普通局');
   const s = classicPosition(observation),
     actor = decisionOwner(observation);
   const inspect = createClassicCommandInspector(observation, actor);
-  const actions = classicActions(s, actor, inspect);
   function needsDirection(command: Command) {
     const unit = s.units.find((u) => u.id === command.unitId);
     const target = targetById(s, command.targetId);
     return !!(unit && target && directionSensitive(unit, target));
   }
+  // 只有训练解码要求显式选择材料、自选召唤和来向。动作自身持有完整的有序参数域。
+  const actions = classicActions(s, actor, inspect).map((a): DomainAction => {
+    const c = a.command;
+    const direction = c.type === 'attack' && !c.path && (!c.targetId || needsDirection(c));
+    if (!a.materialCount && !a.chosenKinds?.length && !direction) return a;
+    const steps: Step[] = Array.from({ length: a.materialCount ?? 0 }, () => ({
+      kind: 'material',
+    }));
+    steps.push(...a.steps);
+    if (a.chosenKinds?.length) steps.push({ kind: 'chosen' });
+    if (direction) steps.push({ kind: 'direction', label: '' });
+    return { ...a, steps };
+  });
   function expand(
     command: Command,
-    action: ClassicAction,
+    action: DomainAction,
     step: Step,
     last: boolean,
   ): [Command, boolean][] {

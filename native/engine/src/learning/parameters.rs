@@ -64,6 +64,29 @@ fn skill_target(
     queries.attacks.path(s, u, t, range, None, false).is_some()
 }
 
+/// 与 TS commandDomain 一致。只有需要训练专用参数的动作才分离静态步骤。
+pub(super) fn bind_steps(s: &State, a: &mut Action) {
+    let materials = if a.materials.is_empty() { 0 } else { 3 };
+    let chosen = !a.chosen.is_empty();
+    let c = &a.command;
+    let direction =
+        c.kind == "attack" && c.path.is_none() && (c.target_id.is_none() || needs_direction(s, c));
+    let extra = materials + usize::from(chosen) + usize::from(direction);
+    if extra == 0 {
+        return;
+    }
+    let mut steps = Vec::with_capacity(a.steps.len() + extra);
+    steps.extend(std::iter::repeat_n(Step::new("material"), materials));
+    steps.extend_from_slice(&a.steps);
+    if chosen {
+        steps.push(Step::new("chosen"));
+    }
+    if direction {
+        steps.push(Step::new("direction"));
+    }
+    a.steps = Cow::Owned(steps);
+}
+
 pub(super) fn needs_direction(s: &State, c: &Command) -> bool {
     c.unit_id
         .as_deref()

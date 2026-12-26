@@ -9,7 +9,6 @@ import { hutSpawnPoints } from '../../engine/commands/reactions';
 import { neighbors, occupants, targets } from '../../engine/core/geometry';
 import { has, isRunner, piercing } from '../../engine/core/state';
 import { anyTrait, hasTrait } from '../../engine/core/traits';
-import type { Step } from './parameters';
 import type { Command, GamePosition } from '../../engine/types';
 import type { Observation } from '../types';
 
@@ -145,21 +144,6 @@ function decoder(observation: Observation) {
   // 只有越过预检的精确模拟才需要独立运行根，同一观察的各次试走只读复用。
   let simulation: GamePosition | undefined;
   const simulationRoot = () => (simulation ??= imagined(observation));
-  const steps = actions.map(
-    (a) =>
-      [
-        ...(a.materialIds?.length
-          ? Array.from({ length: 3 }, () => ({ kind: 'material' as const }))
-          : []),
-        ...a.steps,
-        ...(a.chosenKinds?.length ? [{ kind: 'chosen' as const }] : []),
-        ...(a.command.type === 'attack' &&
-        !a.command.path &&
-        (!a.command.targetId || needsDirection(a.command))
-          ? [{ kind: 'direction' as const, label: '' }]
-          : []),
-      ] satisfies Step[],
-  );
   type Node = {
     command: Command;
     stage: number;
@@ -170,11 +154,12 @@ function decoder(observation: Observation) {
   };
   function nextOffset(a: number, offset: number, c: Command, repeat: boolean) {
     const next = offset + Number(!repeat);
-    return next + Number(steps[a][next]?.kind === 'direction' && !needsDirection(c));
+    return next + Number(actions[a].steps[next]?.kind === 'direction' && !needsDirection(c));
   }
   function possible(a: number, c: Command, offset: number, depth: number): boolean {
     if (depth > 256) throw new Error('命令参数深度超出规则表示');
-    if (offset === steps[a].length) {
+    const action = actions[a];
+    if (offset === action.steps.length) {
       const status = inspect(c).status;
       if (status === 'invalid') return false;
       const checkExit = canBlockTransit(observation, c);
@@ -196,7 +181,7 @@ function decoder(observation: Observation) {
       if (!checkExit && !reforge && c.type !== 'move' && !checkHits) return true;
       return exactLegal(simulationRoot(), c, checkExit);
     }
-    return expand(c, actions[a], steps[a][offset], offset + 1 === steps[a].length).some(
+    return expand(c, action, action.steps[offset], offset + 1 === action.steps.length).some(
       ([next, repeat]) => possible(a, next, nextOffset(a, offset, next, repeat), depth + 1),
     );
   }
@@ -224,21 +209,22 @@ function decoder(observation: Observation) {
     if (node.stage === 1)
       return node.group!.map((a) => ({
         command: actions[a].command,
-        stage: steps[a].length ? 2 : 3,
+        stage: actions[a].steps.length ? 2 : 3,
         action: a,
         offset: 0,
         depth: 0,
       }));
     if (node.stage === 3) return [];
     const a = node.action!,
+      action = actions[a],
       offset = node.offset!,
       depth = node.depth!;
-    return expand(node.command, actions[a], steps[a][offset], offset + 1 === steps[a].length)
+    return expand(node.command, action, action.steps[offset], offset + 1 === action.steps.length)
       .map(([c, repeat]) => {
         const next = nextOffset(a, offset, c, repeat);
         return {
           command: c,
-          stage: next === steps[a].length ? 3 : 2,
+          stage: next === action.steps.length ? 3 : 2,
           action: a,
           offset: next,
           depth: depth + 1,
@@ -248,7 +234,7 @@ function decoder(observation: Observation) {
   }
   const root: Node = { command: { type: '' } as unknown as Command, stage: 0 };
   function describe(node: Node, next: Node[]) {
-    const step = node.stage === 2 ? steps[node.action!][node.offset!] : undefined;
+    const step = node.stage === 2 ? actions[node.action!].steps[node.offset!] : undefined;
     const focus =
       node.stage === 0
         ? 'source'

@@ -3,7 +3,7 @@ use crate::{
     inspection::Queries,
     learning::timing::{self, Phase},
     model::{Catalog, Command, State},
-    options::{self, Action, Step},
+    options::{self, Action},
 };
 use rustc_hash::FxHashMap;
 use serde_json::{Value, json};
@@ -86,7 +86,6 @@ pub struct Choices {
 #[derive(Default)]
 pub struct Decoder {
     actions: Vec<Action>,
-    steps: Vec<Vec<Step>>,
     nodes: Vec<Node>,
     pub(super) queries: Queries,
     completions: Vec<Completion>,
@@ -103,33 +102,14 @@ impl Decoder {
         if s.mode.is_some() {
             return Err("decoder supports classic only".into());
         }
-        let actions = timing::measure(Phase::Actions, || {
+        let mut actions = timing::measure(Phase::Actions, || {
             options::actions(s, crate::runtime::viewer(s), catalog, &mut self.queries)
         })?;
-        let steps = actions
-            .iter()
-            .map(|a| {
-                let mut result = vec![];
-                if !a.materials.is_empty() {
-                    result.extend(std::iter::repeat_n(Step::new("material"), 3));
-                }
-                result.extend_from_slice(a.steps);
-                if !a.chosen.is_empty() {
-                    result.push(Step::new("chosen"));
-                }
-                if a.command.kind == "attack"
-                    && a.command.path.is_none()
-                    && (a.command.target_id.is_none()
-                        || super::parameters::needs_direction(s, &a.command))
-                {
-                    result.push(Step::new("direction"));
-                }
-                result
-            })
-            .collect();
+        for a in &mut actions {
+            super::parameters::bind_steps(s, a);
+        }
         self.completions = (0..actions.len()).map(|_| Completion::default()).collect();
         self.actions = actions;
-        self.steps = steps;
         self.nodes.push(Node {
             command: Command::new(""),
             stage: Stage::Root,
@@ -216,7 +196,8 @@ impl Decoder {
         c: &Command,
     ) -> Parameter {
         let mut child = p.child(memo, repeat);
-        if self.steps[p.action]
+        if self.actions[p.action]
+            .steps
             .get(child.offset)
             .is_some_and(|step| step.kind == "direction")
             && !super::parameters::needs_direction(s, c)
@@ -236,7 +217,7 @@ impl Decoder {
             return Ok(branches.clone());
         }
         let _scope = timing::scope(Phase::Parameters);
-        let last = p.offset + 1 == self.steps[p.action].len();
+        let last = p.offset + 1 == self.actions[p.action].steps.len();
         // 只有规则预检能完整判定时才跨同模板亡者共享落点，濒死施法仍逐条裁决。
         let revival = (last && self.actions[p.action].id == "revive")
             .then(|| {
@@ -274,7 +255,7 @@ impl Decoder {
                 s,
                 c,
                 &self.actions[p.action],
-                self.steps[p.action][p.offset],
+                self.actions[p.action].steps[p.offset],
                 last,
                 catalog,
                 &mut self.queries,
@@ -285,7 +266,7 @@ impl Decoder {
             .resize_with(first + choices.len(), Completion::default);
         // 普通末参已按完整命令过滤。路径可能继续延伸，移动点域还需枚举随机落脚。
         if last
-            && self.steps[p.action][p.offset].kind != "path"
+            && self.actions[p.action].steps[p.offset].kind != "path"
             && c.kind != "move"
             && p.depth < 256
         {
@@ -313,8 +294,8 @@ impl Decoder {
         }
         // 只需存在性时先找便宜的合法见证。冲撞的随机落脚、直行和多参数仍走完整枚举。
         if p.depth == 0
-            && self.steps[p.action].len() == 1
-            && self.steps[p.action][0].kind == "point"
+            && self.actions[p.action].steps.len() == 1
+            && self.actions[p.action].steps[0].kind == "point"
         {
             let actor = crate::runtime::viewer(s);
             if c.kind == "deploy" {
@@ -357,13 +338,14 @@ impl Decoder {
                 }
             }
         }
-        let legal = if self.steps[p.action]
+        let legal = if self.actions[p.action]
+            .steps
             .get(p.offset)
             .is_some_and(|step| step.kind == "path")
         {
             // 炎魔之心的存在性探测不把试走的整棵路径树存入 completions。
             path::completable(s, c, catalog, &mut self.queries)?
-        } else if p.offset == self.steps[p.action].len() {
+        } else if p.offset == self.actions[p.action].steps.len() {
             super::parameters::legal(s, c, catalog, &mut self.queries)?
         } else {
             let (first, choices) = self.branches(s, catalog, p, c)?;
@@ -413,7 +395,7 @@ impl Decoder {
         let focus = match &node.stage {
             Stage::Root => "source",
             Stage::Parameters(p) => {
-                let step = self.steps[p.action][p.offset];
+                let step = self.actions[p.action].steps[p.offset];
                 if step.kind == "target" {
                     step.field
                 } else {
@@ -467,7 +449,7 @@ impl Decoder {
                         if !self.completable(s, catalog, Parameter::root(a), &command)? {
                             continue;
                         }
-                        let stage = if self.steps[a].is_empty() {
+                        let stage = if self.actions[a].steps.is_empty() {
                             Stage::Leaf
                         } else {
                             Stage::Parameters(Parameter::root(a))
@@ -481,7 +463,7 @@ impl Decoder {
                     for (i, (next, repeat)) in choices.iter().enumerate() {
                         let child = self.child_parameter(s, p, first + i, *repeat, next);
                         if self.completable(s, catalog, child, next)? {
-                            let stage = if child.offset == self.steps[p.action].len() {
+                            let stage = if child.offset == self.actions[p.action].steps.len() {
                                 Stage::Leaf
                             } else {
                                 Stage::Parameters(child)
@@ -662,6 +644,32 @@ impl Decoder {
 mod tests {
     use super::*;
     use crate::runtime::{place_unit, play_state};
+
+    #[test]
+    fn decoder_borrows_static_steps_and_binds_only_training_choices() {
+        use std::borrow::Cow;
+        let (catalog, mut s) = play_state(35);
+        place_unit(&mut s, "1", 1, 4., 6., "source", &catalog);
+        place_unit(&mut s, "1", 2, 4., 5., "target", &catalog);
+        let view = crate::runtime::public_view(&s, 1).unwrap();
+        let decoder = Decoder::new(view.position(), &catalog).unwrap();
+        let find = |kind: &str| {
+            decoder
+                .actions
+                .iter()
+                .find(|a| a.command.unit_id.as_deref() == Some("source") && a.command.kind == kind)
+                .unwrap()
+        };
+        let movement = find("move");
+        assert!(matches!(movement.steps, Cow::Borrowed(_)));
+        assert_eq!(movement.steps[0].kind, "point");
+        let attack = find("attack");
+        assert!(matches!(attack.steps, Cow::Owned(_)));
+        assert_eq!(
+            attack.steps.iter().map(|p| p.kind).collect::<Vec<_>>(),
+            ["target", "direction"]
+        );
+    }
 
     #[test]
     fn blast_witness_defers_points_and_preserves_every_legal_leaf() {

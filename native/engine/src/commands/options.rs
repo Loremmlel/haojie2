@@ -39,7 +39,7 @@ impl Step {
 pub struct Action {
     pub id: Cow<'static, str>,
     pub command: Command,
-    pub steps: &'static [Step],
+    pub steps: Cow<'static, [Step]>,
     pub free: bool,
     pub materials: Vec<String>,
     pub chosen: Vec<crate::model::Kind>,
@@ -48,7 +48,7 @@ fn action(id: impl Into<Cow<'static, str>>, c: Command, steps: &'static [Step]) 
     Action {
         id: id.into(),
         command: c,
-        steps,
+        steps: Cow::Borrowed(steps),
         free: false,
         materials: vec![],
         chosen: vec![],
