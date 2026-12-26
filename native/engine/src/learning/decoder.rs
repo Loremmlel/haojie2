@@ -264,9 +264,9 @@ impl Decoder {
         let first = self.completions.len();
         self.completions
             .resize_with(first + choices.len(), Completion::default);
-        // 普通末参已按完整命令过滤。路径可能继续延伸，移动点域还需枚举随机落脚。
+        // 目标、方向等到实际探测时再逐个预检。来源只需一条见证，选中后仍按原顺序验完。
         if last
-            && self.actions[p.action].steps[p.offset].kind != "path"
+            && !super::parameters::deferred(self.actions[p.action].steps[p.offset])
             && c.kind != "move"
             && p.depth < 256
         {
@@ -762,6 +762,63 @@ mod tests {
             let expected = leaves(true);
             assert!(!expected.is_empty(), "{k}");
             assert_eq!(leaves(false), expected, "{k}");
+        }
+    }
+
+    #[test]
+    fn attack_targets_preserve_friendly_fire_healing_and_neutral_order() {
+        for kind in ["9", "2", "sage", "s5"] {
+            let (catalog, mut state) = play_state(73);
+            place_unit(&mut state, kind, 1, 5., 6., "source", &catalog);
+            for (id, target, x, y, owner) in [
+                ("friend", "1", 4., 6., 1),
+                ("friendly-fire", "16", 6., 6., 1),
+                ("neutral", "grave", 5., 5., 1),
+                ("enemy", "1", 5., 7., 2),
+            ] {
+                place_unit(&mut state, target, owner, x, y, id, &catalog);
+            }
+            let view = crate::runtime::public_view(&state, 1).unwrap();
+            let s = view.position();
+            let mut decoder = Decoder::new(s, &catalog).unwrap();
+            let source = decoder
+                .front(s, &catalog, 0)
+                .unwrap()
+                .children
+                .into_iter()
+                .find(|&i| decoder.nodes[i].command.unit_id.as_deref() == Some("source"))
+                .unwrap();
+            let actions = decoder.front(s, &catalog, source).unwrap();
+            let mut checked = 0;
+            for (id, c) in actions.children.into_iter().zip(actions.commands) {
+                if c.kind != "attack" || c.target_id.is_some() {
+                    continue;
+                }
+                let mut expected = Vec::new();
+                for target in s.pieces() {
+                    let mut probe = c.clone();
+                    probe.target_id = Some(target.id.as_str().into());
+                    if super::super::parameters::legal(s, &probe, &catalog, &mut Queries::default())
+                        .unwrap()
+                    {
+                        expected.push(probe.target_id);
+                    }
+                }
+                let targets = decoder.front(s, &catalog, id).unwrap();
+                let actual: Vec<_> = targets
+                    .commands
+                    .into_iter()
+                    .filter(|v| {
+                        v.target_id
+                            .as_deref()
+                            .is_some_and(|id| s.unit(id).is_some())
+                    })
+                    .map(|v| v.target_id)
+                    .collect();
+                assert_eq!(actual, expected, "{kind}");
+                checked += 1;
+            }
+            assert!(checked > 0, "{kind}");
         }
     }
 

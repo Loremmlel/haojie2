@@ -282,7 +282,12 @@ pub(super) fn legal(
     crate::ai::distribution::exact_legal(s, c, 64, catalog, None)
 }
 
-/// 枚举一个参数的规则域；最后参数执行完整预检，随机边界仍保留。
+/// 目标和方向只在选到该前缀时才需要完整合法域，路径还可能继续延伸。
+pub(super) fn deferred(step: Step) -> bool {
+    matches!(step.kind, "path" | "target" | "direction")
+}
+
+/// 枚举一个参数的规则域。延迟项由解码器逐项预检，随机边界仍保留。
 pub(super) fn expand(
     s: &State,
     c: &Command,
@@ -337,26 +342,61 @@ pub(super) fn expand(
             }
         }
         "target" => {
-            // 先按阵营和普通攻击的距离下界筛选，再构造目标。保留棋子、地标、基地的原顺序。
-            let attack = c
+            // 普通攻击的下一步是方向判定。直接借用目标身份，先排除射程外和绝对不能打的友方。
+            if let Some(u) = c
                 .unit_id
                 .as_deref()
-                .filter(|_| c.kind == "attack" && c.path.is_none())
+                .filter(|_| !last && c.kind == "attack" && c.path.is_none())
                 .and_then(|id| s.unit(id))
-                .map(|u| (u, queries.attributes(s, u, catalog).range));
-            let eligible = |side, at: Point, size| {
+            {
+                let limit = queries.attributes(s, u, catalog).range;
+                let healing = crate::combat::healing_attack(u, catalog);
+                let mut add = |id: &str| {
+                    values.push((
+                        Command {
+                            target_id: Some(Rc::from(id)),
+                            ..c.clone()
+                        },
+                        false,
+                    ));
+                };
+                for v in s.pieces() {
+                    if !geometry::within_attack_distance(u, geometry::cell_iter(v, v.at()), limit) {
+                        continue;
+                    }
+                    // 同名实体仍交给原预检按 ID 解析，保留自疗、友伤特性及中立墓地。
+                    if v.side() == u.owner
+                        && !healing
+                        && (v.id == u.id || !catalog.traits.friendly(u, v, catalog))
+                        && s.unit(&v.id).is_some_and(|target| std::ptr::eq(target, v))
+                    {
+                        continue;
+                    }
+                    add(&v.id);
+                }
+                if !step.unit_only {
+                    for owner in 1..=2 {
+                        if geometry::within_attack_distance(
+                            u,
+                            std::iter::once(geometry::base_point(owner)),
+                            limit,
+                        ) {
+                            add(geometry::base_id(owner));
+                        }
+                    }
+                }
+                return Ok(values);
+            }
+            let eligible = |side| {
                 (step.relation != "friend" || side == actor)
                     && (step.relation != "enemy" || side != actor)
-                    && attack.is_none_or(|(u, limit)| {
-                        geometry::within_attack_distance(u, geometry::square_cells(size, at), limit)
-                    })
             };
             let pieces = s
                 .pieces()
-                .filter(|v| eligible(v.side(), v.at(), v.size as usize))
+                .filter(|v| eligible(v.side()))
                 .map(geometry::Target::from);
             let bases = (1..=2)
-                .filter(|&owner| !step.unit_only && eligible(owner, geometry::base_point(owner), 1))
+                .filter(|&owner| !step.unit_only && eligible(owner))
                 .map(|owner| geometry::Target {
                     id: geometry::base_id(owner).into(),
                     owner,
@@ -486,7 +526,7 @@ pub(super) fn expand(
         }
         _ => return Err(format!("unsupported classic parameter {}", step.kind)),
     }
-    if last && step.kind != "path" {
+    if last && !deferred(step) {
         let mut valid = Vec::new();
         for value in values {
             if legal(s, &value.0, catalog, queries)? {
