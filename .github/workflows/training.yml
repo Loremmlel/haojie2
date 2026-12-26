@@ -8,6 +8,7 @@ on:
       # 独立设备探测会加载 PyTorch 和真实保存点。
       - 'training/haojie/web/recovery.py'
       - 'training/tests/**'
+      - 'training/colab/**'
       - '!training/tests/test_web.py'
       - 'training/requirements.txt'
       - 'native/**'
