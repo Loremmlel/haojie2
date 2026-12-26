@@ -1,4 +1,5 @@
 import { HAOJIE_RULESET, PLAYER_VIEW_VERSION } from '../../engine/online/player-view';
+import { validPlayerPosition } from '../../engine/runtime/validation';
 import type { Command, PlayerView } from '../../engine';
 
 export interface OnlineUpdate {
@@ -36,17 +37,14 @@ export function updateError(update: OnlineUpdate): string | null {
   if (update.view?.viewVersion !== PLAYER_VIEW_VERSION || update.view.ruleset !== HAOJIE_RULESET)
     return '游戏规则或视图版本不一致，请刷新页面并让宿主同步版本。';
   if (update.view.viewer !== 1 && update.view.viewer !== 2) return '宿主没有提供有效的玩家席位。';
-  if (
-    !update.view.state ||
-    typeof update.view.state !== 'object' ||
-    'seed' in update.view.state ||
-    'rng' in update.view.state
-  )
-    return '受控棋盘只接受玩家视图，不能传入完整权威状态。';
+  if (!validPlayerPosition(update.view.state, update.view.viewer))
+    return '玩家局面不完整或包含私有字段，请重新同步本席位视图，不能传入权威状态。';
   return null;
 }
 /** 重复或过期更新不能替换已接受的较新宿主快照。 */
 export function selectOnlineUpdate(previous: OnlineUpdate, incoming: OnlineUpdate): OnlineUpdate {
+  // 组件入口已验证首次更新。棋盘内部重绘时无需重复遍历同一个已接收的不可变快照。
+  if (previous === incoming) return previous;
   const error = updateError(incoming);
   if (error) throw new Error(error);
   if (incoming.matchId !== previous.matchId || incoming.view.viewer !== previous.view.viewer)

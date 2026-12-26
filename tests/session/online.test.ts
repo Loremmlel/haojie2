@@ -402,6 +402,34 @@ test('controlled update selection rejects incompatible versions and ignores equa
   assert.throws(() => selectOnlineUpdate(one, { ...one, matchId: 'another' }));
 });
 
+test('受控棋盘在渲染前校验公开局面，已锁定的对手暗选必须缺席', () => {
+  const room = new DemoRoom('draft', createGame(30, 'shrine'));
+  assert.equal(
+    room.submit(2, {
+      requestId: 'draft-2',
+      baseRevision: 0,
+      command: { type: 'choose-shrine', shrineKind: 's9', parity: 'even' },
+    }).ok,
+    true,
+  );
+  const mine = room.update(2);
+  const other = room.update(1);
+  assert.equal(updateError(mine), null);
+  assert.equal(updateError(other), null);
+  const check = (state: unknown) =>
+    updateError({ ...other, view: { ...other.view, state } } as OnlineUpdate);
+  assert.match(check({ version: 2 }) ?? '', /局面/);
+  assert.match(check({ ...other.view.state, pending: [{ kind: 'reflect' }] }) ?? '', /局面/);
+  assert.match(check({ ...other.view.state, units: [null] }) ?? '', /局面/);
+  assert.match(check(mine.view.state) ?? '', /局面/);
+  assert.match(check(room.inspect()) ?? '', /权威/);
+  assert.match(
+    updateError({ ...mine, view: { ...mine.view, state: other.view.state } }) ?? '',
+    /局面/,
+  );
+  assert.equal(validState(other.view.state), false);
+});
+
 test('联机权威快照恢复在双模式保留 RNG、暗选保密、反应归属与蓄力资源', () => {
   function resume(s: GameState, actor: Player, command: Command) {
     const saved = wire({ ruleset: HAOJIE_RULESET, revision: 42, state: s });
