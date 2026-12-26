@@ -4,28 +4,46 @@ import { imagined } from '../observation';
 import { distribution } from '../simulation/simulate';
 import { SUMMON_POOL } from '../../engine/catalog';
 import { applyCommand } from '../../engine/commands/game';
-import { transitUnit } from '../../engine/commands/movement';
+import { emptyFor, transitUnit } from '../../engine/commands/movement';
 import { hutSpawnPoints } from '../../engine/commands/reactions';
-import { neighbors, occupants } from '../../engine/core/geometry';
+import { neighbors, occupants, targets } from '../../engine/core/geometry';
 import { has, isRunner, piercing } from '../../engine/core/state';
 import { anyTrait, hasTrait } from '../../engine/core/traits';
 import type { Step } from './parameters';
 import type { Command, GameState } from '../../engine/types';
 import type { Observation } from '../types';
 
+function canForceSpawn(o: Observation) {
+  return o.units.some((u) => hasTrait(u, 'citadel') && !u.silenced && u.maxHp >= 10);
+}
+
 /** 小屋占位或策反独行侠都可能封死仍在移动模式的冲撞者。 */
 function canBlockTransit(o: Observation, c: Command) {
   // 回合末的反应完成后直接换方，旧方不再续步。
   if (o.summonSlots === -1) return false;
   const reaction = c.type === 'react' && o.pending[0];
-  if (reaction && reaction.kind === 'hut-spawn') return !!transitUnit(classicPosition(o));
+  if (reaction && reaction.kind !== 'bounce') {
+    const s = classicPosition(o);
+    const runner = transitUnit(s);
+    // 队尾射击和转化伤害本身不会占住空格。若王城可能强制补位，仍须逐分支检查。
+    // 策反会改变独行侠禁区，即使已有空位也要继续检查下方的攻击来源。
+    if (
+      runner &&
+      (reaction.kind === 'hut-spawn' ||
+        reaction.kind === 'hit-pull' ||
+        o.pending.length > 1 ||
+        canForceSpawn(o) ||
+        !neighbors(runner).some((p) => emptyFor(s, runner, p)))
+    )
+      return true;
+  }
   if (c.type === 'move') {
     const u = o.units.find((v) => v.id === c.unitId);
     if (!u || u.silenced || !hasTrait(u, 'u12p') || (u.mode === 'move' && u.moves <= 1))
       return false;
     // 仍要续步的冲撞击杀敌军后，王城可能只有一个强制落点，须在进入反应前检查。
     if (
-      o.units.some((v) => hasTrait(v, 'citadel') && !v.silenced && v.maxHp >= 10) &&
+      canForceSpawn(o) &&
       occupants(classicPosition(o), { x: c.x!, y: c.y! }).some(
         (v) => v.owner !== u.owner && v.kind !== 'grave',
       )
@@ -73,24 +91,44 @@ function canBlockTransit(o: Observation, c: Command) {
   );
 }
 
+function exactLegal(s: GameState, c: Command, checkExit: boolean): boolean {
+  // 重铸到达抽牌池时两次献祭均已完成。牌面不影响合法性与落脚，只在预检时取代表值。
+  const result =
+    c.type === 'cast' && c.mode === 'double'
+      ? distribution(s, c, 64, 0, 0, undefined, undefined, (state, cmd, roll) =>
+          applyCommand(state, cmd, (cuts) =>
+            cuts.length === SUMMON_POOL.length + 1 ? 0 : roll!(cuts),
+          ),
+        )
+      : distribution(s, c, 64, 0);
+  return (
+    !result.sampled &&
+    result.outcomes.length > 0 &&
+    (!checkExit || result.outcomes.every((o) => hasExit(o.state)))
+  );
+}
+
 function hasExit(next: GameState): boolean {
   const runner = transitUnit(next);
   if (next.winner || !runner) return true;
   const r = next.pending[0];
-  if (r?.kind === 'hut-spawn') {
+  if (r?.kind === 'bounce') return true;
+  if (r) {
     // 王城有落点就必须召唤。每次扣费后都要重新读取棋盘和队列，最后十点可能腾出原格。
-    const city = hasTrait(r.source, 'citadel');
+    const city = r.kind === 'hut-spawn' && hasTrait(r.source, 'citadel');
     const points = city ? hutSpawnPoints(next, r) : undefined;
     if (!points?.length && hasExit(applyCommand(next, { type: 'react' }))) return true;
-    return (points ?? hutSpawnPoints(next, r)).some((at) =>
-      hasExit(applyCommand(next, { type: 'react', ...at })),
-    );
+    if (r.kind === 'hut-spawn')
+      return (points ?? hutSpawnPoints(next, r)).some((at) =>
+        hasExit(applyCommand(next, { type: 'react', ...at })),
+      );
+    // 放弃后无路时，牵引、死亡射击或伤害转化仍可能解围。任一选项的所有随机结果都须安全。
+    if (r.kind === 'hit-pull') return exactLegal(next, { type: 'react', mode: 'pull' }, true);
+    return targets(next).some((t) => exactLegal(next, { type: 'react', targetId: t.id }, true));
   }
-  if (r) return true;
-  return neighbors(runner).some((at) => {
-    const result = distribution(next, { type: 'move', unitId: runner.id, ...at }, 64, 0);
-    return !result.sampled && result.outcomes.length > 0;
-  });
+  return neighbors(runner).some((at) =>
+    exactLegal(next, { type: 'move', unitId: runner.id, ...at }, false),
+  );
 }
 
 /** Rust 分层解码的同算法参考；各参数选择不改变实际局面。 */
@@ -145,20 +183,7 @@ function decoder(observation: Observation) {
         if (!s.units.some((v) => v.owner === s.active && has(s, v, 'mark'))) return true;
       }
       if (!checkExit && !reforge && c.type !== 'move' && !checkHits) return true;
-      // 重铸到达抽牌池时两次献祭均已完成。牌面不影响合法性与落脚，只在预检时取代表值。
-      const s = imagined(observation);
-      const result = reforge
-        ? distribution(s, c, 64, 0, 0, undefined, undefined, (state, cmd, roll) =>
-            applyCommand(state, cmd, (cuts) =>
-              cuts.length === SUMMON_POOL.length + 1 ? 0 : roll!(cuts),
-            ),
-          )
-        : distribution(s, c, 64, 0);
-      return (
-        !result.sampled &&
-        result.outcomes.length > 0 &&
-        (!checkExit || result.outcomes.every((o) => hasExit(o.state)))
-      );
+      return exactLegal(imagined(observation), c, checkExit);
     }
     return expand(c, actions[a], steps[a][offset], offset + 1 === steps[a].length).some(
       ([next, repeat]) => possible(a, next, nextOffset(a, offset, next, repeat), depth + 1),

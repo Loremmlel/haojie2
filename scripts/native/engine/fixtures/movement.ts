@@ -124,6 +124,84 @@ export function fixtures(): { name: string; job: Job }[] {
       job: { state, probes: [{ type: 'move', unitId: runner.id, x: 4, y: 6 }] },
     });
   }
+  for (const variant of ['blocked', 'rescue', 'immune', 'terminal']) {
+    let state = fixture();
+    const runner = add(state, 'u12p', 1, 4, 10);
+    runner.charge = runner.readyCharge = 1;
+    runner.chargeType = 'move';
+    const loner = add(state, 23, 1, 3, variant === 'immune' ? 5 : 6);
+    if (variant === 'rescue') loner.hp = 20;
+    if (variant === 'immune') add(state, '17p', 1, 4, 7).hp = 20;
+    if (variant === 'terminal') state.bases[1] = 20;
+    add(state, 2, 2, 4, 6);
+    add(state, 'citadel', 2, 6, 6);
+    add(state, 3, 2, 5, 12);
+    // 独行侠禁区内撞死奶妈。若先用名刀保护的随从堵住 (5,6)，只剩死亡射击能解围。
+    for (let y = 9; y >= 6; y--)
+      state = applyCommand(state, { type: 'move', unitId: runner.id, x: 4, y });
+    const probes: Command[] = [
+      { type: 'react', x: 5, y: 6 },
+      { type: 'react', x: 6, y: 7 },
+    ];
+    cases.push({ name: `rush-before-shot-${variant}`, job: { state, probes } });
+    if (variant === 'rescue' || variant === 'terminal') {
+      const targetId = variant === 'rescue' ? loner.id : 'base-1';
+      cases.push({
+        name: `rush-shot-${variant}`,
+        job: {
+          state: applyCommand(state, probes[0]),
+          probes: [{ type: 'react', targetId }, { type: 'react' }],
+        },
+      });
+    }
+  }
+  {
+    let state = fixture();
+    const runner = add(state, 'u12p', 1, 4, 10);
+    runner.charge = runner.readyCharge = 1;
+    runner.chargeType = 'move';
+    add(state, 23, 2, 5, 6);
+    const blocker = add(state, 24, 2, 3, 6);
+    const hook = add(state, 'formless', 1, 6, 6);
+    hook.charge = hook.readyCharge = 1;
+    hook.chargeType = 'attack';
+    hook.equipment = ['u28'];
+    hook.hp = hook.maxHp = 45;
+    hook.effects.push({
+      type: 'convert',
+      owner: 1,
+      from: state.ply,
+      until: state.ply + 1,
+      global: true,
+    });
+    for (let y = 9; y >= 6; y--)
+      state = applyCommand(state, { type: 'move', unitId: runner.id, x: 4, y });
+    // 穿透首击策反独行侠，第二击的牵引可移走唯一出口上的厚脸皮。
+    state = applyCommand(state, { type: 'attack', unitId: hook.id, targetId: blocker.id });
+    cases.push({
+      name: 'rush-pull-rescue',
+      job: { state, probes: [{ type: 'react', mode: 'pull' }, { type: 'react' }] },
+    });
+  }
+  {
+    let state = fixture();
+    const runner = add(state, 'u12p', 1, 8, 6);
+    runner.charge = runner.readyCharge = 1;
+    runner.chargeType = 'move';
+    add(state, 23, 1, 3, 5);
+    const healer = add(state, 2, 2, 4, 6);
+    healer.equipment = ['u28'];
+    healer.maxHp = 35;
+    // 纵向七次免疫判定都不影响横向空位 (5,6)。
+    for (let y = 7; y < 13; y++) add(state, '17p', 1, 4, y);
+    const last = add(state, '17p', 1, 4, 13);
+    for (let x = 7; x >= 4; x--)
+      state = applyCommand(state, { type: 'move', unitId: runner.id, x, y: 6 });
+    cases.push({
+      name: 'rush-unrelated-shot',
+      job: { state, probes: [{ type: 'react', targetId: last.id }] },
+    });
+  }
   for (const variant of ['pair', 'sacrifice']) {
     let state = fixture();
     const runner = add(state, 'u12p', 1, 4, 10);

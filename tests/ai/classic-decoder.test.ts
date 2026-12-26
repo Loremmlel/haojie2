@@ -139,6 +139,62 @@ test('唯一王城召唤点必定堵门时须提前排除触发它的冲撞', ()
   }
 });
 
+test('王城之后还有死亡射击也须有出路，随机免疫不能只取有利分支', () => {
+  for (const { name, job } of fixtures().filter((f) => f.name.startsWith('rush-before-shot-'))) {
+    const { state, probes } = job;
+    const before = structuredClone(state);
+    const next = applyCommand(state, probes[0]);
+    assert.equal(next.pending[0].kind, 'death-shot');
+    if (name.endsWith('-immune')) {
+      const targetId = next.units.find((u) => u.kind === '17p')!.id;
+      for (const roll of [0, 0.99]) {
+        const after = applyCommand(next, { type: 'react', targetId }, () => roll);
+        assert.equal(decoderFrontier(observe(after), []).choices!.length > 0, roll === 0.99);
+      }
+    }
+    const leaves = decoderTree(observe(state)).flatMap((f) => (f.command ? [f.command] : []));
+    assert.ok(leaves.some((c) => isDeepStrictEqual(c, probes[1])));
+    assert.equal(
+      leaves.some((c) => isDeepStrictEqual(c, probes[0])),
+      name.endsWith('-rescue') || name.endsWith('-terminal'),
+      name,
+    );
+    assert.deepEqual(state, before);
+  }
+});
+
+test('死亡射击或无相勾必须解围时保留唯一解，直接终局也可选', () => {
+  for (const { name, job } of fixtures().filter(
+    (f) => f.name.startsWith('rush-shot-') || f.name === 'rush-pull-rescue',
+  )) {
+    const { state, probes } = job;
+    const before = structuredClone(state);
+    const skipped = applyCommand(state, probes[1]);
+    assert.equal(decoderFrontier(observe(skipped), []).choices!.length, 0);
+    const next = applyCommand(state, probes[0]);
+    if (name.endsWith('-terminal')) assert.equal(next.winner, 2);
+    else assert.ok(decoderFrontier(observe(next), []).choices!.length);
+    const tree = decoderTree(observe(state));
+    assert.deepEqual(
+      tree.flatMap((n) => (n.command ? [n.command] : [])),
+      [probes[0]],
+      name,
+    );
+    assert.deepEqual(state, before);
+  }
+});
+
+test('死亡射击无法改变已有空位时保留超过枚举预算的穿透目标', () => {
+  const { job } = fixtures().find((f) => f.name === 'rush-unrelated-shot')!;
+  const shot = job.probes[0];
+  for (const roll of [0, 0.99]) {
+    const next = applyCommand(job.state, shot, () => roll);
+    const move: Command = { type: 'move', unitId: next.units[0].id, x: 5, y: 6 };
+    assert.equal(inspectCommand(next, move).status, 'available');
+  }
+  assert.ok(decoderTree(observe(job.state)).some((n) => isDeepStrictEqual(n.command, shot)));
+});
+
 test('连续王城召唤须找到能续步的落点，最后十点上限召唤后释放原格', () => {
   for (const { name, job } of fixtures().filter((f) => f.name.startsWith('rush-city-'))) {
     const { state, probes } = job;

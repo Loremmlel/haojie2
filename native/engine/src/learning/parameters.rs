@@ -111,6 +111,12 @@ pub(super) fn attack_directions(
     (choices, equivalent)
 }
 
+fn can_force_spawn(s: &State) -> bool {
+    s.units
+        .iter()
+        .any(|u| u.has("citadel") && !u.silenced && u.max_hp >= 10.)
+}
+
 // 小屋可能堵住唯一出口。独行侠被策反后，原本停在空地的冲撞者也会落入友方禁区。
 fn can_block_transit(s: &State, c: &Command, catalog: &Catalog) -> bool {
     // 回合末的反应完成后直接换方，旧方不再续步。
@@ -119,14 +125,30 @@ fn can_block_transit(s: &State, c: &Command, catalog: &Catalog) -> bool {
     }
     let actor = || c.unit_id.as_deref().and_then(|id| s.unit(id));
     let source = match c.kind.as_str() {
-        "react" => match s.pending.first() {
-            Some(r) if r.kind == "hut-spawn" => {
-                return crate::movement::transit(s, catalog).is_some();
+        "react" => {
+            let Some(r) = s.pending.first() else {
+                return false;
+            };
+            // 队尾射击和转化伤害本身不会占住空格。王城强制补位和策反禁区仍须检查。
+            if r.kind != "bounce"
+                && let Some(runner) = crate::movement::transit(s, catalog).and_then(|id| s.unit(id))
+                && (matches!(r.kind.as_str(), "hut-spawn" | "hit-pull")
+                    || s.pending.len() > 1
+                    || can_force_spawn(s)
+                    || !geometry::neighbors(runner.at()).any(|at| {
+                        let mut moved = runner.fork();
+                        moved.x = at.x;
+                        moved.y = at.y;
+                        geometry::empty_for(s, &moved, catalog)
+                    }))
+            {
+                return true;
             }
-            Some(r) if r.kind == "death-shot" && c.target_id.is_some() => Some(&r.source),
-            Some(r) if r.kind == "bounce" || c.target_id.is_some() => None,
-            _ => return false,
-        },
+            if r.kind != "bounce" && c.target_id.is_none() {
+                return false;
+            }
+            (r.kind == "death-shot").then_some(&r.source)
+        }
         "attack" => actor(),
         "skill" => actor().filter(|u| c.ability.as_ref().unwrap_or(&u.kind).is("21")),
         "move" => {
@@ -137,9 +159,7 @@ fn can_block_transit(s: &State, c: &Command, catalog: &Catalog) -> bool {
                 return false;
             }
             // 仍要续步的冲撞击杀敌军后，王城可能只有一个强制落点，须在进入反应前检查。
-            if s.units
-                .iter()
-                .any(|v| v.has("citadel") && !v.silenced && v.max_hp >= 10.)
+            if can_force_spawn(s)
                 && let Ok(at) = crate::shrines::point(c)
                 && s.units
                     .iter()
@@ -185,30 +205,49 @@ fn has_exit(s: &State, catalog: &Catalog) -> Result<bool, String> {
         return Ok(true);
     };
     if let Some(r) = s.pending.first() {
-        if r.kind != "hut-spawn" {
+        if r.kind == "bounce" {
             return Ok(true);
         }
         // 王城有落点就必须召唤。逐次扣费后重新读取棋盘和队列，最后十点可能腾出原格。
-        let try_spawn = |c: &Command| {
+        let try_reaction = |c: &Command| {
             super::interrupt::check()?;
+            if c.target_id.is_some() || c.mode.is_some() {
+                return crate::ai::distribution::exact_legal(s, c, 64, catalog, Some(has_exit));
+            }
             let next = crate::resolution::without_presentation(|| {
                 crate::command::apply_runtime(s, c, catalog)
             })
-            .map_err(|error| format!("小屋召唤试走失败: {error:?}"))?;
+            .map_err(|error| format!("冲撞途中反应试走失败: {error:?}"))?;
             has_exit(&next, catalog)
         };
-        let mut spawn = Command::new("react");
-        let points = r
-            .source
-            .has("citadel")
+        let mut reaction = Command::new("react");
+        let points = (r.kind == "hut-spawn" && r.source.has("citadel"))
             .then(|| crate::reactions::hut_points(s, r, catalog));
-        if points.as_ref().is_none_or(Vec::is_empty) && try_spawn(&spawn)? {
+        if points.as_ref().is_none_or(Vec::is_empty) && try_reaction(&reaction)? {
             return Ok(true);
         }
-        for at in points.unwrap_or_else(|| crate::reactions::hut_points(s, r, catalog)) {
-            spawn.x = Some(at.x);
-            spawn.y = Some(at.y);
-            if try_spawn(&spawn)? {
+        if r.kind == "hut-spawn" {
+            for at in points.unwrap_or_else(|| crate::reactions::hut_points(s, r, catalog)) {
+                reaction.x = Some(at.x);
+                reaction.y = Some(at.y);
+                if try_reaction(&reaction)? {
+                    return Ok(true);
+                }
+            }
+            return Ok(false);
+        }
+        // 放弃后无路时，牵引、死亡射击或伤害转化仍可能解围。所有随机结果都须安全。
+        if r.kind == "hit-pull" {
+            reaction.mode = Some("pull".into());
+            return try_reaction(&reaction);
+        }
+        for target in s
+            .pieces()
+            .map(|u| Rc::<str>::from(u.id.as_str()))
+            .chain((1..=2).map(|owner| geometry::base_id(owner).into()))
+        {
+            reaction.target_id = Some(target);
+            if try_reaction(&reaction)? {
                 return Ok(true);
             }
         }
