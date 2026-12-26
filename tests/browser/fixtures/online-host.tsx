@@ -2,6 +2,7 @@ import { StrictMode, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import {
   ALL_CELLS,
+  applyCommand,
   canDeployKind,
   commandError,
   createGame,
@@ -12,6 +13,7 @@ import {
   type Kind,
   type Player,
 } from '../../../src/engine';
+import { card } from '../../fixtures/game';
 import { HaojieOnlineGame } from '../../../src/ui/online/HaojieOnlineGame';
 import type { CommandContext, CommandReceipt, OnlineUpdate } from '../../../src/ui/online/types';
 import { DemoRoom } from '../../../examples/online/room';
@@ -44,14 +46,12 @@ function scenario(name: Scenario): GameState {
       { type: 'attack', owner: 1, from: 5, until: 7, global: true, amount: 10 },
     );
   } else if (name === 'reaction') {
-    s.pending = [
-      {
-        kind: 'death-shot',
-        owner: 2,
-        source: template(8, 2, 0, { x: 5, y: 8 }, 'dead'),
-        amount: 10,
-      },
-    ];
+    // 爆弹一次触发两次同方临终行动，友方棋子位于敌方地标上。
+    s.landmarks = [template('s8', 1, 0, { x: 4, y: 7 }, 'flag')];
+    add(1, 2, 4, 7);
+    add(2, 2, 2, 7).hp = 5;
+    add(2, 2, 3, 7).hp = 5;
+    return applyCommand(s, { type: 'cast', cardId: card(s, 8), x: 2, y: 7 });
   } else if (name === 'path') {
     const u = add('u6', 1, 3, 4);
     u.equipment.push('u28');

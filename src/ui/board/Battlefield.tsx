@@ -2,7 +2,7 @@ import { UnitText } from '../library/UnitReference';
 import type { EffectBatch } from './vfx/plan';
 import type { Command, GamePosition, Point } from '../../engine';
 import { definition, faction, isStored, canSkipReaction, queryCommandError } from '../../engine';
-import type { Intent } from '../game/interaction/selection';
+import type { Intent, TargetLayer } from '../game/interaction/selection';
 import { instruction } from '../game/interaction/selection';
 import { Icon } from '../shared/visuals';
 import { Board } from './Board';
@@ -35,7 +35,7 @@ export function Battlefield({
   rewind: (forward?: boolean) => void;
   run: (command: Command) => void;
   onCancel: () => void;
-  onTargetLayer: (layer: 'unit' | 'landmark') => void;
+  onTargetLayer: (layer: TargetLayer) => void;
   endError: string | null;
   readOnly?: boolean;
   showHistory?: boolean;
@@ -63,8 +63,7 @@ export function Battlefield({
       </div>
       {activeIntent.kind === 'select' &&
         activeIntent.action.steps[activeIntent.index]?.kind === 'target' &&
-        !!s.landmarks?.length &&
-        !reaction && (
+        !!s.landmarks?.length && (
           <div className="target-layer" role="group" aria-label="选择目标层">
             {(['unit', 'landmark'] as const).map((layer) => (
               <button

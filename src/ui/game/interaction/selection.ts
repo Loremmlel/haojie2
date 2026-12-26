@@ -11,12 +11,16 @@ import {
   getStats,
   canAttemptCommand,
   movementPath,
+  occupants,
   targetAt,
   landmarkAt,
   liveLandmark,
   asTarget,
   isHookImmune,
 } from '../../../engine';
+export type TargetLayer = 'unit' | 'landmark';
+/** 叠放身份只对当前一次选格有效，实际命令仍只写入目标 ID。 */
+export type SelectionPoint = Point & { stackId?: string };
 export type Intent =
   | { kind: 'none' }
   | {
@@ -24,22 +28,32 @@ export type Intent =
       action: ActionSpec;
       draft: Command;
       index: number;
-      targetLayer?: 'unit' | 'landmark';
+      targetLayer?: TargetLayer;
     };
-export const startIntent = (a: ActionSpec): Intent => ({
+export const startIntent = (a: ActionSpec, targetLayer?: TargetLayer): Intent => ({
   kind: 'select',
   action: a,
   draft: { ...a.command },
   index: 0,
+  ...(targetLayer ? { targetLayer } : {}),
 });
-function selectedTarget(s: GamePosition, i: Intent, p: Point) {
+const targetOwner = (s: GamePosition, i: Extract<Intent, { kind: 'select' }>) =>
+  s.pending[0]?.owner ?? allPieces(s).find((u) => u.id === i.draft.unitId)?.owner ?? s.active;
+function selectedTarget(s: GamePosition, i: Intent, p: SelectionPoint) {
   if (i.kind === 'select' && i.targetLayer === 'landmark') {
     const land = landmarkAt(s, p);
     return liveLandmark(land) ? asTarget(land) : undefined;
   }
+  if (i.kind === 'select' && p.stackId !== undefined) {
+    const stack = occupants(s, p);
+    const unit = stack.find((u) => u.id === p.stackId);
+    if (unit && (unit === stack[0] || allegiance(s, unit) === targetOwner(s, i)))
+      return asTarget(unit);
+    return;
+  }
   return targetAt(s, p);
 }
-export function advanceIntent(i: Intent, p: Point, s: GamePosition): Intent {
+export function advanceIntent(i: Intent, p: SelectionPoint, s: GamePosition): Intent {
   if (i.kind === 'none') return i;
   const step = i.action.steps[i.index],
     draft = { ...i.draft };
@@ -85,13 +99,35 @@ export function advanceIntent(i: Intent, p: Point, s: GamePosition): Intent {
   }
   return { ...i, draft, index: i.index + 1 };
 }
-export function commandFor(s: GamePosition, i: Intent, p: Point): Command | null {
+export function commandFor(s: GamePosition, i: Intent, p: SelectionPoint): Command | null {
   if (i.kind === 'none' || !i.action.steps[i.index]) return null;
   const next = advanceIntent(i, p, s);
   if (next.kind === 'select' && next.index >= next.action.steps.length) return next.draft;
   return null;
 }
-export function canChoose(s: GamePosition, i: Intent, p: Point): boolean {
+/** 友方可逐枚选择，敌方保留原有栈顶入口。每枚均沿用同一套分步预检。 */
+export function stackTargets(s: GamePosition, i: Intent, p: SelectionPoint) {
+  if (
+    i.kind !== 'select' ||
+    i.action.steps[i.index]?.kind !== 'target' ||
+    i.targetLayer === 'landmark' ||
+    p.stackId !== undefined
+  )
+    return [];
+  const stack = occupants(s, p);
+  if (stack.length < 2) return [];
+  const owner = targetOwner(s, i);
+  return stack.flatMap((unit, index) => {
+    if (index && allegiance(s, unit) !== owner) return [];
+    const point = { x: p.x, y: p.y, stackId: unit.id };
+    return canChooseOne(s, i, point) ? [{ unit, point, depth: index + 1 }] : [];
+  });
+}
+export function canChoose(s: GamePosition, i: Intent, p: SelectionPoint): boolean {
+  // 栈顶无效时，同格仍可能有可选棋子，例如虹吸另一个端点。
+  return canChooseOne(s, i, p) || stackTargets(s, i, p).length > 0;
+}
+function canChooseOne(s: GamePosition, i: Intent, p: SelectionPoint): boolean {
   if (i.kind === 'none' || actionError(s, i.action)) return false;
   const step = i.action.steps[i.index];
   if (!step || step.kind === 'death') return false;
@@ -130,12 +166,10 @@ export function canChoose(s: GamePosition, i: Intent, p: Point): boolean {
       return false;
     if (i.draft.type === 'attack' && !canAttemptCommand(s, { ...i.draft, targetId: t.id }))
       return false;
-    if (i.action.id.split(':')[0] === 'hook' && t.unit && isHookImmune(t.unit)) return false;
-    if (i.action.id === 'sacrifice' && (t.id === u?.id || t.unit?.kind === 'u25')) return false;
-    if (
-      i.action.id.split(':')[0] === 'giant' &&
-      (!t.unit || t.id === u?.id || !expansionAnchors(s, t.unit).length)
-    )
+    const action = i.action.id.split(':')[0];
+    if (action === 'hook' && t.unit && isHookImmune(t.unit)) return false;
+    if (action === 'sacrifice' && (t.id === u?.id || t.unit?.kind === 'u25')) return false;
+    if (action === 'giant' && (!t.unit || t.id === u?.id || !expansionAnchors(s, t.unit).length))
       return false;
     if (step.range && u && !attackPath(s, u, t, getStats(s, u).range)) return false;
     return true;

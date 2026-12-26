@@ -102,6 +102,20 @@ export async function run({ browser, screenshotDir, record, errors, network, tra
     assert.equal(s.units.find((u) => u.owner === 2).hp, 30);
     record('target-layer switch respects occupant priority and blast damages both layers');
 
+    await load('layer-reflect');
+    assert.doesNotMatch(await cell(4, 7).getAttribute('class'), /legal/);
+    await button('目标：地标').click();
+    assert.match(await cell(4, 7).getAttribute('class'), /legal/);
+    await load('layer-reflect');
+    assert.equal(await button('目标：随从 / 基地').getAttribute('aria-pressed'), 'true');
+    await button('目标：地标').click();
+    await cell(4, 7).click();
+    assert.equal((await readState()).landmarks[0].hp, 0);
+    await button('悔棋').click();
+    assert.equal(await button('目标：随从 / 基地').getAttribute('aria-pressed'), 'true');
+    assert.equal((await readState()).pending[0].kind, 'reflect');
+    record('伤害转化可选择己方覆盖的敌方地标，导入与悔棋恢复默认目标层');
+
     await load('charge');
     await page.locator('.hand-card').filter({ hasText: '冲锋怪' }).click();
     await button('扣10血 · 冲锋部署').click();
@@ -187,6 +201,35 @@ export async function run({ browser, screenshotDir, record, errors, network, tra
     record(
       '390px keyboard deployment reaches corrected flag coordinates without horizontal overflow',
     );
+
+    await load('friendly-stack');
+    await page.locator('.hand-card').click();
+    await cell(4, 5).focus();
+    await page.keyboard.press('Enter');
+    const picker = page.getByRole('dialog', { name: '选择叠放目标' });
+    const target = picker.getByRole('combobox');
+    await target.waitFor();
+    assert.match(await picker.innerText(), /4 列 5 行/);
+    assert.match(await target.locator('option').nth(1).innerText(), /第2枚.*生命 1\/10/);
+    assert.ok(await picker.evaluate((d) => d.scrollWidth <= d.clientWidth));
+    await page.keyboard.press('Escape');
+    assert.equal((await readState()).hands[1].length, 1);
+    await cell(4, 5).click();
+    await target.press('End');
+    await page.keyboard.press('Tab');
+    await page.keyboard.press('Enter');
+    await picker.waitFor({ state: 'hidden' });
+    s = await readState();
+    assert.equal(s.units[1].effects[0].type, 'immune');
+    assert.equal(s.units[0].effects.length, 0);
+    await cell(5, 5).click();
+    await button('虹吸 · 每回合一次').click();
+    await cell(4, 5).click();
+    await button('确认目标').click();
+    assert.match(await cell(4, 5).getAttribute('class'), /legal/);
+    await cell(4, 5).click();
+    assert.equal((await readState()).siphons[0].toId, s.units[1].id);
+    record('窄屏键盘选择友方叠放内层，同格虹吸只剩一个端点时直接选定');
 
     await page.setViewportSize({ width: 1440, height: 1080 });
     for (const human of ['1', '2']) {

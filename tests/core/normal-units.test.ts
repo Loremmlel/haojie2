@@ -41,6 +41,7 @@ import {
   advanceIntent,
   canChoose,
   commandFor,
+  stackTargets,
   startIntent,
 } from '../../src/ui/game/interaction/selection';
 import { combatFixtures } from '../../scripts/native/engine/fixtures/combat';
@@ -160,6 +161,54 @@ test('01 显式冲锋/普通部署、悔棋重做及三档互斥暴击概率', (
     c.rng = seedFor(lo, hi);
     assert.equal(unit(strike(c, u, v), v.id).hp, 111 - amount);
   }
+});
+
+test('同格友方可分别施法、装备和连接虹吸，敌方仍只选栈顶', () => {
+  const s = fixture(),
+    top = add(s, 'u25', 1, 4, 5),
+    lower = add(s, 'u25', 1, 4, 5),
+    mage = add(s, 'u14', 1, 5, 5);
+  top.group = lower.group = 'stack';
+  lower.hp = 1;
+  card(s, 17);
+  card(s, 'u28');
+  const cell = { x: 4, y: 5 };
+  for (const state of [s, getPlayerView(s, 1).state]) {
+    for (const item of state.hands[1]) {
+      const intent = startIntent(cardActions(state, item)[0]);
+      const choices = stackTargets(state, intent, cell);
+      assert.deepEqual(
+        choices.map((v) => v.unit.id),
+        [top.id, lower.id],
+      );
+      const c = commandFor(state, intent, choices[1].point)!;
+      assert.equal(c.targetId, lower.id);
+      const after = applyCommand(s, c);
+      if (item.kind === 17) assert.equal(after.units[1].effects[0].type, 'immune');
+      else assert.deepEqual(after.units[1].equipment, ['u28']);
+    }
+    const first = startIntent(unitActions(state, state.units[2]).find((a) => a.id === 'siphon')!);
+    const second = advanceIntent(first, stackTargets(state, first, cell)[0].point, state);
+    assert.equal(canChoose(state, second, cell), true);
+    const choices = stackTargets(state, second, cell);
+    assert.equal(choices.length, 1);
+    const link = commandFor(state, second, choices[0].point)!;
+    assert.deepEqual([link.unitId, link.targetId, link.secondId], [mage.id, top.id, lower.id]);
+    assert.equal(applyCommand(s, link).siphons[0].toId, lower.id);
+  }
+  const thief = add(s, 's5', 1, 3, 5);
+  thief.traits = [14];
+  const shot = startIntent(unitActions(s, thief).find((a) => a.id === 'sacrifice:14')!);
+  assert.deepEqual(stackTargets(s, shot, cell), []);
+  assert.equal(canChoose(s, shot, cell), false);
+  s.active = 2;
+  card(s, 'u26');
+  const hostile = startIntent(cardActions(s, s.hands[2][0])[0]);
+  assert.deepEqual(
+    stackTargets(s, hostile, cell).map((v) => v.unit.id),
+    [top.id],
+  );
+  assert.equal(commandFor(s, hostile, { ...cell, stackId: lower.id }), null);
 });
 
 test('02 与各类治疗者：上限治疗、死亡反应归属及显式自奶（含叠放带心）', () => {

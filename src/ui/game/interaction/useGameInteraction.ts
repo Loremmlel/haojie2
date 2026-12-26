@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import type { ActionSpec, Command, GamePosition, Point } from '../../../engine';
+import type { ActionSpec, Command, GamePosition, Reaction } from '../../../engine';
 import {
   actionError,
   allPieces,
@@ -13,8 +13,8 @@ import {
   targetAt,
   unitActions,
 } from '../../../engine';
-import type { Intent } from './selection';
-import { advanceIntent, canChoose, commandFor, startIntent } from './selection';
+import type { Intent, SelectionPoint, TargetLayer } from './selection';
+import { advanceIntent, canChoose, commandFor, stackTargets, startIntent } from './selection';
 
 interface InteractionSource {
   state: GamePosition;
@@ -36,6 +36,12 @@ export function useGameInteraction(source: InteractionSource) {
   latest.current = source;
   const scope = useRef<HTMLDivElement>(null);
   const [intent, setIntent] = useState<Intent>({ kind: 'none' });
+  // 反应自动进入选点，只有本次队首可沿用玩家显式选中的地标层。
+  const [landmarkReaction, setLandmarkReaction] = useState<Reaction>();
+  const [stackChoice, setStackChoice] = useState<{
+    state: GamePosition;
+    targets: ReturnType<typeof stackTargets>;
+  } | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [cardId, setCardId] = useState<string | null>(null);
   const [choiceCommand, setChoiceCommand] = useState<Command | null>(null);
@@ -45,7 +51,11 @@ export function useGameInteraction(source: InteractionSource) {
   const unit = allPieces(s).find((u) => u.id === selectedId);
   const card = hand.find((c) => c.id === cardId);
   const reaction = s.pending[0];
-  const activeIntent = reaction && source.ownsReaction ? startIntent(reactionAction(s)!) : intent;
+  const activeIntent: Intent = !reaction
+    ? intent
+    : source.ownsReaction
+      ? startIntent(reactionAction(s)!, landmarkReaction === reaction ? 'landmark' : 'unit')
+      : { kind: 'none' };
   const actions = useMemo(
     () =>
       (card ? cardActions(s, card) : unit ? unitActions(s, unit) : []).filter(
@@ -54,18 +64,35 @@ export function useGameInteraction(source: InteractionSource) {
     [s, card, unit, source.commandBlock],
   );
   const endError = source.commandBlock({ type: 'end' }) ?? queryCommandError(s, { type: 'end' });
+  const stack =
+    stackChoice?.state === s &&
+    activeIntent.kind === 'select' &&
+    !source.commandBlock(activeIntent.draft)
+      ? stackChoice.targets
+      : null;
+  useEffect(() => {
+    if (!source.ownsReaction) setLandmarkReaction(undefined);
+  }, [source.ownsReaction]);
+  useEffect(() => {
+    if (!stack && stackChoice) setStackChoice(null);
+  }, [stack, stackChoice]);
   useEffect(() => {
     if (source.revision === undefined || source.revision === revision.current) return;
     revision.current = source.revision;
-    setIntent({ kind: 'none' });
-    setCardId(null);
-    setChoiceCommand(null);
+    reset();
     setSelectedId((id) => (allPieces(source.state).some((u) => u.id === id) ? id : null));
   }, [source.revision, source.state]);
 
   function cancel() {
     setIntent({ kind: 'none' });
+    setLandmarkReaction(undefined);
+    setStackChoice(null);
     setCardId(null);
+  }
+  function setTargetLayer(layer: TargetLayer) {
+    if (reaction) {
+      if (source.ownsReaction) setLandmarkReaction(layer === 'landmark' ? reaction : undefined);
+    } else setIntent((i) => (i.kind === 'select' ? { ...i, targetLayer: layer } : i));
   }
   function reset() {
     cancel();
@@ -92,8 +119,7 @@ export function useGameInteraction(source: InteractionSource) {
       }
       const next = api.submit(c);
       api.notify('');
-      setCardId(null);
-      setIntent({ kind: 'none' });
+      cancel();
       if (c.type === 'end' || c.type === 'begin') setSelectedId(null);
       // 只有本地来源同步返回结果；远程交互不能猜测权威结果。
       if (!next) return;
@@ -141,9 +167,10 @@ export function useGameInteraction(source: InteractionSource) {
     )
       setIntent(startIntent(candidates[0]));
   }
-  function onCell(p: Point) {
+  function onCell(p: SelectionPoint) {
     const api = latest.current,
       state = api.current();
+    if (s !== state) return;
     if (activeIntent.kind === 'none') {
       const land = landmarkAt(state, p);
       const stack = [...occupants(state, p), ...(land ? [land] : [])];
@@ -159,15 +186,21 @@ export function useGameInteraction(source: InteractionSource) {
       api.notify(blocked);
       return;
     }
-    if (!canChoose(state, activeIntent, p)) {
-      const c = commandFor(state, activeIntent, p);
+    const options = stackTargets(state, activeIntent, p);
+    if (options.length > 1) {
+      setStackChoice({ state, targets: options });
+      return;
+    }
+    const point = options[0]?.point ?? p;
+    if (!canChoose(state, activeIntent, point)) {
+      const c = commandFor(state, activeIntent, point);
       const error = c ? queryCommandError(state, c) : null;
       api.notify(error ?? '请选择高亮目标；技能的选点顺序显示在棋盘上方。');
       return;
     }
-    const c = commandFor(state, activeIntent, p);
+    const c = commandFor(state, activeIntent, point);
     if (c) run(c);
-    else setIntent(advanceIntent(activeIntent, p, state));
+    else setIntent(advanceIntent(activeIntent, point, state));
   }
   return {
     scope,
@@ -181,12 +214,20 @@ export function useGameInteraction(source: InteractionSource) {
     choiceCommand,
     setSelectedId,
     setIntent,
+    setTargetLayer,
     cancel,
     reset,
     run,
     chooseAction,
     chooseCard,
     onCell,
+    stack,
+    closeStack: () => setStackChoice(null),
+    confirmStack: (id: string) => {
+      const target = stack?.find((v) => v.unit.id === id);
+      setStackChoice(null);
+      if (target) onCell(target.point);
+    },
     cancelChoice: () => setChoiceCommand(null),
     confirmChoice: (c: Command) => {
       setChoiceCommand(null);

@@ -11,8 +11,9 @@ import { VictoryBanner } from './game/VictoryBanner';
 import { HandPanel } from './hand/HandPanel';
 import { Inspector } from './inspector/Inspector';
 import { SaveTools } from './session/SaveTools';
+import { Modal } from './shared/Modal';
 import { playerStyle } from './shared/visuals';
-import { faction, type Player } from '../engine';
+import { definition, faction, type Player } from '../engine';
 import type { MatchSettings } from '../match/settings';
 import type { GameModal } from './game/interaction/types';
 import type { GameInteraction } from './game/interaction/useGameInteraction';
@@ -98,9 +99,7 @@ export function GameSurface({
                 showHistory={!!local}
                 run={game.run}
                 onCancel={game.cancel}
-                onTargetLayer={(layer) =>
-                  game.setIntent((i) => (i.kind === 'select' ? { ...i, targetLayer: layer } : i))
-                }
+                onTargetLayer={game.setTargetLayer}
                 endError={game.endError}
                 readOnly={
                   busy ||
@@ -186,6 +185,37 @@ export function GameSurface({
           </div>
         </main>
         <Feedback events={game.events} notice={game.notice} onDismiss={() => game.setNotice('')} />
+        {game.stack && (
+          <Modal
+            title="选择叠放目标"
+            subtitle={`${game.stack[0].point.x} 列 ${game.stack[0].point.y} 行 · 从栈顶向下编号`}
+            onClose={game.closeStack}
+          >
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                const id = new FormData(e.currentTarget).get('targetId');
+                if (typeof id === 'string') game.confirmStack(id);
+              }}
+            >
+              <label className="rules-choice">
+                目标棋子
+                <select name="targetId">
+                  {game.stack.map(({ unit, depth }) => (
+                    <option key={unit.id} value={unit.id}>
+                      第{depth}枚 · {faction(unit.owner)}
+                      {definition(unit.kind).name} · 生命 {unit.hp}/{unit.maxHp}
+                      {unit.equipment.length ? ` · ${definition(unit.equipment[0]).name}` : ''}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <button className="primary" type="submit">
+                确认目标
+              </button>
+            </form>
+          </Modal>
+        )}
         {game.choiceCommand && (
           <SummonChoiceDialog
             state={state}

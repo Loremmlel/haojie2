@@ -427,5 +427,24 @@ export function shrineScenarios(): ScenarioMap {
   card(s, 8);
   put('layer', s);
 
+  s = base();
+  addUnit(s, 's8', 2, { x: 4, y: 7 });
+  add(s, 1, 1, 4, 7);
+  const converter = add(s, 16, 1, 3, 7);
+  const attacker = add(s, 1, 1, 2, 7);
+  put(
+    'layer-reflect',
+    applyCommand(s, { type: 'attack', unitId: attacker.id, targetId: converter.id }),
+  );
+
+  s = base();
+  const top = add(s, 'u25', 1, 4, 5),
+    lower = add(s, 'u25', 1, 4, 5);
+  top.group = lower.group = 'stack';
+  lower.hp = 1;
+  add(s, 'u14', 1, 5, 5);
+  card(s, 17);
+  put('friendly-stack', s);
+
   return Object.fromEntries(entries);
 }

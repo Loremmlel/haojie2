@@ -259,11 +259,25 @@ export async function run({ browser, screenshotDir, record, errors, network, tra
     await reset('reaction');
     assert.ok(await button(1, '放弃此效果').isDisabled());
     assert.ok(await button(2, '放弃此效果').isEnabled());
-    await button(2, '放弃此效果').click();
+    assert.equal(await button(1, '目标：地标').count(), 0);
+    const landmark = button(2, '目标：地标');
+    await landmark.click();
+    await page.evaluate(() => window.onlineDemo.connect(2, 'disconnected'));
+    await status(2).filter({ hasText: '连接中断' }).waitFor();
+    await page.evaluate(() => window.onlineDemo.connect(2, 'connected'));
+    await idle(2);
+    assert.equal(await landmark.getAttribute('aria-pressed'), 'false');
+    await landmark.click();
+    await cell(2, 4, 7).click();
     await revision(1);
     await idle(2);
+    assert.equal(await page.evaluate(() => window.onlineDemo.state().landmarks[0].hp), 20);
+    assert.equal(await landmark.getAttribute('aria-pressed'), 'false');
+    await button(2, '放弃此效果').click();
+    await revision(2);
+    await idle(2);
     assert.equal(await page.evaluate(() => window.onlineDemo.state().pending.length), 0);
-    record('a reaction is controlled by its owner rather than the active player');
+    record('只有反应方可切换目标层，重连和下一次临终行动均恢复默认层');
 
     await reset('giant');
     await cell(2, 2, 8).click();
