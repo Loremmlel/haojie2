@@ -16,7 +16,7 @@ from training.haojie.runtime.config import Config
 from training.haojie.runtime.storage import TrainingSample
 from training.haojie.runtime.trainer import Trainer
 from training.haojie.runtime.gpu import Executor
-from training.tests.helpers import empty_bundle, make_compute, tiny_config, tiny_trainer_config
+from training.tests.helpers import empty_bundle, make_compute, tiny_config, tiny_snapshot, tiny_trainer_config
 
 
 class TrainingTests(unittest.TestCase):
@@ -198,6 +198,63 @@ class TrainingTests(unittest.TestCase):
             rng.integers.assert_called_once_with(size)
         pool.record(51, .5)
         self.assertEqual(pool.entries[2], dict(version=51, games=64, wins=36.5, matches=61))
+
+    def test_history_slots_keep_group_draws_and_resume_between_rotations(self):
+        entries = [dict(version=i, games=64, wins=0, matches=0) for i in range(1, 43)]
+        entries[1].update(wins=8, matches=12)
+        single = Opponents(entries)
+        slots = Opponents(entries, reuse=4)
+        a, b = np.random.default_rng(713), np.random.default_rng(713)
+        groups = [{e["version"] for e in g}
+                  for g in (single.entries[-8:], single.anchors(), single.challengers())]
+        previous = [[], [], []]
+        for _ in range(117):
+            original = single.choose(a)
+            version = slots.choose(b)
+            group = next(i for i, ids in enumerate(groups) if original in ids)
+            seen = previous[group]
+            width = 2 if group == 0 else 1
+            self.assertEqual(version, original if len(seen) % (4 * width) < width else seen[-width])
+            seen.append(version)
+        self.assertEqual(a.bit_generator.state, b.bit_generator.state)
+        with self.assertRaisesRegex(ValueError, "窗口"):
+            Opponents(entries, reuse=4, window=[[None, None], [None], [(99, 2)]])
+
+        with tempfile.TemporaryDirectory() as directory:
+            cfg = tiny_trainer_config(warmup=0, history_fraction=.6, history_reuse=8)
+            uninterrupted = Trainer(directory, cfg)
+            independent = Trainer(directory, replace(cfg, history_reuse=1))
+            for t in (uninterrupted, independent):
+                for v in range(1, 43):
+                    t.pool.add(v, v * 64)
+                t.pool.entries[1].update(wins=8, matches=12)
+            for _ in range(17):
+                uninterrupted.game()
+                independent.game()
+            saved = uninterrupted.checkpoint_snapshot({}, tiny_snapshot())
+            self.assertTrue(any(item for group in saved["history_window"] for item in group))
+            # 保存是异步的。继续建局不能改动待写快照的轮换次序与余量。
+            expected = [uninterrupted.game() for _ in range(128)]
+            uninterrupted.write_checkpoint(saved)
+            resumed = Trainer(directory, {}, resume=True)
+            self.assertEqual([resumed.game() for _ in expected], expected)
+            for game in expected:
+                baseline = independent.game()
+                for key in ("id", "seed", "opponent", "learner"):
+                    self.assertEqual(game[key], baseline[key])
+            self.assertEqual(resumed.rng.bit_generator.state, independent.rng.bit_generator.state)
+
+    def test_history_window_holds_versions_until_rotation(self):
+        pool = Opponents(reuse=3)
+        for v in range(1, 20):
+            pool.add(v, v * 64)
+        rng = Mock()
+        rng.choice.side_effect = [0, 0, 1, 2] * 4
+        rng.integers.side_effect = [0, 3, 1, 1] * 4
+        self.assertEqual([pool.choose(rng) for _ in range(4)], [12, 15, 11, 13])
+        pool.add(20, 1280)
+        self.assertEqual([pool.choose(rng) for _ in range(8)], [12, 15, 11, 13] * 2)
+        self.assertEqual([pool.choose(rng) for _ in range(4)], [13, 16, 12, 14])
 
     def test_fully_masked_batch_waits_for_supervision(self):
         sample = TrainingSample(

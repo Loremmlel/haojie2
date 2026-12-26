@@ -92,6 +92,7 @@ class Config:
     consistency_weight: float = 0.05
     deep_value_mix: float = 0.75
     history_fraction: float = 0.2
+    history_reuse: int = 1
     learning_rate: float = 0.0003
     lr_decay: int = 1
     device: str = "cuda"
@@ -171,6 +172,7 @@ class Config:
             "publish_updates",
             "history_games",
             "history_updates",
+            "history_reuse",
             "replay_games",
             "replay_mib",
             "chunk_commands",

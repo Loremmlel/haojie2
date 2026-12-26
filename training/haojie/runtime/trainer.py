@@ -72,7 +72,7 @@ class Trainer:
         self.rng = np.random.default_rng(config.seed)
         self.saved_workers = {}
         self.stats = defaultdict(int, commands=0, updates=0, completed=0, truncated=0)
-        self.pool = Opponents()
+        self.pool = Opponents(reuse=config.history_reuse)
         self.endgames = []
         self.course_starts = []
         self.comparisons = deque(maxlen=64)
@@ -125,7 +125,13 @@ class Trainer:
             # 最早的 v9 还没有按命令保存搜索开销。只为该格式从空窗口重新累计。
             if previous_search != "v9" or "search_costs" in saved:
                 self.search_costs.extend(saved["search_costs"])
-            self.pool = Opponents(saved["pool"])
+            # 改变复用次数仅重开未来的抽样窗口，已绑定对手的在途局继续使用原权重。
+            window = None
+            if config.history_reuse == saved_config.history_reuse and config.history_reuse > 1:
+                window = saved.get("history_window")
+                if window is None:
+                    raise ValueError("检查点缺少历史对手窗口")
+            self.pool = Opponents(saved["pool"], reuse=config.history_reuse, window=window)
             self.endgames = saved["endgames"]
             self.course_starts = saved["course_starts"]
             self.published, self.next_game = saved["published"], saved["next_game"]
@@ -439,6 +445,7 @@ class Trainer:
             rng=self.rng.bit_generator.state,
             replay_rng=self.replay_rng.bit_generator.state,
             pool=[entry.copy() for entry in self.pool.entries],
+            history_window=[group.copy() for group in self.pool.window],
             endgames=self.endgames.copy(),
             course_starts=self.course_starts.copy(),
             published=self.published,

@@ -2,8 +2,26 @@
 
 
 class Opponents:
-    def __init__(self, entries=None):
+    def __init__(self, entries=None, *, reuse=1, window=None):
         self.entries = entries or []
+        self.reuse = reuse
+        # 近期组轮用两版，锚点和挑战组各一版。每个槽独立记录冻结版本和剩余次数。
+        self.window = [[None, None], [None], [None]]
+        if window is not None:
+            versions = {entry["version"] for entry in self.entries}
+            if not isinstance(window, list) or len(window) != len(self.window):
+                raise ValueError("历史对手窗口分组无效")
+            for group, slots in zip(window, self.window, strict=True):
+                if not isinstance(group, list) or len(group) != len(slots):
+                    raise ValueError("历史对手窗口槽数无效")
+                for i, item in enumerate(group):
+                    if item is None:
+                        continue
+                    if (not isinstance(item, tuple) or len(item) != 2
+                            or not all(type(v) is int for v in item)
+                            or item[0] not in versions or not 0 < item[1] < reuse):
+                        raise ValueError("历史对手窗口版本或次数无效")
+                    slots[i] = item
 
     def add(self, version, games):
         if not any(e["version"] == version for e in self.entries):
@@ -21,7 +39,14 @@ class Opponents:
             choices = self.challengers() or self.entries[-8:]
         else:
             choices = self.entries[-8:]
-        return choices[int(rng.integers(len(choices)))]["version"]
+        # 复用时也按原域抽一次，保持建局随机流。只在槽轮换时采纳新版本。
+        draw = choices[int(rng.integers(len(choices)))]["version"]
+        if self.reuse == 1:
+            return draw
+        group = self.window[bucket]
+        version, left = group.pop(0) or (draw, self.reuse)
+        group.append((version, left - 1) if left > 1 else None)
+        return version
 
     def anchors(self):
         # 不足一个历史窗口时沿用近期组；此后保留首版，其余位置随归档移动。
