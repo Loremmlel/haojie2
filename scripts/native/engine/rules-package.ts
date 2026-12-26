@@ -12,6 +12,7 @@ import {
   SHRINE_POOL,
 } from '../../../src/engine/catalog';
 import { SYNTHESIS_RECIPES } from '../../../src/engine/setup/synthesis';
+import { nativeActionPlans } from './action-plans';
 
 // 仅开发/CI 使用；原生引擎读取随源码提交的规则包。
 export const protocol = 'haojie-native-engine-v4';
@@ -41,15 +42,17 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
       null,
       2,
     ) + '\n';
-  if (process.argv.includes('--check')) {
-    if (
-      readFileSync(path, 'utf8') !== content ||
-      readFileSync(path.replace('rules.json', 'manifest.json'), 'utf8') !== manifest
-    )
-      throw new Error('规则包过期，请显式重新生成并提交');
-  } else {
-    mkdirSync('native/engine/data', { recursive: true });
-    writeFileSync(path, content);
-    writeFileSync(path.replace('rules.json', 'manifest.json'), manifest);
+  const outputs = [
+    [path, content],
+    ['native/engine/data/manifest.json', manifest],
+    ['native/engine/data/action-plans.rs', nativeActionPlans()],
+  ];
+  const check = process.argv.includes('--check');
+  if (!check) mkdirSync('native/engine/data', { recursive: true });
+  for (const [file, value] of outputs) {
+    if (check) {
+      if (readFileSync(file, 'utf8') !== value)
+        throw new Error(`规则包过期，请显式重新生成并提交 ${file}`);
+    } else writeFileSync(file, value);
   }
 }

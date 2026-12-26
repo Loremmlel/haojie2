@@ -121,6 +121,26 @@ fn points_inner(
             .map(|u| geometry::expansion_anchors(s, u, c))
             .unwrap_or_default();
     }
+    let order_points = |mut all: Vec<Point>| {
+        if rank {
+            let scores: Vec<_> = all
+                .iter()
+                .map(|p| ranking::point_rank(s, a, cmd, *p, u, c))
+                .collect();
+            let mut order: Vec<_> = (0..all.len()).collect();
+            order.sort_by(|a, b| scores[*b].total_cmp(&scores[*a]));
+            all = order.into_iter().map(|i| all[i]).collect();
+        }
+        all
+    };
+    if id == "hut-spawn" {
+        return order_points(
+            s.pending
+                .first()
+                .map(|r| crate::reactions::hut_points(s, r, c))
+                .unwrap_or_default(),
+        );
+    }
     let card = if cmd.kind == "deploy" {
         crate::preparation::card(s, cmd)
     } else {
@@ -145,32 +165,10 @@ fn points_inner(
         }
     });
     let straight = u.is_some_and(|u| u.has("13") && !u.silenced);
-    let mut all: Vec<_> = geometry::all_cells()
+    let all = geometry::all_cells()
         .filter(|p| {
             if rows.is_some_and(|r| !r.contains(&(p.y as usize))) {
                 return false;
-            }
-            if id == "hut-spawn" {
-                let Some(r) = s.pending.first() else {
-                    return false;
-                };
-                let Some(hut) = s.unit(&r.source.id) else {
-                    return false;
-                };
-                let unit = ghost(s, "20", r.owner, s.turn(r.owner), Point { x: 1., y: 1. }, c);
-                return passive(s, hut)
-                    && hut.owner == r.owner
-                    && hut.max_hp >= 10.
-                    && geometry::can_place(s, &unit, *p, c)
-                    && geometry::attack_path(
-                        s,
-                        hut,
-                        &geometry::point_target(*p),
-                        stats_for(s, hut, c).range,
-                        None,
-                        false,
-                    )
-                    .is_some();
             }
             if cmd.kind == "deploy" {
                 return raw
@@ -240,16 +238,7 @@ fn points_inner(
             true
         })
         .collect();
-    if rank {
-        let scores: Vec<_> = all
-            .iter()
-            .map(|p| ranking::point_rank(s, a, cmd, *p, u, c))
-            .collect();
-        let mut order: Vec<_> = (0..all.len()).collect();
-        order.sort_by(|a, b| scores[*b].total_cmp(&scores[*a]));
-        all = order.into_iter().map(|i| all[i]).collect();
-    }
-    all
+    order_points(all)
 }
 fn choices(
     s: &State,
@@ -787,14 +776,7 @@ fn groups_inner(s: &State, d: Difficulty, defer: bool, c: &Catalog) -> Result<Ve
         {
             result.push(g);
         }
-        let r = &s.pending[0];
-        let skip = r.kind != "bounce"
-            && !(r.kind == "hut-spawn"
-                && r.source.has("citadel")
-                && actions
-                    .first()
-                    .is_some_and(|a| !points(s, a, &a.command, None, false, c).is_empty()));
-        if skip {
+        if options::can_skip_reaction(s, c) {
             result.push(group("reaction-skip", vec![Command::new("react")], 1, None));
         }
         return Ok(result);

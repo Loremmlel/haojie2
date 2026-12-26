@@ -1,2 +1,3 @@
 rules.json -text
 manifest.json text eol=lf
+action-plans.rs text eol=lf

@@ -7,6 +7,7 @@ import {
 } from '../../engine/commands/options';
 import { createCommandInspector, type CommandInspection } from '../../engine/commands/game';
 import { actorCommandError } from '../../engine/commands/protocol';
+import { turnCommands } from '../../engine/commands/action-plans';
 import { allPieces, hasTrait } from '../../engine/core/traits';
 import { ensure, getStats } from '../../engine/core/state';
 import { definition } from '../../engine/catalog';
@@ -89,8 +90,7 @@ export function classicActions(
       if (action) add(action);
       simple({ type: 'react' });
     } else {
-      for (const type of ['begin', 'end', 'skip-synthesis'] as const) simple({ type });
-      for (const ultimate of [false, true]) simple({ type: 'summon', ultimate });
+      for (const c of turnCommands) simple({ ...c });
       for (const piece of allPieces(s)) {
         if (piece.owner !== actor) continue;
         const giant = hasTrait(piece, 'u7');

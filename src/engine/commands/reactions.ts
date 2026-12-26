@@ -7,6 +7,7 @@ import {
 } from '../core/geometry';
 import { allegiance, getStats, passive, template } from '../core/state';
 import type { GamePosition, Reaction } from '../types';
+import { reactionPlans } from './action-plans';
 export function hutSpawnPoints(s: GamePosition, r: Reaction) {
   const hut = s.units.find((u) => u.id === r.source.id);
   if (!hut || !passive(s, hut) || hut.owner !== r.owner || hut.maxHp < 10) return [];
@@ -37,8 +38,10 @@ export function hitPullDestination(s: GamePosition, r: Reaction) {
 export function canSkipReaction(s: GamePosition) {
   const r = s.pending[0];
   if (!r) return false;
+  const { skip } = reactionPlans[r.kind];
   return (
-    r.kind !== 'bounce' &&
-    !(r.kind === 'hut-spawn' && hasTrait(r.source, 'citadel') && hutSpawnPoints(s, r).length)
+    skip === 'optional' ||
+    (skip === 'unlessForcedSpawn' &&
+      !(hasTrait(r.source, 'citadel') && hutSpawnPoints(s, r).length))
   );
 }

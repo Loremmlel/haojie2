@@ -1,4 +1,5 @@
 //! 引擎命令说明，对应 TS commands/options；只表达规则资格与参数域。
+use crate::command::CommandKind;
 use crate::inspection::{AttackGoal, Queries};
 use crate::model::{AbilityUsage, Catalog, Command, Failure, Point, State, Unit, Winner};
 use crate::movement::{charge_kind, reserve};
@@ -38,7 +39,7 @@ impl Step {
 pub struct Action {
     pub id: Cow<'static, str>,
     pub command: Command,
-    pub steps: Cow<'static, [Step]>,
+    pub steps: &'static [Step],
     pub free: bool,
     pub materials: Vec<String>,
     pub chosen: Vec<crate::model::Kind>,
@@ -47,12 +48,94 @@ fn action(id: impl Into<Cow<'static, str>>, c: Command, steps: &'static [Step]) 
     Action {
         id: id.into(),
         command: c,
-        steps: Cow::Borrowed(steps),
+        steps,
         free: false,
         materials: vec![],
         chosen: vec![],
     }
 }
+/// 只绑定运行时实体。参数顺序、命令模式与免费标记来自同一份 TS 动作定义。
+#[derive(Clone, Copy)]
+enum Aim {
+    None,
+    Source,
+    Path,
+}
+#[derive(Clone, Copy)]
+enum Skip {
+    Never,
+    Optional,
+    UnlessForcedSpawn,
+}
+#[derive(Clone, Copy)]
+struct Plan {
+    id: &'static str,
+    kind: CommandKind,
+    steps: &'static [Step],
+    mode: Option<&'static str>,
+    aim: Aim,
+    charge: Option<bool>,
+    ultimate: Option<bool>,
+    free: bool,
+}
+impl Plan {
+    const fn new(id: &'static str, kind: CommandKind, steps: &'static [Step]) -> Self {
+        Self {
+            id,
+            kind,
+            steps,
+            mode: None,
+            aim: Aim::None,
+            charge: None,
+            ultimate: None,
+            free: false,
+        }
+    }
+    fn bind(&self, unit: Option<&Rc<str>>, card: Option<&Rc<str>>) -> Action {
+        let mut command = Command {
+            kind: self.kind,
+            unit_id: unit.cloned(),
+            card_id: card.cloned(),
+            ..Command::default()
+        };
+        // 仅在存在扩展参数时才分配 CommandExtras。
+        if let Some(mode) = self.mode {
+            command.mode = Some(mode.into());
+        }
+        if self.charge.is_some() {
+            command.charge = self.charge;
+        }
+        if self.ultimate.is_some() {
+            command.ultimate = self.ultimate;
+        }
+        match self.aim {
+            Aim::None => {}
+            Aim::Source => command.target_id = unit.cloned(),
+            Aim::Path => command.path = Some(vec![]),
+        }
+        let mut a = action(self.id, command, self.steps);
+        a.free = self.free;
+        a
+    }
+}
+
+mod plans {
+    include!("../../data/action-plans.rs");
+}
+
+pub(crate) fn can_skip_reaction(s: &State, catalog: &Catalog) -> bool {
+    let Some(r) = s.pending.first() else {
+        return false;
+    };
+    match plans::reaction(&r.kind).map(|(_, skip)| skip) {
+        Some(Skip::Optional) => true,
+        Some(Skip::UnlessForcedSpawn) => {
+            !r.source.has("citadel") || crate::reactions::hut_points(s, r, catalog).is_empty()
+        }
+        _ => false,
+    }
+}
+
 pub fn array(v: &Value) -> &[Value] {
     v.as_array().map(Vec::as_slice).unwrap_or(&[])
 }
@@ -257,69 +340,17 @@ pub(crate) fn unit_actions(s: &State, u: &Unit, catalog: &Catalog, st: &Stats) -
     }
     let mut result = vec![];
     let unit_id: Rc<str> = Rc::from(u.id.as_str());
-    let base = |t| Command {
-        unit_id: Some(Rc::clone(&unit_id)),
-        ..Command::new(t)
-    };
+    let bind = |p: &Plan| p.bind(Some(&unit_id), None);
     if st.movement > 0.0 {
-        result.push(action(
-            "move",
-            base("move"),
-            const { &[Step::new("point")] },
-        ));
+        result.push(bind(&plans::MOVE));
     }
     if st.actions > 0.0 && (u.silenced || !u.has("firelord")) {
-        let c = base("attack");
-        if catalog.traits.signed(u) {
-            result.push(action(
-                "attack",
-                {
-                    let mut command = c.clone();
-                    command.mode = Some("damage".into());
-                    command
-                },
-                const { &[Step::target("any", "targetId", false)] },
-            ));
-            result.push(action(
-                "heal",
-                {
-                    let mut command = c.clone();
-                    command.mode = Some("heal".into());
-                    command
-                },
-                const { &[Step::target("any", "targetId", true)] },
-            ));
-        } else {
-            result.push(action(
-                "attack",
-                c.clone(),
-                const { &[Step::target("any", "targetId", false)] },
-            ));
-        }
-        if crate::combat::healing_attack(u, catalog) {
-            result.push(action(
-                "self-heal",
-                {
-                    let mut command = c.clone();
-                    command.target_id = Some(Rc::clone(&unit_id));
-                    command.mode = Some("heal".into());
-                    command
-                },
-                &[],
-            ));
-        }
-        if u.weapon("u28") {
-            result.push(action(
-                "attack-path",
-                {
-                    let mut command = c.clone();
-                    command.mode = Some("damage".into());
-                    command.path = Some(vec![]);
-                    command
-                },
-                const { &[Step::new("path")] },
-            ));
-        }
+        let offers = plans::attacks(
+            catalog.traits.signed(u),
+            crate::combat::healing_attack(u, catalog),
+            u.weapon("u28"),
+        );
+        result.extend(offers.iter().map(bind));
     }
     let d = catalog.by_kind(&u.kind);
     let ordinal = u
@@ -341,243 +372,59 @@ pub(crate) fn unit_actions(s: &State, u: &Unit, catalog: &Catalog, st: &Stats) -
             })
         })
     {
-        result.push(action(
-            "shatter",
-            base("shatter"),
-            const { &[Step::target("enemy", "targetId", false)] },
-        ));
+        result.push(bind(&plans::SHATTER));
     }
     if ["move", "attack"].contains(&u.mode.as_str()) {
-        result.push(action("finish", base("finish-mode"), &[]));
+        result.push(bind(&plans::FINISH));
     }
-    ability_actions(&mut result, u, &u.kind, &unit_id, catalog);
-    if !u.silenced {
-        for k in u.traits.iter().flatten() {
-            let start = result.len();
-            // 继承只追加技能与蓄力，不构造随后丢弃的通用动作和完整实体投影。
-            ability_actions(&mut result, u, k, &unit_id, catalog);
+    let mut add_abilities = |k: &crate::model::Kind, inherited: bool| {
+        let d = catalog.by_kind(k);
+        if d.landmark.is_some() && u.hp <= 0.0 {
+            return;
+        }
+        let start = result.len();
+        if d.movement > 0.0 && d.movement.fract() != 0.0 {
+            result.push(bind(&plans::CHARGE_MOVE));
+        }
+        if d.actions == 0.5 {
+            result.push(bind(&plans::CHARGE_ATTACK));
+        }
+        if !u.silenced {
+            result.extend(plans::abilities(k.key_ref().as_ref()).iter().map(bind));
+        }
+        if inherited {
             for a in &mut result[start..] {
-                a.id = format!("{}:{}", a.id, k.key()).into();
+                a.id = format!("{}:{}", a.id, k.key_ref()).into();
                 a.command.ability = Some(k.clone());
             }
         }
+    };
+    add_abilities(&u.kind, false);
+    if !u.silenced {
+        for k in u.traits.iter().flatten() {
+            add_abilities(k, true);
+        }
     }
     result
-}
-fn ability_actions(
-    result: &mut Vec<Action>,
-    u: &Unit,
-    kind: &crate::model::Kind,
-    unit_id: &Rc<str>,
-    catalog: &Catalog,
-) {
-    let d = catalog.by_kind(kind);
-    if d.landmark.is_some() && u.hp <= 0.0 {
-        return;
-    }
-    let base = |t| Command {
-        unit_id: Some(Rc::clone(unit_id)),
-        ..Command::new(t)
-    };
-    for (yes, id, mode) in [
-        (
-            d.movement > 0.0 && d.movement.fract() != 0.0,
-            "charge-move",
-            "move",
-        ),
-        (d.actions == 0.5, "charge-attack", "attack"),
-        (
-            !u.silenced && ["4", "15", "u2"].iter().any(|k| kind.is(k)),
-            "charge-attack",
-            "attack",
-        ),
-        (
-            !u.silenced && ["21", "u6"].iter().any(|k| kind.is(k)),
-            "charge-skill",
-            "skill",
-        ),
-    ] {
-        if yes {
-            result.push(action(
-                id,
-                {
-                    let mut command = base("charge");
-                    command.mode = Some(mode.into());
-                    command
-                },
-                &[],
-            ));
-        }
-    }
-    if !u.silenced {
-        let c = base("skill");
-        let mut add =
-            |id: &'static str, c, steps: &'static [Step]| result.push(action(id, c, steps));
-        match kind.key_ref().as_ref() {
-            "5" => add("stomp", c, &[]),
-            "6" => add("buff", c, &[]),
-            "7" => add(
-                "hook",
-                c,
-                const { &[Step::target("enemy", "targetId", true), Step::new("point")] },
-            ),
-            "14" => {
-                add(
-                    "sacrifice-summon",
-                    {
-                        let mut command = c.clone();
-                        command.mode = Some("summon".into());
-                        command
-                    },
-                    const { &[Step::target("friend", "targetId", true)] },
-                );
-                add(
-                    "sacrifice",
-                    c,
-                    const {
-                        &[
-                            Step::target("friend", "targetId", true),
-                            Step::new("column"),
-                        ]
-                    },
-                );
-            }
-            "19" => add("wall", c, const { &[Step::new("point")] }),
-            "21" => add(
-                "dash",
-                c,
-                const { &[Step::new("point"), Step::target("enemy", "targetId", false)] },
-            ),
-            "u6" => add("cross", c, const { &[Step::new("point")] }),
-            "u7" => {
-                let mut a = action(
-                    "giant",
-                    c,
-                    const { &[Step::target("any", "targetId", true), Step::new("point")] },
-                );
-                a.free = true;
-                result.push(a);
-            }
-            "u14" => add(
-                "siphon",
-                c,
-                const {
-                    &[
-                        Step::target("any", "targetId", false),
-                        Step::target("any", "secondId", false),
-                    ]
-                },
-            ),
-            "u19" => add(
-                "revive",
-                c,
-                const { &[Step::new("death"), Step::new("point")] },
-            ),
-            "u21" => add(
-                "single-buff",
-                c,
-                const { &[Step::target("friend", "targetId", true)] },
-            ),
-            "u23" => add(
-                "superhook",
-                c,
-                const { &[Step::target("enemy", "targetId", true)] },
-            ),
-            "u24" => add("ice-mark", c, const { &[Step::new("point")] }),
-            _ => {}
-        }
-    }
 }
 pub(crate) fn card_actions(s: &State, card: &crate::model::Card, catalog: &Catalog) -> Vec<Action> {
     let k = &card.kind;
     let d = catalog.by_kind(k);
     let card_id: Rc<str> = Rc::from(card.id.as_str());
-    let base = |t| Command {
-        card_id: Some(Rc::clone(&card_id)),
-        ..Command::new(t)
-    };
-    let mut result = vec![];
-    if d.spell.is_none() && d.weapon.is_none() && !d.aura {
-        result.push(action(
-            "deploy",
-            {
-                let mut command = base("deploy");
-                command.charge = Some(false);
-                command
-            },
-            const { &[Step::new("point")] },
-        ));
+    let plans = if d.spell.is_none() && d.weapon.is_none() && !d.aura {
         if k.is("1") {
-            result.push(action(
-                "deploy-charge",
-                {
-                    let mut command = base("deploy");
-                    command.charge = Some(true);
-                    command
-                },
-                const { &[Step::new("point")] },
-            ));
+            plans::CARD_CHARGE
+        } else {
+            plans::CARD_DEPLOY
         }
     } else if d.aura {
-        result.push(action("activate-aura", base("activate-aura"), &[]));
+        plans::CARD_AURA
     } else if d.weapon.is_some() {
-        result.push(action(
-            "equip",
-            base("equip"),
-            const { &[Step::target("friend", "targetId", true)] },
-        ));
-    } else if k.is("8") {
-        result.push(action(
-            "blast",
-            base("cast"),
-            const { &[Step::new("point")] },
-        ));
-    } else if k.is("25") {
-        result.push(action(
-            "reforge-one",
-            {
-                let mut command = base("cast");
-                command.mode = Some("single".into());
-                command
-            },
-            &[],
-        ));
-        result.push(action(
-            "reforge-two",
-            {
-                let mut command = base("cast");
-                command.mode = Some("double".into());
-                command
-            },
-            const { &[Step::target("friend", "sacrificeIds", true); 2] },
-        ));
-    } else if k.is("u9") {
-        for (id, mode) in [("storm-row", "row"), ("storm-col", "column")] {
-            result.push(action(
-                id,
-                {
-                    let mut command = base("cast");
-                    command.mode = Some(mode.into());
-                    command
-                },
-                if mode == "row" {
-                    const { &[Step::new("row")] }
-                } else {
-                    const { &[Step::new("column")] }
-                },
-            ));
-        }
+        plans::CARD_WEAPON
     } else {
-        result.push(action(
-            "cast",
-            base("cast"),
-            if k.is("u26") {
-                const { &[Step::target("any", "targetId", true)] }
-            } else {
-                const { &[Step::target("friend", "targetId", true)] }
-            },
-        ));
-    }
+        plans::spells(k.key_ref().as_ref())
+    };
+    let mut result: Vec<_> = plans.iter().map(|p| p.bind(None, Some(&card_id))).collect();
     for command in crate::preparation::reroll_commands(s, card, catalog) {
         let id: Cow<'static, str> = command
             .unit_id
@@ -631,37 +478,15 @@ pub fn actions(
     queries: &mut Queries,
 ) -> Result<Vec<Action>, String> {
     let mut candidates = vec![];
-    let simple = |id: &'static str, c: Command| action(id, c, &[]);
     if s.winner.is_some_and(Winner::terminal) {
         return Ok(vec![]);
     }
     if let Some(r) = s.pending.first() {
-        let k = r.kind.as_str();
-        candidates.push(action(
-            k.to_owned(),
-            if k == "hit-pull" {
-                let mut command = Command::new("react");
-                command.mode = Some("pull".into());
-                command
-            } else {
-                Command::new("react")
-            },
-            match k {
-                "hit-pull" => &[],
-                "bounce" | "hut-spawn" => const { &[Step::new("point")] },
-                _ => const { &[Step::target("any", "targetId", false)] },
-            },
-        ));
-        candidates.push(simple("react", Command::new("react")));
+        let (plan, _) = plans::reaction(&r.kind).ok_or("未知反应类型")?;
+        candidates.push(plan.bind(None, None));
+        candidates.push(action("react", Command::new("react"), &[]));
     } else {
-        for t in ["begin", "end", "skip-synthesis"] {
-            candidates.push(simple(t, Command::new(t)));
-        }
-        for ultimate in [false, true] {
-            let mut command = Command::new("summon");
-            command.ultimate = Some(ultimate);
-            candidates.push(simple("summon", command));
-        }
+        candidates.extend(plans::TURN.iter().map(|p| p.bind(None, None)));
         for u in s.pieces().filter(|u| u.owner == actor) {
             let giant = u.has("u7");
             if !giant && (actor != s.active || s.phase != "play") {

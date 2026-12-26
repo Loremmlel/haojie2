@@ -113,7 +113,7 @@ impl Decoder {
                 if !a.materials.is_empty() {
                     result.extend(std::iter::repeat_n(Step::new("material"), 3));
                 }
-                result.extend_from_slice(&a.steps);
+                result.extend_from_slice(a.steps);
                 if !a.chosen.is_empty() {
                     result.push(Step::new("chosen"));
                 }

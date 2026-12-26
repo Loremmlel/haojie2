@@ -5,11 +5,11 @@ import type { AbilityCharge, Effect, GamePosition, Kind, Player, Unit } from '..
 export const abilityKinds = (u: Unit): Kind[] => [...new Set([u.kind, ...(u.traits ?? [])])];
 // 首个匹配的纯图鉴查询不需要构造去重列表；保留本体优先和继承顺序。
 const mageKind = (kind: Kind) => !!definition(kind).mage;
-const movingCharge = (kind: Kind) => {
+export const movingCharge = (kind: Kind) => {
   const move = definition(kind).move;
   return move > 0 && move % 1 !== 0;
 };
-const attackingCharge = (kind: Kind) => definition(kind).actions === 0.5;
+export const attackingCharge = (kind: Kind) => definition(kind).actions === 0.5;
 export const hasTrait = (u: Unit, kind: Kind): boolean =>
   u.kind === kind || !!u.traits?.includes(kind);
 export const anyTrait = (u: Unit, kinds: readonly Kind[]): boolean =>
