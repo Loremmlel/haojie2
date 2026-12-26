@@ -1020,10 +1020,10 @@ mod tests {
         assert_eq!(serde_json::to_value(&sibling).unwrap(), before);
         assert_eq!(public.position().deaths[239]["revived"], false);
         assert!(public.position().rng.is_none());
-        assert_eq!(
-            crate::runtime::observe(&next, 2).unwrap()["deaths"],
-            serde_json::to_value(&next.deaths).unwrap()
-        );
+        let observed = crate::runtime::observe(&next, 2).unwrap();
+        assert_eq!(observed["deaths"][238]["revived"], true);
+        assert!(observed["deaths"][238].get("sourceNote").is_none());
+        assert!(public.position().deaths[239].get("sourceNote").is_none());
         assert_eq!(
             crate::canonical::hash(&next),
             crate::canonical::hash(&serde_json::to_value(&next).unwrap())

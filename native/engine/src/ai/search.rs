@@ -1150,9 +1150,9 @@ pub fn teacher_next(
     let plan = record["plans"][&key]
         .as_array()
         .ok_or("invalid teacher plans")?;
-    let cached = plan.first().filter(|p| {
-        p["command"]["type"] != "end" && p["before"] == crate::canonical::key(observation)
-    });
+    let cached = plan
+        .first()
+        .filter(|p| p["command"]["type"] != "end" && p["before"] == keys::fingerprint(&state));
     let decision = if let Some(next) = cached {
         json!({"command":next["command"],"plan":plan,"stats":{"simulations":0,"candidates":0,"depth":0,"replies":0,"sampled":0,"exhausted":false,"cached":true}})
     } else if difficulty == Difficulty::Extreme {

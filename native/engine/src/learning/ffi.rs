@@ -166,7 +166,6 @@ pub struct Front {
 }
 
 struct Position {
-    state: State,
     public: Rc<runtime::PublicPosition>,
     info: OnceCell<Info>,
     repetition: OnceCell<u128>,
@@ -176,12 +175,15 @@ struct Position {
     children: FxHashMap<String, u64>,
 }
 impl Position {
-    fn new(state: State) -> Result<Self, String> {
+    fn root(state: &State) -> Result<Self, String> {
         let public = timing::measure(Phase::PublicView, || {
-            runtime::public_view(&state, runtime::viewer(&state))
+            runtime::public_view(state, runtime::viewer(state))
         })?;
-        Ok(Self {
-            state,
+        Ok(Self::new(public))
+    }
+
+    fn new(public: runtime::PublicPosition) -> Self {
+        Self {
             public: Rc::new(public),
             info: OnceCell::new(),
             repetition: OnceCell::new(),
@@ -189,7 +191,7 @@ impl Position {
             bundle: None,
             decoder: Default::default(),
             children: FxHashMap::default(),
-        })
+        }
     }
 
     fn encoding(
@@ -213,6 +215,8 @@ impl Position {
 }
 
 pub struct Host {
+    // 一局只有一个权威状态。所有搜索节点（含 0 号根）只持有公开局面与查询缓存。
+    authority: State,
     pub(super) catalog: Catalog,
     kinds: encoding::KindIds,
     positions: FxHashMap<u64, Position>,
@@ -228,6 +232,14 @@ enum TransitionError {
     Rule(String),
 }
 impl TransitionError {
+    fn from_failure(error: crate::model::Failure) -> Self {
+        match error {
+            crate::model::Failure::Invalid(message) => Self::Rejected(message.into()),
+            crate::model::Failure::InvalidOwned(message) => Self::Rejected(message),
+            error => Self::Rule(format!("rule failure: {error:?}")),
+        }
+    }
+
     fn text(self, host: &Host, id: u64, command: &Command, stage: &str) -> String {
         match self {
             Self::Rejected(message) => {
@@ -255,8 +267,9 @@ impl Host {
         let catalog = crate::catalog::embedded()?;
         let state = runtime::create(seed, false, &catalog)?;
         let mut positions = FxHashMap::default();
-        positions.insert(0, Position::new(state)?);
+        positions.insert(0, Position::root(&state)?);
         Ok(Self {
+            authority: state,
             kinds: encoding::kind_ids(&catalog),
             catalog,
             positions,
@@ -425,12 +438,12 @@ impl Host {
 
     pub fn snapshot(&self) -> Value {
         json!({"format":"haojie-classic-environment-v1","ruleset":crate::model::RULESET,
-               "state":self.positions[&0].state})
+               "state":self.authority})
     }
 
     pub fn public_observation(&self, id: u64) -> Result<Value, String> {
         let view = &self.positions.get(&id).ok_or("缺少公开局面")?.public;
-        runtime::observe(view.position(), view.viewer)
+        Ok(view.observation())
     }
 
     pub(super) fn public_state(&self) -> &State {
@@ -445,14 +458,31 @@ impl Host {
         {
             return Err("残局必须是未结束的普通局".into());
         }
-        // 重新经过公开白名单，再绑定新局的裁判种子。严禁沿用来源局的随机状态。
-        state = runtime::public_view(&state, runtime::viewer(&state))?
-            .position()
-            .fork();
-        let fresh = &self.positions[&0].state;
-        state.seed = fresh.seed;
-        state.rng = fresh.rng;
-        self.positions.insert(0, Position::new(state)?);
+        // options::position 已经完成逐层白名单投影，重绑当前裁判的独立随机流。
+        state.seed = self.authority.seed;
+        state.rng = self.authority.rng;
+        self.reset(state)
+    }
+
+    fn reset(&mut self, state: State) -> Result<(), String> {
+        // 先验证新根，失败时旧局及其搜索位置仍可用。
+        if state.version != 2
+            || ![1, 2].contains(&state.active)
+            || state.serial == 0
+            || state.ply < 0.
+            || state.ply.fract() != 0.
+            || state.seed.unwrap_or_default() == 0
+            || state.rng.unwrap_or_default() == 0
+        {
+            return Err("普通局版本、回合或裁判随机状态无效".into());
+        }
+        let root = Position::root(&state)?;
+        self.authority = state;
+        self.positions.clear();
+        self.positions.insert(0, root);
+        self.teacher = Value::Null;
+        self.tensor.clear();
+        self.next = 1;
         Ok(())
     }
 
@@ -474,21 +504,13 @@ impl Host {
         if state.mode.is_some() {
             return Err("only classic is supported".into());
         }
-        self.positions.clear();
-        self.positions.insert(0, Position::new(state)?);
-        self.next = 1;
+        self.reset(state)?;
         self.info_typed(0)
     }
 
     pub fn teacher_next(&mut self, difficulty: &str) -> Result<Command, String> {
         let _scope = timing::scope(Phase::Teacher);
-        let observation = timing::measure(Phase::PublicView, || {
-            runtime::observe(
-                &self.positions[&0].state,
-                runtime::viewer(&self.positions[&0].state),
-            )
-            .expect("有效的公开观察者")
-        });
+        let observation = timing::measure(Phase::PublicView, || self.public_observation(0))?;
         let difficulty = crate::ai::settings::Difficulty::parse(difficulty)?;
         let result = crate::ai::search::teacher_next(
             &observation,
@@ -527,46 +549,32 @@ impl Host {
         } else {
             None
         };
-        let result = if let Some(seed) = seed {
-            let mut public =
-                timing::measure(Phase::StateFork, || position.public.position().fork());
-            public.rng = Some(seed).into();
-            public.seed = Some(seed).into();
-            timing::measure(Phase::RuleApply, || {
-                crate::resolution::without_presentation(|| {
-                    crate::command::apply_runtime(&public, command, &self.catalog)
-                })
+        let next_id = if let Some(seed) = seed {
+            let branch = timing::measure(Phase::StateFork, || position.public.simulation(seed));
+            let public = timing::measure(Phase::RuleApply, || {
+                crate::resolution::without_presentation(|| branch.apply(command, &self.catalog))
             })
+            .map_err(TransitionError::from_failure)?;
+            let id = self.next;
+            self.next += 1;
+            self.positions.insert(id, Position::new(public));
+            id
         } else {
             // apply_runtime 保持输入不可变，正式提交无需先复制一整份状态。
-            timing::measure(Phase::RuleApply, || {
+            let mut next = timing::measure(Phase::RuleApply, || {
                 crate::resolution::without_presentation(|| {
-                    crate::command::apply_runtime(&position.state, command, &self.catalog)
+                    crate::command::apply_runtime(&self.authority, command, &self.catalog)
                 })
             })
-        };
-        let mut next = match result {
-            Ok(next) => next,
-            Err(crate::model::Failure::Invalid(message)) => {
-                return Err(TransitionError::Rejected(message.into()));
-            }
-            Err(crate::model::Failure::InvalidOwned(message)) => {
-                return Err(TransitionError::Rejected(message));
-            }
-            Err(error) => return Err(TransitionError::Rule(format!("rule failure: {error:?}"))),
-        };
-        next.events.clear();
-        next.log = Default::default();
-        let next_id = if seed.is_some() {
-            let value = self.next;
-            self.next += 1;
-            value
-        } else {
+            .map_err(TransitionError::from_failure)?;
+            next.events.clear();
+            next.log = Default::default();
+            let root = Position::root(&next).map_err(TransitionError::Rule)?;
+            self.authority = next;
+            self.positions.insert(0, root);
             0
         };
-        self.positions
-            .insert(next_id, Position::new(next).map_err(TransitionError::Rule)?);
-        let info = self.info_typed(next_id).map_err(TransitionError::Rule)?;
+        let mut info = self.info_typed(next_id).map_err(TransitionError::Rule)?;
         if next_id == 0 {
             let matched = expected.filter(|id| {
                 self.positions
@@ -575,13 +583,11 @@ impl Host {
                     .is_some_and(|i| i.key == info.key)
             });
             if let Some(mut cached) = matched.and_then(|id| self.positions.remove(&id)) {
-                let root = self.positions.get_mut(&0).unwrap();
-                // 权威状态及正式随机数来自真实提交，只接回同一公开局面的查询与后继。
-                std::mem::swap(&mut root.encoding, &mut cached.encoding);
-                std::mem::swap(&mut root.bundle, &mut cached.bundle);
-                std::mem::swap(&mut root.public, &mut cached.public);
-                std::mem::swap(&mut root.decoder, &mut cached.decoder);
-                root.children = cached.children;
+                // 只移动已经核对过的公开节点。键、解码器和统计缓存始终指向同一份不可变视图。
+                let cached_info = cached.info.get_mut().expect("匹配过的节点已有公开键");
+                cached_info.id = 0;
+                info = cached_info.clone();
+                self.positions.insert(0, cached);
             }
             let mut keep = FxHashSet::default();
             let mut work = vec![0];
@@ -689,10 +695,7 @@ impl Host {
                 }
             }
             "info" => Ok(self.info_typed(id)?.value()),
-            "observe" => {
-                let s = &self.positions.get(&id).ok_or("unknown position")?.state;
-                runtime::observe(s, runtime::viewer(s))
-            }
+            "observe" => self.public_observation(id),
             "snapshot" => Ok(self.snapshot()),
             "restore" => Ok(self.restore(&request["snapshot"])?.value()),
             "apply" | "sample-command" => {
@@ -853,6 +856,78 @@ mod tests {
     }
 
     #[test]
+    fn invalid_referee_does_not_replace_a_live_game() {
+        let mut host = Host::new(0).unwrap();
+        let before = host.snapshot();
+        let plan = json!({"plans":{"1":[{"before":"old"}]}});
+        host.teacher_restore(&plan);
+        for (field, value) in [
+            ("rng", json!(0)),
+            ("seed", Value::Null),
+            ("active", json!(0)),
+            ("version", json!(3)),
+            ("ply", json!(1.5)),
+            ("serial", json!(0)),
+        ] {
+            let mut invalid = before.clone();
+            invalid["state"][field] = value;
+            assert!(host.restore(&invalid).is_err(), "{field}");
+            assert_eq!(host.snapshot(), before);
+            assert_eq!(host.teacher_snapshot(), plan);
+        }
+        host.restore(&before).unwrap();
+        assert!(host.teacher_snapshot().is_null());
+    }
+
+    #[test]
+    fn restored_extensions_stay_with_the_referee_not_nodes_or_openings() {
+        let mut host = Host::new(137).unwrap();
+        let mut snapshot = host.snapshot();
+        snapshot["state"]["deaths"] =
+            json!([{"id":"d","kind":1,"owner":1,"ply":0,"revived":false}]);
+        snapshot["state"]["hands"]["1"] = json!([{"kind":1,"id":"card"}]);
+        let clean = host.restore(&snapshot).unwrap();
+        let before = host.public_observation(0).unwrap();
+        let repeat = host.repetition_key(0).unwrap();
+        for key in ["deaths", "hands"] {
+            let mut dirty = snapshot.clone();
+            let list = if key == "hands" {
+                &mut dirty["state"]["hands"]["1"]
+            } else {
+                &mut dirty["state"]["deaths"]
+            };
+            list[0]["engineNote"] = json!({"seed":995,"private":"x"});
+            let restored = host.restore(&dirty).unwrap();
+            assert!(clean.key == restored.key);
+            assert_eq!(host.repetition_key(0).unwrap(), repeat);
+            assert_eq!(host.public_observation(0).unwrap(), before);
+            assert_eq!(host.snapshot(), dirty);
+            let sample = host.sample(0, &Command::new("summon"), 711).unwrap();
+            let public = host.positions[&sample.id].public.position();
+            assert!(public.seed.is_none() && public.rng.is_none());
+            assert!(
+                !host
+                    .public_observation(sample.id)
+                    .unwrap()
+                    .to_string()
+                    .contains("engineNote")
+            );
+            assert_eq!(host.snapshot(), dirty);
+            let mut invalid = dirty.clone();
+            invalid["state"]["deaths"][0] = Value::Null;
+            assert!(host.restore(&invalid).is_err());
+            assert!(host.positions.contains_key(&sample.id));
+            assert_eq!(host.snapshot(), dirty);
+            host.start_from_public(&before).unwrap();
+            assert_eq!(host.positions.len(), 1);
+            assert_eq!(host.next, 1);
+            assert_eq!(host.public_observation(0).unwrap(), before);
+            assert_eq!(host.snapshot()["state"]["rng"], snapshot["state"]["rng"]);
+            assert!(!host.snapshot().to_string().contains("engineNote"));
+        }
+    }
+
+    #[test]
     fn v9_reaction_leaf_metrics_and_tactical_features() {
         use crate::{
             model::Reaction,
@@ -874,7 +949,7 @@ mod tests {
             place_unit(&mut state, "grave", 1, 3., 6., "neutral", &catalog);
             state.pending.push(reaction);
             let mut host = Host::new(33).unwrap();
-            host.positions.insert(0, Position::new(state).unwrap());
+            host.reset(state).unwrap();
             assert_eq!(host.info_typed(0).unwrap().metrics[1], 0.);
             let group = host.decode_typed(0, 0).unwrap().next[0];
             let front = host.decode_typed(0, group).unwrap();
@@ -946,7 +1021,7 @@ mod tests {
     #[test]
     fn sparse_paths_and_grave_indices_are_independent() {
         let host = Host::new(739).unwrap();
-        let mut s = host.positions[&0].state.fork();
+        let mut s = host.authority.fork();
         // 第 1 回合阵亡的记录从第 2 回合起才在可复活窗口内。
         s.ply = 2.;
         s.deaths = (0..300)
@@ -991,7 +1066,7 @@ mod tests {
     fn fast_key_requires_exact_public_equality_even_on_collision() {
         let host = Host::new(1024).unwrap();
         let a = host.info_typed(0).unwrap().key;
-        let mut s = host.positions[&0].state.fork();
+        let mut s = host.authority.fork();
         s.rng = Some(713).into();
         s.seed = Some(713).into();
         let same = Rc::new(runtime::public_view(&s, runtime::viewer(&s)).unwrap());
@@ -1007,7 +1082,7 @@ mod tests {
     #[test]
     fn repetition_key_normalizes_quiet_plies_and_refreshed_timers() {
         let mut host = Host::new(739).unwrap();
-        let state = host.positions[&0].state.fork();
+        let state = host.authority.fork();
         let mut wire = serde_json::to_value(host.positions[&0].public.position()).unwrap();
         wire["serial"] = 0.into();
         wire["ply"] = 0.into();
@@ -1022,8 +1097,7 @@ mod tests {
         for t in later.turns.values_mut() {
             *t += 1.;
         }
-        host.positions
-            .insert(1, Position::new(later.fork()).unwrap());
+        host.positions.insert(1, Position::root(&later).unwrap());
         assert_eq!(
             host.repetition_key(0).unwrap(),
             host.repetition_key(1).unwrap()
@@ -1032,8 +1106,8 @@ mod tests {
         let hands = json!({"1":[{"id":"c1","kind":1,"expiresAt":5}],"2":[]});
         early_hand.hands = serde_json::from_value(hands.clone()).unwrap();
         later.hands = serde_json::from_value(hands).unwrap();
-        host.positions.insert(0, Position::new(early_hand).unwrap());
-        host.positions.insert(1, Position::new(later).unwrap());
+        host.reset(early_hand).unwrap();
+        host.positions.insert(1, Position::root(&later).unwrap());
         assert_ne!(
             host.repetition_key(0).unwrap(),
             host.repetition_key(1).unwrap()
@@ -1116,7 +1190,7 @@ mod tests {
         let mut earlier_charge = late.fork();
         earlier_charge.units[0].reserve.last_charge -= 1.;
         for (id, s) in [(0, early), (1, late), (2, longer), (3, earlier_charge)] {
-            host.positions.insert(id, Position::new(s).unwrap());
+            host.positions.insert(id, Position::root(&s).unwrap());
         }
         let before = crate::canonical::bytes(host.positions[&0].public.position());
         let repeated = host.repetition_key(1).unwrap();
@@ -1135,7 +1209,7 @@ mod tests {
         let mut host = Host::new(739).unwrap();
         let (catalog, mut state) = runtime::play_state(739);
         runtime::place_unit(&mut state, "3p", 1, 4., 6., "source", &catalog);
-        host.positions.insert(0, Position::new(state).unwrap());
+        host.reset(state).unwrap();
         let before = host.snapshot();
         let mut attack = Command::new("attack");
         attack.unit_id = Some("source".into());
@@ -1156,7 +1230,7 @@ mod tests {
     fn random_reveal_drops_the_sample_even_when_the_public_result_matches() {
         let mut host = Host::new(739).unwrap();
         let summon = Command::new("summon");
-        let seed = host.positions[&0].state.rng.unwrap();
+        let seed = host.authority.rng.unwrap();
         let (random, origin) = host
             .search_transition(0, &summon, &serde_json::to_string(&summon).unwrap(), seed)
             .unwrap();
@@ -1175,10 +1249,10 @@ mod tests {
     #[test]
     fn actual_move_reuses_only_matching_public_subtree_and_keeps_authoritative_rng() {
         let mut host = Host::new(739).unwrap();
-        let mut state = host.positions[&0].state.fork();
+        let mut state = host.authority.fork();
         state.phase = "play".into();
         state.summon_slots = 0.;
-        host.positions.insert(0, Position::new(state).unwrap());
+        host.reset(state).unwrap();
         let end = Command::new("end");
         let key = serde_json::to_string(&end).unwrap();
         let (sample, origin) = host.search_transition(0, &end, &key, 91).unwrap();
@@ -1202,6 +1276,10 @@ mod tests {
         let original = host.snapshot();
         let result = host.apply(&end).unwrap();
         assert!(result.key == sample.key);
+        assert_eq!(result.id, 0);
+        assert_eq!(host.info_typed(0).unwrap().id, 0);
+        assert!(Rc::ptr_eq(&result.key, &sample.key));
+        assert!(Rc::ptr_eq(&host.positions[&0].public, &result.key.view));
         assert!(!host.positions.contains_key(&random_grandchild.id));
         assert_eq!(host.positions.len(), 1);
         assert!(Arc::ptr_eq(&cached, &host.encode_typed(0).unwrap().1));

@@ -69,7 +69,8 @@ pub fn position(observation: &Value) -> Result<State, String> {
     let mut value = observation.clone();
     value["log"] = json!([]);
     value["events"] = json!([]);
-    serde_json::from_value(value).map_err(|e| e.to_string())
+    let state: State = serde_json::from_value(value).map_err(|e| e.to_string())?;
+    Ok(crate::runtime::public_view(&state, crate::runtime::viewer(&state))?.into_position())
 }
 pub fn permitted_command(s: &State, actor: usize, c: &Command) -> bool {
     if ![1, 2].contains(&actor)

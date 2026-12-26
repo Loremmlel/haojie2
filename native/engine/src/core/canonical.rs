@@ -839,8 +839,14 @@ mod tests {
         assert_eq!(bytes(&loaded), bytes(&wire));
         let observed = crate::runtime::observe(&loaded, 1).unwrap();
         assert!(observed.get("seed").is_none() && observed.get("rng").is_none());
-        assert_eq!(observed["hands"], wire["hands"]);
-        assert_eq!(crate::ai::keys::fingerprint(&loaded), key(&observed));
+        let mut hands = wire["hands"].clone();
+        hands["1"][0].as_object_mut().unwrap().remove("extraCard");
+        assert_eq!(observed["hands"], hands);
+        let public = crate::runtime::public_view(&loaded, 1).unwrap();
+        assert_eq!(
+            crate::ai::keys::fingerprint(public.position()),
+            key(&observed)
+        );
         assert_eq!(std::mem::size_of::<CommandKind>(), 1);
         assert_eq!(std::mem::size_of::<Phase>(), 1);
         assert_eq!(std::mem::size_of::<EffectKind>(), 1);

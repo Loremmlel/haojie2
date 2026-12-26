@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { applyCommand, createGame } from '../../../../src/engine/commands/game';
-import { observe } from '../../../../src/ai/observation';
+import { observe, planKey } from '../../../../src/ai/observation';
 import { RuleError } from '../../../../src/engine/core/state';
 import { add, fixture } from '../../../../tests/helpers';
 import type { Command, GameState } from '../../../../src/engine/types';
@@ -32,6 +32,36 @@ function referenceWindow(window: CommandWindow, clearHistory: boolean) {
 
 /** 已成功的前缀可以提交；失败命令及其后续不执行，包含 RNG、序号和事件的整局保持不变。 */
 export async function validateResidentProtocol(client: Client) {
+  // v2 回传原扩展，双方的观察、策略键和在途反应只可读取公开字段。
+  const extended = fixture();
+  const unit = add(extended, 'u21', 1, 3, 6);
+  const note = { sourceNote: { seed: 123, extra: '旧档扩展' } };
+  Object.assign(unit, note, {
+    equipmentIds: { u28: 'sword', private: '旧档扩展' },
+    guardSourceIds: ['shield'],
+    receivedDamage: [{ ply: 1, amount: 4, ...note }],
+  });
+  extended.hands[1].push({ id: 'card', kind: 1, drawnAt: 1, summonedPly: 1, ...note });
+  extended.deaths.push({ id: 'd', kind: 1, owner: 1, ply: 1, revived: false, ...note });
+  extended.pending.push({
+    kind: 'death-shot',
+    owner: 1,
+    source: structuredClone(unit),
+    amount: 10,
+  });
+  const frame = { turns: { ...extended.turns, ...note }, ply: 1, units: [structuredClone(unit)] };
+  extended.clockFrames = { 1: { current: frame }, 2: { previous: frame } };
+  Object.assign(extended.bases, note);
+  await client.request({ op: 'reset', state: extended });
+  assert.deepEqual((await client.request({ op: 'export' })).state, canonical(extended));
+  for (const viewer of [1, 2] as const) {
+    const expected = observe(extended, viewer);
+    assert.deepEqual(await client.request({ op: 'observe', viewer }), canonical(expected));
+    assert.ok(!JSON.stringify(expected).includes('旧档扩展'));
+    const supplied = { ...expected, units: extended.units, deaths: extended.deaths };
+    const keys = await client.request({ op: 'classic-keys', observation: supplied });
+    assert.equal(keys.fingerprint, planKey(expected));
+  }
   for (const seed of [0, 1, 19, -1, 0xffffffff]) {
     for (const rules of ['classic', 'shrine'] as const) {
       let expected = createGame(seed, rules);
@@ -216,6 +246,7 @@ export async function validateResidentProtocol(client: Client) {
     });
   }
   return {
+    nestedExtensionsStayPrivate: true,
     nativeCreationAndPrivateObservations: true,
     clearHistoryBothModes: true,
     staleRevisionRejected: true,

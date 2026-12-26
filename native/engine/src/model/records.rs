@@ -172,9 +172,13 @@ impl ShrineDraft {
                 );
             }
         }
+        let mut offers = self.offers.clone();
+        offers.extra.clear();
+        let mut committed = self.committed.clone();
+        committed.extra.clear();
         Self {
-            offers: self.offers.clone(),
-            committed: self.committed.clone(),
+            offers,
+            committed,
             choices,
             revealed: self.revealed,
             extra: Default::default(),

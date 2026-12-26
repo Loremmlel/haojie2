@@ -48,6 +48,10 @@ impl std::hash::Hash for Kind {
     }
 }
 impl Kind {
+    /// 公开记录中的按棋种索引表只接受规范编号，不透传旧档自带的任意键。
+    pub(crate) fn known_key(key: &str) -> bool {
+        CatalogKind::parse(key).is_some() || NUMBER_KEYS[1..].contains(&key)
+    }
     pub fn key(&self) -> String {
         self.key_ref().into_owned()
     }

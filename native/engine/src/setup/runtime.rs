@@ -2,6 +2,7 @@
 use crate::model::{Catalog, State};
 use crate::resolution::Resolution;
 use serde_json::{Value, json};
+mod projection;
 
 /// 独立的只读公开根；共享实体与冷字段，不包含权威 RNG、日志或完整状态的反向引用。
 pub struct PublicPosition {
@@ -12,13 +13,56 @@ impl PublicPosition {
     pub fn position(&self) -> &State {
         &self.position
     }
+    pub(crate) fn into_position(self) -> State {
+        self.position
+    }
+    pub(crate) fn observation(&self) -> Value {
+        observation(&self.position)
+    }
+
+    /// 只允许从已经投影的普通局派生。模拟种子只在本次命令的临时裁判内有效。
+    pub(crate) fn simulation(&self, seed: u32) -> Simulation {
+        let mut state = self.position.fork();
+        state.seed = Some(seed).into();
+        state.rng = Some(seed).into();
+        Simulation(state)
+    }
+}
+
+pub(crate) struct Simulation(State);
+impl Simulation {
+    pub(crate) fn apply(
+        self,
+        command: &crate::model::Command,
+        catalog: &Catalog,
+    ) -> Result<PublicPosition, crate::model::Failure> {
+        if self.0.mode.is_some() {
+            return Err(crate::model::Failure::Unsupported(
+                "classic-simulation-only",
+            ));
+        }
+        let mut next = crate::command::apply_runtime(&self.0, command, catalog)?;
+        next.seed = Default::default();
+        next.rng = Default::default();
+        next.events.clear();
+        next.log = Default::default();
+        next.deploy_rows = Default::default();
+        let viewer = viewer(&next);
+        if let Some(draft) = next.shrine_draft.as_ref() {
+            next.shrine_draft = Some(draft.visible(viewer).into()).into();
+        }
+        Ok(PublicPosition {
+            position: next,
+            viewer,
+        })
+    }
 }
 
 pub fn public_view(s: &State, viewer: usize) -> Result<PublicPosition, String> {
     if ![1, 2].contains(&viewer) {
         return Err("viewer must be 1 or 2".into());
     }
-    let position = State {
+    let mut position = State {
         version: s.version,
         serial: s.serial,
         ply: s.ply,
@@ -62,6 +106,7 @@ pub fn public_view(s: &State, viewer: usize) -> Result<PublicPosition, String> {
         regular_summons: s.regular_summons,
         extra: Default::default(),
     };
+    projection::restrict(&mut position)?;
     Ok(PublicPosition { position, viewer })
 }
 
@@ -153,9 +198,10 @@ pub fn viewer(s: &State) -> usize {
     s.pending.first().map(|r| r.owner).unwrap_or(s.active)
 }
 pub fn observe(s: &State, viewer: usize) -> Result<Value, String> {
-    if ![1, 2].contains(&viewer) {
-        return Err("viewer must be 1 or 2".into());
-    }
+    Ok(public_view(s, viewer)?.observation())
+}
+
+fn observation(s: &State) -> Value {
     let mut output = json!({
         "version": s.version, "serial": s.serial, "ply": s.ply, "active": s.active,
         "phase": s.phase, "summonSlots": s.summon_slots, "turns": s.turns,
@@ -184,10 +230,8 @@ pub fn observe(s: &State, viewer: usize) -> Result<Value, String> {
         output["winner"] = json!(w);
     }
     optional!("transitUnitId", transit_unit_id);
-    if let Some(d) = s.shrine_draft.as_ref() {
-        output["shrineDraft"] = json!(d.visible(viewer));
-    }
-    Ok(output)
+    optional!("shrineDraft", shrine_draft);
+    output
 }
 
 #[cfg(test)]
