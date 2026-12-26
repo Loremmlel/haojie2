@@ -5,22 +5,23 @@ import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { bundlePage } from './bundle-page.mjs';
 
-/** 将 JavaScript 与 CSS 打包为单个 HTML，无 CDN、分包或运行时请求。 */
-export async function buildGame() {
-  await buildKernel();
+function inlineKernel(encoded) {
+  return {
+    name: 'shared-kernel',
+    setup(builder) {
+      builder.onLoad({ filter: /[\\/]wasm[\\/]kernel\.ts$/ }, () => ({
+        contents: `export default ${JSON.stringify(encoded)};`,
+      }));
+    },
+  };
+}
+
+/** 固定内核输入时，页面、Worker 和样式在所有宿主上都应逐字节一致。 */
+export async function renderGame(encoded) {
   const worker = await build({
     entryPoints: ['src/ai/worker.ts'],
     bundle: true,
-    plugins: [
-      {
-        name: 'shared-kernel',
-        setup(builder) {
-          builder.onLoad({ filter: /[\\/]wasm[\\/]kernel\.ts$/ }, () => ({
-            contents: "export default ''",
-          }));
-        },
-      },
-    ],
+    plugins: [inlineKernel('')],
     write: false,
     format: 'iife',
     platform: 'browser',
@@ -28,6 +29,7 @@ export async function buildGame() {
     minify: true,
   });
   const { js, css } = await bundlePage('src/main.tsx', {
+    plugins: encoded === undefined ? [] : [inlineKernel(encoded)],
     define: { __HAOJIE_AI_WORKER__: JSON.stringify(worker.outputFiles[0].text) },
     logLevel: 'warning',
   });
@@ -36,7 +38,7 @@ export async function buildGame() {
       async (name) => `${name}\n${await readFile(`node_modules/${name}/LICENSE`, 'utf8')}`,
     ),
   );
-  const html = `<!doctype html>
+  return `<!doctype html>
 <html lang="zh-CN"><head>
 <meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="theme-color" content="#f5f4ef">
@@ -47,6 +49,12 @@ export async function buildGame() {
 </head><body><div id="root"></div><noscript>浩劫需要启用JavaScript，但不需要联网。</noscript>
 <script>${js}</script>
 </body></html>`;
+}
+
+/** dist 始终使用本机编译的内核，供离线浏览器和跨绑定验收。 */
+export async function buildGame() {
+  await buildKernel();
+  const html = await renderGame();
   await mkdir('dist', { recursive: true });
   const existing = await readdir('dist');
   if (existing.some((name) => name !== 'index.html'))

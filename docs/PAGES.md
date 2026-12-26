@@ -11,7 +11,9 @@ npm run deploy
 npm test
 ```
 
-`deploy` 只在本地生成发行文件。将源码和根 `index.html` 一起提交，合入远程 main 后才触发发布。`deploy:check` 会重新构建并逐字节核对成品。CI 和 Pages 各自运行，合入前先确认检查结果。
+`deploy` 在本地生成发行文件。根目录的 `index.html` 由 Windows 构建，与源码一起提交，合入远程 main 后触发发布。CI 和 Pages 各自运行。
+
+两个 CI 平台都从源码构建 WASM，并用本机的 `dist/index.html` 运行离线游戏和 Worker 测试。Windows 的 `deploy:check` 对整页做逐字节比较，包含刚编译的 WASM。Linux 的 Rust 编译器可能生成不同的函数布局，内联字节也会影响 JS 压缩命名。遇到差异时，Linux 会校验发布内核的 WASM 格式，用它重新打包当前源码，再逐字节核对整页。Pages 子路径和续局测试直接使用根发行页。两个平台的检查都需要通过。
 
 ## 存档在浏览器，不在Pages服务器
 
