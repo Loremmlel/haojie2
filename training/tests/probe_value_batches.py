@@ -12,13 +12,10 @@ from training.haojie.runtime.trainer import Trainer
 
 
 class Collector(Trainer):
-    def event(self, event):
-        super().event(event)
-        if event["type"] != "done":
-            return
-        game = event["game"]
-        data = event["data"]
-        if event["winner"] is not None and data["chunks"] and data["chunks"][0]["steps"][0] == 0:
+    def finish_game(self, data, environment=None):
+        super().finish_game(data, environment)
+        game = data["metadata"]["game"]
+        if data["metadata"]["winner"] is not None and data["chunks"] and data["chunks"][0]["steps"][0] == 0:
             name = f"game-{game['id']:06d}.pt"
             torch.save(data, self.directory / name)
         self.replay.discard(data)

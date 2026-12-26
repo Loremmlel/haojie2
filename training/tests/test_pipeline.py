@@ -486,7 +486,7 @@ class PipelineTests(unittest.TestCase):
             initial = coord.writers[7].metadata["initial_metrics"]
             self.assertEqual(initial, [(opening["bases"]["1"]-opening["bases"]["2"])/40.,1.,2.,3.])
             for winner in [None, 1]:
-                trainer.event(dict(type="done",game=game,data={"metadata":{}},winner=winner))
+                trainer.finish_game(dict(metadata=dict(game=game, winner=winner)))
             self.assertEqual(trainer.stats["course_completed"], 1)
             self.assertEqual(trainer.stats["course_truncated"], 1)
             self.assertEqual(trainer.stats["completed"], 0)
@@ -967,8 +967,9 @@ class PipelineTests(unittest.TestCase):
                 public = env.call("observe")
             positions = [dict(observation=dict(public, ply=p), metrics=[2, 1, 0, 0]) for p in (1,2,2,16,17)]
             def finish(win):
-                data = dict(metadata=dict(recent=positions, timeline=[[18,0,0,0,0]]), chunks=[])
-                t.event(dict(type="done",game=t.game(),data=data,winner=win,truncation="ply_limit"))
+                meta = dict(game=t.game(), winner=win, truncation="ply_limit",
+                            recent=positions, timeline=[[18,0,0,0,0]])
+                t.finish_game(dict(metadata=meta, chunks=[]))
             finish(None)
             self.assertEqual(t.endgames, [])
             finish(1)

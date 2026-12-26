@@ -260,21 +260,11 @@ class Coordinator:
             if done and info["winner"] is None:
                 writer.metadata["status"] = "truncated"
                 writer.metadata["truncation"] = record["truncation"]
+            if done or writer.metadata["steps"] % config.chunk_commands == 0:
+                trainer.flush_replay(writer)
             if done:
-                trainer.event({"type": "data", "data": writer.flush()})
-                trainer.event(
-                    dict(
-                        type="done",
-                        game=record["game"],
-                        winner=info["winner"],
-                        data=writer.data,
-                        environment=record.get("environment"),
-                        truncation=record.get("truncation"),
-                    )
-                )
+                trainer.finish_game(writer.data, record.get("environment"))
                 ended.append(lane)
-            elif writer.metadata["steps"] % config.chunk_commands == 0:
-                trainer.event({"type": "data", "data": writer.flush()})
         for lane in ended:
             del self.active[lane]
             del self.writers[lane]
@@ -410,7 +400,7 @@ class Coordinator:
         for value in self.pool.snapshot():
             lane = value["lane"]
             writer = self.writers[lane]
-            value["buffer"] = writer.flush()
+            value["buffer"] = self.trainer.flush_replay(writer)
             value["lane"] = lane % self.trainer.config.games_per_worker
             snapshots[lane // self.trainer.config.games_per_worker].append(value)
         if self.pending:

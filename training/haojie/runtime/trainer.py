@@ -16,7 +16,7 @@ from .opponents import Opponents
 from .memory_guard import sample
 from .profile_log import ProfileLog
 from .config import CHECKPOINT_FORMAT, DEFAULT_SAVE_SECONDS, SEARCH_VERSION, TRAINING_VERSION, Config
-from .storage import CheckpointPickle, Replay, TrainingSample, atomic_json, replace_saved_file
+from .storage import CheckpointPickle, GameBuffer, Replay, TrainingSample, atomic_json, replace_saved_file
 from .value_monitor import ValueMonitor
 
 WARMUP_SIMULATIONS = 4
@@ -313,22 +313,23 @@ class Trainer:
             ))
         return batch if any(s.supervised() for s in batch) else []
 
-    def event(self, event):
-        data = event["data"]
+    def flush_replay(self, writer: GameBuffer):
+        # writer 与回放共享片段。刷新后立即登记，防止下一局入池时淘汰尚未记账的尾段。
+        data = writer.flush()
         meta = data["metadata"]
-        if event["type"] == "data":
-            if data["chunks"]:
-                self.replay.add(data)
-            fresh = meta["samples"] - data["credited"]
-            data["credited"] = meta["samples"]
-            fast = meta.get("fast", 0) - data.get("fast_credited", 0)
-            data["fast_credited"] = meta.get("fast", 0)
-            # 快根仅供价值和辅助，降低其学习信用，避免按廉价命令刷更新。
-            self.credit += (fresh - 0.75 * fast) * self.config.sample_reuse
-            self.stats["samples"] += fresh
-            return
-        game = event["game"]
-        winner = event["winner"]
+        self.replay.add(data)
+        fresh = meta["samples"] - data["credited"]
+        data["credited"] = meta["samples"]
+        fast = meta.get("fast", 0) - data.get("fast_credited", 0)
+        data["fast_credited"] = meta.get("fast", 0)
+        # 快根仅供价值和辅助，降低其学习信用，避免按廉价命令刷更新。
+        self.credit += (fresh - 0.75 * fast) * self.config.sample_reuse
+        self.stats["samples"] += fresh
+        return data
+
+    def finish_game(self, data, environment=None):
+        meta = data["metadata"]
+        game, winner = meta["game"], meta["winner"]
         if game.get("course"):
             self.stats["course_truncated" if winner is None else "course_completed"] += 1
             return
@@ -348,14 +349,14 @@ class Trainer:
             self.stats[
                 (
                     "ply_truncated"
-                    if event["truncation"] == "ply_limit"
+                    if meta["truncation"] == "ply_limit"
                     else "command_truncated"
                 )
             ] += 1
             if (self.config.bootstrap_weight and not game.get("warmup")
                     and any(c["slow"].any() for c in data["chunks"])):
                 with Environment(game["seed"]) as env:
-                    env.call("restore", snapshot=event["environment"])
+                    env.call("restore", snapshot=environment)
                     info, bundle = env.encode()
                 probabilities = self.remote.call("bootstrap", state=bundle)
                 meta["soft_target"] = dict(
@@ -383,7 +384,6 @@ class Trainer:
             compact[index] = []
             for lane in lanes:
                 data = lane["buffer"]
-                self.event({"type": "data", "data": data})
                 # 原生快照为本次独占。时间线和公开起点只增删整行，价值累计量会就地更新。
                 meta = data["metadata"]
                 frozen_meta = {

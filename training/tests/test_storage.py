@@ -9,7 +9,7 @@ import unittest
 import weakref
 import zipfile
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 import torch
@@ -520,6 +520,45 @@ class StorageTests(unittest.TestCase):
             torch.save(dict(payload, optimizer=None), path)
             with self.assertRaisesRegex(ValueError, "AdamW"):
                 Trainer(tmp, {}, resume=True)
+
+    def test_save_flushes_each_lane_before_replay_can_evict_its_tail(self):
+        from training.haojie.runtime.pipeline import Coordinator
+
+        with tempfile.TemporaryDirectory() as tmp:
+            trainer = Trainer(tmp, tiny_trainer_config(games_per_worker=2, replay_games=1))
+            pool = Mock()
+            pool.take_records.return_value = []
+            pool.barrier.return_value = {"ready": True}
+            pool.snapshot.side_effect = lambda: [{"lane": 0}, {"lane": 1}]
+            coordinator = Coordinator(trainer, pool, 0.)
+            self.addCleanup(coordinator.checkpoint_writer.shutdown)
+            coordinator.native_stats = Mock()
+            coordinator.local.call = Mock(return_value=dict(tiny_snapshot(), stats={}))
+            trainer.write_checkpoint = Mock(return_value=0.)
+            first, last = GameBuffer(dict(id=1)), GameBuffer(dict(id=2))
+            coordinator.writers = {0: first, 1: last}
+            # 第二局已有旧片段。第一局入池会淘汰它，第二局的新增位置仍应随后入池。
+            last.sample(empty_bundle(), [], 1, 1)
+            last.transition(dict(ply=1, metrics=[0.] * 4, winner=None))
+            trainer.flush_replay(last)
+            for writer in (first, last):
+                writer.sample(empty_bundle(), [], 1, 2)
+                writer.transition(dict(ply=2, metrics=[0.] * 4, winner=None))
+            coordinator.save(background=True)
+            coordinator.save()
+            replay = trainer.replay
+            self.assertIs(replay.games[0], last.data)
+            tail, = last.data["chunks"]
+            self.assertEqual(tail["plies"].tolist(), [2])
+            self.assertEqual(replay.bytes, last.data["bytes"])
+            self.assertGreater(replay.bytes, 0)
+            self.assertEqual(trainer.stats["samples"], 3)
+            self.assertEqual(trainer.credit, 3 * trainer.config.sample_reuse)
+            saved = trainer.write_checkpoint.call_args.args[0]["workers"][0]
+            self.assertEqual([lane["buffer"]["credited"] for lane in saved], [1, 2])
+            self.assertTrue(all(not lane["buffer"]["chunks"] for lane in saved))
+            replay.discard(last.data)
+            self.assertEqual(replay.bytes, 0)
 
     def test_background_snapshot_isolates_mutable_game_and_training_state(self):
         with tempfile.TemporaryDirectory() as tmp:

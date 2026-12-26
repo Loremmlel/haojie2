@@ -390,14 +390,7 @@ class TrainingTests(unittest.TestCase):
             t.stats["updates"] = 8
             t.publish()
             for _ in range(2):
-                t.event(
-                    dict(
-                        type="done",
-                        data={"metadata": {}},
-                        game={"opponent": "self"},
-                        winner=1,
-                    )
-                )
+                t.finish_game(dict(metadata=dict(game={"opponent": "self"}, winner=1)))
             self.assertEqual([e["version"] for e in t.pool.entries], [2, 6, 8])
 
     def test_warmup_respects_config_and_imported_weights(self):

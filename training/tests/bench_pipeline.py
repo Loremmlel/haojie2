@@ -471,29 +471,29 @@ def execute(args):
                 assignment.update(opponent="history", version=history)
             return assignment
 
-        old_event = trainer.event
+        finish_game = trainer.finish_game
         buffered = {}
         window = []
 
-        def event(message):
+        def finished(data, environment=None):
             credit = trainer.credit
-            old_event(message)
-            if message["type"] == "done":
-                now = time.perf_counter()
-                game_seconds.append(now - assigned_at.pop(message["game"]["id"]))
-                buffered[message["game"]["id"]] = copy.deepcopy(message["data"])
-                # 即使提前自然结束，仍按任务预算释放信用，保持总更新数和冻结学习源不变。
-                trainer.credit = credit + (args.commands if args.pace_learning else 0)
-                state["completed"] += 1
-                # 去掉一轮并发量的预热和收尾。只在协调线程记边界，不干预补局次序。
-                if args.tasks >= 3 * capacity and state["completed"] in (capacity, args.tasks - capacity):
-                    window.append((
-                        now, trainer.stats["commands"], len(feedback.service_ms),
-                        trainer.stats["updates"], trainer.stats["supervised_samples"],
-                    ))
-                progress(state["completed"] == args.tasks)
+            finish_game(data, environment)
+            now = time.perf_counter()
+            game_id = data["metadata"]["game"]["id"]
+            game_seconds.append(now - assigned_at.pop(game_id))
+            buffered[game_id] = copy.deepcopy(data)
+            # 即使提前自然结束，仍按任务预算释放信用，保持总更新数和冻结学习源不变。
+            trainer.credit = credit + (args.commands if args.pace_learning else 0)
+            state["completed"] += 1
+            # 去掉一轮并发量的预热和收尾。只在协调线程记边界，不干预补局次序。
+            if args.tasks >= 3 * capacity and state["completed"] in (capacity, args.tasks - capacity):
+                window.append((
+                    now, trainer.stats["commands"], len(feedback.service_ms),
+                    trainer.stats["updates"], trainer.stats["supervised_samples"],
+                ))
+            progress(state["completed"] == args.tasks)
 
-        trainer.game, trainer.event = game, event
+        trainer.game, trainer.finish_game = game, finished
         progress(True)
         if not args.capture:
             sampler = subprocess.Popen(
