@@ -1,10 +1,14 @@
 """把一次完整恢复点、它引用的历史模型及可在 Linux 构建的当前训练源码放入同一交接包。"""
 
+from contextlib import suppress
+import errno
 import json
 import os
 from pathlib import Path
 import shutil
+import sys
 import tempfile
+import uuid
 import zipfile
 
 import numpy as np
@@ -14,10 +18,37 @@ from .runtime.config import Config
 from .runtime.profile_log import PROFILE_FILES
 
 
+def _publish(temporary, output):
+    # 打包期间可能已有其他导出完成，发布本身也必须拒绝同名文件。
+    if sys.platform == "win32":
+        temporary.rename(output)
+        return
+    try:
+        os.link(temporary, output)
+        return
+    except OSError as error:
+        if error.errno not in (errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS, errno.EXDEV):
+            raise
+
+    # Drive 等不支持硬链接的卷只能独占新建并复制。复制完成前不可取用，
+    # 写入期间由同一台机器独占该路径，失败时只清理本次打开的文件。
+    owner = None
+    try:
+        with temporary.open("rb") as src, output.open("xb") as dst:
+            owner = os.fstat(dst.fileno())
+            shutil.copyfileobj(src, dst, 1024 * 1024)
+    except BaseException:
+        if owner is not None:
+            with suppress(FileNotFoundError):
+                if os.path.samestat(owner, output.lstat()):
+                    output.unlink()
+        raise
+
+
 def export_run(directory, output):
     root = Path(__file__).resolve().parents[2]
-    directory, output = Path(directory).resolve(), Path(output).resolve()
-    if output.exists():
+    directory, output = Path(directory).resolve(), Path(output).absolute()
+    if output.exists() or output.is_symlink():
         raise FileExistsError("交接包需要新的文件名")
     output.parent.mkdir(parents=True, exist_ok=True)
     native = root / "native/engine"
@@ -76,6 +107,7 @@ def export_run(directory, output):
                     compress_type=zipfile.ZIP_DEFLATED,
                 )
             info = dict(
+                bundle_id=uuid.uuid4().hex,
                 format=saved["format"],
                 updates=saved["stats"]["updates"],
                 commands=saved["stats"]["commands"],
@@ -87,7 +119,7 @@ def export_run(directory, output):
             archive.writestr(
                 "transfer.json", json.dumps(info, ensure_ascii=False, indent=2)
             )
-        os.replace(temporary, output)
+        _publish(temporary, output)
     finally:
         temporary.unlink(missing_ok=True)
     return info
