@@ -1,3 +1,4 @@
+pub(crate) mod rush;
 use crate::geometry::{adjacent, can_place, distance, empty_for};
 use crate::model::{Catalog, Command, Failure, Kind, Point, State, Unit, ensure, extra_number};
 use serde_json::json;
@@ -438,7 +439,7 @@ pub fn apply(
     } else {
         let p = prepare_move(s, c, catalog)?;
         if p.source.runner {
-            return crate::reactions::move_runner(s, p, catalog, ctx);
+            return rush::move_runner(s, p, catalog, ctx);
         }
         let u = s
             .units

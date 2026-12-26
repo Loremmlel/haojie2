@@ -358,6 +358,35 @@ test('敌方小BW先前停在空地，本回合被击退到地标后仍能正常
   assert.ok(validState(s));
 });
 
+test('SZF 最后一步和免费弹出只完成一次移动，靴子只奖励一次', () => {
+  for (const lethal of [true, false]) {
+    let s = fixture();
+    const runner = readyRunner(s, 'u12');
+    runner.equipment = ['u16'];
+    const victim = add(s, lethal ? 2 : 1, 2, 7, 5);
+    if (lethal) victim.hp = 10;
+    for (let x = 3; x <= 7; x++) s = applyCommand(s, { type: 'move', unitId: runner.id, x, y: 5 });
+    assert.deepEqual(
+      s.pending.map((r) => r.kind),
+      lethal ? ['bounce', 'death-shot'] : ['bounce'],
+    );
+    assert.equal(unit(s, runner.id).operations, lethal ? 1 : 0);
+    assert.equal(unit(s, runner.id).moves, 0);
+    assert.ok(validState(s));
+    // 最后一撞清空原格时，已有 v2 存档会在弹出前完成移动并结算靴子。
+    const resumed = JSON.parse(JSON.stringify(s));
+    const next = applyCommand(resumed, { type: 'react', x: 7, y: 6 });
+    assert.deepEqual(next, applyCommand(s, { type: 'react', x: 7, y: 6 }));
+    const u = unit(next, runner.id);
+    assert.deepEqual([u.mode, u.operations, u.bonusAttacks, u.charge], ['none', 1, 1, 0]);
+    assert.deepEqual(
+      next.pending.map((r) => r.kind),
+      lethal ? ['death-shot'] : [],
+    );
+    assert.ok(validState(next));
+  }
+});
+
 test('U12 / U12p 冲撞：免费弹出、连撞基地、穿行友栈/地标/双基地及穿行者所有权隔离', () => {
   let s = fixture();
   const u = readyRunner(s, 'u12', 2, 4),

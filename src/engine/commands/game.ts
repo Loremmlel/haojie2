@@ -56,18 +56,11 @@ import {
   resolution,
 } from './combat';
 import { canPlace, refreshDeployment } from '../core/geometry';
-import { beginTurn, endTurn, prepareEndTurn, switchTurn } from './lifecycle';
-import {
-  finishMode,
-  prepareFinishMode,
-  moveUnit,
-  prepareMove,
-  createMoveQuery,
-  prepareHutSpawn,
-  react,
-} from './movement';
+import { beginTurn, endTurn, prepareEndTurn } from './lifecycle';
+import { finishMode, prepareFinishMode, moveUnit, prepareMove, createMoveQuery } from './movement';
 import { memoizePreparation } from './preparation';
-import { hutSpawnPoints } from './reactions';
+import { hutSpawnPoints, prepareHutSpawn } from './reactions';
+import { react } from './reaction-effects';
 import {
   actor,
   hasWeapon,
@@ -395,8 +388,6 @@ function transition<S extends GamePosition>(
         break;
       case 'react':
         react(s, c, ctx);
-        if (!s.pending.length && s.summonSlots === -1 && s.bases[1] > 0 && s.bases[2] > 0)
-          switchTurn(s, ctx);
         break;
       case 'deploy': {
         const { card, to } = prepareDeploy(s, c);

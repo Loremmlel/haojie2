@@ -762,7 +762,7 @@ fn resolve(
             && !catalog.traits.hook_immune(&victim)
         {
             let source = s.unit(&u.id).unwrap();
-            s.pending.push(crate::model::Reaction {
+            s.enqueue_reaction(crate::model::Reaction {
                 target_id: Some(t.id.clone()),
                 ..crate::model::Reaction::new("hit-pull", source, 0.0)
             });

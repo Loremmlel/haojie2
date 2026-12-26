@@ -90,10 +90,10 @@ export function nativeActionPlans() {
   return lines.join('\n') + '\n';
 }
 
-/** 与动作模板共用命令编号。仅编译仓库内的阶段顺序、例外和拒绝原因。 */
+/** 与动作模板共用命令编号。只编译规则内的阶段顺序、例外、拒绝原因和反应优先级。 */
 export function nativeCommandTiming() {
   const lines = [
-    '// 由 src/engine/commands/timing.ts 生成，请勿手改。',
+    '// 由 src/engine/commands/{timing,action-plans}.ts 生成，请勿手改。',
     'command_kinds! {',
     ...commandKinds.map((kind) => `    ${variant(kind)} => ${word(kind)},`),
     '}',
@@ -110,6 +110,15 @@ export function nativeCommandTiming() {
       '    }',
     );
   }
-  lines.push('    Ok(())', '}');
+  const first = Object.entries(reactionPlans)
+    .filter(([, r]) => r.order === 'front')
+    .map(([kind]) => word(kind));
+  lines.push(
+    '    Ok(())',
+    '}',
+    'pub(crate) fn reaction_preempts(kind: &str) -> bool {',
+    first.length ? `    matches!(kind, ${first.join(' | ')})` : '    false',
+    '}',
+  );
   return lines.join('\n') + '\n';
 }

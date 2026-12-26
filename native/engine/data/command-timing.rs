@@ -1,4 +1,4 @@
-// 由 src/engine/commands/timing.ts 生成，请勿手改。
+// 由 src/engine/commands/{timing,action-plans}.ts 生成，请勿手改。
 command_kinds! {
     Move => "move",
     FinishMode => "finish-mode",
@@ -60,4 +60,7 @@ fn check_timing(kind: CommandKind, mut active: impl FnMut(Condition) -> bool) ->
         return Err(Failure::Invalid("先完成回合开始的召唤选择，再进入行动阶段。"));
     }
     Ok(())
+}
+pub(crate) fn reaction_preempts(kind: &str) -> bool {
+    matches!(kind, "bounce")
 }

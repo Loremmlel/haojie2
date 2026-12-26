@@ -385,8 +385,7 @@ pub fn kill(
         .cloned()
         .collect();
     for city in cities {
-        s.pending
-            .push(crate::model::Reaction::new("hut-spawn", &city, 0.0));
+        s.enqueue_reaction(crate::model::Reaction::new("hut-spawn", &city, 0.0));
     }
     sync(s, catalog);
     if !group_final {
@@ -465,8 +464,7 @@ pub fn kill(
             }
         }
         if u.has("2") {
-            s.pending
-                .push(crate::model::Reaction::new("death-shot", &snap, 20.0));
+            s.enqueue_reaction(crate::model::Reaction::new("death-shot", &snap, 20.0));
         }
         if u.has("sage") || u.has("u21") {
             let friends: Vec<_> = s
@@ -541,8 +539,7 @@ pub fn kill(
                 && r.source.id == hut.id
                 && r.source.reserve.last_charge == s.serial as f64
         }) {
-            s.pending
-                .push(crate::model::Reaction::new("hut-spawn", &hut, 0.0));
+            s.enqueue_reaction(crate::model::Reaction::new("hut-spawn", &hut, 0.0));
         }
     }
     Ok(())
@@ -734,8 +731,7 @@ pub fn damage(
         && source.owner == snap.owner
         && source.unit.as_ref().is_some_and(|v| v.id != snap.id)
     {
-        s.pending
-            .push(crate::model::Reaction::new("reflect", &snap, loss));
+        s.enqueue_reaction(crate::model::Reaction::new("reflect", &snap, loss));
     }
     if loss > 0.0
         && alive(s, &snap.id)

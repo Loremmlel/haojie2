@@ -251,6 +251,7 @@ export const reactionPlans: Record<
   Reaction['kind'],
   {
     action: ActionPlan;
+    order: 'front' | 'back';
     skip: 'never' | 'optional' | 'unlessForcedSpawn';
   }
 > = {
@@ -259,30 +260,35 @@ export const reactionPlans: Record<
       ...plan('hit-pull', '牵引命中目标', { ...react, mode: 'pull' }),
       hint: '可将刚命中的存活棋子拉到无相勾身前，或放弃。',
     },
+    order: 'back',
     skip: 'optional',
   },
   bounce: {
     action: plan('bounce', 'SZF必须弹出', react, [
       square('选择上下左右一格免费弹出；连续撞击继续弹出'),
     ]),
+    order: 'front',
     skip: 'never',
   },
   'hut-spawn': {
     action: plan('hut-spawn', '小屋死亡召唤', react, [
       square('选择小屋射程内位置，召唤超级跑得快'),
     ]),
+    order: 'back',
     skip: 'unlessForcedSpawn',
   },
   'death-shot': {
     action: plan('death-shot', '奶妈临终行动', react, [
       target('效果所属玩家选择无距离限制的攻击或治疗目标', 'any', 'targetId', false, false),
     ]),
+    order: 'back',
     skip: 'optional',
   },
   reflect: {
     action: plan('reflect', '伤害转化', react, [
       target('选择伤害转化目标', 'any', 'targetId', false, false),
     ]),
+    order: 'back',
     skip: 'optional',
   },
 };

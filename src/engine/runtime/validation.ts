@@ -1,5 +1,6 @@
 import { definition, SHRINE_POOL } from '../catalog';
 import { validId } from '../commands/protocol';
+import { reactionPlans } from '../commands/action-plans';
 import { EVENT_ACTIONS } from '../core/event-facts';
 import { cells, inside, key, basePoint, equal } from '../core/geometry';
 import { canDeployKind, hasTrait, isLandmark } from '../core/traits';
@@ -436,7 +437,8 @@ function validPosition(s: Record<string, any>, viewer?: Player): boolean {
     !s.pending.every(
       (r: any) =>
         object(r) &&
-        ['death-shot', 'reflect', 'bounce', 'hut-spawn', 'hit-pull'].includes(r.kind) &&
+        typeof r.kind === 'string' &&
+        Object.hasOwn(reactionPlans, r.kind) &&
         (r.targetId === undefined ? r.kind !== 'hit-pull' : validId(r.targetId)) &&
         player(r.owner) &&
         validUnit(r.source, true) &&

@@ -1,16 +1,13 @@
-import { own } from '../runtime/position';
 import { chargeFor, consumeCharge, moveChargeKind, hasTrait, isLandmark } from '../core/traits';
 import { cloneRuleData } from '../core/clone';
 import { landmarkAt } from '../setup/shrines';
-import { hitPullDestination, hutSpawnPoints } from './reactions';
+import { enqueueReaction } from './reactions';
 import { memoizePreparation } from './preparation';
-import { protectedEffect } from './combat';
 import { eventActor, withEventFacts } from '../core/event-facts';
-import { alive, damage, findTarget, performAttack, lowerMax } from './combat';
+import { alive, damage } from './combat';
 import type { Resolution } from './combat';
 import {
   ALL_CELLS,
-  attackPath,
   canPlace,
   type createPlacementQuery,
   cells,
@@ -25,7 +22,6 @@ import {
 } from '../core/geometry';
 import {
   actor,
-  addUnit,
   allegiance,
   chooseMode,
   emit,
@@ -37,7 +33,7 @@ import {
   isRunner,
   point,
 } from '../core/state';
-import type { Command, GamePosition, Point, Reaction, Unit } from '../types';
+import type { Command, GamePosition, Point, Unit } from '../types';
 export function emptyFor(s: GamePosition, u: Unit, p: Point = u) {
   return (
     canPlace(s, u, p) &&
@@ -198,6 +194,56 @@ function moveDestinations(
     error: '移动距离、路径、占位或独行侠禁区不合法。',
   };
 }
+/** 付费冲撞与免费弹出共用落脚、命中和操作结算。弹出不再消耗移动预算。 */
+function rushStep(s: GamePosition, u: Unit, to: Point, ctx: Resolution, step: 'move' | 'bounce') {
+  const paid = step === 'move';
+  const target = targets(s).find(
+    (t) =>
+      t.id !== u.id &&
+      (t.unit ? allegiance(s, t.unit) : t.owner) !== u.owner &&
+      (t.unit ? cells(t.unit) : [t]).some((p) => equal(p, to)),
+  );
+  emit(s, {
+    type: 'move',
+    from: u,
+    to,
+    unitId: u.id,
+    owner: u.owner,
+    text: paid ? '冲撞' : '免费弹出',
+  });
+  Object.assign(u, to);
+  if (paid) u.moves--;
+  if (target) damage(s, target, 30, { owner: u.owner, unit: u, kind: 'collision' }, ctx);
+  if (!alive(s, u)) return;
+  const empty = emptyFor(s, u);
+  const bounce = paid ? hasTrait(u, 'u12') && !!target : !!target || !empty;
+  if (bounce) {
+    enqueueReaction(s, { kind: 'bounce', owner: u.owner, source: cloneRuleData(u), amount: 30 });
+    if (!paid) return;
+  } else if (paid) {
+    ensure(
+      empty || (u.moves > 0 && reachableExit(s, u, u.moves)),
+      '剩余移动次数无法返回空地，不能进行这次冲撞。',
+    );
+  }
+  // 最后一撞已经清空原格时，移动可先于弹出完成。旧档也可能已结算操作和靴子。
+  if (u.mode === 'move' && u.moves === 0 && empty) {
+    finishOperation(u);
+    if (hasWeapon(u, 'u16')) u.bonusAttacks++;
+  }
+}
+
+export function bounceRunner(s: GamePosition, id: string, c: Command, ctx: Resolution) {
+  const u = s.units.find((u) => u.id === id);
+  if (!u) return;
+  const to = point(c.x, c.y);
+  ensure(
+    distance(u, to) === 1 && canEnter(s, u, to),
+    '必须向四向相邻合法格弹出，不能越界或使大体型重叠。',
+  );
+  rushStep(s, u, to, ctx, 'bounce');
+}
+
 function resolveMove(
   s: GamePosition,
   c: Command,
@@ -210,34 +256,7 @@ function resolveMove(
   if (isRunner(u)) {
     u.moves = moves;
     if (starting) consumeCharge(u, charged!);
-    const t = targets(s).find(
-      (t) =>
-        t.id !== u.id &&
-        (t.unit ? allegiance(s, t.unit) : t.owner) !== u.owner &&
-        (t.unit ? cells(t.unit) : [t]).some((p) => equal(p, to)),
-    );
-    emit(s, { type: 'move', from: u, to, unitId: u.id, owner: u.owner, text: '冲撞' });
-    Object.assign(u, to);
-    u.moves--;
-    if (t) damage(s, t, 30, { owner: u.owner, unit: u, kind: 'collision' }, ctx);
-    if (!alive(s, u)) return;
-    if (hasTrait(u, 'u12') && t) {
-      own(s, 'pending').unshift({
-        kind: 'bounce',
-        owner: u.owner,
-        source: cloneRuleData(u),
-        amount: 30,
-      });
-    } else
-      ensure(
-        emptyFor(s, u) || (u.moves > 0 && reachableExit(s, u, u.moves)),
-        '剩余移动次数无法返回空地，不能进行这次冲撞。',
-      );
-    if (u.moves === 0 && emptyFor(s, u)) {
-      finishOperation(u);
-      if (hasWeapon(u, 'u16')) u.bonusAttacks++;
-    }
-    return;
+    return rushStep(s, u, to, ctx, 'move');
   }
   if (u.size > 1) {
     u.moves = moves;
@@ -271,115 +290,4 @@ export function prepareFinishMode(s: GamePosition, c: Command) {
   );
   ensure(!isRunner(u) || emptyFor(s, u), '必须先移到空地，不能结束在另一个棋子、地标或基地内。');
   return u;
-}
-/** 只读准备小屋反应；批量预检可传入同一局面已算出的落点，不消费队列或生命上限。 */
-export function prepareHutSpawn(
-  s: GamePosition,
-  r: Reaction,
-  c: Command,
-  destinations = hutSpawnPoints(s, r),
-) {
-  const hut = s.units.find((u) => u.id === r.source.id);
-  if (!hut || !destinations.length) return {};
-  if (c.x === undefined) {
-    ensure(!hasTrait(hut, 'citadel'), '王城死亡召唤必须选择合法落点。');
-    return { hut };
-  }
-  const to = point(c.x, c.y);
-  ensure(
-    destinations.some((p) => equal(p, to)),
-    '小屋召唤须在其范围内的合法空地。',
-  );
-  ensure(hut.maxHp >= 10, '小屋生命上限不足。');
-  return { hut, to };
-}
-export function react(s: GamePosition, c: Command, ctx: Resolution) {
-  const r = own(s, 'pending').shift();
-  ensure(r, '没有待结算反应。');
-  if (r.kind === 'bounce') {
-    const u = s.units.find((u) => u.id === r.source.id);
-    if (!u) return;
-    const to = point(c.x, c.y);
-    ensure(
-      distance(u, to) === 1 && canEnter(s, u, to),
-      '必须向四向相邻合法格弹出，不能越界或使大体型重叠。',
-    );
-    const t = targets(s).find(
-      (t) =>
-        t.id !== u.id &&
-        (t.unit ? allegiance(s, t.unit) : t.owner) !== u.owner &&
-        (t.unit ? cells(t.unit) : [t]).some((p) => equal(p, to)),
-    );
-    emit(s, { type: 'move', from: u, to, unitId: u.id, owner: u.owner, text: '免费弹出' });
-    Object.assign(u, to);
-    if (t) damage(s, t, 30, { owner: u.owner, unit: u, kind: 'collision' }, ctx);
-    if (!alive(s, u)) return;
-    if (t || !emptyFor(s, u)) {
-      own(s, 'pending').unshift({
-        kind: 'bounce',
-        owner: u.owner,
-        source: cloneRuleData(u),
-        amount: 30,
-      });
-    } else if (u.moves === 0) {
-      finishOperation(u);
-      if (hasWeapon(u, 'u16')) u.bonusAttacks++;
-    }
-    return;
-  }
-  if (r.kind === 'hit-pull') {
-    if (c.mode !== 'pull') return;
-    const to = hitPullDestination(s, r);
-    ensure(to, '原命中目标或来源已失效，或身前没有合法完整落位。');
-    const source = findUnit(s, r.source.id),
-      victim = findUnit(s, r.targetId);
-    if (
-      !protectedEffect(
-        s,
-        { ...victim, unit: victim },
-        { owner: r.owner, unit: source, kind: 'skill' },
-        ctx,
-      )
-    ) {
-      emit(s, {
-        type: 'move',
-        action: 'pull',
-        stage: 'trigger',
-        from: victim,
-        to,
-        unitId: victim.id,
-        owner: victim.owner,
-      });
-      Object.assign(victim, to);
-    }
-    return;
-  }
-  if (r.kind === 'hut-spawn') {
-    const { hut, to } = prepareHutSpawn(s, r, c);
-    if (!hut) return;
-    if (!to) {
-      emit(s, { type: 'skill', owner: r.owner, text: '放弃召唤' });
-      return;
-    }
-    addUnit(s, 20, r.owner, to);
-    lowerMax(s, hut, 10, ctx);
-    return;
-  }
-  if (!c.targetId) {
-    emit(s, { type: 'skill', owner: r.owner, text: '放弃效果' });
-    return;
-  }
-  const t = findTarget(s, c.targetId);
-  if (r.kind === 'death-shot')
-    performAttack(s, r.source, t, ctx, { reactive: true, unlimited: true });
-  else {
-    ensure(
-      t.unit ? allegiance(s, t.unit) !== r.owner : t.owner !== r.owner,
-      '伤害转化只能指向敌方或中立。',
-    );
-    const path = attackPath(s, r.source, t, getStats(s, r.source).range);
-    ensure(path, '目标不在伤害转化器范围内。');
-    emit(s, { type: 'attack', from: r.source, to: t, path, owner: r.owner, text: '伤害转化' });
-    damage(s, t, r.amount, { owner: r.owner, unit: r.source, kind: 'reflect' }, ctx);
-  }
 }

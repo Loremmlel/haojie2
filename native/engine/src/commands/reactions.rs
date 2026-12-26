@@ -1,113 +1,21 @@
 use crate::combat::{Options, perform};
-use crate::damage::{Source, alive, damage, kill, protected};
-use crate::geometry::{
-    PlacementQuery, PointAttackQuery, Target, attack_path, can_place, distance, empty_for,
-    neighbors, targets,
-};
-use crate::model::{Catalog, Command, Failure, Point, State, Unit, ensure};
-use crate::movement::{Prepared, can_enter, consume, finish};
-use crate::resolution::{Resolution, add_unit, normalize_guards, template};
+use crate::damage::{Source, damage, kill, protected};
+use crate::geometry::{PlacementQuery, PointAttackQuery, Target, attack_path, can_place};
+use crate::model::{Catalog, Command, Failure, Point, State, ensure};
+use crate::resolution::{Resolution, add_unit, template};
 use crate::shrines::point;
 use crate::stats::stats;
 use serde_json::json;
 
-fn reachable_exit(s: &State, u: &Unit, steps: f64, catalog: &Catalog) -> bool {
-    let mut queue = vec![(u.at(), 0)];
-    let mut seen = vec![u.at()];
-    let mut i = 0;
-    while i < queue.len() {
-        let (p, n) = queue[i];
-        i += 1;
-        let mut moved = u.clone();
-        moved.x = p.x;
-        moved.y = p.y;
-        if empty_for(s, &moved, catalog) {
-            return true;
-        }
-        if n as f64 >= steps {
-            continue;
-        }
-        for next in neighbors(p) {
-            if !seen.contains(&next) && can_enter(s, u, next, catalog) {
-                seen.push(next);
-                queue.push((next, n + 1));
-            }
-        }
-    }
-    false
-}
-fn collision(s: &State, u: &Unit, to: Point) -> Option<Target> {
-    targets(s).into_iter().find(|t| {
-        t.id != u.id
-            && t.unit
-                .as_ref()
-                .map(|v| v.side() != u.owner)
-                .unwrap_or(t.owner != u.owner)
-            && t.footprint().contains(&to)
-    })
-}
-fn finish_rush(s: &mut State, id: &str, catalog: &Catalog) {
-    if let Some(u) = s.unit(id).cloned()
-        && u.moves == 0.0
-        && empty_for(s, &u, catalog)
-    {
-        let u = s.unit_mut(id).unwrap();
-        finish(u);
-        if u.weapon("u16") {
-            u.bonus_attacks += 1.0;
-        }
-    }
-}
-
-/// 冲撞逐格执行，占位必须保证剩余步数内可离开；碰撞与弹出反应保留相同预算。
-/// 路径准备只读，实际伤害和随机只写副本；任何失败都保留调用方旧局面。
-pub fn move_runner(
-    s: &mut State,
-    prepared: Prepared,
-    catalog: &Catalog,
-    ctx: &mut Resolution,
-) -> Result<(), Failure> {
-    let to = prepared.to;
-    let starting = prepared.source.starting;
-    let charged = prepared.source.charge;
-    let mut u = prepared.source.unit;
-    if starting {
-        u.mode = "move".into();
-        u.shots = 0.0;
-    }
-    u.moves = prepared.source.moves;
-    normalize_guards(s);
-    ctx.facts = ctx
-        .presentation_enabled()
-        .then(|| json!({"actor":u.actor_event(),"action":"rush"}));
-    if starting {
-        consume(&mut u, charged.as_ref().unwrap(), catalog);
-    }
-    let target = collision(s, &u, to);
-    ctx.emit(s,json!({"type":"move","from":u.actor_event(),"to":to,"unitId":u.id,"owner":u.owner,"text":"冲撞"}),None);
-    u.x = to.x;
-    u.y = to.y;
-    u.moves -= 1.0;
-    *s.unit_mut(&u.id).unwrap() = u.clone();
-    if let Some(t) = &target {
-        damage(s, t, 30.0, &Source::new(&u, "collision"), catalog, ctx)?;
-    }
-    if alive(s, &u.id) {
-        let u = s.unit(&u.id).unwrap().clone();
-        if u.has("u12") && target.is_some() {
-            s.pending
-                .insert(0, crate::model::Reaction::new("bounce", &u, 30.0));
+impl State {
+    /// 反应持有触发时的独立来源。优先级只在入队时生效，读档不重排历史队列。
+    pub(crate) fn enqueue_reaction(&mut self, reaction: crate::model::Reaction) {
+        if crate::command::reaction_preempts(&reaction.kind) {
+            self.pending.insert(0, reaction);
         } else {
-            ensure(
-                empty_for(s, &u, catalog)
-                    || (u.moves > 0.0 && reachable_exit(s, &u, u.moves, catalog)),
-                "剩余移动次数无法返回空地，不能进行这次冲撞。",
-            )?;
+            self.pending.push(reaction);
         }
-        finish_rush(s, &u.id, catalog);
     }
-    ctx.facts = None;
-    Ok(())
 }
 
 /// 与 TS hutSpawnPoints 共用规则顺序；同一公开局面的参数树可复用落点结果。
@@ -162,31 +70,7 @@ pub fn react(
     let source = r.source.fork();
     let owner = r.owner;
     match r.kind.as_str() {
-        "bounce" => {
-            if let Some(mut u) = s.unit(&source.id).cloned() {
-                let to = point(c)?;
-                ensure(
-                    distance(u.at(), to) == 1.0 && can_enter(s, &u, to, catalog),
-                    "必须向四向相邻合法格弹出，不能越界或使大体型重叠。",
-                )?;
-                let target = collision(s, &u, to);
-                ctx.emit(s,json!({"type":"move","from":u.actor_event(),"to":to,"unitId":u.id,"owner":u.owner,"text":"免费弹出"}),None);
-                u.x = to.x;
-                u.y = to.y;
-                *s.unit_mut(&u.id).unwrap() = u.clone();
-                if let Some(t) = &target {
-                    damage(s, t, 30.0, &Source::new(&u, "collision"), catalog, ctx)?;
-                }
-                if let Some(u) = s.unit(&u.id).cloned() {
-                    if target.is_some() || !empty_for(s, &u, catalog) {
-                        s.pending
-                            .insert(0, crate::model::Reaction::new("bounce", &u, 30.0));
-                    } else {
-                        finish_rush(s, &u.id, catalog);
-                    }
-                }
-            }
-        }
+        "bounce" => crate::movement::rush::bounce(s, &source.id, c, catalog, ctx)?,
         "hit-pull" => {
             if c.mode.as_deref() == Some("pull") {
                 let u = s.unit(&source.id).cloned();

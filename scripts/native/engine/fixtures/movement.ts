@@ -45,6 +45,25 @@ export function fixtures(): { name: string; job: Job }[] {
       },
     });
   }
+  for (const lethal of [true, false]) {
+    const s = fixture(),
+      u = add(s, 'u12', 1, 6, 5);
+    u.mode = 'move';
+    u.moves = 1;
+    u.equipment = ['u16'];
+    const victim = add(s, lethal ? 2 : 1, 2, 7, 5);
+    if (lethal) victim.hp = 10;
+    const step: Command = { type: 'move', unitId: u.id, x: 7, y: 5 };
+    const name = lethal ? 'rush-boots-clear' : 'rush-boots-occupied';
+    cases.push({ name, job: { state: s, probes: [step] } });
+    cases.push({
+      name: name + '-bounce',
+      job: {
+        state: applyCommand(s, step),
+        probes: [{ type: 'react', x: 7, y: 6 }],
+      },
+    });
+  }
   for (const moves of [1, 2]) {
     const s = fixture(),
       u = add(s, 'u12p', 1, 4, 6),
