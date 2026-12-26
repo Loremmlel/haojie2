@@ -1,6 +1,6 @@
 /** 策略先验而非规则数值；暗选策略看不到对方已锁定选择。 */
 import { definition } from '../../engine/catalog';
-import { canChooseSummon, selectableSummons } from '../../engine/setup/shrines';
+import { canChooseSummon, selectableSummons } from '../../engine/setup/summoning';
 import type { Command, GamePosition, Kind, Player } from '../../engine/types';
 import type { Decision } from '../types';
 import { planKey } from '../observation';

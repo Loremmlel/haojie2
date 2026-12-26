@@ -1,16 +1,19 @@
-import { landmarkAt, liveLandmark } from '../../engine/setup/shrines';
 import { auraValue, shrinePrior } from '../planning/shrines';
 import {
+  liveLandmark,
   hasTrait,
   isLandmark,
   abilityKinds,
   attackEffectAmount,
   allPieces,
   canDeployKind,
+  allegiance,
+  passive,
 } from '../../engine/core/traits';
 import { COMBAT_RULES } from '../../engine/catalog';
 import { definition } from '../../engine/catalog';
 import {
+  landmarkAt,
   basePoint,
   createPlacementQuery,
   cells,
@@ -20,7 +23,7 @@ import {
   targets,
   deploymentRows,
 } from '../../engine/core/geometry';
-import { allegiance, asTarget, passive, template } from '../../engine/core/state';
+import { asTarget, template } from '../../engine/core/state';
 import type { Card, GamePosition, Player, Point, Unit } from '../../engine/types';
 import { actionWindow, hitDistance, occupantsAt, statsFor } from './spatial';
 import { offense, strategicPosition } from './exchange';

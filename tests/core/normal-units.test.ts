@@ -35,7 +35,7 @@ import { addEffect } from '../../src/engine/core/state';
 import { damage, resolution } from '../../src/engine/commands/combat';
 import { withRandomSource } from '../../src/engine/core/random';
 import { chargeFor } from '../../src/engine/core/traits';
-import { installEquipment } from '../../src/engine/setup/shrines';
+import { installEquipment } from '../../src/engine/setup/equipment';
 import { distribution } from '../../src/ai/simulation/simulate';
 import {
   advanceIntent,

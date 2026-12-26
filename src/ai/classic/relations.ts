@@ -9,9 +9,18 @@ import {
   attackPath,
   topTarget,
 } from '../../engine/core/geometry';
-import { canAttackFriend, hasTrait, isLandmark, chargeFor } from '../../engine/core/traits';
+import {
+  canAttackFriend,
+  hasTrait,
+  isLandmark,
+  chargeFor,
+  piercing,
+  hasWeapon,
+  allegiance,
+  healingAttack,
+} from '../../engine/core/traits';
 import { transitUnit } from '../../engine/commands/movement';
-import { getStats, piercing, hasWeapon, allegiance, healingAttack } from '../../engine/core/state';
+import { getStats } from '../../engine/core/state';
 import type { Observation } from '../types';
 import type { Player, Target } from '../../engine/types';
 

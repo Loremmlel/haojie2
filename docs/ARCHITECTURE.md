@@ -29,6 +29,12 @@
 
 ## 规则与状态
 
+引擎运行时依赖沿着命令、局面修改、基础查询的方向展开。
+
+- [特性](../src/engine/core/traits.ts)只读图鉴和实体。几何依赖特性与占位，属性再组合几何与时钟。带当前攻击距离的路线选择放在属性层。
+- [部署](../src/engine/setup/deployment.ts)维护入场、地标生命与旗帜同步。[召唤](../src/engine/setup/summoning.ts)持有抽牌、来源池、自选资格和扣费。[装备](../src/engine/setup/equipment.ts)持有装备槽与卡牌身份。神龛暗选和光环本身不需要初始化战斗。
+- [神龛效果](../src/engine/commands/shrine-effects.ts)与其他命令共同调用战斗、保护和反应。核心查询不导入部署和命令，部署不回调战斗。以[浏览器构建依赖测试](../tests/kernel/dependencies.test.ts)约束实际加载关系。
+
 命令格式、操作者权限和执行合法性分开处理。[命令协议](../src/engine/commands/protocol.ts)供 Session、CLI、联机和 AI 使用。联机宿主提供已认证席位，游戏负责核准可行动者。反应归属看队首，回合外免费巨大化看能力与棋子所属方，神龛选择看已锁定席位。只有完整可执行的命令才进入正式路线。
 
 [命令时序](../src/engine/commands/timing.ts)定义命令种类、限制次序、例外和拒绝原因。TS 的输入类型与解析器、Rust 的命令枚举与时序检查均来自此表。TS `prepareTransition` 和 Rust `command::stage_with_transit` 从局面取事实，包含反应队首、回合结算、穿行归属、神龛阶段、召唤候选和巨大化能力。每一项例外只放行对应的限制，先命中的拒绝原因对预检与提交一致。网络中的类别编号有独立历史语义，沿用原权重映射。

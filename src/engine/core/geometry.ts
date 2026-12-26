@@ -1,9 +1,16 @@
-import { allPieces, hasTrait, isLandmark } from './traits';
-import { landmarkAt, landmarkSquare, liveLandmark } from '../setup/shrines';
+import {
+  allPieces,
+  hasTrait,
+  isLandmark,
+  allegiance,
+  passive,
+  piercing,
+  hasWeapon,
+  liveLandmark,
+} from './traits';
 import { definition } from '../catalog';
 import { pieceById } from '../runtime/position';
-import { allegiance, getStats, passive, piercing, hasWeapon } from './state';
-import type { AttackDirection, GamePosition, Player, Point, Target, Unit } from '../types';
+import type { AttackDirection, GamePosition, Kind, Player, Point, Target, Unit } from '../types';
 export const WIDTH = 9;
 const index = (p: Point) => (p.y - 1) * WIDTH + p.x - 1;
 const gridPoint = (cell: number): Point => ({
@@ -18,6 +25,15 @@ export const inside = (p: Point) =>
 export const equal = (a: Point, b: Point) => a.x === b.x && a.y === b.y;
 export const distance = (a: Point, b: Point) => Math.abs(a.x - b.x) + Math.abs(a.y - b.y);
 export const key = (p: Point) => `${p.x},${p.y}`;
+export const landmarkAt = (s: GamePosition, p: Point) => s.landmarks?.find((l) => equal(l, p));
+export function landmarkSquare(kind: Kind, p: Point): boolean {
+  const rule = definition(kind).landmark;
+  return (
+    !!rule &&
+    inside(p) &&
+    (rule.allowed ? rule.allowed.some((q) => equal(p, q)) : p.y >= 6 && p.y <= 8)
+  );
+}
 export function cells(u: { kind: Unit['kind']; x: number; y: number; size?: number }): Point[] {
   const size = u.size ?? definition(u.kind).size ?? 1;
   // 常见占位直接构造新坐标，保留逐行顺序与调用方可独立修改返回值的约定。
@@ -584,10 +600,6 @@ export function directionSensitive(u: Unit, t: Target): boolean {
       (hasTrait(u, 'u20') && !u.silenced) ||
       !!(t.unit && hasTrait(t.unit, 24) && !t.unit.silenced))
   );
-}
-export function selectableAttackRoutes(s: GamePosition, u: Unit, t: Target): AttackRoute[] {
-  if (!directionSensitive(u, t)) return [];
-  return attackRoutes(s, u, t, getStats(s, u).range, piercing(u));
 }
 
 /** 围绕原格扩展，最终覆盖格在两层都必须无占位。 */

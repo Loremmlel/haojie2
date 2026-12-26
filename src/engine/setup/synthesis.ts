@@ -1,10 +1,11 @@
 import { own } from '../runtime/position';
 import { grantLaoqian } from './shrines';
-import { hasAura } from '../core/traits';
+import { hasAura, allegiance } from '../core/traits';
 /** 作者指定的合成配方；资格及原子落位由界面与 AI 共用。 */
 import { definition } from '../catalog';
 import { ALL_CELLS, canPlace } from '../core/geometry';
-import { addUnit, allegiance, emit, ensure, point, template } from '../core/state';
+import { addUnit } from './deployment';
+import { emit, ensure, point, template } from '../core/state';
 import type { Command, GamePosition, Kind, Point } from '../types';
 export interface SynthesisRecipe {
   id: string;

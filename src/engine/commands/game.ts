@@ -7,23 +7,25 @@ import {
   createPlacementQuery,
   piercingTargets,
   validAttackRoute,
+  canPlace,
+  refreshDeployment,
 } from '../core/geometry';
 import {
   activateAura,
   chooseShrine,
   validateShrineChoice,
-  chooseSummons,
-  clockRestore,
-  prepareClockRestore,
-  extraSummon,
   initializeShrines,
-  shatter,
+} from '../setup/shrines';
+import {
+  chooseSummons,
+  extraSummon,
   summon,
   prepareSummon,
   prepareExtraSummon,
-  syncBanners,
-} from '../setup/shrines';
-import { allPieces, canDeployKind, hasTrait } from '../core/traits';
+} from '../setup/summoning';
+import { clockRestore, prepareClockRestore, shatter } from './shrine-effects';
+import { syncBanners, addUnit } from '../setup/deployment';
+import { allPieces, canDeployKind, hasTrait, hasWeapon } from '../core/traits';
 import { withRandomSource, type RandomSource } from '../core/random';
 import { synthesize } from '../setup/synthesis';
 import { normalizeLegacyGuards } from '../core/protection';
@@ -55,7 +57,6 @@ import {
   pruneSiphons,
   resolution,
 } from './combat';
-import { canPlace, refreshDeployment } from '../core/geometry';
 import { beginTurn, endTurn, prepareEndTurn } from './lifecycle';
 import { finishMode, prepareFinishMode, moveUnit, prepareMove, createMoveQuery } from './movement';
 import { memoizePreparation } from './preparation';
@@ -63,8 +64,6 @@ import { hutSpawnPoints, prepareHutSpawn } from './reactions';
 import { react } from './reaction-effects';
 import {
   actor,
-  hasWeapon,
-  addUnit,
   chooseMode,
   emit,
   ensure,

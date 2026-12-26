@@ -1,6 +1,6 @@
-import { hasTrait } from './traits';
+import { hasTrait, allegiance, passive } from './traits';
 import { attackPath } from './geometry';
-import { allegiance, asTarget, getStats, passive } from './state';
+import { asTarget, getStats } from './state';
 import type { GamePosition, Target, Unit } from '../types';
 
 /** 免疫塔和继承其能力的棋子按实际阵营保护目标。来源顺序与扣费由结算负责。 */

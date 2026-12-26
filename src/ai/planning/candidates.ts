@@ -1,40 +1,10 @@
-import { expansionAnchors } from '../../engine/core/geometry';
 import {
-  canRestoreClock,
-  commandSummonPool,
-  damageBonus,
-  healingBlocked,
-} from '../../engine/setup/shrines';
-import {
-  hasTrait,
-  abilityKinds,
-  allPieces,
-  isLandmark,
-  hasAura,
-  canAttackFriend,
-  canDeployKind,
-} from '../../engine/core/traits';
-import { regularSummonCommands, summonChoices } from './shrines';
-import { availableSyntheses, synthesisDestinations } from '../../engine/setup/synthesis';
-import { canSkipReaction, hutSpawnPoints } from '../../engine/commands/reactions';
-import { transitUnit } from '../../engine/commands/movement';
-import { canReviveRecord, piercing, healingAttack } from '../../engine/core/state';
-import { baseCoverValue, payloadCoverValue } from '../evaluation/threats';
-import { definition } from '../../engine/catalog';
-import {
-  unitActions,
-  cardActions,
-  reactionAction,
-  actionError,
-} from '../../engine/commands/options';
-import type { ActionSpec, SelectionStep } from '../../engine/commands/options';
-import {
+  expansionAnchors,
   ALL_CELLS,
   basePoint,
   attackPath,
   piercingTargets,
   validAttackRoute,
-  selectableAttackRoutes,
   canPlace,
   createPlacementQuery,
   deploymentRows,
@@ -46,7 +16,44 @@ import {
   targets,
   topTarget,
 } from '../../engine/core/geometry';
-import { allegiance, asTarget, getStats, isRunner, template } from '../../engine/core/state';
+import { canRestoreClock } from '../../engine/commands/shrine-effects';
+import { commandSummonPool } from '../../engine/setup/summoning';
+import { damageBonus, healingBlocked } from '../../engine/setup/shrines';
+import {
+  hasTrait,
+  abilityKinds,
+  allPieces,
+  isLandmark,
+  hasAura,
+  canAttackFriend,
+  canDeployKind,
+  piercing,
+  healingAttack,
+  allegiance,
+  isRunner,
+  passive,
+} from '../../engine/core/traits';
+import { regularSummonCommands, summonChoices } from './shrines';
+import { availableSyntheses, synthesisDestinations } from '../../engine/setup/synthesis';
+import { canSkipReaction, hutSpawnPoints } from '../../engine/commands/reactions';
+import { transitUnit } from '../../engine/commands/movement';
+import {
+  canReviveRecord,
+  selectableAttackRoutes,
+  asTarget,
+  getStats,
+  template,
+  has,
+} from '../../engine/core/state';
+import { baseCoverValue, payloadCoverValue } from '../evaluation/threats';
+import { definition } from '../../engine/catalog';
+import {
+  unitActions,
+  cardActions,
+  reactionAction,
+  actionError,
+} from '../../engine/commands/options';
+import type { ActionSpec, SelectionStep } from '../../engine/commands/options';
 import type { Command, GamePosition, Point, Target, Unit } from '../../engine/types';
 import { DIFFICULTIES } from '../difficulty';
 import type { Difficulty } from '../types';
@@ -58,7 +65,6 @@ import {
   readyAttack,
   attackPressure,
 } from '../evaluation/threats';
-import { has, passive } from '../../engine/core/state';
 import { decisionOwner } from '../observation';
 import { hitDistance } from '../evaluation/spatial';
 export interface CandidateGroup {

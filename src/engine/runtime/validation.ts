@@ -2,9 +2,8 @@ import { definition, SHRINE_POOL } from '../catalog';
 import { validId } from '../commands/protocol';
 import { reactionPlans } from '../commands/action-plans';
 import { EVENT_ACTIONS } from '../core/event-facts';
-import { cells, inside, key, basePoint, equal } from '../core/geometry';
+import { cells, inside, key, basePoint, equal, landmarkSquare } from '../core/geometry';
 import { canDeployKind, hasTrait, isLandmark } from '../core/traits';
-import { landmarkSquare } from '../setup/shrines';
 import type { GamePosition, GameState, Landmark, Player, Unit } from '../types';
 
 export const object = (v: unknown): v is Record<string, any> =>

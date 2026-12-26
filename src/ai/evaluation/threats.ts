@@ -6,6 +6,9 @@ import {
   isLandmark,
   chargeFor,
   consumeCharge,
+  piercing,
+  passive,
+  allegiance,
 } from '../../engine/core/traits';
 import { damageBonus } from '../../engine/setup/shrines';
 import { firelordStrike } from '../../engine/commands/firelord';
@@ -20,15 +23,7 @@ import {
   canPlace,
   neighbors,
 } from '../../engine/core/geometry';
-import {
-  piercing,
-  activeEffect,
-  asTarget,
-  effectClock,
-  has,
-  passive,
-  allegiance,
-} from '../../engine/core/state';
+import { activeEffect, asTarget, effectClock, has } from '../../engine/core/state';
 import { availableGuardians, wardCovers } from '../../engine/core/protection';
 import type { AttackDirection, GamePosition, Player, Target, Unit } from '../../engine/types';
 import { actionWindow, hitDistance, isFrontHit, statsFor } from './spatial';

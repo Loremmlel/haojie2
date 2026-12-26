@@ -1,7 +1,7 @@
-import { allPieces } from '../../engine/core/traits';
-import { attackRoutes, frontal } from '../../engine/core/geometry';
-/** 只读空间估算；最终命令始终使用引擎的精确路径及合法性校验。 */
+import { allPieces, allegiance, piercing, hasWeapon } from '../../engine/core/traits';
 import {
+  attackRoutes,
+  frontal,
   ALL_CELLS,
   cells,
   basePoint,
@@ -9,7 +9,8 @@ import {
   distance,
   neighbors,
 } from '../../engine/core/geometry';
-import { allegiance, getStats, resetUnit, piercing, hasWeapon } from '../../engine/core/state';
+/** 只读空间估算；最终命令始终使用引擎的精确路径及合法性校验。 */
+import { getStats, resetUnit } from '../../engine/core/state';
 import type { GamePosition, Player, Point, Stats, Target, Unit } from '../../engine/types';
 const index = (p: Point) => (p.y - 1) * 9 + p.x - 1;
 // 固定棋盘的邻接顺序来自引擎；只保存格号，不缓存会随局面变化的阻挡或阵营。

@@ -12,7 +12,11 @@ import { allPieces, hasTrait } from '../../engine/core/traits';
 import { getStats } from '../../engine/core/state';
 import { definition } from '../../engine/catalog';
 import { availableSyntheses } from '../../engine/setup/synthesis';
-import { canChooseSummon, commandSummonPool, selectableSummons } from '../../engine/setup/shrines';
+import {
+  canChooseSummon,
+  commandSummonPool,
+  selectableSummons,
+} from '../../engine/setup/summoning';
 import type { Command, GamePosition, Player } from '../../engine/types';
 import type { Observation } from '../types';
 import { observationPosition as classicPosition } from '../observation';

@@ -38,7 +38,7 @@ import {
   refreshDeployment,
 } from '../../src/engine/core/geometry';
 import { createCommandInspector, inspectCommand } from '../../src/engine/commands/game';
-import { addUnit } from '../../src/engine/core/state';
+import { addUnit } from '../../src/engine/setup/deployment';
 import { canChoose, startIntent } from '../../src/ui/game/interaction/selection';
 import { add, card, fixture, pass, round, unit } from '../helpers';
 

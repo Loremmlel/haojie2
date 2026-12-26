@@ -8,13 +8,15 @@ import {
   hasTrait,
   isLandmark,
   signedAttack,
+  healingAttack,
+  hasWeapon,
 } from '../core/traits';
-import { canShatter } from '../setup/shrines';
+import { canShatter } from './shrine-effects';
 import { COMBAT_RULES, definition } from '../catalog';
 import { siphonSlotAvailable } from './abilities';
 import { rerollCommands } from '../setup/summoning';
 import { queryCommandError } from './game';
-import { getStats, now, healingAttack, hasWeapon } from '../core/state';
+import { getStats, now } from '../core/state';
 import type { Card, Command, GamePosition, Kind, Unit } from '../types';
 import {
   abilityPlans,

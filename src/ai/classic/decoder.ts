@@ -7,8 +7,8 @@ import { applySimulationCommand } from '../../engine/commands/game';
 import { emptyFor, transitUnit } from '../../engine/commands/movement';
 import { hutSpawnPoints } from '../../engine/commands/reactions';
 import { neighbors, occupants, targets } from '../../engine/core/geometry';
-import { has, isRunner, piercing } from '../../engine/core/state';
-import { anyTrait, hasTrait } from '../../engine/core/traits';
+import { has } from '../../engine/core/state';
+import { isRunner, piercing, anyTrait, hasTrait } from '../../engine/core/traits';
 import type { Command, GamePosition } from '../../engine/types';
 import type { Observation } from '../types';
 

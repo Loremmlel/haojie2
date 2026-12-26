@@ -1,4 +1,4 @@
-import { hasTrait, isHookImmune } from '../core/traits';
+import { hasTrait, isHookImmune, allegiance, passive } from '../core/traits';
 import {
   ALL_CELLS,
   canPlace,
@@ -6,7 +6,7 @@ import {
   createPointAttackQuery,
   equal,
 } from '../core/geometry';
-import { allegiance, ensure, getStats, passive, point, template } from '../core/state';
+import { ensure, getStats, point, template } from '../core/state';
 import { own } from '../runtime/position';
 import type { Command, GamePosition, Reaction } from '../types';
 import { reactionPlans } from './action-plans';

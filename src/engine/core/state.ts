@@ -1,27 +1,28 @@
-import { own } from '../runtime/position';
-import { pieceById } from '../runtime/position';
+import { own, pieceById } from '../runtime/position';
 import {
+  allegiance,
+  bannerCount,
   hasTrait,
-  anyTrait,
+  hasWeapon,
   isLandmark,
-  signedAttack,
+  passive,
+  piercing,
   chargeFor,
   attackChargeKind,
   attackEffectAmount,
   refusesFriendlyAttackBuff,
 } from './traits';
 import {
-  bannerCount,
-  consumeChosenSummon,
-  onLandmarkDeployment,
-  syncBanners,
-} from '../setup/shrines';
-import { adjacent, attackPath } from './geometry';
+  adjacent,
+  attackPath,
+  attackRoutes,
+  directionSensitive,
+  type AttackRoute,
+} from './geometry';
 import { enrichEvent, withoutEventFacts } from './event-facts';
 import { simulationRandom } from './random';
-import { COMBAT_RULES, definition, SUMMON_POOL, ULTIMATE_POOL } from '../catalog';
+import { COMBAT_RULES, definition } from '../catalog';
 import type {
-  Card,
   DeathRecord,
   Effect,
   GameEvent,
@@ -89,13 +90,7 @@ export const activeEffect = (s: GamePosition, e: Effect, u?: Unit) =>
   e.from <= effectClock(s, e, u) && e.until > effectClock(s, e, u);
 export const has = (s: GamePosition, u: Unit, type: Effect['type']) =>
   u.effects.some((e) => e.type === type && activeEffect(s, e, u));
-// 墓地保留来源 owner 兼容旧档与因果记录，实际阵营始终为中立。
-export const allegiance = (_s: GamePosition, u: Unit): Player | 0 =>
-  u.kind === 'grave' ? 0 : u.owner;
-export const passive = (_s: GamePosition, u: Unit) => !u.silenced;
-export const hasWeapon = (u: Unit, k: Kind) => u.equipment.includes(k);
 export const age = (s: GamePosition, u: Unit) => s.turns[u.owner] + u.offset / 2 - u.born;
-export const isRunner = (u: Unit) => !u.silenced && anyTrait(u, ['u12', 'u12p']);
 export function emit(s: GamePosition, event: Omit<GameEvent, 'id'>, message?: string) {
   const raw = { ...event, id: `e${s.serial++}` };
   // 预检和训练省去展示快照与日志；保留连锁会查找的原始事件和同一序号。
@@ -164,95 +159,6 @@ export function template(kind: Kind, owner: Player, born: number, at: Point, id 
     onceUsed: false,
   };
 }
-export function addUnit(
-  s: GamePosition,
-  kind: Kind,
-  owner: Player,
-  at: Point,
-  group?: string,
-  charge = false,
-): Unit {
-  const u = template(kind, owner, s.turns[owner], at, `u${s.serial++}`);
-  u.deployedAt = s.ply;
-  if (group) u.group = group;
-  if (['u1', 'u12', 'u12p'].includes(String(kind))) u.born--;
-  if (kind === 1 && charge) {
-    u.hp -= 10;
-    u.maxHp -= 10;
-    u.born--;
-    u.chargedOnDeploy = true;
-  }
-  if (isLandmark(u)) (s.landmarks ??= []).push(u);
-  else s.units.push(u);
-  onLandmarkDeployment(s, u);
-  syncBanners(s);
-  emit(
-    s,
-    { type: 'spawn', to: at, unitId: u.id, owner, ultimate: definition(kind).tier !== 'normal' },
-    `${faction(owner)}部署${definition(kind).name}`,
-  );
-  return u;
-}
-export function draw(
-  s: GamePosition,
-  owner: Player,
-  count: number,
-  ultimate = false,
-  chosenKind?: Kind,
-): Card[] {
-  const result: Card[] = [];
-  if (chosenKind !== undefined) consumeChosenSummon(s, owner, chosenKind, ultimate);
-  for (let i = 0; i < count; i++) {
-    const pool = ultimate ? ULTIMATE_POOL : SUMMON_POOL;
-    let kind =
-      i === 0 && chosenKind !== undefined
-        ? chosenKind
-        : pool[
-            Math.floor(
-              random(
-                s,
-                Array.from({ length: pool.length + 1 }, (_, i) => i / pool.length),
-              ) * pool.length,
-            )
-          ];
-    const chosen = i === 0 && chosenKind !== undefined;
-    if (!chosen && kind === 3 && random(s, [0, 1 / 3, 1]) >= 1 / 3) kind = '3p';
-    if (
-      !chosen &&
-      kind === 17 &&
-      random(s, [0, COMBAT_RULES.goldSpellChance, 1]) >= COMBAT_RULES.goldSpellChance
-    )
-      kind = '17p';
-    if (!chosen && kind === 'u12' && random(s, [0, 0.1, 1]) >= 0.1) kind = 'u12p';
-    const group = kind === 'u25' ? `group${s.serial++}` : undefined;
-    const d = definition(kind),
-      limit = d.spell ?? d.weapon;
-    for (let j = 0; j < (group ? 8 : 1); j++) {
-      const c: Card = {
-        id: `c${s.serial++}`,
-        kind,
-        drawnAt: s.turns[owner],
-        summonedPly: s.ply,
-        summonPool: ultimate ? 'ultimate' : 'normal',
-        ...(limit !== undefined && limit >= 0 ? { expiresAt: s.turns[owner] + limit } : {}),
-        ...(group ? { group } : {}),
-      };
-      own(s, 'hands')[owner].push(c);
-      result.push(c);
-    }
-    emit(
-      s,
-      { type: 'summon', owner, text: d.name, ultimate },
-      `${ultimate ? '终极' : '普通'}召唤：${d.name}${group ? ' ×8' : ''}`,
-    );
-  }
-  return result;
-}
-export const piercing = (u: Unit) => hasWeapon(u, 'u28') || (hasTrait(u, 'slayer') && !u.silenced);
-export const healingAttack = (u: Unit) =>
-  definition(u.kind).attack < 0 ||
-  signedAttack(u) ||
-  (!u.silenced && anyTrait(u, [2, 'u21', 's14']));
 export const counterChance = (u: Unit) =>
   hasTrait(u, 'archmage') ? COMBAT_RULES.archmageCounterChance : hasTrait(u, 'u3') ? 1 / 3 : 0;
 /** 反制资格由结算和展示共用；万法真君及其继承能力在冰冻期间停用，普通反制不受影响。 */
@@ -354,6 +260,10 @@ export function getStats(s: GamePosition, u: Unit): Stats {
     stunned,
     sleeping,
   };
+}
+export function selectableAttackRoutes(s: GamePosition, u: Unit, t: Target): AttackRoute[] {
+  if (!directionSensitive(u, t)) return [];
+  return attackRoutes(s, u, t, getStats(s, u).range, piercing(u));
 }
 export function findUnit(s: GamePosition, id?: string): Unit {
   const u = pieceById(s, id);

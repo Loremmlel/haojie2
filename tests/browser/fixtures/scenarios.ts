@@ -11,9 +11,11 @@ import {
   type Player,
   type Session,
 } from '../../../src/engine';
-import { addEffect, addUnit } from '../../../src/engine/core/state';
+import { addEffect } from '../../../src/engine/core/state';
+import { addUnit, demolish } from '../../../src/engine/setup/deployment';
 import { refreshDeployment } from '../../../src/engine/core/geometry';
-import { captureClockFrame, demolish, installEquipment } from '../../../src/engine/setup/shrines';
+import { captureClockFrame } from '../../../src/engine/commands/shrine-effects';
+import { installEquipment } from '../../../src/engine/setup/equipment';
 import type { MatchSettings } from '../../../src/match/settings';
 import { beforeEnd } from '../../fixtures/ai/end-turn';
 import { add, card, fixture, seedFor } from '../../helpers';

@@ -24,11 +24,13 @@ export {
   template,
   asTarget,
   RuleError,
-  allegiance,
   has,
   now,
-  passive,
   age,
+  selectableAttackRoutes,
+  attackAuraSources,
+  counterChance,
+  canCounterSpell,
 } from './core/state';
 export {
   WIDTH,
@@ -43,12 +45,13 @@ export {
   movementPath,
   attackPath,
   attackRoutes,
-  selectableAttackRoutes,
   expansionAnchors,
   validAttackRoute,
   piercingTargets,
   other,
   basePoint,
+  landmarkAt,
+  landmarkSquare,
 } from './core/geometry';
 export { unitActions, cardActions, reactionAction, actionError } from './commands/options';
 export type { ActionSpec, SelectionStep } from './commands/options';
@@ -63,19 +66,24 @@ export {
 export type { SynthesisRecipe } from './setup/synthesis';
 export { COMBAT_RULES } from './catalog';
 export { firelordStrike } from './commands/firelord';
-export {
-  attackAuraSources,
-  piercing,
-  healingAttack,
-  counterChance,
-  canCounterSpell,
-} from './core/state';
 export { hitPullDestination, hutSpawnPoints, canSkipReaction } from './commands/reactions';
 export { availableGuardians, guardProtections, wardCovers } from './core/protection';
-export { canRerollWith, rerollCommands, summonRerolls, summonPool } from './setup/summoning';
+export {
+  canRerollWith,
+  rerollCommands,
+  summonRerolls,
+  summonPool,
+  canChooseSummon,
+  selectableSummons,
+  commandSummonPool,
+} from './setup/summoning';
 
 export { SHRINE_POOL, FLAG_CELLS } from './catalog';
 export {
+  allegiance,
+  passive,
+  piercing,
+  healingAttack,
   allPieces,
   attackEffectAmount,
   abilityKinds,
@@ -86,15 +94,8 @@ export {
   signedAttack,
   canDeployKind,
   isHookImmune,
-} from './core/traits';
-export {
-  landmarkAt,
   liveLandmark,
-  landmarkSquare,
-  canChooseSummon,
-  selectableSummons,
-  commandSummonPool,
-} from './setup/shrines';
+} from './core/traits';
 
 export { inspectCommand, queryCommandError, canAttemptCommand } from './commands/game';
 export type { CommandInspection } from './commands/game';

@@ -13,7 +13,8 @@ import {
   validAttackRoute,
   expansionAnchors,
 } from '../../engine/core/geometry';
-import { getStats, allegiance, piercing, canReviveRecord } from '../../engine/core/state';
+import { getStats, canReviveRecord } from '../../engine/core/state';
+import { allegiance, piercing } from '../../engine/core/traits';
 import { SYNTHESIS_RECIPES, synthesisDestinations } from '../../engine/setup/synthesis';
 import { decisionOwner } from '../observation';
 import type { Observation } from '../types';

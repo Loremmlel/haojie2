@@ -19,7 +19,8 @@ import {
   type Command,
   type Point,
 } from '../../src/engine';
-import { addEffect, addUnit } from '../../src/engine/core/state';
+import { addEffect } from '../../src/engine/core/state';
+import { addUnit } from '../../src/engine/setup/deployment';
 import { damage, kill, resolution } from '../../src/engine/commands/combat';
 import {
   advanceIntent,

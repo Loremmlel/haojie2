@@ -7,8 +7,8 @@ import {
   topTarget,
 } from '../../engine/core/geometry';
 import { availableGuardians } from '../../engine/core/protection';
-import { allegiance, asTarget } from '../../engine/core/state';
-import { allPieces, hasTrait } from '../../engine/core/traits';
+import { asTarget } from '../../engine/core/state';
+import { allegiance, allPieces, hasTrait } from '../../engine/core/traits';
 import type { GamePosition, Player, Point, Target, Unit } from '../../engine/types';
 import { actionWindow, statsFor } from './spatial';
 import { attackPressure, hitPackets, incoming, readyAttack } from './threats';

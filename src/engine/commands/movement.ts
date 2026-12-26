@@ -1,12 +1,21 @@
-import { chargeFor, consumeCharge, moveChargeKind, hasTrait, isLandmark } from '../core/traits';
+import {
+  chargeFor,
+  consumeCharge,
+  moveChargeKind,
+  hasTrait,
+  isLandmark,
+  allegiance,
+  hasWeapon,
+  isRunner,
+} from '../core/traits';
 import { cloneRuleData } from '../core/clone';
-import { landmarkAt } from '../setup/shrines';
 import { enqueueReaction } from './reactions';
 import { memoizePreparation } from './preparation';
 import { eventActor, withEventFacts } from '../core/event-facts';
 import { alive, damage } from './combat';
 import type { Resolution } from './combat';
 import {
+  landmarkAt,
   ALL_CELLS,
   canPlace,
   type createPlacementQuery,
@@ -22,15 +31,12 @@ import {
 } from '../core/geometry';
 import {
   actor,
-  allegiance,
   chooseMode,
   emit,
   ensure,
   findUnit,
   finishOperation,
   getStats,
-  hasWeapon,
-  isRunner,
   point,
 } from '../core/state';
 import type { Command, GamePosition, Point, Unit } from '../types';

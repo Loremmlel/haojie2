@@ -1,6 +1,8 @@
 import type { Command, GamePosition, Reaction } from '../types';
 import { attackPath } from '../core/geometry';
-import { addUnit, allegiance, emit, ensure, findUnit, getStats } from '../core/state';
+import { addUnit } from '../setup/deployment';
+import { allegiance } from '../core/traits';
+import { emit, ensure, findUnit, getStats } from '../core/state';
 import {
   damage,
   findTarget,

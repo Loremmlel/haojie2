@@ -19,15 +19,12 @@ import {
   type Landmark,
   type Player,
 } from '../../src/engine';
-import { addUnit, addEffect, resetUnit } from '../../src/engine/core/state';
+import { addUnit, demolish, rebuildLandmarks } from '../../src/engine/setup/deployment';
+import { addEffect, resetUnit } from '../../src/engine/core/state';
 import { materialValue } from '../../src/ai/evaluation/evaluate';
 import { damage, heal, kill, resolution } from '../../src/engine/commands/combat';
-import {
-  captureClockFrame,
-  demolish,
-  rebuildLandmarks,
-  installEquipment,
-} from '../../src/engine/setup/shrines';
+import { captureClockFrame } from '../../src/engine/commands/shrine-effects';
+import { installEquipment } from '../../src/engine/setup/equipment';
 import { add, card, fixture, pass, round, strike, unit } from '../helpers';
 function land(s: GameState, kind: Kind = 's1', p: Player = 1, x = 3, y = 6) {
   return addUnit(s, kind, p, { x, y }) as Landmark;

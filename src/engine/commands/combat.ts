@@ -1,8 +1,9 @@
 import { own } from '../runtime/position';
 import { enqueueReaction } from './reactions';
-import { chargeFor, consumeCharge, attackChargeKind } from '../core/traits';
-import { cloneRuleData } from '../core/clone';
 import {
+  chargeFor,
+  consumeCharge,
+  attackChargeKind,
   abilityKinds,
   anyTrait,
   canAttackFriend,
@@ -12,15 +13,16 @@ import {
   signedAttack,
   refusesConversion,
   isHookImmune,
+  allegiance,
+  hasWeapon,
+  healingAttack,
+  piercing,
+  passive,
 } from '../core/traits';
-import {
-  damageBonus,
-  demolish,
-  healingBlocked,
-  returnDeathWeapons,
-  stealOnKill,
-  syncBanners,
-} from '../setup/shrines';
+import { cloneRuleData } from '../core/clone';
+import { damageBonus, healingBlocked } from '../setup/shrines';
+import { demolish, syncBanners, addUnit } from '../setup/deployment';
+import { returnDeathWeapons, stealOnKill } from '../setup/equipment';
 import { eventActor, withEventFacts } from '../core/event-facts';
 import { availableGuardians, spentGuardSources, wardCovers } from '../core/protection';
 import { definition, COMBAT_RULES } from '../catalog';
@@ -46,19 +48,13 @@ import {
 import {
   activeEffect,
   addEffect,
-  addUnit,
-  allegiance,
   asTarget,
   emit,
   ensure,
   faction,
   getStats,
   has,
-  hasWeapon,
-  healingAttack,
-  piercing,
   now,
-  passive,
   random,
   resetUnit,
   RuleError,

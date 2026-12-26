@@ -1,6 +1,7 @@
 import { own } from '../runtime/position';
-import { allPieces } from '../core/traits';
-import { captureClockFrame, endShrines, rebuildLandmarks, syncBanners } from '../setup/shrines';
+import { allPieces, allegiance } from '../core/traits';
+import { captureClockFrame, endShrines } from './shrine-effects';
+import { rebuildLandmarks, syncBanners } from '../setup/deployment';
 import { availableSyntheses } from '../setup/synthesis';
 import { firelordStrike } from './firelord';
 import { COMBAT_RULES } from '../catalog';
@@ -20,7 +21,6 @@ import {
 } from '../core/geometry';
 import {
   activeEffect,
-  allegiance,
   asTarget,
   emit,
   ensure,

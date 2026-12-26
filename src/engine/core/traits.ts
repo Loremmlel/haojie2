@@ -1,6 +1,6 @@
 /** 共用身份与各能力独立资源，不包含界面策略或可变全局状态。 */
 import { definition } from '../catalog';
-import type { AbilityCharge, Effect, GamePosition, Kind, Player, Unit } from '../types';
+import type { AbilityCharge, Effect, GamePosition, Kind, Landmark, Player, Unit } from '../types';
 
 export const abilityKinds = (u: Unit): Kind[] => [...new Set([u.kind, ...(u.traits ?? [])])];
 // 首个匹配的纯图鉴查询不需要构造去重列表；保留本体优先和继承顺序。
@@ -23,9 +23,22 @@ export const canDeployKind = (kind: Kind): boolean => {
 };
 export const isFollower = (kind: Kind): boolean =>
   canDeployKind(kind) && !definition(kind).landmark && !['grave', 'wall'].includes(String(kind));
+// 墓地保留来源 owner 兼容旧档与因果记录，实际阵营始终为中立。
+export const allegiance = (_s: GamePosition, u: Unit): Player | 0 =>
+  u.kind === 'grave' ? 0 : u.owner;
+export const passive = (_s: GamePosition, u: Unit) => !u.silenced;
+export const hasWeapon = (u: Unit, k: Kind) => u.equipment.includes(k);
+export const isRunner = (u: Unit) => !u.silenced && anyTrait(u, ['u12', 'u12p']);
+export const liveLandmark = (l?: Landmark): l is Landmark & { dormantSince: undefined } =>
+  !!l && l.hp > 0 && l.dormantSince === undefined;
+export function bannerCount(s: GamePosition, owner: Player): number {
+  return (s.landmarks ?? []).filter(
+    (l) => liveLandmark(l) && l.owner === owner && passive(s, l) && hasTrait(l, 's8'),
+  ).length;
+}
 export const allPieces = (s: GamePosition): Unit[] => [
   ...s.units,
-  ...(s.landmarks ?? []).filter((l) => l.hp > 0 && l.dormantSince === undefined),
+  ...(s.landmarks ?? []).filter(liveLandmark),
 ];
 export const aura = (s: GamePosition, p: Player, kind: Kind) =>
   s.auras?.[p].find((a) => a.kind === kind);
@@ -45,6 +58,11 @@ export const TRAIT_RULES = {
   weaponHealth: { u11: 25, u28: 5, s2: 20, s15: -5 } as Partial<Record<Kind, number>>,
 } as const;
 export const signedAttack = (u: Unit): boolean => anyTrait(u, TRAIT_RULES.signedAttack);
+export const piercing = (u: Unit) => hasWeapon(u, 'u28') || (hasTrait(u, 'slayer') && !u.silenced);
+export const healingAttack = (u: Unit) =>
+  definition(u.kind).attack < 0 ||
+  signedAttack(u) ||
+  (!u.silenced && anyTrait(u, [2, 'u21', 's14']));
 export const canAttackFriend = (u: Unit, target: Unit): boolean =>
   definition(u.kind).attack < 0 ||
   signedAttack(u) ||

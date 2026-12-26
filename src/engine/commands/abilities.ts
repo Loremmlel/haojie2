@@ -11,11 +11,13 @@ import {
   isHookImmune,
   refusesFriendlyAttackBuff,
   weaponHealth,
+  bannerCount,
+  allegiance,
 } from '../core/traits';
-import { bannerCount, installEquipment, validateChosenSummon } from '../setup/shrines';
+import { installEquipment } from '../setup/equipment';
 import { synthesize } from '../setup/synthesis';
 import { eventActor, withEventFacts, type EventAction } from '../core/event-facts';
-import { rerollCommands, summonPool } from '../setup/summoning';
+import { validateChosenSummon, rerollCommands, summonPool, draw } from '../setup/summoning';
 import { COMBAT_RULES, definition } from '../catalog';
 import {
   areaDamage,
@@ -50,14 +52,11 @@ import {
 import {
   actor,
   addEffect,
-  addUnit,
-  allegiance,
   asTarget,
   chooseMode,
   counterChance,
   canCounterSpell,
   canReviveRecord,
-  draw,
   emit,
   ensure,
   findUnit,
@@ -70,6 +69,7 @@ import {
   RuleError,
   template,
 } from '../core/state';
+import { addUnit } from '../setup/deployment';
 import { advanceUnit } from './lifecycle';
 import type { Command, GamePosition, Kind, Player, Point, Source, Unit } from '../types';
 export function chargeAction(s: GamePosition, c: Command) {
