@@ -14,6 +14,7 @@ import {
   expansionAnchors,
   getStats,
   has,
+  inspectCommand,
   parseSession,
   redo,
   undo,
@@ -304,6 +305,57 @@ test('U08–U11：吸血暴击成长、烈焰风暴清理区域、狂怒正伤�
   assert.equal(unit(s11, u11.id).hp, 35);
   s11 = strike(s11, unit(s11, u11.id), unit(s11, b11.id));
   assert.equal(unit(s11, u11.id).hp, 35);
+});
+
+test('敌方小BW先前停在空地，本回合被击退到地标后仍能正常交接回合', () => {
+  let s = createGame(13417, 'shrine');
+  const play = (command: Command) => {
+    s = applyCommand(s, command);
+  };
+  const begin = () => {
+    play({ type: 'summon' });
+    play({ type: 'summon' });
+    play({ type: 'begin' });
+  };
+  const deploy = (kind: Kind, x: number, y: number) => {
+    const selected = s.hands[s.active].find((c) => c.kind === kind);
+    assert.ok(selected);
+    play({ type: 'deploy', cardId: selected.id, x, y });
+  };
+  play({ type: 'choose-shrine', player: 1, shrineKind: 's1' });
+  play({ type: 'choose-shrine', player: 2, shrineKind: 's11' });
+  deploy('s1', 4, 6);
+  play({ type: 'finish-shrine-setup' });
+  play({ type: 'finish-shrine-setup' });
+  begin();
+  deploy('u12p', 6, 5);
+  deploy('u13', 1, 2);
+  const runner = s.units.find((v) => v.kind === 'u12p')!.id;
+  play({ type: 'charge', unitId: runner, mode: 'move' });
+  play({ type: 'end' });
+  begin();
+  deploy('u20', 8, 6);
+  const mage = s.units.find((v) => v.kind === 'u20')!.id;
+  play({ type: 'end' });
+  begin();
+  deploy('u23', 1, 3);
+  deploy('u20', 1, 4);
+  play({ type: 'move', unitId: runner, x: 6, y: 6 });
+  play({ type: 'end' });
+  begin();
+  deploy('u2', 1, 11);
+  play({ type: 'attack', unitId: mage, targetId: runner, direction: 'left' });
+  assert.ok(validState(s));
+  assert.equal(unit(s, runner).x, 4);
+  assert.equal(unit(s, runner).mode, 'move');
+  assert.equal(s.transitUnitId, undefined);
+  rejected(s, { type: 'move', unitId: runner, x: 4, y: 5 });
+  assert.equal(inspectCommand(s, { type: 'end' }).status, 'available');
+  play({ type: 'end' });
+  assert.equal(s.active, 1);
+  assert.equal(s.phase, 'summon');
+  assert.equal(unit(s, runner).mode, 'none');
+  assert.ok(validState(s));
 });
 
 test('U12 / U12p 冲撞：免费弹出、连撞基地、穿行友栈/地标/双基地及穿行者所有权隔离', () => {

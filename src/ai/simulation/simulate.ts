@@ -33,7 +33,8 @@ export function distribution(
     let i = 0;
     attempts++;
     const result = apply(s, c, (cuts) => {
-      if (i < tape.length) return tape[i++];
+      // 概率带只存实际分叉。必定暴击仍会掷骰，但不能取走下一处免疫的分支值。
+      if (i < tape.length && cuts.some((cut) => cut > 0 && cut < 1)) return tape[i++];
       if (fallback) return fallback(cuts);
       const unique = [...new Set(cuts)].sort((a, b) => a - b);
       if (unique.length === 2) return (unique[0] + unique[1]) / 2;
@@ -53,10 +54,10 @@ export function distribution(
         outcomes.push({ state: run(branch.tape), weight: branch.weight });
       } catch (e) {
         if (!(e instanceof Chance)) throw e;
+        const branches = e.cuts.length - 1;
         if (
-          (e.cuts.length > 5 &&
-            !(c.type === 'summon' && limit >= 40 && branch.tape.length === 0)) ||
-          queue.length + outcomes.length + e.cuts.length > limit ||
+          (branches > 4 && !(c.type === 'summon' && limit >= 40 && branch.tape.length === 0)) ||
+          queue.length + outcomes.length + branches > limit ||
           branch.tape.length >= 6
         ) {
           sampled = true;

@@ -1,6 +1,6 @@
 //! 实际回合与个人时钟分别推进。结束效果保留反应队列，清空后才切换玩家。
 use crate::damage::{Source, alive, area_damage, damage, freeze, heal, kill};
-use crate::geometry::{PlacementQuery, Target, all_cells, covers, empty_for, find_target, targets};
+use crate::geometry::{PlacementQuery, Target, all_cells, covers, find_target, targets};
 use crate::model::{Catalog, Failure, Point, State, Unit, ensure, number};
 use crate::preparation::{hand, hand_mut};
 use crate::resolution::{Resolution, faction, reset_unit, template};
@@ -175,12 +175,7 @@ pub fn switch(s: &mut State, catalog: &Catalog, ctx: &mut Resolution) -> Result<
 }
 pub fn prepare_end(s: &State, catalog: &Catalog) -> Result<Vec<crate::model::Card>, Failure> {
     ensure(s.phase == "play", "请先完成召唤并进入行动阶段。")?;
-    for u in &s.units {
-        ensure(
-            !(u.has("u12") || u.has("u12p")) || u.mode != "move" || empty_for(s, u, catalog),
-            "冲撞棋子必须离开棋子、地标或基地占位后才能结束回合。",
-        )?;
-    }
+    // stage_with_transit 已锁定实际穿行者；敌方上回合留下的移动模式不限制当前方。
     let discarded = hand(s)
         .iter()
         .filter(|c| !stored(catalog, &c.kind.key()))

@@ -332,6 +332,23 @@ pub fn perform(
     let p = prepare(s, u, t, o, catalog, None, None)?;
     perform_prepared(s, u, t, o, catalog, ctx, p)
 }
+fn attacker<'a>(s: &'a State, id: &str, ctx: &'a Resolution) -> Option<&'a Unit> {
+    s.unit(id)
+        .or_else(|| ctx.departed_attackers.iter().find(|v| v.id == id))
+}
+fn attacker_mut<'a>(s: &'a mut State, id: &str, ctx: &'a mut Resolution) -> Option<&'a mut Unit> {
+    s.unit_mut(id)
+        .or_else(|| ctx.departed_attackers.iter_mut().find(|v| v.id == id))
+}
+/// TS 持有可变棋子引用。Rust 在可能发生反击、强夺的伤害链后按身份重取。
+fn attacker_after_hit<'a>(s: &State, u: &'a Unit, ctx: &Resolution) -> Cow<'a, Unit> {
+    // 普通单次命中尚无反击，也没有强夺改变能力或装备，直接复用攻击入口。
+    if ctx.retaliations.len() <= 1 && ctx.departed_attackers.is_empty() && !u.has("s5") {
+        return Cow::Borrowed(u);
+    }
+    attacker(s, &u.id, ctx).map_or(Cow::Borrowed(u), |v| Cow::Owned(v.fork()))
+}
+
 // 预检已经算出的属性和路径直接进入同一次结算；连锁攻击仍各自准备。
 fn perform_prepared(
     s: &mut State,
@@ -352,7 +369,13 @@ fn perform_prepared(
     if !o.no_pierce
         && let Some(current) = s.unit_mut(&u.id)
     {
-        // 定炮按整次攻击消耗蓄力，穿透的后续命中沿用入口已验证的资格。
+        // 首击与蓄力按整次攻击记账，包含治疗、处决和免伤。穿透的子命中不单独消费。
+        if current.weapon("u11") {
+            current.weapon_first_used = true;
+        }
+        if !current.silenced && current.has("u2") {
+            consume(current, &Kind::Text("u2".into()), catalog);
+        }
         if !current.silenced && current.has("4") {
             consume(current, &Kind::Number(4), catalog);
         }
@@ -363,7 +386,12 @@ fn perform_prepared(
             consume(current, &k, catalog);
         }
     }
-    if !o.no_pierce && !o.reactive && !u.silenced {
+    if !o.no_pierce && !o.reactive && u.any(&["s3", "s12", "s5"]) {
+        let actor = attacker_after_hit(s, u, ctx);
+        let u = actor.as_ref();
+        if u.silenced {
+            return Ok(());
+        }
         if u.has("s3") {
             let convert = s.random_with(ctx.preview, &[0., 1. / 3., 1.])? < 1.0 / 3.0;
             let victim = s.unit(&t.id).cloned();
@@ -419,9 +447,14 @@ fn resolve(
     ctx: &mut Resolution,
 ) -> Result<(), Failure> {
     if p.can_pierce && !o.no_pierce && p.path.len() > 1 {
+        // 死亡射击各次命中共用一份反应副本，已消耗的处决、策反不能在下一格再次生效。
+        let death_shot = o.reactive && o.unlimited && !alive(s, &u.id);
+        if death_shot {
+            ctx.departed_attackers.push(u.fork());
+        }
         for (victim, prefix) in crate::geometry::piercing_targets(s, u, &p.path, catalog) {
-            if alive(s, &u.id) && (victim.unit.is_none() || alive(s, &victim.id)) {
-                let current = s.unit(&u.id).unwrap().clone();
+            if (death_shot || alive(s, &u.id)) && (victim.unit.is_none() || alive(s, &victim.id)) {
+                let current = attacker(s, &u.id, ctx).unwrap().fork();
                 let victim = active_target(s, &victim);
                 perform(
                     s,
@@ -432,18 +465,13 @@ fn resolve(
                         path: Some(prefix),
                         no_pierce: true,
                         amount: Some(p.attack),
-                        weapon_first: Some(!current.weapon_first_used),
+                        weapon_first: Some(!u.weapon_first_used),
                         ..o.clone()
                     },
                     catalog,
                     ctx,
                 )?;
             }
-        }
-        if u.weapon("u11")
-            && let Some(u) = s.unit_mut(&u.id)
-        {
-            u.weapon_first_used = true;
         }
         return Ok(());
     }
@@ -487,7 +515,7 @@ fn resolve(
             .find(|e| e.kind == "execute" && s.active_effect(e, Some(u)))
             .unwrap()
             .clone();
-        if let Some(u) = s.unit_mut(&u.id)
+        if let Some(u) = attacker_mut(s, &u.id, ctx)
             && let Some(i) = u.effects.iter().position(|e| *e == effect)
         {
             u.effects.remove(i);
@@ -573,12 +601,16 @@ fn resolve(
     ctx.attack_hits
         .push((u.id.clone(), t.id.clone(), attack_loss));
     let mut loss = attack_loss;
-    if u.weapon("s15") && wounded > 0.0 {
+    if wounded > 0.0 && attacker_after_hit(s, u, ctx).weapon("s15") {
         loss += damage(s, t, wounded, &packet, catalog, ctx)?;
     }
     if reflected > 0.0 {
         loss += damage(s, t, reflected, &packet, catalog, ctx)?;
     }
+    // 暴击、吸血率和反射量按命中前确定。武器与命中后技能可能已被这次击杀改变。
+    let initial = u;
+    let mut current = attacker_after_hit(s, initial, ctx);
+    let u = current.as_ref();
     if t.unit.is_some()
         && alive(s, &t.id)
         && u.weapon("s16")
@@ -623,6 +655,7 @@ fn resolve(
                 catalog,
                 ctx,
             )?;
+            current = attacker_after_hit(s, initial, ctx);
         } else {
             if let Some(v) = s.unit_mut(&t.id) {
                 v.effects.push(e);
@@ -638,10 +671,11 @@ fn resolve(
             s,
             t,
             catalog.combat.catapult_mark_damage,
-            &Source::new(u, "status"),
+            &Source::new(&current, "status"),
             catalog,
             ctx,
         )?;
+        current = attacker_after_hit(s, initial, ctx);
         if let Some(e) = s.events[start..]
             .iter_mut()
             .find(|e| e["type"] == "damage" && e["unitId"] == t.id)
@@ -650,6 +684,7 @@ fn resolve(
             e["stage"] = json!("trigger");
         }
     }
+    let u = current.as_ref();
     let drain = lifesteal
         + if u.weapon("u11") && o.weapon_first.unwrap_or(!u.weapon_first_used) {
             1.0
@@ -666,15 +701,10 @@ fn resolve(
                 e["from"] = json!(t.at);
             }
         }
+        // 吸血回满也可能引爆标记，触发新的反击或强夺。
+        current = attacker_after_hit(s, initial, ctx);
     }
-    if let Some(current) = s.unit_mut(&u.id) {
-        if u.weapon("u11") && o.weapon_first.is_none() {
-            current.weapon_first_used = true;
-        }
-        if !u.silenced && u.has("u2") {
-            consume(current, &Kind::Text("u2".into()), catalog);
-        }
-    }
+    let u = current.as_ref();
     if t.unit.is_some() && alive(s, &t.id) && !p.ally {
         let victim = active_target(s, t).unit.unwrap();
         if s.effect(u, "convert") && victim.side() != 0 && !u.has("5") && attack_loss > 0.0 {
@@ -684,7 +714,7 @@ fn resolve(
                 .find(|e| e.kind == "convert" && s.active_effect(e, Some(u)))
                 .unwrap()
                 .clone();
-            if let Some(u) = s.unit_mut(&u.id)
+            if let Some(u) = attacker_mut(s, &u.id, ctx)
                 && let Some(i) = u.effects.iter().position(|e| *e == effect)
             {
                 u.effects.remove(i);
@@ -701,22 +731,8 @@ fn resolve(
             add_effect(s, &t.id, "stun", u.owner, 2.0, None, Some(&u.id), false);
             ctx.emit(s,json!({"type":"skill","to":t.actor(),"owner":u.owner,"action":"silence","stage":"trigger","text":"沉默 · 眩晕"}),None);
         }
-        if u.weapon("u5") && !victim.weapon("u28") && !protected(s, t, &skill, catalog, ctx)? {
-            s.unit_mut(&t.id)
-                .unwrap()
-                .effects
-                .retain(|e| e.kind != "freeze");
-            add_effect(
-                s,
-                &t.id,
-                "freeze",
-                u.owner,
-                4.0,
-                Some(5.0),
-                Some(&u.id),
-                false,
-            );
-            ctx.emit(s,json!({"type":"shield","to":t.actor(),"owner":u.owner,"action":"freeze","stage":"trigger","text":"冰冻 · 无法行动"}),None);
+        if u.weapon("u5") {
+            crate::damage::freeze(s, t, &skill, 0., catalog, ctx)?;
         }
         if (u.weapon("u28") || (!u.silenced && u.has("u6") && !u.weapon("u5")))
             && !protected(s, t, &skill, catalog, ctx)?
@@ -729,13 +745,13 @@ fn resolve(
                 s,
                 &t.id,
                 "burn",
-                u.owner,
+                skill.owner,
                 12.0,
                 Some(5.0),
                 Some(&u.id),
                 false,
             );
-            ctx.emit(s,json!({"type":"skill","to":t.actor(),"owner":u.owner,"action":"burn","stage":"trigger","text":"灼烧"}),None);
+            ctx.emit(s,json!({"type":"skill","to":t.actor(),"owner":skill.owner,"action":"burn","stage":"trigger","text":"灼烧"}),None);
         }
         if !u.silenced && u.has("u20") {
             knockback(s, u, t, &p.path, catalog, ctx)?;
@@ -752,8 +768,7 @@ fn resolve(
             });
         }
     } else if t.unit.as_ref().is_some_and(|v| v.side() != 0) && !p.ally && attack_loss > 0.0 {
-        let effects: Vec<_> = s
-            .unit(&u.id)
+        let effects: Vec<_> = attacker(s, &u.id, ctx)
             .map(|u| {
                 u.effects
                     .iter()
@@ -762,7 +777,7 @@ fn resolve(
                     .collect()
             })
             .unwrap_or_default();
-        if let Some(u) = s.unit_mut(&u.id) {
+        if let Some(u) = attacker_mut(s, &u.id, ctx) {
             u.effects = effects;
         }
     }

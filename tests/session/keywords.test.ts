@@ -88,6 +88,19 @@ test('状态身份不随前一条效果移除而漂移，数值、来源和计�
   assert.match(unitStatus(s, u)[0].detail, /来源已离场/);
 });
 
+test('投石机保留鼓舞记录但界面不显示虚假的攻击加成，减攻仍可查', () => {
+  const s = fixture(),
+    u = add(s, 10, 1, 3, 4);
+  u.effects.push(
+    { type: 'attack', owner: 1, from: 5, until: 7, global: true, amount: 10 },
+    { type: 'attack', owner: 2, from: 5, until: 7, global: true, amount: -15 },
+  );
+  const rows = unitStatus(s, u);
+  assert.match(rows[0].detail, /不生效/);
+  assert.doesNotMatch(rows[0].detail, /生效中|攻击 \+10/);
+  assert.match(rows[1].detail, /攻击 -15/);
+});
+
 test('待生效附魔与同值多层效果各自可查，不生成额外局面数据', () => {
   const s = fixture(),
     u = add(s, 9, 1, 3, 4);

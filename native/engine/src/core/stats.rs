@@ -105,7 +105,7 @@ fn stats_inner(
     }
     actions -= f64::from(mobility.adjacent_enemy);
     attack += mobility.attack_bonus;
-    if !u.any(&["10", "s7"]) && u.side() == u.owner {
+    if !u.refuses_friendly_attack_buff() && u.side() == u.owner {
         let sages = s.units.placement().sages();
         let mut sources = 0usize;
         if !sages.is_empty() {

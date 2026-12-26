@@ -66,6 +66,25 @@ export function completeFixtures(): { name: string; job: Job }[] {
       ]);
     }
   }
+  for (const kind of [10, 's7', 's5'] as const) {
+    const s = fixture(),
+      healer = add(s, 'u21', 1, 4, 6),
+      ally = add(s, kind, 1, 4, 7),
+      enemy = add(s, 26, 2, 4, 8);
+    if (kind === 's5') ally.traits = [10];
+    ally.effects.push({
+      type: 'attack',
+      owner: 1,
+      sourceId: healer.id,
+      from: s.ply,
+      until: s.ply + 2,
+      amount: 10,
+    });
+    push(`ineffective-buff-${kind}`, s, [
+      { type: 'skill', unitId: healer.id, targetId: ally.id },
+      { type: 'attack', unitId: ally.id, targetId: enemy.id },
+    ]);
+  }
   for (const side of [1, 2] as const) {
     const s = fixture(),
       y = side === 1 ? 3 : 11,
@@ -100,6 +119,13 @@ export function completeFixtures(): { name: string; job: Job }[] {
     push('reforge-after-counter', s, [
       { ...cast, sacrificeIds: [healer.id, hut.id] },
       { ...cast, sacrificeIds: [hut.id, healer.id] },
+      { ...cast, sacrificeIds: [hut.id, healer.id], chosenKind: 1 },
+    ]);
+    const selected = structuredClone(s);
+    selected.auras = { 1: [{ kind: 'laoqian' }], 2: [] };
+    push('reforge-choice-before-counter', selected, [
+      { ...cast, mode: 'single', chosenKind: 1 },
+      { ...cast, mode: 'single', chosenKind: 'u1' },
     ]);
   }
   for (const d of CATALOG.filter((d) => d.spell !== undefined)) {

@@ -7,6 +7,85 @@ import type { Job } from './movement';
 /** 攻击分别验证不致死、致死、随机免疫/暴击和排队反应，不把专项样本算作对局。 */
 export function combatFixtures(): { name: string; job: Job }[] {
   const cases: { name: string; job: Job }[] = [];
+  for (const mode of ['plain', 'pierce', 'effects', 'lethal-conversion']) {
+    const state = fixture(),
+      source = add(state, 2, 1, 3, 4);
+    state.units = [];
+    source.hp = 0;
+    if (mode !== 'plain') source.equipment = ['u28'];
+    if (mode === 'effects' || mode === 'lethal-conversion')
+      for (const type of ['execute', 'convert'] as const)
+        source.effects.push({ type, owner: 1, from: 5, until: 6, global: true });
+    state.pending.push({ kind: 'death-shot', source, owner: 1, amount: 20 });
+    add(state, 26, 2, 3, 5);
+    const middle = add(state, 26, 2, 3, 7),
+      rear = add(state, 26, 2, 3, 10);
+    if (mode === 'lethal-conversion') middle.hp = 10;
+    cases.push({
+      name: `death-shot-range-${mode}`,
+      job: { state, probes: [{ type: 'react', targetId: rear.id }] },
+    });
+  }
+  for (const kind of ['u2', 'sage', 'slayer', 9] as const) {
+    const state = fixture(),
+      source = add(state, kind, 1, 3, 4),
+      target = add(state, 26, kind === 'sage' ? 1 : 2, 3, 5);
+    source.hp = 10;
+    source.equipment = ['u11'];
+    if (kind === 'u2') source.charge = source.readyCharge = 3;
+    if (kind === 'slayer') add(state, 26, 2, 3, 6);
+    if (kind === 'u2' || kind === 9)
+      source.effects.push({ type: 'execute', owner: 1, from: 5, until: 6, global: true });
+    cases.push({
+      name: `attack-resource-${kind}`,
+      job: { state, probes: [{ type: 'attack', unitId: source.id, targetId: target.id }] },
+    });
+  }
+  // 命中前的伤害与暴击沿用入口快照，强夺后的装备、次数和攻击后被动取最新状态。
+  for (const kind of ['s3', 's12', 10, 'u2', 26] as const) {
+    const state = fixture(),
+      source = add(state, 's5', 1, 4, 6),
+      victim = add(state, kind, 2, 4, 7);
+    source.hp = 25;
+    victim.hp = 5;
+    if (kind === 26) victim.equipment = ['u11'];
+    const attack: Command = { type: 'attack', unitId: source.id, targetId: victim.id };
+    cases.push({ name: `steal-on-hit-${kind}`, job: { state, probes: [attack] } });
+    if (kind === 's3' || kind === 's12') {
+      const chain = structuredClone(state);
+      chain.units[0].hp = 9;
+      chain.units[0].equipment = ['u28'];
+      const rear = add(chain, 'slayer', 2, 4, 8);
+      cases.push({
+        name: `steal-before-reflection-${kind}`,
+        job: { state: chain, probes: [{ ...attack, targetId: rear.id }] },
+      });
+    }
+  }
+  {
+    const state = fixture(),
+      warrior = add(state, 's5', 2, 4, 7),
+      source = add(state, 'u2', 1, 4, 6);
+    warrior.traits = ['u18'];
+    source.hp = 10;
+    cases.push({
+      name: 'steal-on-retaliation',
+      job: { state, probes: [{ type: 'attack', unitId: source.id, targetId: warrior.id }] },
+    });
+  }
+  // 旧档的个人时钟策反可在反击时生效。已发出的附加效果仍归属于原攻击方。
+  for (const staff of [false, true]) {
+    const state = fixture(),
+      mage = add(state, 'u6', 1, 4, 6),
+      king = add(state, 'u18', 2, 4, 7);
+    if (staff) mage.equipment = ['u5'];
+    mage.effects.push({ type: 'attack', owner: 1, from: 5, until: 7, amount: 20 });
+    king.effects.push({ type: 'convert', owner: 2, from: 4, until: 6 });
+    cases.push({
+      name: `retaliation-convert-${staff ? 'freeze' : 'burn'}`,
+      job: { state, probes: [{ type: 'attack', unitId: mage.id, targetId: king.id }] },
+    });
+  }
   for (const kind of ['3p', 9] as const) {
     const state = fixture(),
       source = add(state, kind, 1, 4, 6);

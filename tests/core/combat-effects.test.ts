@@ -299,6 +299,123 @@ test('18 处决与 22 策反延迟生效：双顺序号令不提前、未用按�
   }
 });
 
+test('U2 处决无论被金身抵挡与否都清空蓄力，穿透齐射保留整次攻击数值', () => {
+  for (const mode of ['execute', 'blocked', 'pierce']) {
+    const s = fixture(),
+      u = add(s, 'u2', 1, 3, 4),
+      first = add(s, 26, 2, 3, 5),
+      rear = add(s, 5, 2, 3, 6);
+    u.charge = u.readyCharge = 3;
+    addEffect(s, u, 'execute', 1, 0, 1, undefined, undefined, true);
+    if (mode === 'blocked') addEffect(s, first, 'immune', 2, 0, 2);
+    if (mode === 'pierce') u.equipment = ['u28'];
+    const n = strike(s, u, mode === 'pierce' ? rear : first);
+    assert.equal(
+      n.units.some((v) => v.id === first.id),
+      mode === 'blocked',
+    );
+    assert.equal(unit(n, rear.id).hp, rear.hp - (mode === 'pierce' ? 60 : 0));
+    assert.equal(unit(n, u.id).charge, 0);
+    assert.equal(unit(n, u.id).readyCharge, 0);
+    assert.equal(unit(n, u.id).operations, 1);
+    assert.equal(u.charge, 3);
+  }
+});
+
+test('弑君首击按完整攻击记账，治疗、处决和免伤均不把吸血留给第二击', () => {
+  for (const mode of ['heal', 'execute', 'immune']) {
+    const s = fixture(),
+      u = add(s, mode === 'heal' ? 'sage' : 9, 1, 3, 4),
+      first = add(s, 26, mode === 'heal' ? 1 : 2, 3, 5),
+      second = add(s, 26, 2, 3, 6);
+    u.hp = 25;
+    first.hp = 10;
+    if (mode === 'execute') addEffect(s, u, 'execute', 1, 0, 1, undefined, undefined, true);
+    if (mode === 'immune') addEffect(s, first, 'immune', 2, 0, 2);
+    const equipped = applyCommand(s, { type: 'equip', cardId: card(s, 'u11'), targetId: u.id });
+    const n = strike(equipped, u, first);
+    assert.equal(unit(n, u.id).weaponFirstUsed, true);
+    assert.equal(unit(n, u.id).hp, 25);
+    const next = strike(n, u, second);
+    assert.ok(unit(next, second.id).hp < second.hp);
+    assert.equal(unit(next, u.id).hp, 25);
+  }
+});
+
+test('弑君覆盖首击的全部穿透命中，反击独立按同一首击规则结算', () => {
+  const s = fixture(),
+    slayer = add(s, 'slayer', 1, 3, 4),
+    front = add(s, 26, 2, 3, 5);
+  add(s, 26, 2, 3, 6);
+  slayer.hp = 1;
+  const armed = applyCommand(s, { type: 'equip', cardId: card(s, 'u11'), targetId: slayer.id });
+  const first = strike(armed, slayer, front);
+  assert.equal(unit(first, slayer.id).hp, 61);
+  assert.equal(unit(strike(first, slayer, front), slayer.id).hp, 91);
+
+  const counter = fixture(),
+    king = add(counter, 'u18', 2, 3, 4),
+    a = add(counter, 26, 1, 3, 5),
+    b = add(counter, 26, 1, 3, 6);
+  king.equipment = ['u11'];
+  king.maxHp += 25;
+  const n = strike(counter, a, king);
+  assert.equal(unit(n, king.id).hp, 50);
+  assert.equal(unit(n, king.id).weaponFirstUsed, true);
+  assert.equal(unit(strike(n, b, king), king.id).hp, 30);
+});
+
+test('奶妈死亡射击无视距离，炎魔之心逐个命中且处决、策反各只消耗一次', () => {
+  for (const mode of ['plain', 'pierce', 'effects']) {
+    let s = fixture();
+    const healer = add(s, 2, 1, 3, 4),
+      ally = add(s, 26, 1, 4, 4),
+      front = add(s, 26, 2, 3, 5),
+      middle = add(s, 26, 2, 3, 7),
+      rear = add(s, 26, 2, 3, 10);
+    if (mode !== 'plain')
+      s = applyCommand(s, { type: 'equip', cardId: card(s, 'u28'), targetId: healer.id });
+    if (mode === 'effects') {
+      for (const kind of [18, 22])
+        s = applyCommand(s, { type: 'cast', cardId: card(s, kind), targetId: healer.id });
+      s = round(s);
+    }
+    const dead = applyCommand(s, {
+      type: 'cast',
+      cardId: card(s, 25),
+      mode: 'double',
+      sacrificeIds: [healer.id, ally.id],
+    });
+    assert.equal(dead.pending[0].kind, 'death-shot');
+    const before = structuredClone(dead);
+    const n = applyCommand(dead, { type: 'react', targetId: rear.id });
+    assert.deepEqual(dead, before);
+    assert.equal(n.pending.length, 0);
+    assert.equal(unit(n, rear.id).hp, 25);
+    assert.equal(unit(n, rear.id).owner, 2);
+    assert.equal(has(n, unit(n, rear.id), 'burn'), mode !== 'plain');
+    if (mode === 'effects') {
+      assert.ok(!n.units.some((u) => u.id === front.id));
+      assert.equal(unit(n, middle.id).owner, 1);
+    } else {
+      assert.equal(unit(n, front.id).hp, mode === 'plain' ? 45 : 25);
+      assert.equal(unit(n, middle.id).owner, 2);
+    }
+    assert.equal(unit(n, middle.id).hp, mode === 'plain' ? 45 : 25);
+    assert.ok(validState(n));
+  }
+
+  const s = fixture(),
+    healer = add(s, 2, 1, 3, 4),
+    rear = add(s, 26, 2, 3, 6);
+  add(s, 'slayer', 2, 3, 5);
+  healer.equipment = ['u28'];
+  healer.hp = 1;
+  const interrupted = strike(s, healer, rear);
+  assert.equal(interrupted.pending[0].kind, 'death-shot');
+  assert.equal(unit(interrupted, rear.id).hp, rear.hp);
+});
+
 test('金身阻挡钩子/沉默/风暴/心灵之火/处决，处决无视多名刀，多名刀按最老来源消费并迁移旧档', () => {
   for (const gold of [false, true]) {
     let s = fixture();

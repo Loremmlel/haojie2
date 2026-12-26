@@ -4,6 +4,7 @@ import {
   hasTrait,
   isLandmark,
   abilityKinds,
+  attackEffectAmount,
   allPieces,
   canDeployKind,
 } from '../../engine/core/traits';
@@ -133,7 +134,7 @@ export function materialValue(s: GameState, u: Unit): number {
         24,
         incoming(s, { ...u, effects: u.effects.filter((v) => v !== e) }) * 0.35,
       );
-    if (e.type === 'attack') value += Math.min(15, e.amount ?? 0) * 0.65 * discount;
+    if (e.type === 'attack') value += Math.min(15, attackEffectAmount(u, e)) * 0.65 * discount;
     if (e.type === 'burn') value -= Math.min(u.hp, 12) * 0.5;
   }
   return Math.max(1, value);

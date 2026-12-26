@@ -53,8 +53,9 @@ pub(crate) fn exact(
                     completed += 1;
                     continue;
                 }
-                if (cuts.len() > 5 && !(c.kind == "summon" && limit >= 40 && tape.is_empty()))
-                    || queue.len() + completed + cuts.len() > limit
+                let branches = cuts.len() - 1;
+                if (branches > 4 && !(c.kind == "summon" && limit >= 40 && tape.is_empty()))
+                    || queue.len() + completed + branches > limit
                     || tape.len() >= 6
                 {
                     if let Some(result) = &mut output {
@@ -127,4 +128,73 @@ pub fn distribution(
     }
     result.outcomes = grouped.into_values().collect();
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::{place_unit, play_state};
+    use serde_json::json;
+
+    #[test]
+    fn certain_critical_keeps_later_immunities_independent() {
+        let (catalog, mut s) = play_state(19);
+        let u = place_unit(&mut s, "u8", 1, 3., 3., "attacker", &catalog);
+        u.kills = 4.;
+        u.hp = 20.;
+        u.equipment.push(crate::model::Kind::Text("u28".into()));
+        place_unit(&mut s, "17p", 2, 3., 4., "front", &catalog);
+        place_unit(&mut s, "17p", 2, 3., 5., "rear", &catalog);
+        let attack = serde_json::from_value(json!({
+            "type":"attack", "unitId":"attacker", "targetId":"rear",
+            "path":[{"x":3,"y":3},{"x":3,"y":4},{"x":3,"y":5}]
+        }))
+        .unwrap();
+        let full = distribution(&s, &attack, 4, None, &catalog).unwrap();
+        assert!(!full.sampled);
+        assert_eq!(full.attempts, 7);
+        let outcomes = |d: &Distribution| {
+            d.outcomes
+                .iter()
+                .map(|o| (o.state.units[1].hp, o.state.units[2].hp, o.weight))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            outcomes(&full),
+            [
+                (25., 25., 0.25),
+                (25., 5., 0.25),
+                (5., 25., 0.25),
+                (5., 5., 0.25)
+            ]
+        );
+        let seed = || crate::canonical::digest(&json!("test")) as u32;
+        let sampled = distribution(&s, &attack, 1, Some((2, &seed)), &catalog).unwrap();
+        assert!(sampled.sampled);
+        assert_eq!(outcomes(&sampled), [(25., 5., 1.)]);
+    }
+
+    #[test]
+    fn exact_limit_counts_intervals_and_discards_partial_outcomes() {
+        let (catalog, mut s) = play_state(19);
+        for x in 1..=6 {
+            let id = format!("u{x}");
+            let u = place_unit(&mut s, "17p", 2, f64::from(x), 8., &id, &catalog);
+            u.effects.push(
+                serde_json::from_value(json!({
+                    "type":"burn","owner":1,"from":5,"until":10,"amount":5
+                }))
+                .unwrap(),
+            );
+        }
+        let end = Command::new("end");
+        let full = distribution(&s, &end, 64, None, &catalog).unwrap();
+        assert!(!full.sampled);
+        assert_eq!(full.attempts, 127);
+        assert_eq!(full.outcomes.len(), 64);
+        assert!(full.outcomes.iter().all(|o| o.weight == 1. / 64.));
+        let limited = distribution(&s, &end, 63, None, &catalog).unwrap();
+        assert!(limited.sampled);
+        assert!(limited.outcomes.is_empty());
+    }
 }

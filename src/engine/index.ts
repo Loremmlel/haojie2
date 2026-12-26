@@ -76,6 +76,7 @@ export { canRerollWith, rerollCommands, summonRerolls, summonPool } from './setu
 export { SHRINE_POOL, FLAG_CELLS } from './catalog';
 export {
   allPieces,
+  attackEffectAmount,
   abilityKinds,
   isLandmark,
   isShrine,

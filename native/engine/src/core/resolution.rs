@@ -30,6 +30,8 @@ pub struct Resolution {
     pub token: usize,
     pub protection: HashMap<String, bool>,
     pub attack_hits: Vec<(String, String, f64)>,
+    // 强夺后离场的棋子和穿透死亡射击的反应快照只在本条命令内保留。
+    pub departed_attackers: Vec<Unit>,
 }
 impl Resolution {
     pub fn presentation_enabled(&self) -> bool {

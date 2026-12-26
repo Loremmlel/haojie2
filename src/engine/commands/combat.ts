@@ -618,9 +618,10 @@ export function performAttack(
     }),
     () => resolveAttack(s, u, t, ctx, prepared),
   );
-  // 每次完整攻击只清空一次蓄力，包括免疫、处决和穿透齐射。
-  // 非法攻击会在到达此处前抛出异常，不会消耗蓄力。
+  // 首击与蓄力按整次攻击记账。治疗、处决、免伤都要结算，穿透的子命中不单独消费。
   if (!options.noPierce) {
+    if (hasWeapon(u, 'u11')) u.weaponFirstUsed = true;
+    if (!u.silenced && hasTrait(u, 'u2')) consumeCharge(u, 'u2');
     if (!u.silenced && hasTrait(u, 4)) consumeCharge(u, 4);
     if (hasTrait(u, 15)) consumeCharge(u, 15);
     const charged = attackChargeKind(u);
@@ -849,17 +850,19 @@ function resolveAttack(
   const { ally, stats, canPierce, path, options } = prepared;
   if (canPierce && !options.noPierce && path.length > 1) {
     const victims = piercingTargets(s, u, path);
+    const weaponFirst = !u.weaponFirstUsed;
+    // 死亡射击从一开始就使用反应快照。普通穿透若中途被反伤击杀，仍停止后续命中。
+    const deathShot = options.reactive && options.unlimited && !alive(s, u);
     for (const { target: victim, path: prefix } of victims)
-      if (alive(s, u) && (!victim.unit || alive(s, victim.unit)))
+      if ((deathShot || alive(s, u)) && (!victim.unit || alive(s, victim.unit)))
         performAttack(s, u, victim, ctx, {
           ...options,
           direction: undefined,
           path: prefix,
           noPierce: true,
           amount: stats.attack,
-          weaponFirst: !u.weaponFirstUsed,
+          weaponFirst,
         });
-    if (hasWeapon(u, 'u11')) u.weaponFirstUsed = true;
     return;
   }
   ctx.retaliations.add(`${u.id}>${t.id}`);
@@ -1016,9 +1019,6 @@ function resolveAttack(
         event.from = { x: t.x, y: t.y };
       }
   }
-  // 首次攻击武器作用于这一整次攻击，不是本回合每次命中。
-  if (hasWeapon(u, 'u11') && options.weaponFirst === undefined) u.weaponFirstUsed = true;
-  if (!u.silenced && hasTrait(u, 'u2')) consumeCharge(u, 'u2');
   const victim = t.unit;
   if (victim && alive(s, victim) && !ally) {
     const conversion = u.effects.find((e) => e.type === 'convert' && activeEffect(s, e, u));

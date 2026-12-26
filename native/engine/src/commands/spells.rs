@@ -3,7 +3,7 @@ use crate::abilities::{target, unit};
 use crate::damage::{Source, area_damage, heal, kill, protected};
 use crate::geometry::{Target, area_targets, base_point, cell_iter, inside};
 use crate::model::{Catalog, Command, Failure, Point, State, Unit, ensure, extra_number};
-use crate::preparation::{card, draw, remove_card};
+use crate::preparation::{card, chosen_slot, draw, remove_card};
 use crate::resolution::{Resolution, add_effect};
 use serde_json::json;
 
@@ -121,6 +121,11 @@ fn prepare(s: &State, c: &Command, catalog: &Catalog) -> Result<Prepared, Failur
                 .all(|v| v.side() == owner && v.hp * 2.0 >= v.max_hp && !v.kind.is("u25")),
             "不可献祭克隆军团，且友方需至少半血。",
         )?;
+    }
+    if k == "25"
+        && let Some(kind) = &c.chosen_kind
+    {
+        chosen_slot(s, kind, s.mode.as_deref() == Some("shrine"), catalog)?;
     }
     Ok(Prepared {
         owner,

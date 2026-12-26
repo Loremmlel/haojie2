@@ -334,6 +334,10 @@ pub fn kill(
             ctx.emit(s,json!({"type":"skill","owner":u.owner,"text":format!("{}返回储存区",catalog.by_kind(k).name)}),None);
         }
     }
+    if u.has("s5") || u.equipment != snap.equipment {
+        // 例如前排强夺先攻后被后排反伤致死，攻击收尾仍须按最后持有的能力掷骰。
+        ctx.departed_attackers.push(u.fork());
+    }
     s.units.retain(|v| v.id != u.id);
     let mut dead = json!({"id":format!("dead{}",s.serial),"kind":u.kind,"owner":u.owner,"ply":s.ply,"revived":false});
     s.serial += 1;

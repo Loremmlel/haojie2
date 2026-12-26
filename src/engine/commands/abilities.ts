@@ -12,7 +12,7 @@ import {
   refusesFriendlyAttackBuff,
   weaponHealth,
 } from '../core/traits';
-import { bannerCount, installEquipment } from '../setup/shrines';
+import { bannerCount, installEquipment, validateChosenSummon } from '../setup/shrines';
 import { synthesize } from '../setup/synthesis';
 import { eventActor, withEventFacts, type EventAction } from '../core/event-facts';
 import { rerollCommands, summonPool } from '../setup/summoning';
@@ -819,6 +819,8 @@ function prepareCast(s: GamePosition, c: Command) {
       '不可献祭克隆军团，且友方需至少半血。',
     );
   }
+  if (card.kind === 25 && c.chosenKind !== undefined)
+    validateChosenSummon(s, owner, c.chosenKind, s.mode === 'shrine');
   return { owner, card, target };
 }
 function spellCounters(s: GamePosition, owner: Player) {

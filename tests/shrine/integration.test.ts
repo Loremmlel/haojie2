@@ -11,6 +11,7 @@ import {
   parseSession,
   unitActions,
   getStats,
+  inspectCommand,
   type Player,
   type Kind,
 } from '../../src/engine';
@@ -163,6 +164,46 @@ test('3.0 Laoqian self-selection also covers rerolls and reforge without crossin
   });
   assert.equal(s.hands[1].at(-1)!.kind, 'u21');
   assert.ok(validState(s));
+});
+
+test('强夺的武器和攻击后被动在本次命中后生效，穿透中反伤离场仍保持随机边界', () => {
+  const s = fixture(),
+    thief = add(s, 's5', 1, 4, 6),
+    first = add(s, 's12', 2, 4, 7);
+  thief.hp = 25;
+  first.hp = 5;
+  first.equipment = ['u11'];
+  const attack = { type: 'attack', unitId: thief.id, targetId: first.id } as const;
+  assert.equal(inspectCommand(s, attack).status, 'uncertain');
+  const stolen = unit(
+    applyCommand(s, attack, () => 0),
+    thief.id,
+  );
+  assert.equal(stolen.hp, 30);
+  assert.equal(stolen.weaponFirstUsed, true);
+  assert.equal(stolen.extraOperations, 1);
+
+  thief.equipment = ['u28'];
+  thief.hp = 9;
+  first.equipment = [];
+  const rear = add(s, 'slayer', 2, 4, 8);
+  const command = { ...attack, targetId: rear.id };
+  const before = structuredClone(s);
+  let rolls = 0;
+  const after = applyCommand(s, command, () => {
+    rolls++;
+    return 0;
+  });
+  assert.equal(rolls, 1);
+  assert.deepEqual(
+    after.units.map((u) => u.id),
+    [rear.id],
+  );
+  assert.equal(
+    after.events.some((event) => event.text?.includes('先攻')),
+    false,
+  );
+  assert.deepEqual(s, before);
 });
 
 test('3.0 inherited fractional movement has a selectable charge, not an unpayable movement lock', () => {

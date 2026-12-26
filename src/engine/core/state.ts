@@ -7,6 +7,7 @@ import {
   signedAttack,
   chargeFor,
   attackChargeKind,
+  attackEffectAmount,
   refusesFriendlyAttackBuff,
 } from './traits';
 import {
@@ -305,7 +306,7 @@ export function getStats(s: GamePosition, u: Unit): Stats {
   }
   attack += u.effects
     .filter((e) => e.type === 'attack' && activeEffect(s, e, u))
-    .reduce((a, e) => a + (e.amount ?? 0), 0);
+    .reduce((a, e) => a + attackEffectAmount(u, e), 0);
   attack += attackAuraSources(s, u).length * COMBAT_RULES.sageAuraAttack;
   if (!refusesFriendlyAttackBuff(u) && allegiance(s, u) === u.owner)
     attack += bannerCount(s, u.owner) * 10;

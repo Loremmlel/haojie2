@@ -85,7 +85,7 @@ pub fn mobility(s: &State, u: &Unit, catalog: &Catalog) -> Mobility {
                 crate::model::EffectKind::Freeze => frozen = true,
                 crate::model::EffectKind::Stun => stunned = true,
                 crate::model::EffectKind::InnerFire => inner_fire = true,
-                crate::model::EffectKind::Attack => attack_bonus += e.amount.unwrap_or(0.),
+                crate::model::EffectKind::Attack => attack_bonus += u.attack_effect_amount(e),
                 _ => {}
             }
         }

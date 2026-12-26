@@ -9,6 +9,7 @@ import {
   canPlace,
   asTarget,
   commandError,
+  inspectCommand,
   unitActions,
   createSession,
   parseSession,
@@ -19,6 +20,7 @@ import {
   type Player,
 } from '../../src/engine';
 import { addUnit, addEffect, resetUnit } from '../../src/engine/core/state';
+import { materialValue } from '../../src/ai/evaluation/evaluate';
 import { damage, heal, kill, resolution } from '../../src/engine/commands/combat';
 import {
   captureClockFrame,
@@ -304,11 +306,35 @@ test('3.0 YYF and normal10 reject weapons and allied unit attack buffs in every 
     const s = fixture(),
       u = add(s, kind, 1, 3, 4),
       booster = add(s, 6, 1, 3, 5),
+      healer = add(s, 'u21', 1, 4, 4),
+      other = add(s, 26, 1, 4, 5),
       id = card(s, 's2');
     assert.ok(commandError(s, { type: 'equip', cardId: id, targetId: u.id }));
     const n = applyCommand(s, { type: 'skill', unitId: booster.id });
-    assert.equal(getStats(n, unit(n, u.id)).attack, definition(kind).attack);
+    const buff = { type: 'skill', unitId: healer.id } as const;
+    const target = { ...buff, targetId: u.id };
+    assert.equal(inspectCommand(n, target).status, 'available');
+    const applied = applyCommand(n, target);
+    assert.equal(materialValue(applied, unit(applied, u.id)), materialValue(n, unit(n, u.id)));
+    const next = round(applied);
+    assert.equal(getStats(next, unit(next, u.id)).attack, definition(kind).attack);
+    assert.equal(getStats(next, unit(next, other.id)).attack, definition(26).attack + 10);
+    const stacked = round(applyCommand(n, { ...buff, targetId: other.id }));
+    assert.equal(getStats(stacked, unit(stacked, other.id)).attack, definition(26).attack + 20);
   }
+});
+
+test('强夺继承攻击增益禁手后，已有友方强化失效，手杖减攻和心灵之火仍生效', () => {
+  const s = fixture(),
+    u = add(s, 's5', 1, 3, 4),
+    source = add(s, 'u21', 1, 3, 5);
+  addEffect(s, u, 'attack', 1, 0, 2, 10, source.id);
+  addEffect(s, u, 'attack', 2, 0, 2, -15, 'staff', true);
+  assert.equal(getStats(s, u).attack, 15);
+  u.traits = [10];
+  assert.equal(getStats(s, u).attack, 5);
+  addEffect(s, u, 'inner-fire', 1, 0, 2);
+  assert.equal(getStats(s, u).attack, u.hp);
 });
 
 test('3.0 Jade suicide uses selected ordinal and 5-point ceiling, gives no suicide head', () => {

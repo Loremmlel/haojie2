@@ -25,6 +25,26 @@ export function fixtures(): { name: string; job: Job }[] {
   const cases: { name: string; job: Job }[] = [];
   const push = (name: string, state: GameState, u: Unit) =>
     cases.push({ name, job: { state, probes: moveProbes(u.id) } });
+  for (const owner of [1, 2] as const) {
+    const state = fixture(),
+      land = add(state, 's1', 2, 4, 6);
+    state.landmarks = [land];
+    state.units = [];
+    const runner = add(state, 'u12p', owner, 4, 6);
+    runner.mode = 'move';
+    runner.moves = 4;
+    cases.push({
+      name: `rush-end-landmark-${owner}`,
+      job: {
+        state,
+        probes: [
+          { type: 'end' },
+          { type: 'finish-mode', unitId: runner.id },
+          { type: 'move', unitId: runner.id, x: 4, y: 5 },
+        ],
+      },
+    });
+  }
   for (const moves of [1, 2]) {
     const s = fixture(),
       u = add(s, 'u12p', 1, 4, 6),

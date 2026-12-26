@@ -1,6 +1,5 @@
 import { own } from '../runtime/position';
-import { emptyFor } from './movement';
-import { allPieces, hasTrait } from '../core/traits';
+import { allPieces } from '../core/traits';
 import { captureClockFrame, endShrines, rebuildLandmarks, syncBanners } from '../setup/shrines';
 import { availableSyntheses } from '../setup/synthesis';
 import { firelordStrike } from './firelord';
@@ -132,11 +131,7 @@ export function beginTurn(s: GamePosition, ctx: Resolution) {
 }
 export function prepareEndTurn(s: GamePosition) {
   ensure(s.phase === 'play', '请先完成召唤并进入行动阶段。');
-  for (const u of s.units)
-    ensure(
-      (!hasTrait(u, 'u12p') && !hasTrait(u, 'u12')) || u.mode !== 'move' || emptyFor(s, u),
-      '冲撞棋子必须离开棋子、地标或基地占位后才能结束回合。',
-    );
+  // prepareTransition 已锁定实际穿行者；敌方上回合留下的移动模式不限制当前方。
   const discarded = s.hands[s.active].filter((c) => !isStored(definition(c.kind)));
   for (const c of discarded) {
     const ghost = template(c.kind, s.active, s.turns[s.active], { x: 1, y: 1 });

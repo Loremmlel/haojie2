@@ -64,6 +64,65 @@ test('公开观察白名单剥离 RNG/seed/log 与未知字段，搜索不修改
   assert.deepEqual(imm, before);
 });
 
+test('必定暴击不占用后续免疫的分支，正式掷骰与超限抽样仍保留原随机槽位', () => {
+  const s = fixture(),
+    u = add(s, 'u8', 1, 3, 3);
+  u.kills = 4;
+  u.equipment = ['u28'];
+  u.hp = 20;
+  add(s, '17p', 2, 3, 4);
+  const rear = add(s, '17p', 2, 3, 5);
+  const attack = {
+    type: 'attack' as const,
+    unitId: u.id,
+    targetId: rear.id,
+    path: s.units.map(({ x, y }) => ({ x, y })),
+  };
+  const draws: number[][] = [];
+  applyCommand(s, attack, (cuts) => {
+    draws.push([...cuts]);
+    return 0.75;
+  });
+  assert.deepEqual(draws, [
+    [0, 1, 1],
+    [0, 0.5, 1],
+    [0, 1, 1],
+    [0, 0.5, 1],
+  ]);
+  const exact = distribution(s, attack, 4);
+  assert.equal(exact.sampled, false);
+  assert.equal(exact.attempts, 7);
+  assert.deepEqual(
+    exact.outcomes.map(({ state, weight }) => [state.units[1].hp, state.units[2].hp, weight]),
+    [
+      [25, 25, 0.25],
+      [25, 5, 0.25],
+      [5, 25, 0.25],
+      [5, 5, 0.25],
+    ],
+  );
+  const sampled = distribution(s, attack, 1, 2, 0, 'test');
+  assert.equal(sampled.sampled, true);
+  assert.deepEqual(
+    sampled.outcomes.map(({ state, weight }) => [state.units[1].hp, state.units[2].hp, weight]),
+    [[25, 5, 1]],
+  );
+});
+
+test('六次独立免疫恰好落在64叶预算内，超出时不提交部分精确分布', () => {
+  const s = fixture();
+  for (let x = 1; x <= 6; x++)
+    add(s, '17p', 2, x, 8).effects.push({ type: 'burn', owner: 1, from: 5, until: 10, amount: 5 });
+  const full = distribution(s, { type: 'end' }, 64, 0);
+  assert.equal(full.sampled, false);
+  assert.equal(full.attempts, 127);
+  assert.equal(full.outcomes.length, 64);
+  assert.ok(full.outcomes.every((out) => out.weight === 1 / 64));
+  const limited = distribution(s, { type: 'end' }, 63, 0);
+  assert.equal(limited.sampled, true);
+  assert.deepEqual(limited.outcomes, []);
+});
+
 test('概率展开精确枚举暴击、反伤、独立虚拟召唤采样，并与规则攻击轮廓一致', () => {
   const s = fixture(),
     a = add(s, 1, 1, 3, 4),

@@ -283,9 +283,21 @@ export const canChooseSummon = (s: GamePosition, p: Player = s.active) => {
   const a = aura(s, p, 'laoqian');
   return !!a && a.usedPly !== s.ply;
 };
-export function consumeChosenSummon(s: GamePosition, owner: Player, kind: Kind, ultimate: boolean) {
+/** 重铸反制、老千K掷骰前也须验证自选资格，只有实际抽取才占用光环。 */
+export function validateChosenSummon(
+  s: GamePosition,
+  owner: Player,
+  kind: Kind,
+  ultimate: boolean,
+) {
   ensure(canChooseSummon(s, owner), '本回合牢千K自选召唤已使用，或尚未获得光环。');
-  ensure(selectableSummons(ultimate).includes(kind), '自选结果必须属于本次召唤的来源池。');
+  ensure(
+    (ultimate ? ULTIMATE_POOL : SUMMON_POOL).includes(kind),
+    '自选结果必须属于本次召唤的来源池。',
+  );
+}
+export function consumeChosenSummon(s: GamePosition, owner: Player, kind: Kind, ultimate: boolean) {
+  validateChosenSummon(s, owner, kind, ultimate);
   own(s, 'auras');
   aura(s, owner, 'laoqian')!.usedPly = s.ply;
 }
@@ -308,6 +320,7 @@ export function summon(s: GamePosition, c: Command) {
   const { shrine, ultimate } = prepareSummon(s, c);
   if (!shrine && ultimate) s.heads[s.active] -= 2;
   if (shrine && (s.regularSummons ?? 0) === 2 && hasAura(s, s.active, 's13')) {
+    if (c.chosenKind !== undefined) validateChosenSummon(s, s.active, c.chosenKind, true);
     const count = random(s, [0, 1 / 3, 1]) < 1 / 3 ? 4 : 3;
     const groups: Card[][] = [];
     for (let i = 0; i < count; i++)

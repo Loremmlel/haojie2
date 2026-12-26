@@ -41,14 +41,18 @@ pub fn pay(s: &mut State, cost: f64, message: &'static str) -> Result<(), Failur
     *heads -= cost;
     Ok(())
 }
-fn chosen(s: &mut State, k: &Kind, ultimate: bool, catalog: &Catalog) -> Result<(), Failure> {
-    let ply = s.ply;
-    let aura = s
-        .auras
-        .as_mut()
-        .and_then(|a| a[s.active].iter_mut().find(|v| v.kind.is("laoqian")));
-    let aura = aura
-        .filter(|a| a.used_ply != Some(ply))
+/// 重铸反制、老千K掷骰前只验证资格，实际抽牌时再按光环位置记账。
+pub(super) fn chosen_slot(
+    s: &State,
+    k: &Kind,
+    ultimate: bool,
+    catalog: &Catalog,
+) -> Result<usize, Failure> {
+    let auras = s.auras(s.active);
+    let slot = auras
+        .iter()
+        .position(|a| a.kind.is("laoqian"))
+        .filter(|&i| auras[i].used_ply != Some(s.ply))
         .ok_or(Failure::Invalid(
             "本回合牢千K自选召唤已使用，或尚未获得光环。",
         ))?;
@@ -56,8 +60,7 @@ fn chosen(s: &mut State, k: &Kind, ultimate: bool, catalog: &Catalog) -> Result<
         catalog.pools[if ultimate { "ultimate" } else { "normal" }].contains(k),
         "自选结果必须属于本次召唤的来源池。",
     )?;
-    aura.used_ply = Some(ply).into();
-    Ok(())
+    Ok(slot)
 }
 /// 每次完整抽取含派生变体和克隆整批；预检在第一次真正需要随机数时停止。
 pub fn draw(
@@ -68,7 +71,8 @@ pub fn draw(
     ctx: &mut Resolution,
 ) -> Result<Vec<Card>, Failure> {
     if let Some(k) = selected {
-        chosen(s, k, ultimate, catalog)?;
+        let slot = chosen_slot(s, k, ultimate, catalog)?;
+        s.auras_mut(s.active)[slot].used_ply = Some(s.ply).into();
     }
     let pool = &catalog.pools[if ultimate { "ultimate" } else { "normal" }];
     let mut k = if let Some(k) = selected {
@@ -169,6 +173,9 @@ fn summon_prepared(
     ultimate: bool,
 ) -> Result<(), Failure> {
     if shrine && *s.regular_summons == Some(2.0) && s.aura(s.active, "s13") {
+        if let Some(k) = &c.chosen_kind {
+            chosen_slot(s, k, true, catalog)?;
+        }
         let count = if s.random_with(ctx.preview, &[0., 1. / 3., 1.])? < 1.0 / 3.0 {
             4
         } else {

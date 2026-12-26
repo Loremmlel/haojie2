@@ -1,6 +1,6 @@
 /** 共用身份与各能力独立资源，不包含界面策略或可变全局状态。 */
 import { definition } from '../catalog';
-import type { AbilityCharge, GamePosition, Kind, Player, Unit } from '../types';
+import type { AbilityCharge, Effect, GamePosition, Kind, Player, Unit } from '../types';
 
 export const abilityKinds = (u: Unit): Kind[] => [...new Set([u.kind, ...(u.traits ?? [])])];
 // 首个匹配的纯图鉴查询不需要构造去重列表；保留本体优先和继承顺序。
@@ -56,6 +56,11 @@ export const isHookImmune = (u: Unit): boolean => anyTrait(u, TRAIT_RULES.hookIm
 // 原生装备限制在沉默后保留；继承的装备限制按能力规则生效。
 export const refusesWeapons = (u: Unit): boolean => anyTrait(u, [10, 's7']);
 export const refusesFriendlyAttackBuff = (u: Unit): boolean => anyTrait(u, [10, 's7']);
+/** 按当前特性判断鼓舞，兼容旧效果和施放后才强夺禁手的棋子。减攻仍生效。 */
+export function attackEffectAmount(u: Unit, effect: Effect): number {
+  const amount = effect.amount ?? 0;
+  return amount > 0 && effect.owner === u.owner && refusesFriendlyAttackBuff(u) ? 0 : amount;
+}
 export const weaponHealth = (kind: Kind): number => TRAIT_RULES.weaponHealth[kind] ?? 0;
 
 export function chargeFor(u: Unit, kind: Kind): AbilityCharge {

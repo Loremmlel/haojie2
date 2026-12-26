@@ -12,6 +12,7 @@ import {
   definition,
   dispatch,
   getStats,
+  inspectCommand,
   isLegal,
   parseSession,
   redo,
@@ -23,6 +24,43 @@ import {
 } from '../../src/engine';
 import { addEffect } from '../../src/engine/core/state';
 import { add, card, fixture, round, unit } from '../helpers';
+
+test('重铸和老千K候选必须在反制、献祭与首次随机前校验牢千K自选资格', () => {
+  const s = fixture(),
+    cardId = card(s, 25),
+    a = add(s, 1, 1, 3, 4),
+    b = add(s, 20, 1, 3, 5);
+  add(s, 'u3', 2, 7, 6);
+  const cast: Command = { type: 'cast', cardId, chosenKind: 1 };
+  const checkInvalid = (command: Command) => {
+    const snapshot = structuredClone(s);
+    const inspection = inspectCommand(s, command);
+    assert.equal(inspection.status, 'invalid');
+    assert.match(inspection.message, /牢千K|来源池/);
+    assert.throws(
+      () => applyCommand(s, command, () => assert.fail('非法自选不应请求随机数')),
+      /牢千K|来源池/,
+    );
+    assert.deepEqual(s, snapshot);
+  };
+  checkInvalid(cast);
+  s.auras = { 1: [{ kind: 'laoqian' }], 2: [] };
+  checkInvalid({ ...cast, chosenKind: 'u1', mode: 'double', sacrificeIds: [a.id, b.id] });
+  assert.equal(inspectCommand(s, cast).status, 'uncertain');
+  const countered = applyCommand(s, cast, () => 0);
+  assert.equal(countered.auras![1][0].usedPly, undefined);
+  assert.equal(countered.hands[1].length, 0);
+  const success = applyCommand(s, cast, () => 0.5);
+  assert.equal(success.auras![1][0].usedPly, s.ply);
+  assert.equal(success.hands[1][0].kind, 1);
+  s.auras[1][0].usedPly = s.ply;
+  checkInvalid(cast);
+  s.mode = 'shrine';
+  s.phase = 'summon';
+  s.regularSummons = s.summonSlots = 2;
+  s.auras[1] = [{ kind: 's13' }, { kind: 'laoqian' }];
+  checkInvalid({ type: 'summon', chosenKind: 1 });
+});
 
 function fusionFixture(recipeId: string) {
   const s = fixture();

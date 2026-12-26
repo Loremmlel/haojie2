@@ -23,7 +23,8 @@ pub fn supplied(boundaries: &[f64]) -> Option<Result<f64, Failure>> {
     SOURCE.with(|slot| {
         let mut slot = slot.borrow_mut();
         let source = slot.as_mut()?;
-        if source.offset < source.tape.len() {
+        // 概率带只存实际分叉。必定暴击仍计入掷骰，不能取走下一处免疫的分支值。
+        if source.offset < source.tape.len() && boundaries.iter().any(|&cut| cut > 0. && cut < 1.) {
             let n = source.tape[source.offset];
             source.offset += 1;
             return Some(Ok(n));

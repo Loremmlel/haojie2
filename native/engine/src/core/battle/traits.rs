@@ -1,6 +1,23 @@
-//! 普通装备和神龛强夺共用的装备安装结算。
-use crate::model::{Kind, Unit};
+//! 普通装备、神龛强夺和攻击增益共用的能力查询与结算。
+use crate::model::{Effect, Kind, Unit};
 use serde_json::{Value, json};
+
+impl Unit {
+    pub(crate) fn refuses_friendly_attack_buff(&self) -> bool {
+        self.any(&["10", "s7"])
+    }
+
+    /// 保留鼓舞记录，按当前特性计算实际加成；强夺获得禁手后仍可受到减攻。
+    pub(crate) fn attack_effect_amount(&self, effect: &Effect) -> f64 {
+        let amount = effect.amount.unwrap_or(0.);
+        if amount > 0. && effect.owner == self.owner && self.refuses_friendly_attack_buff() {
+            0.
+        } else {
+            amount
+        }
+    }
+}
+
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TraitRules {

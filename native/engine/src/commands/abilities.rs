@@ -592,7 +592,7 @@ fn resolve_skill(
         "6" => {
             for v in s.units.clone() {
                 if v.side() == u.owner
-                    && !v.any(&["10", "s7"])
+                    && !v.refuses_friendly_attack_buff()
                     && attack_path(s, &u, &Target::from(&v), range, None, false).is_some()
                 {
                     delayed_attack(s, &v, u.owner, &u.id);

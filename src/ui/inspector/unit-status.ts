@@ -6,6 +6,7 @@ import {
   attackAuraSources,
   COMBAT_RULES,
   asTarget,
+  attackEffectAmount,
   attackPath,
   cells,
   definition,
@@ -51,7 +52,8 @@ export function unitStatus(s: GamePosition, u: Unit): StatusEntry[] {
     ]);
     const occurrence = effectOccurrences.get(identity) ?? 0;
     effectOccurrences.set(identity, occurrence + 1);
-    const pending = !activeEffect(s, e, u);
+    const blocked = e.type === 'attack' && attackEffectAmount(u, e) !== (e.amount ?? 0);
+    const pending = !blocked && !activeEffect(s, e, u);
     const timing = pending
       ? e.global && (e.type === 'execute' || e.type === 'convert')
         ? '下个己方回合生效；冲锋号令不能提前'
@@ -85,7 +87,10 @@ export function unitStatus(s: GamePosition, u: Unit): StatusEntry[] {
             : keywordDefinition(effectKeyword(e)).name,
       keywords: [effectKeyword(e)],
       pending,
-      detail: [timing, rule, `来源：${sourceLabel(e.sourceId)}`].join(' · '),
+      detail: [
+        ...(blocked ? ['友方单位的攻击增益不生效'] : [timing, rule]),
+        `来源：${sourceLabel(e.sourceId)}`,
+      ].join(' · '),
     });
   }
   for (const source of attackAuraSources(s, u))

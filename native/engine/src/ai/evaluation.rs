@@ -152,7 +152,7 @@ fn material_value(s: &State, u: &Unit, c: &Catalog) -> f64 {
             value += (threats::incoming(s, &bare, false, c) * 0.35).min(24.);
         }
         if e.kind == "attack" {
-            value += e.amount.unwrap_or(0.).min(15.) * 0.65 * discount;
+            value += u.attack_effect_amount(e).min(15.) * 0.65 * discount;
         }
         if e.kind == "burn" {
             value -= u.hp.min(12.) * 0.5;
