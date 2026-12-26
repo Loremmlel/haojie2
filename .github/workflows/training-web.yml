@@ -8,6 +8,7 @@ on:
       - 'training/haojie/runtime/config.py'
       - 'training/haojie/runtime/evaluation.py'
       - 'training/haojie/runtime/memory_guard.py'
+      - 'training/haojie/runtime/profile_log.py'
       - 'training/haojie/__main__.py'
       - 'training/requirements.txt'
       - 'training/tests/test_web.py'
