@@ -2,7 +2,6 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from itertools import islice
-import json
 import os
 from pathlib import Path
 import shutil
@@ -12,19 +11,13 @@ import threading
 import psutil
 
 from .config import Config, SEARCH_VERSION
+from .status import parse_status
 
 SCHEDULED_OPPONENTS = ("easy", "medium", "hard")
 
 
 def _read_object(path):
-    value = json.loads(path.read_text(encoding="utf-8"), parse_constant=_nonfinite)
-    if not isinstance(value, dict):
-        raise ValueError(f"{path.name} 应为对象")
-    return value
-
-
-def _nonfinite(value):
-    raise ValueError(f"评测数据含非有限值 {value}")
+    return parse_status(path.read_text(encoding="utf-8"))
 
 
 def _last_index(root, previous):
@@ -73,8 +66,7 @@ def _current_round(root):
     if status.get("completed") and "results" not in status and name:
         # 账本先刷盘，随后才发布完成行数。不要读取并发写入中的下一行。
         with (root / name / "results.jsonl").open(encoding="utf-8") as stream:
-            status["results"] = [json.loads(line, parse_constant=_nonfinite)
-                                 for line in islice(stream, status["completed"])]
+            status["results"] = [parse_status(line) for line in islice(stream, status["completed"])]
         if len(status["results"]) != status["completed"]:
             raise ValueError("账本行数少于已完成局数")
     return status
@@ -128,7 +120,7 @@ def new_round_directory(root):
 def round_results(directory):
     path = directory / "results.jsonl"
     return (
-        [json.loads(line, parse_constant=_nonfinite) for line in path.read_text(encoding="utf-8").splitlines()]
+        [parse_status(line) for line in path.read_text(encoding="utf-8").splitlines()]
         if path.exists()
         else []
     )

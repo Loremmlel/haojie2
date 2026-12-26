@@ -75,6 +75,32 @@ class PipelineTests(unittest.TestCase):
     config = Config(workers=1, games_per_worker=1, simulations=4, depth=2, slow_search_fraction=1)
     game = dict(id=0, seed=713, learner=1, opponent="self", ply_limit=200)
 
+    def test_stop_control_is_consumed_by_the_writer_even_if_marker_fails(self):
+        from queue import SimpleQueue
+        from training.haojie.runtime.pipeline import Coordinator
+
+        with tempfile.TemporaryDirectory() as folder:
+            coordinator = Coordinator.__new__(Coordinator)
+            coordinator.trainer = SimpleNamespace(
+                directory=Path(folder), stop_requested=False,
+                control_input=io.StringIO('{"action":"stop"}\n{"action":"stop"}\n'),
+            )
+            coordinator.hot = SimpleQueue()
+            coordinator.read_controls()
+            marker = Path(folder) / "STOP"
+            self.assertFalse(marker.exists())
+            coordinator.apply_controls()
+            self.assertTrue(marker.exists() and coordinator.trainer.stop_requested)
+            coordinator.trainer.stop_requested = False
+            with patch.object(Path, "touch", side_effect=PermissionError("denied")), patch(
+                "sys.stdout", new_callable=io.StringIO
+            ) as output:
+                coordinator.apply_controls()
+            self.assertTrue(coordinator.trainer.stop_requested)
+            failure = json.loads(output.getvalue())
+            self.assertEqual(failure["event"], "stop_error")
+            self.assertIn("denied", failure["message"])
+
     def test_environment_requires_the_reported_tensor_length(self):
         with Environment(713) as env:
             count = env.call("encode")["floats"]

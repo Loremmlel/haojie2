@@ -288,6 +288,15 @@ class Coordinator:
             changes = self.hot.get_nowait()
         except Empty:
             return
+        if changes == {"action": "stop"}:
+            # 只有持目录锁的当前训练进程可写停止标记。磁盘异常仍应排空并尝试正常保存。
+            self.trainer.stop_requested = True
+            try:
+                (self.trainer.directory / "STOP").touch()
+            except OSError as error:
+                message = f"STOP 写入失败，已取消参数重启：{error}"
+                print(json.dumps(dict(event="stop_error", message=message)), flush=True)
+            return
         try:
             if not isinstance(changes, dict) or set(changes) - HOT_FIELDS:
                 raise ValueError("仅能在线修改标记为热调的参数")

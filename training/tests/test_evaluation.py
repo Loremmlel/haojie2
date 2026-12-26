@@ -739,6 +739,12 @@ class EvaluationTests(unittest.TestCase):
             (job / "results.jsonl").write_text('{"seed":71}\n{"seed":', encoding="utf-8")
             status = read_evaluation(directory, "history-evaluations")
             self.assertEqual(status["results"], [{"seed": 71}])
+            # 解析异常只降级评测面板，不能让整个控制台无法输出严格 JSON。
+            for invalid in ("NaN", "Infinity", "1e999"):
+                (job / "results.jsonl").write_text('{"seconds":' + invalid + '}\n', encoding="utf-8")
+                status = read_evaluation(directory, "history-evaluations")
+                self.assertEqual(status["state"], "failed")
+                json.dumps(status, allow_nan=False)
 
     def test_async_snapshot_no_overlap_and_failure_isolation(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -4,6 +4,7 @@ from dataclasses import asdict
 import io
 import json
 import os
+from pathlib import Path
 from unittest.mock import Mock, patch
 import tempfile
 import threading
@@ -32,12 +33,173 @@ class WebTests(unittest.TestCase):
             # 模拟加载中关闭服务。子进程未取得锁时，目录可能仍属于另一位写者。
             control.close()
             self.assertFalse(stop.exists())
+            process.stdin.write.assert_not_called()
             with self.assertRaisesRegex(ValueError, "关闭"):
                 control.control("start", "late", revision=control.revision, session=control.session)
             process.stdout = io.StringIO(json.dumps(dict(event="writer_ready", pid=123)))
             process.wait.return_value = 0
             control._read(process)
-            self.assertTrue(stop.exists())
+            self.assertFalse(stop.exists())
+            process.stdin.write.assert_called_once_with(json.dumps({"action": "stop"}) + "\n")
+
+    def test_controls_only_target_the_original_child_and_failed_delivery_cannot_restart(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(Controller, "_sample_loop"):
+            control = Controller(folder)
+            self.addCleanup(control.close)
+            control.name, control.state = "run", "running"
+            path = control.directory(control.name)
+            path.mkdir()
+            child = control.process = Mock(stdout=io.StringIO())
+            child.poll.return_value = None
+            child.stdin.flush.side_effect = BrokenPipeError("closed")
+            child.wait.return_value = 0
+            args = dict(config={"batch": 64}, revision=0, session=control.session)
+            with self.assertRaises((ValueError, OSError)):
+                control.control("apply", **args)
+            self.assertIsNone(control.restart)
+            self.assertEqual((control.state, control.revision), ("running", 0))
+            with self.assertRaises(BrokenPipeError):
+                control.control("stop", revision=0, session=control.session)
+            self.assertEqual((control.state, control.revision), ("running", 0))
+            # 子进程退出到读线程完成收尾之间，目录可能已有新写者。
+            child.poll.return_value = 0
+            with self.assertRaisesRegex(ValueError, "退出"):
+                control.control("apply", **args)
+            control.control("stop", revision=0, session=control.session)
+            self.assertEqual(control.state, "stopping")
+            self.assertFalse((path / "STOP").exists())
+            self.assertEqual(child.stdin.write.call_count, 2)
+            with patch.object(control, "_launch") as launch:
+                control._read(child)
+                launch.assert_not_called()
+
+    def test_late_configured_ack_during_close_does_not_reopen_controls(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(Controller, "_sample_loop"):
+            control = Controller(folder)
+            control.trainer_pid = 123
+            control.state = "updating"
+            child = control.process = Mock()
+            child.poll.return_value = None
+            child.wait.return_value = 0
+            control.close()
+            self.assertEqual(control.state, "stopping")
+
+            def replies():
+                yield json.dumps(dict(event="configured", config=dict(defaults(), temperature=.75)))
+                self.assertEqual(control.state, "stopping")
+
+            child.stdout = replies()
+            control._read(child)
+            self.assertEqual(control.config["temperature"], .75)
+            self.assertEqual(control.state, "saved")
+            child.stdin.write.assert_called_once()
+
+    def test_failed_stop_marker_or_failed_restart_returns_control(self):
+        for event in (None, {"event": "stop_error", "message": "STOP 无法写入"}):
+            with self.subTest(event=event), tempfile.TemporaryDirectory() as folder, patch.object(
+                Controller, "_sample_loop"
+            ):
+                control = Controller(folder)
+                control.name, control.state = "run", "running"
+                path = control.directory(control.name)
+                path.mkdir()
+                (path / "checkpoint.pt").touch()
+                child = control.process = Mock(stdout=io.StringIO(json.dumps(event) if event else ""))
+                child.poll.return_value = None
+                child.wait.return_value = 0
+                control.control("apply", config={"batch": 64}, revision=0, session=control.session)
+                with patch.object(control, "_launch", side_effect=OSError("spawn failed")) as launch:
+                    control._read(child)
+                    self.assertEqual(launch.call_count, 0 if event else 1)
+                self.assertIsNone(control.restart)
+                self.assertEqual(control.state, "saved" if event else "error")
+                self.assertIn("STOP" if event else "spawn failed", control.message)
+                self.assertFalse(control.snapshot()["running"])
+                with patch.object(control, "_launch") as launch:
+                    control.control("resume", revision=control.revision, session=control.session)
+                    launch.assert_called_once()
+                control.close()
+
+    def test_failed_creation_keeps_previous_run_and_history(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(Controller, "_sample_loop"):
+            control = Controller(folder)
+            self.addCleanup(control.close)
+            control.name, control.state = "first", "saved"
+            path = control.directory(control.name)
+            path.mkdir()
+            control.stats = {"updates": 17}
+            control.logs.append("first")
+            control._point({"cps": 41})
+            with patch("subprocess.Popen", side_effect=OSError("spawn failed")):
+                with self.assertRaisesRegex(OSError, "spawn failed"):
+                    control.control("start", "second", revision=0, session=control.session)
+            snap = control.snapshot()
+            self.assertEqual((snap["run"], snap["state"], snap["revision"]), ("first", "saved", 0))
+            self.assertEqual(snap["stats"], {"updates": 17})
+            self.assertEqual(snap["logs"], ["first"])
+            self.assertEqual(snap["history"][0]["cps"], 41)
+            self.assertFalse((Path(folder) / "second").exists())
+
+    def test_reselect_same_run_invalidates_old_history_without_reusing_sequence(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(Controller, "_sample_loop"):
+            control = Controller(folder)
+            self.addCleanup(control.close)
+            path = control.directory("same")
+            path.mkdir()
+            (path / "status.json").write_text(json.dumps(dict(config=defaults())), encoding="utf-8")
+            selected = control.control("select", "same", revision=0, session=control.session)
+            self.assertEqual(selected["state"], "error")
+            self.assertFalse(selected["checkpoint"])
+            self.assertIn("缺少完整恢复点", selected["message"])
+            (path / "checkpoint.pt").touch()
+            (path / "status.json").write_text(
+                json.dumps(dict(config=defaults(), status="failed", error="old failure")),
+                encoding="utf-8",
+            )
+            control._point({"cps": 41})
+            before = control.snapshot()
+            selected = control.control("select", "same", revision=1, session=control.session, since=1)
+            self.assertEqual(selected["state"], "error")
+            self.assertTrue(selected["checkpoint"])
+            self.assertIn("old failure", selected["message"])
+            self.assertEqual(selected["sequence"], before["sequence"])
+            self.assertEqual(selected["history"], [])
+            self.assertNotEqual(before["history_start"], selected["history_start"])
+            control._point({"cps": 7})
+            snap = control.snapshot(since=1)
+            self.assertEqual(snap["history_start"], snap["history"][0]["id"])
+            self.assertEqual(snap["history"][0]["cps"], 7)
+
+    def test_invalid_observations_cannot_break_status_or_switch_runs(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(Controller, "_sample_loop"):
+            control = Controller(folder)
+            self.addCleanup(control.close)
+            control.name, control.state = "first", "saved"
+            control.directory(control.name).mkdir()
+            path = control.directory("second")
+            path.mkdir()
+            config = json.dumps(defaults())
+            for invalid in ("NaN", "-Infinity", "1e999"):
+                text = '{"config":' + config + ',"loss":{"policy":' + invalid + '}}'
+                (path / "status.json").write_text(text, encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    control.control("select", "second", revision=0, session=control.session)
+                self.assertEqual((control.name, control.revision), ("first", 0))
+            lines = [
+                "ordinary log",
+                json.dumps({"event": "started", "config": defaults()}),
+                '{"status":"running","updates":1,"loss":{"policy":NaN}}',
+                '{"status":"running","updates":2}',
+                '{"status":"running","updates":3,"loss":{"policy":1e999}}',
+            ]
+            child = control.process = Mock(stdout=io.StringIO("\n".join(lines)))
+            child.wait.return_value = 0
+            control._read(child)
+            snap = control.snapshot()
+            self.assertEqual(snap["stats"]["updates"], 2)
+            self.assertIn("ordinary log", snap["logs"])
+            self.assertEqual(sum("忽略异常训练上报" in line for line in snap["logs"]), 2)
+            json.dumps(snap, allow_nan=False)
 
     def test_profile_sample_preserves_zero_gpu_and_omits_unknown_cpu(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -72,6 +234,35 @@ class WebTests(unittest.TestCase):
             self.assertEqual(row["vram_busy"], 0)
             self.assertNotIn("vram", row)
             self.assertNotIn("cpu", row)
+
+    def test_sample_in_flight_cannot_publish_to_replacement_process(self):
+        with tempfile.TemporaryDirectory() as folder:
+            with patch.object(Controller, "_sample_loop"):
+                control = Controller(folder)
+                control.sampler.join()
+            control.process = Mock(pid=123)
+            control.process.poll.return_value = None
+            parent = Mock(pid=123)
+            parent.children.return_value = []
+            parent.memory_info.return_value.rss = 100
+
+            def switch():
+                # 模拟在读取进程 CPU 期间恰好重启，旧样本和进程缓存都不能回灌。
+                control.process = Mock(pid=456)
+                control.processes.clear()
+                return 10
+
+            parent.cpu_percent.side_effect = switch
+            with (
+                patch.object(control.closing, "wait", side_effect=[False, True]),
+                patch("psutil.Process", return_value=parent),
+                patch("subprocess.run", side_effect=OSError),
+            ):
+                control._sample_loop()
+            self.assertEqual(control.process.pid, 456)
+            self.assertFalse(control.history or control.processes)
+            control.process = None
+            control.close()
 
     def test_only_manual_launch_requests_stop_cleanup_in_training_process(self):
         with tempfile.TemporaryDirectory() as folder, patch.object(Controller, "_sample_loop"):
@@ -251,7 +442,8 @@ class WebTests(unittest.TestCase):
                     "apply", config={"batch": 64}, revision=1, session=control.session
                 )
                 self.assertEqual(control.state, "restarting")
-                self.assertTrue((path / "STOP").is_file())
+                self.assertFalse((path / "STOP").exists())
+                self.assertEqual(json.loads(child.stdin.getvalue().splitlines()[-1]), {"action": "stop"})
             finally:
                 control.process = None
                 control.close()
@@ -266,6 +458,7 @@ class WebTests(unittest.TestCase):
             (path / "evaluations" / "status.json").write_text("{", encoding="utf-8")
             control.state = "running"
             control.process = Mock(stdin=io.StringIO())
+            control.process.poll.return_value = None
             for i in range(4):
                 control._point(dict(cps=i))
             try:

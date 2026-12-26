@@ -20,6 +20,7 @@ from ..runtime.evaluation import read_evaluation
 from ..runtime.config import HOT_FIELDS, resume_settings
 from ..runtime.memory_guard import sample
 from ..runtime.profile_log import append_sample
+from ..runtime.status import parse_status
 
 
 class Controller:
@@ -118,9 +119,11 @@ class Controller:
                 stats=dict(self.stats),
                 running=alive,
                 checkpoint=bool(
-                    self.name and (self.directory(self.name) / "checkpoint.pt").exists()
+                    self.name and (self.directory(self.name) / "checkpoint.pt").is_file()
                 ),
                 history=history,
+                # 序号在切换目录后仍递增。前端可据此丢弃清空或环形淘汰的旧点。
+                history_start=self.history[0]["id"] if self.history else self.sequence + 1,
                 sequence=self.sequence,
                 logs=list(self.logs),
                 runs=self.runs(),
@@ -158,14 +161,20 @@ class Controller:
                     raise ValueError("请先保存并停止当前训练")
                 path = self.directory(name)
                 try:
-                    status = json.loads((path / "status.json").read_text(encoding="utf-8"))
+                    status = parse_status((path / "status.json").read_text(encoding="utf-8"))
                 except FileNotFoundError:
                     raise ValueError("缺少 status.json，控制台无法读取配置。可通过命令行 --resume 恢复检查点。") from None
                 self.config = validate({}, resume_settings(status))
                 self.name, self.stats = name, status
                 self.history.clear()
                 self.logs.clear()
-                self.state, self.message = "saved", "已选择训练，可从最近恢复点继续。"
+                if not (path / "checkpoint.pt").is_file():
+                    self.state, self.message = "error", "已读取训练记录，但该目录缺少完整恢复点。"
+                elif status.get("status") == "failed":
+                    self.state = "error"
+                    self.message = f"上次训练异常，续训以最近恢复点为准。{status.get('error') or ''}"
+                else:
+                    self.state, self.message = "saved", "已选择训练，可从最近恢复点继续。"
             elif action in ("start", "resume"):
                 if alive:
                     raise ValueError("已有训练进程运行")
@@ -182,10 +191,15 @@ class Controller:
                     raise ValueError("训练名称已存在，请换一个名称或选择继续训练")
                 else:
                     path.mkdir()
-                    self.history.clear()
-                    self.logs.clear()
-                    self.stats = {}
-                self._launch(name, values, resume)
+                try:
+                    self._launch(name, values, resume)
+                except OSError:
+                    if not resume and self.process is None:
+                        try:
+                            path.rmdir()  # 只撤回本次创建且仍为空的目录。
+                        except OSError:
+                            pass
+                    raise
             elif action in ("stop", "apply"):
                 if not alive:
                     raise ValueError("当前没有运行中的训练")
@@ -196,15 +210,17 @@ class Controller:
                     k: v for k, v in (values or {}).items() if v != self.config[k]
                 }
                 if values is not None and set(changes) <= HOT_FIELDS:
-                    self.process.stdin.write(json.dumps(changes) + "\n")
-                    self.process.stdin.flush()
+                    if not self._send(changes):
+                        raise ValueError("训练进程已退出，请等待收尾后再修改参数")
                     self.state, self.message = (
                         "updating",
                         "正在更新运行中的训练参数。",
                     )
                 else:
+                    # 只向本次启动的子进程发送。即使它在检查后退出，也不会误停接管目录的写者。
+                    if not self._send({"action": "stop"}) and values is not None:
+                        raise ValueError("训练进程已退出，请等待收尾后再修改参数")
                     self.restart = values
-                    (self.directory(self.name) / "STOP").touch()
                     self.state = "restarting" if values else "stopping"
                     self.message = (
                         "正在保存并重启。在途棋局将继续，内存回放将重新采集。"
@@ -216,6 +232,28 @@ class Controller:
                 raise ValueError("未知操作")
             self.revision += 1
             return self.snapshot(since, include_evaluation=False)
+
+    def _send(self, command):
+        process = self.process
+        if process.poll() is not None:
+            return False
+        try:
+            process.stdin.write(json.dumps(command) + "\n")
+            process.stdin.flush()
+        except (OSError, ValueError):
+            if process.poll() is not None:
+                return False
+            raise
+        return True
+
+    def _stop_on_close(self):
+        if self.state in ("stopping", "restarting"):
+            return
+        try:
+            self._send({"action": "stop"})
+            self.state = "stopping"
+        except (OSError, ValueError) as error:
+            self._notice(f"未能向训练进程发送停止请求：{error}")
 
     def _launch(self, name, config, resume, *, automatic=False):
         path = self.directory(name)
@@ -251,8 +289,14 @@ class Controller:
             env=env,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
+        if not resume:
+            self.history.clear()
+            self.logs.clear()
+            self.stats = {}
         self.resource_error = None
         self.stats.pop("runtime_profile", None)
+        self.stats.pop("error", None)
+        self.stats.pop("failure_kind", None)
         self.process, self.name, self.config = process, name, config
         self.trainer_pid = None
         self.state, self.message = "starting", "正在加载训练环境和模型…"
@@ -263,23 +307,24 @@ class Controller:
         self.last_status = self.rate_base = None
         self.rates = {}
         self.loss_update = None
-        self.processes.clear()
+        self.processes = {}
         self.reader = threading.Thread(
             target=self._read, args=(process,), daemon=True, name="training-output"
         )
         self.reader.start()
 
     def _read(self, process):
-        failure = initial = None
+        failure = initial = stop_error = None
         started = time.monotonic()
         for line in process.stdout:
             try:
-                data = json.loads(line)
-            except (ValueError, TypeError):
+                data = parse_status(line)
+            except ValueError as error:
                 with self.lock:
-                    self.logs.append(line.rstrip()[:2000])
-                continue
-            if not isinstance(data, dict):
+                    if line.lstrip().startswith("{") and not isinstance(error, json.JSONDecodeError):
+                        self.logs.append(f"已忽略异常训练上报：{error}")
+                    else:
+                        self.logs.append(line.rstrip()[:2000])
                 continue
             now = time.time()
             with self.lock:
@@ -287,8 +332,8 @@ class Controller:
                     continue
                 if data.get("event") == "writer_ready":
                     self.trainer_pid = data["pid"]
-                    if self.closing.is_set() and process.poll() is None:
-                        (self.directory(self.name) / "STOP").touch()
+                    if self.closing.is_set():
+                        self._stop_on_close()
                     continue
                 if data.get("event") == "started":
                     self.trainer_pid = data.get("pid")
@@ -316,15 +361,22 @@ class Controller:
                     self.stats.update(status="failed", error=self.message)
                     self.logs.append(self.message)
                     continue
-                if data.get("event") == "configured":
-                    self.config = data["config"]
-                    self.state, self.message = (
-                        "running",
-                        "参数已生效，内存回放与在途棋局继续使用。",
-                    )
+                if data.get("event") == "stop_error":
+                    stop_error = data["message"]
+                    self.restart = None
+                    self.state = "stopping"
+                    self._notice(stop_error)
                     self.revision += 1
-                elif data.get("event") == "config_error":
-                    self.state, self.message = "running", data["message"]
+                    continue
+                if data.get("event") in ("configured", "config_error"):
+                    if data["event"] == "configured":
+                        self.config = data["config"]
+                        message = "参数已生效，内存回放与在途棋局继续使用。"
+                    else:
+                        message = data["message"]
+                    # 关闭时先前热调的回执可能晚到，不应再把控制台切回运行中。
+                    if not self.closing.is_set():
+                        self.state, self.message = "running", message
                     self.revision += 1
                 if "status" in data:
                     if self.rate_base and data["status"] == "running":
@@ -346,7 +398,10 @@ class Controller:
                         self.logs.append(self.message)
         code = process.wait()
         process.stdout.close()
-        process.stdin.close()
+        try:
+            process.stdin.close()
+        except OSError:
+            pass  # 退出竞争下未送达的管道数据可能在关闭时再次报错，仍须完成进程收尾。
         with self.lock:
             if self.process is not None and self.process is not process:
                 return
@@ -355,12 +410,19 @@ class Controller:
             config, self.restart = self.restart, None
             self.revision += 1
             if code == 0 and config and not self.closing.is_set():
-                self._launch(self.name, config, True)
+                try:
+                    self._launch(self.name, config, True)
+                except (OSError, ValueError) as error:
+                    self.state = "error"
+                    self._notice(f"已保存，但重启训练失败：{error}")
                 return
             stopping = self.state in ("stopping", "restarting") or self.closing.is_set()
             self.state = "saved" if code == 0 else "error"
             detail = self.stats.get("error") or (self.logs[-1] if self.logs else "查看运行记录定位原因。")
-            self._notice("已保存，可继续训练。" if code == 0 else f"训练退出（代码 {code}）。{detail}")
+            if code == 0:
+                self._notice("已保存，可继续训练。" + (stop_error or ""))
+            else:
+                self._notice(f"训练退出（代码 {code}）。{detail}")
             # 只接受本次子进程发出的分类。旧文件、退出码、堆栈文字都不授权重启。
             if (not code or stopping or config or failure not in ("cuda", "cuda_stall")
                     or self.config["device"] != "cuda"):
@@ -438,23 +500,22 @@ class Controller:
             with self.lock:
                 process = self.process
                 trainer_pid = self.trainer_pid
+                processes = self.processes
                 if process is None or process.poll() is not None:
                     continue
             resources = {}
             try:
                 parent = psutil.Process(process.pid)
                 live = {p.pid: p for p in [parent, *parent.children(recursive=True)]}
-                initial = not self.processes
-                self.processes = {
-                    pid: self.processes.get(pid, p) for pid, p in live.items()
-                }
+                initial = not processes
+                processes = {pid: processes.get(pid, p) for pid, p in live.items()}
                 resources["cpu"] = sum(
-                    p.cpu_percent() for p in self.processes.values()
+                    p.cpu_percent() for p in processes.values()
                 ) / (psutil.cpu_count() or 1)
                 if initial:
                     resources["cpu"] = None
                 resources["ram"] = (
-                    sum(p.memory_info().rss for p in self.processes.values()) / 1024**3
+                    sum(p.memory_info().rss for p in processes.values()) / 1024**3
                 )
                 # 即使协调线程已卡在原生调用，仍对实际训练进程独立采样，跳过 venv 启动器。
                 if trainer_pid in live:
@@ -494,6 +555,7 @@ class Controller:
             with self.lock:
                 if process is not self.process or process.poll() is not None:
                     continue
+                self.processes = processes
                 fresh = (
                     self.last_status
                     and time.time() - self.last_status <= 15
@@ -547,8 +609,8 @@ class Controller:
                 self.recovery_cancel.set()
             process = self.process
             # 启动过程中，目录可能仍属另一进程。若尚无回执，读线程会在取得锁后补发停止。
-            if process and self.trainer_pid is not None and process.poll() is None:
-                (self.directory(self.name) / "STOP").touch()
+            if process and self.trainer_pid is not None:
+                self._stop_on_close()
         if process:
             process.wait(timeout=60)
         if self.reader:
