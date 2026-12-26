@@ -13,8 +13,8 @@ import {
   type GameState,
 } from '../../src/engine';
 import { targets } from '../../src/engine/core/geometry';
-import { completeFixtures } from '../../scripts/native/engine/fixtures/phases';
-import { decoderTree } from '../../src/ai/classic/decoder';
+import { completeFixtures } from '../fixtures/rules/phases';
+import { decoderTree } from '../reference/decoder';
 import { hitDistance } from '../../src/ai/evaluation/spatial';
 import { analyzePayload, attackPressure, hitPackets } from '../../src/ai/evaluation/threats';
 import { imagined, observe } from '../../src/ai/observation';

@@ -231,8 +231,16 @@ pub fn ward_covers(s: &State, tower: &Unit, t: &Target, catalog: &Catalog) -> bo
         && attack_path(s, tower, t, stats(s, tower, catalog).range, None, false).is_some()
 }
 pub fn guardian(s: &State, u: &Unit, catalog: &Catalog) -> Option<String> {
+    guards(s, u, catalog, false).first().map(|v| v.id.clone())
+}
+pub(crate) fn guards<'a>(
+    s: &'a State,
+    u: &Unit,
+    catalog: &Catalog,
+    include_used: bool,
+) -> Vec<&'a Unit> {
     if u.side() == 0 {
-        return None;
+        return vec![];
     }
     let used = u.extra.get("guardSourceIds").and_then(Value::as_array);
     let mut sources: Vec<_> = s
@@ -242,7 +250,7 @@ pub fn guardian(s: &State, u: &Unit, catalog: &Catalog) -> Option<String> {
             v.has("3")
                 && v.side() == u.owner
                 && !v.silenced
-                && !used.is_some_and(|a| a.contains(&json!(v.id)))
+                && (include_used || !used.is_some_and(|a| a.contains(&json!(v.id))))
                 && attack_path(
                     s,
                     v,
@@ -255,7 +263,7 @@ pub fn guardian(s: &State, u: &Unit, catalog: &Catalog) -> Option<String> {
         })
         .collect();
     sources.sort_by(|a, b| a.deployed_at.total_cmp(&b.deployed_at));
-    sources.first().map(|u| u.id.clone())
+    sources
 }
 pub fn template(
     s: &State,

@@ -1,3 +1,4 @@
+import {addEffect} from '../fixtures/operations';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
@@ -22,7 +23,7 @@ import {
   undo,
   type Command,
 } from '../../src/engine';
-import { addEffect } from '../../src/engine/core/state';
+
 import { add, card, fixture, round, unit } from '../helpers';
 
 test('重铸和老千K候选必须在反制、献祭与首次随机前校验牢千K自选资格', () => {

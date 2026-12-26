@@ -1,3 +1,4 @@
+import {addEffect,damage,resolution,withRandomSource,installEquipment} from '../fixtures/operations';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
@@ -31,11 +32,11 @@ import {
   type Kind,
   type Source,
 } from '../../src/engine';
-import { addEffect } from '../../src/engine/core/state';
-import { damage, resolution } from '../../src/engine/commands/combat';
-import { withRandomSource } from '../../src/engine/core/random';
+
+
+
 import { chargeFor } from '../../src/engine/core/traits';
-import { installEquipment } from '../../src/engine/setup/equipment';
+
 import { distribution } from '../../src/ai/simulation/simulate';
 import {
   advanceIntent,
@@ -44,7 +45,7 @@ import {
   stackTargets,
   startIntent,
 } from '../../src/ui/game/interaction/selection';
-import { combatFixtures } from '../../scripts/native/engine/fixtures/combat';
+import { combatFixtures } from '../fixtures/rules/combat';
 import { add, card, fixture, pass, round, seedFor, strike, unit } from '../helpers';
 
 function assertAtomic(s: GameState, c: Command, reason?: RegExp) {

@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
-import { applyCommand, createGame } from '../../../../src/engine/commands/game';
-import { observe, planKey } from '../../../../src/ai/observation';
-import { RuleError } from '../../../../src/engine/core/state';
-import { add, fixture } from '../../../../tests/helpers';
-import type { Command, GameState } from '../../../../src/engine/types';
+import { applyCommand, createGame } from '../../src/engine/commands/game';
+import { observe, planKey } from '../../src/ai/observation';
+import { RuleError } from '../../src/engine/core/state';
+import { add, fixture } from '../helpers';
+import type { Command, GameState } from '../../src/engine/types';
 import type { nativeClient } from './client';
 
 type Client = Awaited<ReturnType<typeof nativeClient>>;

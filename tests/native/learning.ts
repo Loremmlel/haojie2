@@ -1,8 +1,8 @@
-import { classicPosition } from '../../../../src/ai/classic/options';
-import { classicRelations } from '../../../../src/ai/classic/relations';
-import { decisionOwner } from '../../../../src/ai/observation';
-import type { Observation } from '../../../../src/ai/types';
-import type { Effect, Player, Unit } from '../../../../src/engine/types';
+import { classicPosition } from '../reference/options';
+import { classicRelations } from '../reference/relations';
+import { decisionOwner } from '../../src/ai/observation';
+import type { Observation } from '../../src/ai/types';
+import type { Effect, Player, Unit } from '../../src/engine/types';
 
 /** 从公开对象直接构造关系，独立校验 Rust 紧凑记录中的引用和方向。 */
 export function learningRelations(observation: Observation) {

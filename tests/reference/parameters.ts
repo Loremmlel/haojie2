@@ -1,7 +1,7 @@
 import { classicActions, classicPosition, createClassicCommandInspector } from './options';
 import type { ClassicAction } from './options';
-import type { SelectionStep } from '../../engine/commands/options';
-import { hutSpawnPoints } from '../../engine/commands/reactions';
+import type { SelectionStep } from '../../src/engine/commands/options';
+import { hutSpawnPoints } from '../../src/engine/commands/reactions';
 import {
   ALL_CELLS,
   targets,
@@ -12,13 +12,13 @@ import {
   neighbors,
   validAttackRoute,
   expansionAnchors,
-} from '../../engine/core/geometry';
-import { getStats, canReviveRecord } from '../../engine/core/state';
-import { allegiance, piercing } from '../../engine/core/traits';
-import { SYNTHESIS_RECIPES, synthesisDestinations } from '../../engine/setup/synthesis';
-import { decisionOwner } from '../observation';
-import type { Observation } from '../types';
-import type { Command } from '../../engine/types';
+} from '../../src/engine/core/geometry';
+import { getStats, canReviveRecord } from '../../src/engine/core/state';
+import { allegiance, piercing } from '../../src/engine/core/traits';
+import { SYNTHESIS_RECIPES, synthesisDestinations } from '../../src/engine/setup/synthesis';
+import { decisionOwner } from '../../src/ai/observation';
+import type { Observation } from '../../src/ai/types';
+import type { Command } from '../../src/engine/types';
 
 type Step = SelectionStep | { kind: 'material' | 'chosen' };
 type DomainAction = Omit<ClassicAction, 'steps'> & { steps: Step[] };

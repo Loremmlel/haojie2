@@ -1,4 +1,4 @@
-// 由 src/engine/commands/{timing,action-plans}.ts 生成，请勿手改。
+// 命令时序与反应入队顺序。
 command_kinds! {
     Move => "move",
     FinishMode => "finish-mode",

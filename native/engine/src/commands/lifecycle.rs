@@ -263,6 +263,7 @@ pub fn end(s: &mut State, catalog: &Catalog, ctx: &mut Resolution) -> Result<(),
             impact,
             area,
             victims,
+            ..
         }) = crate::firelord::strike(s, &lord, &catalog.combat)
         else {
             continue;

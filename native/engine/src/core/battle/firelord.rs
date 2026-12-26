@@ -4,6 +4,10 @@ use crate::geometry::{Target, inside, neighbors, targets};
 use crate::model::{Point, State, Unit};
 
 pub struct Strike {
+    #[cfg(target_arch = "wasm32")]
+    pub target: String,
+    #[cfg(target_arch = "wasm32")]
+    pub primary: usize,
     pub impact: Point,
     pub area: Vec<Point>,
     pub victims: Vec<Target>,
@@ -37,14 +41,22 @@ pub fn strike(s: &State, lord: &Unit, r: &CombatRules) -> Option<Strike> {
         .filter(|p| in_area(*p))
         .min_by(|a, b| a.y.total_cmp(&b.y).then(a.x.total_cmp(&b.x)))?;
     let area: Vec<_> = std::iter::once(impact).chain(neighbors(impact)).collect();
+    #[cfg(target_arch = "wasm32")]
+    let target = target.id.clone();
     let (mut victims, rest): (Vec<_>, Vec<_>) = enemies
         .into_iter()
         .partition(|t| t.footprint_iter().any(|p| p == impact));
+    #[cfg(target_arch = "wasm32")]
+    let primary = victims.len();
     victims.extend(
         rest.into_iter()
             .filter(|t| t.footprint_iter().any(|p| area[1..].contains(&p))),
     );
     Some(Strike {
+        #[cfg(target_arch = "wasm32")]
+        target,
+        #[cfg(target_arch = "wasm32")]
+        primary,
         impact,
         area,
         victims,

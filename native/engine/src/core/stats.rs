@@ -42,12 +42,7 @@ pub(crate) fn stats_with_attacks(
     stats_inner(s, u, catalog, Some(attacks))
 }
 
-fn stats_inner(
-    s: &State,
-    u: &Unit,
-    catalog: &Catalog,
-    mut attacks: Option<&mut AttackQuery>,
-) -> Stats {
+fn stats_inner(s: &State, u: &Unit, catalog: &Catalog, attacks: Option<&mut AttackQuery>) -> Stats {
     let d = catalog.by_kind(&u.kind);
     let enabled = !u.silenced;
     let mobility = mobility(s, u, catalog);
@@ -106,38 +101,8 @@ fn stats_inner(
     actions -= f64::from(mobility.adjacent_enemy);
     attack += mobility.attack_bonus;
     if !u.refuses_friendly_attack_buff() && u.side() == u.owner {
-        let sages = s.units.placement().sages();
-        let mut sources = 0usize;
-        if !sages.is_empty() {
-            let mut target = None;
-            for &i in sages {
-                let v = &s.units[i];
-                if v.owner != u.owner {
-                    continue;
-                }
-                let sage_range = catalog.by_kind(&v.kind).range
-                    + extra_number(v, "rangeBonus")
-                    + if v.weapon("u5") || v.weapon("s16") {
-                        1.0
-                    } else {
-                        0.0
-                    };
-                // 曼哈顿距离已超射程时绝无合法攻击路径，直接跳过建目标与寻路。
-                if !within_attack_distance(v, cell_iter(u, u.at()), sage_range) {
-                    continue;
-                }
-                let target_ref = target.get_or_insert_with(|| Target::from(u));
-                let reachable = match attacks.as_deref_mut() {
-                    Some(query) => query
-                        .path(s, v, target_ref, sage_range, None, false)
-                        .is_some(),
-                    None => attack_path(s, v, target_ref, sage_range, None, false).is_some(),
-                };
-                if reachable {
-                    sources += 1;
-                }
-            }
-        }
+        let mut sources = 0;
+        sage_sources(s, u, catalog, attacks, |_| sources += 1);
         attack += sources as f64 * catalog.combat.sage_aura_attack;
         attack += banner_count(s, u.owner) as f64 * 10.0;
     }
@@ -196,4 +161,48 @@ pub fn prune_siphons(s: &mut State, catalog: &Catalog) {
         })
         .cloned()
         .collect();
+}
+
+pub(crate) fn sage_sources(
+    s: &State,
+    u: &Unit,
+    catalog: &Catalog,
+    mut attacks: Option<&mut AttackQuery>,
+    mut visit: impl FnMut(&Unit),
+) {
+    if u.refuses_friendly_attack_buff() || u.side() != u.owner {
+        return;
+    }
+    let sages = s.units.placement().sages();
+
+    if !sages.is_empty() {
+        let mut target = None;
+        for &i in sages {
+            let v = &s.units[i];
+            if v.owner != u.owner {
+                continue;
+            }
+            let sage_range = catalog.by_kind(&v.kind).range
+                + extra_number(v, "rangeBonus")
+                + if v.weapon("u5") || v.weapon("s16") {
+                    1.0
+                } else {
+                    0.0
+                };
+            // 曼哈顿距离已超射程时绝无合法攻击路径，直接跳过建目标与寻路。
+            if !within_attack_distance(v, cell_iter(u, u.at()), sage_range) {
+                continue;
+            }
+            let target_ref = target.get_or_insert_with(|| Target::from(u));
+            let reachable = match attacks.as_deref_mut() {
+                Some(query) => query
+                    .path(s, v, target_ref, sage_range, None, false)
+                    .is_some(),
+                None => attack_path(s, v, target_ref, sage_range, None, false).is_some(),
+            };
+            if reachable {
+                visit(v);
+            }
+        }
+    }
 }

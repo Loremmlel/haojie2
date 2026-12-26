@@ -4,22 +4,22 @@ import {
   reactionAction,
   unitActions,
   type ActionSpec,
-} from '../../engine/commands/options';
-import { createCommandInspector, type CommandInspection } from '../../engine/commands/game';
-import { actorCommandError } from '../../engine/commands/protocol';
-import { turnCommands } from '../../engine/commands/action-plans';
-import { allPieces, hasTrait } from '../../engine/core/traits';
-import { getStats } from '../../engine/core/state';
-import { definition } from '../../engine/catalog';
-import { availableSyntheses } from '../../engine/setup/synthesis';
+} from '../../src/engine/commands/options';
+import { createCommandInspector, type CommandInspection } from '../../src/engine/commands/game';
+import { actorCommandError } from '../../src/engine/commands/protocol';
+import {call} from '../../src/engine/wasm';
+import { allPieces, hasTrait } from '../../src/engine/core/traits';
+import { getStats } from '../../src/engine/core/state';
+import { definition } from '../../src/engine/catalog';
+import { availableSyntheses } from '../../src/engine/setup/synthesis';
 import {
   canChooseSummon,
   commandSummonPool,
   selectableSummons,
-} from '../../engine/setup/summoning';
-import type { Command, GamePosition, Player } from '../../engine/types';
-import type { Observation } from '../types';
-import { observationPosition as classicPosition } from '../observation';
+} from '../../src/engine/setup/summoning';
+import type { Command, GamePosition, Player } from '../../src/engine/types';
+import type { Observation } from '../../src/ai/types';
+import { observationPosition as classicPosition } from '../../src/ai/observation';
 
 export { classicPosition };
 
@@ -90,7 +90,7 @@ export function classicActions(
       if (action) add(action);
       simple({ type: 'react' });
     } else {
-      for (const c of turnCommands) simple({ ...c });
+      for (const c of call<Command[]>("turn")) simple({ ...c });
       for (const piece of allPieces(s)) {
         if (piece.owner !== actor) continue;
         const giant = hasTrait(piece, 'u7');

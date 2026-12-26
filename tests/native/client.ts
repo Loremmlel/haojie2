@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
-import { initialRules, protocol } from '../rules-package';
-import { RULESET_ID } from '../../../../src/engine/catalog';
+import rules from '../../native/engine/data/rules.json' with {type:'json'};
+import { RULESET_ID } from '../../src/engine/catalog';
 
 /** 实验用常驻进程，一次一个请求；超时或异常直接失败，禁止隐式回退到 TS。 */
 export async function nativeClient(executable: string, timeoutMs = 60_000) {
@@ -54,8 +54,8 @@ export async function nativeClient(executable: string, timeoutMs = 60_000) {
     child.kill();
   };
   try {
-    const hello = await request(initialRules());
-    assert.equal(hello.protocol, protocol);
+    const hello = await request(rules);
+    assert.equal(hello.protocol,rules.protocol);
     assert.equal(hello.ruleset, RULESET_ID);
     assert.equal(hello.completeEngine, true);
     assert.ok(

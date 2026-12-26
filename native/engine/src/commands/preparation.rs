@@ -48,14 +48,9 @@ pub(super) fn chosen_slot(
     ultimate: bool,
     catalog: &Catalog,
 ) -> Result<usize, Failure> {
-    let auras = s.auras(s.active);
-    let slot = auras
-        .iter()
-        .position(|a| a.kind.is("laoqian"))
-        .filter(|&i| auras[i].used_ply != Some(s.ply))
-        .ok_or(Failure::Invalid(
-            "本回合牢千K自选召唤已使用，或尚未获得光环。",
-        ))?;
+    let slot = choice_slot(s, s.active).ok_or(Failure::Invalid(
+        "本回合牢千K自选召唤已使用，或尚未获得光环。",
+    ))?;
     ensure(
         catalog.pools[if ultimate { "ultimate" } else { "normal" }].contains(k),
         "自选结果必须属于本次召唤的来源池。",
@@ -455,7 +450,23 @@ pub fn summon_pool<'a>(card: &'a Card, catalog: &Catalog) -> Option<&'a str> {
         }
     })
 }
-/// 对应 TS rerollCommands；候选与正式资格共用可用来源，不用错误文本过滤。
+pub(crate) fn can_reroll(s: &State, u: &crate::model::Unit) -> bool {
+    u.has("u13")
+        && u.owner == s.active
+        && !u.silenced
+        && u.extra
+            .get("rerollUsedPly")
+            .map(|v| number(v) != s.ply)
+            .unwrap_or(extra_number(u, "freeUsed") != s.ply + u.offset)
+}
+pub(crate) fn choice_slot(s: &State, p: usize) -> Option<usize> {
+    let auras = s.auras(p);
+    auras
+        .iter()
+        .position(|a| a.kind.is("laoqian"))
+        .filter(|&i| auras[i].used_ply != Some(s.ply))
+}
+/// 候选与正式资格共用可用来源。
 pub fn reroll_commands(s: &State, card: &Card, catalog: &Catalog) -> Vec<Command> {
     let group = card.group.as_deref();
     if ["synthesis", "shrine-draft", "shrine-setup"].contains(&s.phase.as_str())
@@ -479,19 +490,7 @@ pub fn reroll_commands(s: &State, card: &Card, catalog: &Catalog) -> Vec<Command
     if card.kind.is("u13") && s.turns[s.active] <= 5.0 && card.rerolled != Some(true) {
         commands.push(base());
     }
-    let mut mages: Vec<_> = s
-        .units
-        .iter()
-        .filter(|u| {
-            u.has("u13")
-                && u.owner == s.active
-                && !u.silenced
-                && u.extra
-                    .get("rerollUsedPly")
-                    .map(|v| number(v) != s.ply)
-                    .unwrap_or(extra_number(u, "freeUsed") != s.ply + u.offset)
-        })
-        .collect();
+    let mut mages: Vec<_> = s.units.iter().filter(|u| can_reroll(s, u)).collect();
     mages.sort_by(|a, b| extra_number(a, "deployedAt").total_cmp(&extra_number(b, "deployedAt")));
     for mage in mages {
         commands.push(Command {

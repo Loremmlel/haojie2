@@ -1,3 +1,4 @@
+import {eventActor} from '../fixtures/operations';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { observe } from '../../src/ai/observation';
@@ -11,7 +12,7 @@ import {
   validState,
   type GameState,
 } from '../../src/engine';
-import { eventActor } from '../../src/engine/core/event-facts';
+
 import { add, fixture } from '../helpers';
 
 const secret = { privateExtension: { seed: 101 } };

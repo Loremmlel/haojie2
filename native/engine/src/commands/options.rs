@@ -156,26 +156,43 @@ pub fn position(observation: &Value) -> Result<State, String> {
     Ok(crate::runtime::public_view(&state, crate::runtime::viewer(&state))?.into_position())
 }
 pub fn actor_error(s: &State, actor: usize, c: &Command) -> Option<&'static str> {
-    if ![1,2].contains(&actor) {return Some("操作者必须是已认证的对局席位。");}
-    if c.player.is_some_and(|v| v != actor) {return Some("命令阵营与已认证席位不一致。");}
-    if s.winner.is_some_and(Winner::terminal) {return Some("对局已经结束。");}
+    if ![1, 2].contains(&actor) {
+        return Some("操作者必须是已认证的对局席位。");
+    }
+    if c.player.is_some_and(|v| v != actor) {
+        return Some("命令阵营与已认证席位不一致。");
+    }
+    if s.winner.is_some_and(Winner::terminal) {
+        return Some("对局已经结束。");
+    }
     if let Some(r) = s.pending.first() {
         return (c.kind != "react" || r.owner != actor).then_some("请由效果所属玩家处理当前反应。");
     }
     if s.phase == crate::model::Phase::Draft {
-        if c.kind!="choose-shrine" {return Some("请先秘密选择神龛。");}
-        return s.shrine_draft.as_ref().is_some_and(|d|d.committed[actor]).then_some("本方已经锁定神龛。");
+        if c.kind != "choose-shrine" {
+            return Some("请先秘密选择神龛。");
+        }
+        return s
+            .shrine_draft
+            .as_ref()
+            .is_some_and(|d| d.committed[actor])
+            .then_some("本方已经锁定神龛。");
     }
     let u = c.unit_id.as_deref().and_then(|id| s.unit(id));
     if c.unit_id.is_some() && u.is_none_or(|u| u.owner != actor) {
         return Some("不能操纵另一方或不存在的棋子。");
     }
-    if actor == s.active || (c.kind=="skill" && u.is_some_and(|u| {
-        c.ability.as_ref().unwrap_or(&u.kind).is("u7") && u.has("u7")
-    })) {None} else {Some("当前操作不属于你的席位。")}
+    if actor == s.active
+        || (c.kind == "skill"
+            && u.is_some_and(|u| c.ability.as_ref().unwrap_or(&u.kind).is("u7") && u.has("u7")))
+    {
+        None
+    } else {
+        Some("当前操作不属于你的席位。")
+    }
 }
 pub fn permitted_command(s: &State, actor: usize, c: &Command) -> bool {
-    actor_error(s,actor,c).is_none()
+    actor_error(s, actor, c).is_none()
 }
 pub fn inspect(
     s: &State,
@@ -268,73 +285,95 @@ pub(crate) fn allowed(
         let status = inspect(s, actor, &a.command, catalog, queries)?;
         return Ok(status != "invalid");
     }
+    Ok(action_error(s, a, catalog, queries).is_none())
+}
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn reaction_action(s: &State) -> Option<Action> {
+    Some(
+        plans::reaction(&s.pending.first()?.kind)?
+            .0
+            .bind(None, None),
+    )
+}
+pub(crate) fn action_error(
+    s: &State,
+    a: &Action,
+    catalog: &Catalog,
+    queries: &mut Queries,
+) -> Option<&'static str> {
+    if s.winner.is_some_and(Winner::terminal) {
+        return Some("对局已经结束。");
+    }
     let c = &a.command;
     let id = a.id.split(':').next().unwrap();
     let command = c.kind.as_str();
     if command == "react" {
-        return Ok(true);
+        return None;
     }
     if !s.pending.is_empty() {
-        return Ok(false);
+        return Some("先处理待结算效果。");
     }
     if command == "synthesize" {
-        return Ok(s.phase == "synthesis");
+        return (s.phase != "synthesis").then_some("合成仅限回合开始。");
+    }
+    if s.phase == "shrine-setup" && matches!(command, "deploy" | "equip" | "activate-aura") {
+        return None;
     }
     if s.phase != "play" && command != "reroll" && id != "giant" {
-        return Ok(false);
+        return Some("请先完成召唤阶段。");
     }
-    let Some(u) = c.unit_id.as_deref().and_then(|id| s.unit(id)) else {
-        return Ok(true);
-    };
+    let u = c.unit_id.as_deref().and_then(|id| s.unit(id))?;
     let stats = queries.attributes(s, u, catalog);
     let ability = c.ability.as_ref().unwrap_or(&u.kind);
     let r = reserve(u, ability, catalog);
     let usage = AbilityUsage::of(u, ability);
-    if (u.owner != s.active && id != "giant")
-        || stats.frozen
-        || stats.stunned
-        || (stats.sleeping && id != "giant")
-    {
-        return Ok(false);
+    if u.owner != s.active && id != "giant" {
+        return Some("不是该随从所属方回合。");
+    }
+    if stats.frozen || stats.stunned || (stats.sleeping && id != "giant") {
+        return Some("正在疲劳、休整、冰冻或眩晕中。");
     }
     if command == "attack" {
-        return Ok(combat::attacks_left(&stats) && combat::cannon_ready(u, catalog));
+        if !combat::attacks_left(&stats) {
+            return Some("没有可用攻击操作。");
+        }
+        return (!combat::cannon_ready(u, catalog)).then_some("回合开始需要2层攻击蓄力。");
     }
     if !a.free
         && ((u.mode != "none" && !(command == "move" && u.mode == "move"))
             || stats.operations_left <= 0.0)
     {
-        return Ok(false);
+        return Some("本回合已选其他模式或操作已用完。");
     }
     if command == "move"
         && u.mode == "none"
         && charge_kind(u, catalog)
             .is_some_and(|k| !crate::movement::move_charge_available(reserve(u, &k, catalog)))
     {
-        return Ok(false);
+        return Some("须先蓄力，下一回合开始才可移动。");
     }
     if id == "dash" && (!abilities::dash_charge_available(r) || abilities::dash_cost(u).is_err()) {
-        return Ok(false);
+        return Some("需2层已就绪的技能蓄力，且生命大于10。");
     }
     if id == "cross" && !abilities::cross_available(r, usage.once) {
-        return Ok(false);
+        return Some("需要就绪的技能蓄力，且未使用过十字浩劫。");
     }
     if id == "siphon" && (!usage.free_at(s.ply) || !abilities::siphon_slot_available(s, u, catalog))
     {
-        return Ok(false);
+        return Some("本回合虹吸已用，或已有3条连接。");
     }
     if a.free
         && (!usage.free_at(s.ply + u.offset)
             || (id == "giant" && abilities::giant_once(usage.once).is_err()))
     {
-        return Ok(false);
+        return Some("免费能力的次数已经用完。");
     }
     if id == "superhook"
         && !abilities::superhook_window(s, u, u.extra.get("hookReadyAt").and_then(Value::as_f64))
     {
-        return Ok(false);
+        return Some("超级牵引仅在击杀后的下个己方回合可用。");
     }
-    Ok(true)
+    None
 }
 pub(crate) fn unit_actions(s: &State, u: &Unit, catalog: &Catalog, st: &Stats) -> Vec<Action> {
     if catalog.by_kind(&u.kind).landmark.is_some() && u.hp <= 0.0 {
@@ -545,4 +584,12 @@ pub fn actions(
         }
     }
     Ok(result)
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn turn_commands() -> Vec<Command> {
+    plans::TURN
+        .iter()
+        .map(|p| p.bind(None, None).command)
+        .collect()
 }

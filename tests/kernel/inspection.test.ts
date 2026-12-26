@@ -5,124 +5,19 @@ import {
   createCommandInspector,
   inspectCommand,
 } from '../../src/engine/commands/game';
-import {
-  findTarget,
-  inspectPreparedAttack,
-  kill,
-  prepareAttack,
-  resolution,
-} from '../../src/engine/commands/combat';
-import { chargeAction, useSkill } from '../../src/engine/commands/abilities';
-import { ALL_CELLS } from '../../src/engine/core/geometry';
-import {
-  addEffect,
-  chooseMode,
-  emit,
-  getStats,
-  RuleError,
-  withRuleInspection,
-} from '../../src/engine/core/state';
-import { eventActor, withEventFacts } from '../../src/engine/core/event-facts';
+import {addEffect,kill} from '../fixtures/operations';
+import {ALL_CELLS} from '../../src/engine/core/geometry';
+import {getStats,RuleError} from '../../src/engine/core/state';
 import { imagined, observe } from '../../src/ai/observation';
 import type { Command, GameState, Kind } from '../../src/engine/types';
 import { add, card, fixture } from '../helpers';
 
-test('嵌套预检退出后恢复事件快照和日志，保留原始事件与正式序号', () => {
-  const s = fixture(),
-    u = add(s, 1, 1, 4, 4);
-  const serial = s.serial,
-    log = [...s.log];
-  let factsBuilt = 0;
-  assert.throws(() =>
-    withRuleInspection(() =>
-      withRuleInspection(() =>
-        withEventFacts(
-          s,
-          () => {
-            factsBuilt++;
-            return { actor: eventActor(u), action: 'attack' };
-          },
-          () => {
-            emit(s, { type: 'damage', to: u, unitId: u.id, amount: 5 }, '预检');
-            throw new Error('退出');
-          },
-        ),
-      ),
-    ),
-  );
-  assert.equal(s.serial, serial + 1);
-  assert.equal(s.events.at(-1)?.unitId, u.id);
-  assert.equal(s.events.at(-1)?.amount, 5);
-  assert.equal(s.events.at(-1)?.actor, undefined);
-  assert.equal(s.events.at(-1)?.action, undefined);
-  assert.equal(factsBuilt, 0);
-  assert.deepEqual(s.log, log);
-  withEventFacts(
-    s,
-    () => {
-      factsBuilt++;
-      return { actor: eventActor(u), action: 'attack' };
-    },
-    () => {
-      emit(s, { type: 'damage', to: u, unitId: u.id, amount: 5 }, '正式');
-    },
-  );
-  assert.equal(factsBuilt, 1);
-  u.x++;
-  assert.equal(s.events.at(-1)?.actor?.x, 4);
-  assert.equal(s.events.at(-1)?.subject?.x, 4);
-  assert.equal(s.events.at(-1)?.to?.x, 4);
-  assert.equal(s.events.at(-1)?.id, `e${serial + 1}`);
-  assert.equal(s.log.at(-1), `${s.ply} · 正式`);
-});
-
-test('技能预检跳过纯展示事实，仍执行相同伤害、资源和原始事件序列', () => {
-  const formal = fixture(),
-    source = add(formal, 5, 1, 4, 4);
-  add(formal, 26, 2, 6, 4);
-  const preview = structuredClone(formal),
-    command: Command = { type: 'skill', unitId: source.id };
-  useSkill(formal, command, resolution());
-  withRuleInspection(() => useSkill(preview, command, resolution()));
-  assert.deepEqual({ ...preview, events: [], log: [] }, { ...formal, events: [], log: [] });
-  const raw = (s: GameState) =>
-    s.events.map(({ id, type, unitId, owner, amount, text }) => ({
-      id,
-      type,
-      unitId,
-      owner,
-      amount,
-      text,
-    }));
-  assert.deepEqual(raw(preview), raw(formal));
-  assert.ok(formal.events.some((event) => event.action === 'quake' && event.actor && event.area));
-  assert.ok(preview.events.every((event) => event.actor === undefined && event.area === undefined));
-});
-
-test('惰性事实不跳过冰痕提前坐标检查和蓄力来源检查', () => {
-  for (const inspection of [false, true]) {
-    const s = fixture(),
-      source = add(s, 'u24', 1, 4, 4);
-    source.silenced = true;
-    s.phase = 'summon';
-    const before = structuredClone(s);
-    const run = (fn: () => unknown) => (inspection ? withRuleInspection(fn) : fn());
-    assert.throws(
-      () => run(() => useSkill(s, { type: 'skill', unitId: source.id }, resolution())),
-      {
-        name: 'RuleError',
-        message: '请选择棋盘格。',
-      },
-    );
-    assert.throws(
-      () => run(() => chargeAction(s, { type: 'charge', unitId: 'missing', mode: 'move' })),
-      {
-        name: 'RuleError',
-        message: '请选择仍在场上的随从。',
-      },
-    );
-    assert.deepEqual(s, before);
-  }
+test('预检拒绝缺失来源和坐标后，正式结算保留事件与序号',()=>{
+ const s=fixture(),u=add(s,'u24',1,4,4),before=structuredClone(s);
+ compare(s,[{type:'skill',unitId:u.id},{type:'charge',unitId:'missing',mode:'move'}]);
+ const next=applyCommand(s,{type:'skill',unitId:u.id,x:4,y:5});
+ assert.ok(next.events.length && next.serial>s.serial);
+ assert.deepEqual(s,before);
 });
 
 /** 使用正式命令入口作为参照；遇到随机请求即中断，不编造随机结果。 */
@@ -151,18 +46,6 @@ function compare(s: GameState, commands: Command[]) {
   assert.deepEqual(position, publicBefore);
 }
 
-function attackInspectionGuard(s: GameState, c: Command, deterministic?: () => boolean) {
-  const source = { ...s.units.find((u) => u.id === c.unitId)! };
-  chooseMode(s, source, 'attack');
-  const target = findTarget(s, c.targetId);
-  return inspectPreparedAttack(
-    s,
-    source,
-    target,
-    prepareAttack(s, source, target, { mode: c.mode, path: c.path, direction: c.direction }),
-    deterministic,
-  );
-}
 
 test('未自选召唤保持费用拒绝与首次随机边界，自选仍由正式规则验证', () => {
   for (const shrine of [false, true])
@@ -364,13 +247,6 @@ test('攻击窄预检仅直接通过无有效标记和随机被动的友方治�
       mode: 'heal',
     };
     const before = structuredClone(s);
-    assert.equal(
-      attackInspectionGuard(s, command, () => false),
-      ['plain', 'self', 'expired-mark', 'future-mark', 'silenced-passives'].includes(variant)
-        ? 'available'
-        : undefined,
-      variant,
-    );
     compare(s, [command, { ...command, mode: 'invalid' }, { ...command, targetId: 'missing' }]);
     assert.deepEqual(s, before, variant);
   }
@@ -422,13 +298,6 @@ test('攻击窄预检仅在无处决的非穿透伤害分布首次抽样处直�
     if (variant === 'piercing') source.equipment = ['u28'];
     const command: Command = { type: 'attack', unitId: source.id, targetId: victim.id };
     const before = structuredClone(s);
-    assert.equal(
-      attackInspectionGuard(s, command, () => false),
-      ['normal', 'ultimate', 'vampire-guaranteed', 'inherited', 'expired-execute'].includes(variant)
-        ? 'uncertain'
-        : undefined,
-      variant,
-    );
     compare(s, [command, { ...command, mode: 'invalid' }, { ...command, targetId: 'missing' }]);
     assert.deepEqual(s, before, variant);
   }
@@ -463,7 +332,6 @@ test('全局确定性攻击预检保留死亡回血、标记、反伤和击杀�
       victim.silenced = true;
     }
     const command: Command = { type: 'attack', unitId: source.id, targetId: victim.id };
-    assert.equal(attackInspectionGuard(s, command), 'available', variant);
     compare(s, [command, { ...command, mode: 'invalid' }, { ...command, targetId: 'missing' }]);
     const after = applyCommand(s, command),
       attacker = after.units.find((unit) => unit.id === source.id);
@@ -501,7 +369,6 @@ test('全局确定性攻击预检遇到任一沉默随机后果本体或继承�
         s.landmarks = [{ ...remote, hp: 0, dormantSince: s.ply }];
       }
       const command: Command = { type: 'attack', unitId: source.id, targetId: victim.id };
-      assert.equal(attackInspectionGuard(s, command), undefined, `${kind}/${location}`);
       compare(s, [command]);
     }
 });
@@ -530,7 +397,6 @@ test('全局确定性攻击预检允许其他棋子持有暴击，强夺后也�
         victim.hp = 1;
       }
       const command: Command = { type: 'attack', unitId: source.id, targetId: victim.id };
-      assert.equal(attackInspectionGuard(s, command), 'available', `${kind}/${location}`);
       compare(s, [command, { ...command, mode: 'invalid' }]);
       const after = applyCommand(s, command);
       assert.equal(after.rng, s.rng, `${kind}/${location}`);
@@ -551,11 +417,6 @@ test('全局确定性攻击预检仍排除来源暴击本体或继承，沉默�
         source.silenced = silenced;
         if (inherited) source.traits = [kind];
         const command: Command = { type: 'attack', unitId: source.id, targetId: victim.id };
-        assert.equal(
-          attackInspectionGuard(s, command),
-          silenced ? undefined : 'uncertain',
-          `${kind}/${inherited}/${silenced}`,
-        );
         compare(s, [command, { ...command, targetId: 'missing' }]);
       }
 });
@@ -702,14 +563,9 @@ test('攻击投影属性只属于原预检批次，击杀成长和失败模拟�
   runner.hp = getStats(s, attacker).attack + 1;
   const kill: Command = { type: 'attack', unitId: attacker.id, targetId: victim.id },
     probe: Command = { ...kill, targetId: runner.id };
-  let attributeReads = 0;
+
   const before = structuredClone(s),
-    inspect = createCommandInspector(s, (position, unit) => {
-      attributeReads++;
-      assert.equal(position, s);
-      assert.equal(unit, attacker, '共享缓存只读取原实体，不能用模式投影副本作键');
-      return getStats(position, unit);
-    });
+    inspect=createCommandInspector(s);
   compare(s, [kill, probe, { ...probe, direction: 'up' }, { ...kill, targetId: 'missing' }, probe]);
   for (const command of [
     { ...probe, mode: 'invalid' },
@@ -720,20 +576,14 @@ test('攻击投影属性只属于原预检批次，击杀成长和失败模拟�
   assert.equal(inspect(probe).status, 'available');
   assert.equal(inspect(kill).status, 'available');
   assert.equal(inspect(probe).status, 'available');
-  assert.equal(attributeReads, 1, '原实体资格与模式准备只读取一次属性');
+
   const next = applyCommand(s, kill);
   assert.equal(next.units.find((u) => u.id === attacker.id)!.attackBonus, attacker.attackBonus + 5);
-  let nextReads = 0;
-  const nextInspect = createCommandInspector(next, (position, unit) => {
-    nextReads++;
-    assert.equal(position, next);
-    assert.notEqual(unit, attacker);
-    return getStats(position, unit);
-  });
+  const nextInspect=createCommandInspector(next);
   assert.equal(nextInspect(probe).status, 'uncertain');
-  assert.equal(nextReads, 1);
+
   assert.equal(inspect(probe).status, 'available');
-  assert.equal(attributeReads, 1);
+
   assert.deepEqual(s, before);
 });
 

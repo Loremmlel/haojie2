@@ -1,4 +1,4 @@
-// 由 scripts/native/engine/rules-package.ts 从 TS 动作定义生成，请勿手改。
+// 命令模板和参数顺序。UI 只按动作标识关联名称与提示。
 use super::{Aim, CommandKind, Plan, Skip, Step};
 pub(super) const MOVE: Plan = Plan::new("move", CommandKind::Move, const { &[Step::new("point")] });
 pub(super) const SHATTER: Plan = Plan::new("shatter", CommandKind::Shatter, const { &[Step::target("enemy", "targetId", false)] });

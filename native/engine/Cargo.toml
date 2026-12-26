@@ -10,6 +10,7 @@ path = "src/library.rs"
 crate-type = ["cdylib", "rlib"]
 
 [features]
+web-fixtures = []
 default = ["allocator-mimalloc"]
 allocator-mimalloc = ["dep:mimalloc"]
 # 仅离线噪声探针使用，正式构建不含内部竞赛流切换。

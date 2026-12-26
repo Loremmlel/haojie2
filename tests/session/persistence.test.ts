@@ -1,3 +1,4 @@
+import {addEffect} from '../fixtures/operations';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -19,7 +20,7 @@ import {
   type RecordedSave,
   type Session,
 } from '../../src/engine';
-import { addEffect } from '../../src/engine/core/state';
+
 import { matchSettings, rewindMatch } from '../../src/match/history';
 import {
   DEFAULT_STORAGE_KEY,

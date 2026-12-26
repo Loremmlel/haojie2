@@ -1,3 +1,4 @@
+import {borrowPosition} from '../../engine/wasm';
 import { allPieces, allegiance, piercing, hasWeapon } from '../../engine/core/traits';
 import {
   attackRoutes,
@@ -80,7 +81,7 @@ export function actionWindow(s: GamePosition, side: Player, next = false): GameP
       })),
   };
   if (delta) for (const u of allPieces(view)) if (u.owner === side) resetUnit(view, u);
-  data.windows.set(key, view);
+  data.windows.set(key, borrowPosition(view));
   return view;
 }
 /** 敌方占格是路径终点：可命中但不能穿过。对当前占位的可达性等价于 attackPath，但不分配路径数组。评估候选落点时，ignoreId 排除防守者的旧占位。 */

@@ -1,3 +1,4 @@
+import {addEffect,addUnit,draw,damage,kill,resolution,withRandomSource,installEquipment} from '../fixtures/operations';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
@@ -24,12 +25,12 @@ import {
   type GameState,
   type Kind,
 } from '../../src/engine';
-import { addEffect } from '../../src/engine/core/state';
-import { addUnit } from '../../src/engine/setup/deployment';
-import { draw } from '../../src/engine/setup/summoning';
-import { damage, kill, resolution } from '../../src/engine/commands/combat';
-import { withRandomSource } from '../../src/engine/core/random';
-import { installEquipment } from '../../src/engine/setup/equipment';
+
+
+
+
+
+
 import { candidateGroups } from '../../src/ai/planning/candidates';
 import {
   advanceIntent,

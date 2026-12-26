@@ -1,7 +1,7 @@
-import { CATALOG } from '../../../../src/engine/catalog';
-import { ALL_CELLS } from '../../../../src/engine/core/geometry';
-import { add, fixture } from '../../../../tests/helpers';
-import type { Command, GameState, Unit } from '../../../../src/engine/types';
+import { CATALOG } from '../../../src/engine/catalog';
+import { ALL_CELLS } from '../../../src/engine/core/geometry';
+import { add, fixture } from '../../helpers';
+import type { Command, GameState, Unit } from '../../../src/engine/types';
 import type { Job } from './movement';
 
 /** 攻击分别验证不致死、致死、随机免疫/暴击和排队反应，不把专项样本算作对局。 */

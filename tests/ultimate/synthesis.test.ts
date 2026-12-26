@@ -1,3 +1,4 @@
+import {addEffect,kill,resolution} from '../fixtures/operations';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
@@ -12,8 +13,8 @@ import {
   createSession,
   firelordStrike,
 } from '../../src/engine';
-import { addEffect } from '../../src/engine/core/state';
-import { kill, resolution } from '../../src/engine/commands/combat';
+
+
 import { add, card, fixture, round, strike, unit } from '../helpers';
 import { distribution } from '../../src/ai/simulation/simulate';
 import { unitStatus } from '../../src/ui/inspector/unit-status';

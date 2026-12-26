@@ -17,7 +17,6 @@ import {
 import { attackProfile } from '../../src/engine/core/attack-profile';
 import { basePoint } from '../../src/engine/core/geometry';
 import { asTarget } from '../../src/engine/core/state';
-import { importRuntimePosition, isRuntimePosition } from '../../src/engine/runtime/position';
 import { allocateBudget, emptyBudget } from '../../src/ai/budget';
 import { attackPressure, baseThreat, hitPackets, incoming } from '../../src/ai/evaluation/threats';
 import { siege } from '../../src/ai/evaluation/exchange';
@@ -94,7 +93,7 @@ test('无私有随机状态的搜索根只接收显式概率带，成功和中�
     o = observe(original),
     root = imagined(o),
     command = { type: 'summon' } as const;
-  assert.ok(isRuntimePosition(root));
+  assert.notEqual(root.units,o.units);
   assert.ok(!('seed' in root) && !('rng' in root));
   assert.equal(fingerprint(root), fingerprint(o));
   assert.equal(planKey(root), planKey(o));
@@ -747,7 +746,7 @@ test('搜索快照键、结构化键向量与运行分支分布保持协议和�
 
   const original = createGame(19),
     saved = structuredClone(original),
-    runtime = importRuntimePosition(original),
+    runtime = structuredClone(original),
     root = imagined(observe(original));
   for (const limit of [2, 64]) {
     const expected = distribution(original, { type: 'summon' }, limit, 3);

@@ -1,10 +1,10 @@
-import type {Command,GamePosition,GameState,Kind,Player,Point} from '../types';
+import type {Command,GamePosition,GameState,Point} from '../types';
 import {query,commit,RuleError} from '../wasm';
 import type {RandomSource} from '../core/random';
 import {ensure} from '../core/state';
-import {definition} from '../catalog';
-import {refreshDeployment,createAttackQuery} from '../core/geometry';
-import {addUnit} from '../setup/deployment';
+import demo from '../library/demo.json';
+import {createAttackQuery} from '../core/geometry';
+
 
 export function createGame(seed=20260907,mode:'classic'|'shrine'='classic'):GameState{
   ensure(Number.isSafeInteger(seed),'种子须为整数。');
@@ -54,47 +54,4 @@ export function commandError(s: GameState, c: Command): string | null {
   }
 }
 export const isLegal = (s: GameState, c: Command) => commandError(s, c) === null;
-export function createDemoGame(): GameState {
-  const s = createGame(424242);
-  s.phase = 'play';
-  s.summonSlots = 0;
-  s.ply = 5;
-  s.turns = { 1: 3, 2: 2 };
-  s.heads = { 1: 6, 2: 4 };
-  s.bases = { 1: 268, 2: 234 };
-  const setup: [Kind, Player, number, number][] = [
-    [9, 1, 3, 5],
-    [26, 1, 6, 6],
-    [2, 1, 2, 4],
-    ['u6', 1, 7, 3],
-    [24, 2, 6, 8],
-    [20, 2, 3, 7],
-    ['u20', 2, 7, 10],
-    [5, 2, 2, 10],
-    ['u25', 2, 8, 8],
-    ['u25', 2, 8, 8],
-  ];
-  for (const [kind, owner, x, y] of setup) {
-    const u = addUnit(s, kind, owner, { x, y }, kind === 'u25' ? 'demo-clones' : undefined);
-    u.born = 0;
-    if (kind === 'u6') {
-      u.charge = u.readyCharge = 1;
-      u.chargeType = 'skill';
-    }
-  }
-  for (const kind of [1, 8, 18, 'u5', 'u9', 'u17', 'u28'] as Kind[]) {
-    const d = definition(kind),
-      limit = d.spell ?? d.weapon;
-    s.hands[1].push({
-      id: `demo-${kind}`,
-      kind,
-      drawnAt: 3,
-      summonedPly: s.ply,
-      ...(limit !== undefined && limit >= 0 ? { expiresAt: 3 + limit } : {}),
-    });
-  }
-  s.log = ['5 · 浩劫2.0演示局：试试大法师装备寒冰法杖、杀手攻击，以及回合末人头兑换终极召唤。'];
-  s.events = [];
-  refreshDeployment(s, 1);
-  return s;
-}
+export const createDemoGame=()=>structuredClone(demo) as GameState;

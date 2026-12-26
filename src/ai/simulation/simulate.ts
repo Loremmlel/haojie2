@@ -1,3 +1,4 @@
+import {borrowPosition} from '../../engine/wasm';
 import { applyCommand, applySimulationCommand, hasRandomState } from '../../engine/commands/game';
 import type { RandomSource } from '../../engine/core/random';
 import { RuleError } from '../../engine/core/state';
@@ -60,7 +61,7 @@ export function distribution(
         : applySimulationCommand(s, c, roll);
     result.log = [];
     result.events = [];
-    return result;
+    return borrowPosition(result);
   };
   const queue = [{ tape: [] as number[], weight: 1 }],
     outcomes: Outcome[] = [];

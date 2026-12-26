@@ -73,25 +73,7 @@ pub fn react(
         "bounce" => crate::movement::rush::bounce(s, &source.id, c, catalog, ctx)?,
         "hit-pull" => {
             if c.mode.as_deref() == Some("pull") {
-                let u = s.unit(&source.id).cloned();
-                let victim = r.target_id.as_deref().and_then(|id| s.unit(id)).cloned();
-                let pair = u.zip(victim).filter(|(u, v)| {
-                    !catalog.traits.hook_immune(v)
-                        && u.owner == owner
-                        && !u.silenced
-                        && v.side() != owner
-                });
-                let destination = pair.and_then(|(u, v)| {
-                    let to = Point {
-                        x: u.x,
-                        y: if u.owner == 1 {
-                            u.y + u.size
-                        } else {
-                            u.y - v.size
-                        },
-                    };
-                    can_place(s, &v, to, catalog).then_some((u, v, to))
-                });
+                let destination = pull(s, &r, catalog);
                 let (u, v, to) = destination.ok_or(Failure::Invalid(
                     "原命中目标或来源已失效，或身前没有合法完整落位。",
                 ))?;
@@ -192,6 +174,31 @@ pub fn react(
         crate::lifecycle::switch(s, catalog, ctx)?;
     }
     Ok(())
+}
+
+pub(crate) fn pull(
+    s: &State,
+    r: &crate::model::Reaction,
+    catalog: &Catalog,
+) -> Option<(crate::model::Unit, crate::model::Unit, Point)> {
+    let source = &r.source;
+    let owner = r.owner;
+    let u = s.unit(&source.id).cloned();
+    let victim = r.target_id.as_deref().and_then(|id| s.unit(id)).cloned();
+    let pair = u.zip(victim).filter(|(u, v)| {
+        !catalog.traits.hook_immune(v) && u.owner == owner && !u.silenced && v.side() != owner
+    });
+    pair.and_then(|(u, v)| {
+        let to = Point {
+            x: u.x,
+            y: if u.owner == 1 {
+                u.y + u.size
+            } else {
+                u.y - v.size
+            },
+        };
+        can_place(s, &v, to, catalog).then_some((u, v, to))
+    })
 }
 
 #[cfg(test)]

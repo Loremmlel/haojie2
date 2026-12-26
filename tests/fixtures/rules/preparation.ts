@@ -1,9 +1,9 @@
-import { CATALOG, SUMMON_POOL, ULTIMATE_POOL } from '../../../../src/engine/catalog';
-import { ALL_CELLS } from '../../../../src/engine/core/geometry';
-import { applyCommand } from '../../../../src/engine/commands/game';
-import { validState } from '../../../../src/engine/session/history';
-import { add, card, fixture, seedFor } from '../../../../tests/helpers';
-import type { Command, GameState, Kind } from '../../../../src/engine/types';
+import { CATALOG, SUMMON_POOL, ULTIMATE_POOL } from '../../../src/engine/catalog';
+import { ALL_CELLS } from '../../../src/engine/core/geometry';
+import { applyCommand } from '../../../src/engine/commands/game';
+import { validState } from '../../../src/engine/session/history';
+import { add, card, fixture, seedFor } from '../../helpers';
+import type { Command, GameState, Kind } from '../../../src/engine/types';
 import type { Job } from './movement';
 
 /** 由正式 TS 入口判断边界，不在断言中重写召唤概率、装备或蓄力规则。 */

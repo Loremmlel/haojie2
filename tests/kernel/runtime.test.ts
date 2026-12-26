@@ -1,38 +1,30 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { fixtures } from '../../scripts/native/engine/fixtures/movement';
-import { combatFixtures } from '../../scripts/native/engine/fixtures/combat';
-import { completeFixtures } from '../../scripts/native/engine/fixtures/phases';
-import { preparationFixtures } from '../../scripts/native/engine/fixtures/preparation';
+import {nativeClient} from '../native/client';
+import type { Observation } from '../../src/ai/types';
+import {reactionProbes} from '../fixtures/rules/combat';
+import {moveProbes} from '../fixtures/rules/movement';
+import { fixtures } from '../fixtures/rules/movement';
+import { combatFixtures } from '../fixtures/rules/combat';
+import { completeFixtures } from '../fixtures/rules/phases';
+import { preparationFixtures } from '../fixtures/rules/preparation';
 import {
   applyCommand,
-  applyRuntimeCommand,
   createCommandInspector,
   createGame,
   inspectCommand,
 } from '../../src/engine/commands/game';
-import { clonePosition } from '../../src/engine/core/clone';
+import {readFileSync} from 'node:fs';
+import {gunzipSync} from 'node:zlib';
+import type {CommandInspection} from '../../src/engine/commands/game';
 import { ALL_CELLS, createPlacementQuery, movementPath } from '../../src/engine/core/geometry';
 import { allPieces } from '../../src/engine/core/traits';
-import {
-  forkRuntimePosition,
-  importRuntimePosition,
-  pieceById,
-} from '../../src/engine/runtime/position';
 import { observe } from '../../src/ai/observation';
 import type { GameState } from '../../src/engine/types';
 import { add, card, fixture, unit } from '../helpers';
 
-const cases = [...fixtures(), ...combatFixtures(), ...completeFixtures(), ...preparationFixtures()];
+const cases = [...fixtures(), ...combatFixtures(), ...preparationFixtures(), ...completeFixtures()];
 const plain = <T>(v: T): T => JSON.parse(JSON.stringify(v));
-const outcome = (fn: () => GameState) => {
-  try {
-    return { state: plain(fn()) };
-  } catch (e) {
-    return { error: (e as Error).message };
-  }
-};
-
 function boardLayoutKey(s: GameState) {
   return JSON.stringify([
     s.active,
@@ -41,47 +33,68 @@ function boardLayoutKey(s: GameState) {
   ]);
 }
 
-test('运行分支实体表跨分支、同长度替换、删除与重排均指向当前实体', () => {
-  const source = cases.find((c) => c.job.state.units.length >= 3)!.job.state;
-  const s = importRuntimePosition(source),
-    [a, b, c] = s.units;
-  const next = forkRuntimePosition(s);
-  next.units[0] = { ...next.units[0], hp: next.units[0].hp + 5 };
-  assert.equal(pieceById(next, a.id)!.hp, a.hp + 5);
-  assert.equal(pieceById(s, a.id)!.hp, a.hp);
-  next.units.splice(0, 1, { ...next.units[0], id: 'kernel-replacement' });
-  assert.equal(pieceById(next, 'absent'), undefined);
-  assert.equal(pieceById(next, a.id), undefined);
-  assert.equal(pieceById(next, 'kernel-replacement')!.id, 'kernel-replacement');
-  next.units.reverse();
-  assert.equal(pieceById(next, b.id)!.id, b.id);
-  assert.equal(pieceById(next, 'kernel-replacement')!.id, 'kernel-replacement');
-  assert.equal(pieceById(s, c.id), c);
-});
-
-test('新运行分支在全部规则夹具保留成功、失败原子性和公开观察', () => {
-  for (const { name, job } of cases) {
-    const original = plain(job.state);
-    const runtime = importRuntimePosition(job.state);
-    const before = plain(runtime);
-    const oldInspect = createCommandInspector(job.state);
-    const inspect = createCommandInspector(runtime);
-    for (const c of job.probes) assert.deepEqual(inspect(c), oldInspect(c), name);
-    if (job.command)
-      assert.deepEqual(
-        outcome(() => applyRuntimeCommand(runtime, job.command!)),
-        outcome(() => applyCommand(job.state, job.command!)),
-        name,
-      );
-    assert.deepEqual(plain(runtime), before, name);
-    assert.deepEqual(plain(job.state), original, name);
-    for (const actor of [1, 2] as const) {
-      const exported = observe(runtime, actor);
-      assert.deepEqual(plain(exported), plain(observe(job.state, actor)), name);
-      assert.ok(!('rng' in exported) && !('seed' in exported) && !('log' in exported));
+test('1193 组历史夹具的输入、批量预检、逐命令结果与原子性',async t=>{
+ const client=await nativeClient('artifacts/check-target/release/haojie-engine'+(process.platform==='win32'?'.exe':''));
+ t.after(()=>client.close());
+ const {golden,network}:{network:[Observation,{entities:number;relations:number[];affiliations:number[][]}][];golden:[string,GameState,CommandInspection[],(GameState|string)[]][]}=JSON.parse(gunzipSync(readFileSync('tests/fixtures/rust-migration.json.gz')).toString());
+ assert.equal(cases.length,golden.length);
+ for(const [observation,reference] of network){
+    const row=await client.request({op:'classic-relations',observation});
+    assert.deepEqual(row.affiliations,reference.affiliations);
+    assert.equal(row.entities,reference.entities);
+    assert.deepEqual(row.relations.map(Math.fround),reference.relations);
+ }
+ for(const [i,{name,job}] of cases.entries()){
+  const [label,input,previews,results]=golden[i];
+  assert.equal(label,name);
+  const s=job.state;
+  assert.deepEqual(plain(s),input,name);
+  assert.deepEqual(createCommandInspector(s).many(job.probes),previews,name);
+  const commands=job.command?[...job.probes,job.command]:job.probes;
+  assert.equal(results.length,commands.length);
+  const [batch]=await client.request({op:'run',jobs:[job]});
+  assert.deepEqual(batch.inspections,previews,name);
+  const reacted=new Set<string>();
+  for(const [j,c] of commands.entries()){
+    const expected=results[j];
+    let actual;
+    try{actual=applyCommand(s,c)}catch(e){actual=(e as Error).message}
+    assert.deepEqual(actual,expected,name+' '+j);
+    if(typeof expected==='string')continue;
+    const reaction=expected.pending[0]?.kind;
+    if(reaction && !reacted.has(reaction)){
+       reacted.add(reaction);
+       const probes=reactionProbes(expected);
+       const native=await client.request({op:'run',jobs:probes.map(command=>({state:expected,command}))});
+       assert.deepEqual(native.map((v:{result:unknown})=>v.result),probes.map(command=>{
+         try{return {status:'available',state:applyCommand(expected,command)}}catch(e){return {status:'invalid',message:(e as Error).message}}
+       }),name);
     }
-    assert.deepEqual(plain(runtime), before, name);
   }
+  const picked=previews.findIndex(row=>row.status==='available');
+  if(picked>=0){
+    const next=results[picked] as GameState,chosen=job.probes[picked];
+    const probes=chosen.type==='move'?moveProbes(chosen.unitId!):job.probes;
+    const [row]=await client.request({op:'run',jobs:[{state:next,probes}]});
+    assert.deepEqual(createCommandInspector(next).many(probes),row.inspections,name);
+  }
+  if(job.command)assert.deepEqual(batch.result.state??batch.result.message,results.at(-1),name);
+  for(const actor of [1,2] as const){
+    const view=observe(s,actor);
+    assert.ok(!('rng' in view)&&!('seed' in view)&&!('log' in view)&&!('events' in view));
+  }
+  assert.deepEqual(plain(s),input,name);
+ }
+});
+test('覆盖局面槽后可恢复旧分支，外部同长替换不复用旧实体',()=>{
+ const s=fixture(),u=add(s,26,1,4,4),v=add(s,1,2,4,5);
+ const attack={type:'attack' as const,unitId:u.id,targetId:v.id};
+ const expected=applyCommand(s,attack);
+ for(let i=0;i<140;i++)createGame(i);
+ assert.deepEqual(applyCommand(s,attack),expected);
+ s.units[1]={...v,id:'changed'};s.units.reverse();
+ assert.equal(inspectCommand(s,attack).status,'invalid');
+ assert.equal(inspectCommand(s,{...attack,targetId:'changed'}).status,'available');
 });
 
 test('移动可达场在全部不同棋盘布局上保留精确路径、顺序和分数距离边界', () => {
@@ -119,35 +132,7 @@ test('移动可达场在全部不同棋盘布局上保留精确路径、顺序�
   assert.ok(seen.size >= 250);
 });
 
-test('局面复制保留嵌套引用与非普通扩展回退，输入及导出快照完全隔离', () => {
-  const s = fixture();
-  const u = add(s, 'u12', 1, 3, 5);
-  u.abilityCharges = { u6: { charge: 2, readyCharge: 1, chargeType: 'skill', lastCharge: 1 } };
-  u.effects.push({ type: 'burn', from: 1, until: 10, owner: 2, amount: 10 });
-  s.pending.push({ kind: 'bounce', owner: 1, source: u, amount: 30 });
-  s.summonOffer = { owner: 1, groups: [s.hands[1]], count: 2 };
-  const sparse = new Array(3);
-  sparse[2] = undefined;
-  const extended = { ...s, optional: undefined, sparse, self: null as unknown };
-  extended.self = extended;
-  const before = structuredClone(extended);
-  const copy = clonePosition(extended);
-  assert.deepEqual(copy, before);
-  assert.equal(copy.self, copy);
-  assert.equal(copy.pending[0].source, copy.units[0]);
-  assert.equal(copy.summonOffer!.groups[0], copy.hands[1]);
-  copy.units[0].effects[0].amount = 999;
-  copy.units[0].abilityCharges!.u6!.charge = 999;
-  copy.hands[1].length = 0;
-  assert.deepEqual(extended, before);
-
-  const shared = { value: 1 };
-  const mapped = { ...s, shared, nested: new Map([['shared', shared]]) };
-  const mappedCopy = clonePosition(mapped);
-  assert.deepEqual(mappedCopy, structuredClone(mapped));
-  assert.equal(mappedCopy.nested.get('shared'), mappedCopy.shared);
-  assert.notEqual(mappedCopy.shared, shared);
-
+test('导出快照与正式输入、兄弟分支完全隔离',()=>{
   const opening = createGame(423470002),
     openingBefore = structuredClone(opening);
   assert.deepEqual(
@@ -222,11 +207,11 @@ test('满死亡历史的复活与施法者死亡隔离原局面、兄弟分支�
     sourceNote: { label: '原记录扩展' },
   });
   const command = { type: 'skill' as const, unitId: mage.id, deathId: 'recent-239', x: 4, y: 4 };
-  const runtime = importRuntimePosition(s),
-    sibling = forkRuntimePosition(runtime),
+  const runtime = structuredClone(s),
+    sibling = structuredClone(runtime),
     before = structuredClone(runtime);
-  assert.throws(() => applyRuntimeCommand(runtime, { ...command, x: 3 }));
-  const next = applyRuntimeCommand(runtime, command);
+  assert.throws(() => applyCommand(runtime, { ...command, x: 3 }));
+  const next = applyCommand(runtime, command);
   assert.equal(next.deaths.length, 240);
   assert.equal(next.deaths[0].id, 'recent-1');
   assert.equal(next.deaths.at(-2)!.revived, true);
@@ -248,7 +233,7 @@ test('满死亡历史的复活与施法者死亡隔离原局面、兄弟分支�
   const aliased = Object.assign(structuredClone(s), { deathAlias: s.deaths.at(-1)! });
   aliased.deaths[239] = aliased.deathAlias;
   const result = applyCommand(aliased, command) as typeof aliased;
-  assert.equal(result.deathAlias, result.deaths.at(-2));
-  assert.equal(result.deathAlias.revived, true);
+  assert.equal(result.deathAlias.revived,false);
+  assert.equal(result.deaths.at(-2)!.revived,true);
   assert.equal(aliased.deathAlias.revived, false);
 });

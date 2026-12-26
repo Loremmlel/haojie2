@@ -1,5 +1,5 @@
 import { classicPosition } from './options';
-import { decisionOwner } from '../observation';
+import { decisionOwner } from '../../src/ai/observation';
 import {
   basePoint,
   cells,
@@ -8,7 +8,7 @@ import {
   createPointAttackQuery,
   attackPath,
   topTarget,
-} from '../../engine/core/geometry';
+} from '../../src/engine/core/geometry';
 import {
   canAttackFriend,
   hasTrait,
@@ -18,11 +18,11 @@ import {
   hasWeapon,
   allegiance,
   healingAttack,
-} from '../../engine/core/traits';
-import { transitUnit } from '../../engine/commands/movement';
-import { getStats } from '../../engine/core/state';
-import type { Observation } from '../types';
-import type { Player, Target } from '../../engine/types';
+} from '../../src/engine/core/traits';
+import { transitUnit } from '../../src/engine/commands/movement';
+import { getStats } from '../../src/engine/core/state';
+import type { Observation } from '../../src/ai/types';
+import type { Player, Target } from '../../src/engine/types';
 
 /** 与 Rust 紧凑实体顺序相同的几何输入；完整规则查询决定射程、阻挡与当前可攻击性。 */
 export function classicRelations(observation: Observation) {

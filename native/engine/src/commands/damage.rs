@@ -545,7 +545,7 @@ pub fn kill(
     Ok(())
 }
 
-fn damage_bonus(s: &State, source: &Source, catalog: &Catalog) -> f64 {
+pub(crate) fn damage_bonus(s: &State, source: &Source, catalog: &Catalog) -> f64 {
     if source.modified || source.owner == 0 || matches!(source.kind, "sacrifice" | "expire") {
         return 0.0;
     }

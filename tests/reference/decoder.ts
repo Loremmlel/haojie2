@@ -1,16 +1,16 @@
 import { commandDomain } from './parameters';
 import { classicPosition } from './options';
-import { imagined } from '../observation';
-import { distribution } from '../simulation/simulate';
-import { SUMMON_POOL } from '../../engine/catalog';
-import { applySimulationCommand } from '../../engine/commands/game';
-import { emptyFor, transitUnit } from '../../engine/commands/movement';
-import { hutSpawnPoints } from '../../engine/commands/reactions';
-import { neighbors, occupants, targets } from '../../engine/core/geometry';
-import { has } from '../../engine/core/state';
-import { isRunner, piercing, anyTrait, hasTrait } from '../../engine/core/traits';
-import type { Command, GamePosition } from '../../engine/types';
-import type { Observation } from '../types';
+import { imagined } from '../../src/ai/observation';
+import { distribution } from '../../src/ai/simulation/simulate';
+import { SUMMON_POOL } from '../../src/engine/catalog';
+import { applySimulationCommand } from '../../src/engine/commands/game';
+import { emptyFor, transitUnit } from '../../src/engine/commands/movement';
+import { hutSpawnPoints } from '../../src/engine/commands/reactions';
+import { neighbors, occupants, targets } from '../../src/engine/core/geometry';
+import { has } from '../../src/engine/core/state';
+import { isRunner, piercing, anyTrait, hasTrait } from '../../src/engine/core/traits';
+import type { Command, GamePosition } from '../../src/engine/types';
+import type { Observation } from '../../src/ai/types';
 
 function canForceSpawn(o: Observation) {
   return o.units.some((u) => hasTrait(u, 'citadel') && !u.silenced && u.maxHp >= 10);

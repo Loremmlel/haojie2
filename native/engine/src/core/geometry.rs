@@ -367,7 +367,7 @@ pub fn all_cells() -> impl DoubleEndedIterator<Item = Point> {
         })
     })
 }
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
 pub struct AttackRoute {
     pub direction: &'static str,
     pub path: Vec<Point>,
@@ -1258,15 +1258,7 @@ fn placement(
         if !deployment {
             return u.at() == at;
         }
-        let square = rule
-            .get("allowed")
-            .and_then(serde_json::Value::as_array)
-            .map(|a| {
-                a.iter().any(|p| {
-                    crate::model::number(&p["x"]) == at.x && crate::model::number(&p["y"]) == at.y
-                })
-            })
-            .unwrap_or((6.0..=8.0).contains(&at.y));
+        let square = landmark_square(rule, at);
         if !square || s.landmarks().iter().any(|l| l.at() == at) {
             return false;
         }
@@ -1381,4 +1373,17 @@ pub fn movement_path(
         return None;
     }
     MovementField::build(u, limit, false, place, Some(index(to))).path(to)
+}
+
+pub(crate) fn landmark_square(rule: &serde_json::Value, at: Point) -> bool {
+    inside(at)
+        && rule
+            .get("allowed")
+            .and_then(serde_json::Value::as_array)
+            .map(|a| {
+                a.iter().any(|p| {
+                    crate::model::number(&p["x"]) == at.x && crate::model::number(&p["y"]) == at.y
+                })
+            })
+            .unwrap_or((6.0..=8.0).contains(&at.y))
 }

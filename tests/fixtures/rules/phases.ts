@@ -1,10 +1,11 @@
-import { CATALOG } from '../../../../src/engine/catalog';
-import { ALL_CELLS } from '../../../../src/engine/core/geometry';
-import { createGame, applyCommand } from '../../../../src/engine/commands/game';
-import { SYNTHESIS_RECIPES } from '../../../../src/engine/setup/synthesis';
-import { captureClockFrame } from '../../../../src/engine/commands/shrine-effects';
-import { add, card, fixture } from '../../../../tests/helpers';
-import type { Command, GameState, Kind } from '../../../../src/engine/types';
+import {captureClockFrame} from '../operations';
+import { CATALOG } from '../../../src/engine/catalog';
+import { ALL_CELLS } from '../../../src/engine/core/geometry';
+import { createGame, applyCommand } from '../../../src/engine/commands/game';
+import { SYNTHESIS_RECIPES } from '../../../src/engine/setup/synthesis';
+
+import { add, card, fixture } from '../../helpers';
+import type { Command, GameState, Kind } from '../../../src/engine/types';
 import type { Job } from './movement';
 
 /** 比较真实入口的可观察结果，覆盖历史随机采样很少触及的时钟、继承、暗选与延迟结算。 */

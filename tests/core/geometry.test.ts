@@ -1,3 +1,4 @@
+import {addUnit} from '../fixtures/operations';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
@@ -38,7 +39,7 @@ import {
   refreshDeployment,
 } from '../../src/engine/core/geometry';
 import { createCommandInspector, inspectCommand } from '../../src/engine/commands/game';
-import { addUnit } from '../../src/engine/setup/deployment';
+
 import { canChoose, startIntent } from '../../src/ui/game/interaction/selection';
 import { add, card, fixture, pass, round, unit } from '../helpers';
 

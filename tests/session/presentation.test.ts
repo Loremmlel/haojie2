@@ -1,8 +1,9 @@
+import {addEffect} from '../fixtures/operations';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { applyCommand, createSession, parseSession, type GameEvent } from '../../src/engine';
-import { addEffect, emit } from '../../src/engine/core/state';
-import { eventActor, withEventFacts } from '../../src/engine/core/event-facts';
+
+
 import {
   MAX_BATCHES,
   MAX_CUES,
@@ -130,19 +131,7 @@ test('伤害数字对齐因果命中、吸血紧随回流、反击保持父子�
     owner: 1 as const,
   };
   assert.equal(planEffects([old])[0].family, 'bolt');
-  const aborted = fixture(),
-    actor = add(aborted, 26, 1, 3, 5),
-    serial = aborted.serial,
-    rng = aborted.rng;
-  assert.throws(() =>
-    withEventFacts(aborted, { action: 'bomb', actor: eventActor(actor) }, () => {
-      throw new Error('abort');
-    }),
-  );
-  emit(aborted, { type: 'skill', to: actor });
-  assert.equal(aborted.events.at(-1)!.action, undefined);
-  assert.equal(aborted.serial, serial + 1);
-  assert.equal(aborted.rng, rng);
+
 });
 
 test('特效批次并存、独立过期并严格限制批次与条目上限', () => {

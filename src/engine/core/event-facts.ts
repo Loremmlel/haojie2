@@ -1,4 +1,4 @@
-import type { GameEvent, GamePosition, Kind, Player, Point, Target, Unit } from '../types';
+import type { Kind, Player, Point } from '../types';
 
 /** 只保存事实，不记录动画时长、渲染对象或额外游戏序号。 */
 export interface EventActor extends Point {
@@ -45,65 +45,3 @@ export interface EventFacts {
   parentId?: string;
 }
 
-export function eventActor(p?: Point): EventActor | undefined {
-  if (!p) return;
-  const raw = p as Unit | Target;
-  if (!('id' in raw) || !('owner' in raw)) return;
-  const u = 'kind' in raw ? raw : raw.unit;
-  return {
-    id: raw.id,
-    owner: raw.owner,
-    x: raw.x,
-    y: raw.y,
-    size: u?.size ?? 1,
-    ...(u ? { kind: u.kind } : {}),
-  };
-}
-
-// 同步作用域与模拟随机源相同，不将上下文存入局面。
-const contexts = new WeakMap<GamePosition, EventFacts>();
-let suppressedDepth = 0;
-/** 同步预检只抑制展示事实；嵌套或异常退出均恢复此前作用域。 */
-export function withoutEventFacts<T>(run: () => T): T {
-  suppressedDepth++;
-  try {
-    return run();
-  } finally {
-    suppressedDepth--;
-  }
-}
-export function withEventFacts<T>(
-  s: GamePosition,
-  facts: EventFacts | (() => EventFacts),
-  run: () => T,
-): T {
-  if (suppressedDepth) return run();
-  const value = typeof facts === 'function' ? facts() : facts;
-  const previous = contexts.get(s);
-  contexts.set(s, { ...value, ...(previous?.causeId ? { parentId: previous.causeId } : {}) });
-  try {
-    return run();
-  } finally {
-    if (previous) contexts.set(s, previous);
-    else contexts.delete(s);
-  }
-}
-
-/** 在棋子移动、死亡、巨大化或换阵营前，复制其身份与几何快照。 */
-export function enrichEvent(s: GamePosition, e: GameEvent): GameEvent {
-  const context = contexts.get(s);
-  if (context && !context.causeId) context.causeId = e.id;
-  const inferred = eventActor(e.to) ?? (e.type === 'move' ? eventActor(e.from) : undefined);
-  const result: GameEvent = { ...context, ...e };
-  result.actor =
-    e.actor ?? context?.actor ?? (e.type === 'attack' ? eventActor(e.from) : undefined);
-  result.subject = e.subject ?? inferred ?? context?.subject;
-  if (result.actor) result.actor = { ...result.actor };
-  else delete result.actor;
-  if (result.subject) result.subject = { ...result.subject };
-  else delete result.subject;
-  if (result.area && (['attack', 'skill', 'move'].includes(e.type) || e.area))
-    result.area = result.area.map(({ x, y }) => ({ x, y }));
-  else delete result.area;
-  return result;
-}

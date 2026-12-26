@@ -1,3 +1,4 @@
+import {addEffect,addUnit,damage,kill,resolution} from '../fixtures/operations';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
@@ -19,9 +20,9 @@ import {
   type Command,
   type Point,
 } from '../../src/engine';
-import { addEffect } from '../../src/engine/core/state';
-import { addUnit } from '../../src/engine/setup/deployment';
-import { damage, kill, resolution } from '../../src/engine/commands/combat';
+
+
+
 import {
   advanceIntent,
   canChoose,

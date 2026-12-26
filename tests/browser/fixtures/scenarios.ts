@@ -1,3 +1,4 @@
+import {addEffect,addUnit,demolish,captureClockFrame,installEquipment} from '../../fixtures/operations';
 /** 仅浏览器验收使用的内存场景夹具；生产游戏不包含场景覆盖或作弊入口。 */
 import assert from 'node:assert/strict';
 import {
@@ -11,11 +12,11 @@ import {
   type Player,
   type Session,
 } from '../../../src/engine';
-import { addEffect } from '../../../src/engine/core/state';
-import { addUnit, demolish } from '../../../src/engine/setup/deployment';
+
+
 import { refreshDeployment } from '../../../src/engine/core/geometry';
-import { captureClockFrame } from '../../../src/engine/commands/shrine-effects';
-import { installEquipment } from '../../../src/engine/setup/equipment';
+
+
 import type { MatchSettings } from '../../../src/match/settings';
 import { beforeEnd } from '../../fixtures/ai/end-turn';
 import { add, card, fixture, seedFor } from '../../helpers';

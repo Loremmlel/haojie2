@@ -6,7 +6,7 @@ import {
   type Player,
   type Unit,
 } from '../../src/engine';
-import { template, random } from '../../src/engine/core/state';
+import { template } from '../../src/engine/core/state';
 export function fixture(): GameState {
   const s = createGame(19);
   s.phase = 'play';
@@ -36,12 +36,4 @@ export function card(s: GameState, kind: Kind): string {
   });
   return id;
 }
-export function seedFor(min: number, max: number) {
-  for (let i = 1; i < 1e6; i++) {
-    const s = fixture();
-    s.rng = i;
-    const r = random(s);
-    if (r >= min && r < max) return i;
-  }
-  throw new Error('seed not found');
-}
+export {seedFor} from './operations';

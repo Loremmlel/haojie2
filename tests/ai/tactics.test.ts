@@ -36,11 +36,11 @@ const arenaFor = (s: GameState, difficulty: Difficulty = 'hard') =>
     ...createSession(s),
     match: { mode: 'ai', human: s.active === 1 ? 2 : 1, difficulty },
   });
-function finishTurn(arena: Arena, max = 20) {
+function finishTurn(arena: Arena, trace=false, max = 20) {
   const entries = [];
   const ply = arena.session.present.ply;
   while (arena.computerTurn && arena.session.present.ply === ply && entries.length < max)
-    entries.push(arena.step({ trace: true })!);
+    entries.push(arena.step({ trace })!);
   assert.ok(
     arena.session.present.ply > ply || arena.session.present.winner,
     'must actually finish',
@@ -587,7 +587,7 @@ test('结束前复核（2026-09-15 录像）：不缓存 END、同预算同边�
     if (kind === 'retaliation') attacker.hp = 5;
     const target = add(f, kind === 'rage' ? 'u10' : 'u18', 2, 4, 6);
     const arena = arenaFor(f);
-    for (const e of finishTurn(arena).filter((v) => v.command.type === 'attack')) {
+    for (const e of finishTurn(arena,true).filter((v) => v.command.type === 'attack')) {
       assert.equal(kind, 'immune');
       const scores = e.decision!.trace!.alternatives;
       assert.equal(

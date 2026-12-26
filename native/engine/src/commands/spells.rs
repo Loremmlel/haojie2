@@ -133,13 +133,15 @@ fn prepare(s: &State, c: &Command, catalog: &Catalog) -> Result<Prepared, Failur
         target: t,
     })
 }
+pub(crate) fn can_counter(s: &State, u: &Unit) -> bool {
+    !u.silenced
+        && (u.has("archmage") || u.has("u3"))
+        && !(u.has("archmage") && s.effect(u, "freeze"))
+}
 fn counters(s: &State, owner: usize) -> impl Iterator<Item = &Unit> {
-    s.units.iter().filter(move |u| {
-        u.owner != owner
-            && !u.silenced
-            && (u.has("archmage") || u.has("u3"))
-            && !(u.has("archmage") && s.effect(u, "freeze"))
-    })
+    s.units
+        .iter()
+        .filter(move |u| u.owner != owner && can_counter(s, u))
 }
 
 fn blast_hits(at: Point, p: Point) -> bool {

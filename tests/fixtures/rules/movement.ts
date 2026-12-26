@@ -1,8 +1,8 @@
-import { CATALOG } from '../../../../src/engine/catalog';
-import { ALL_CELLS } from '../../../../src/engine/core/geometry';
-import { applyCommand } from '../../../../src/engine/commands/game';
-import { add, card, fixture } from '../../../../tests/helpers';
-import type { Command, GameState, Unit } from '../../../../src/engine/types';
+import { CATALOG } from '../../../src/engine/catalog';
+import { ALL_CELLS } from '../../../src/engine/core/geometry';
+import { applyCommand } from '../../../src/engine/commands/game';
+import { add, card, fixture } from '../../helpers';
+import type { Command, GameState, Unit } from '../../../src/engine/types';
 
 export interface Job {
   state: GameState;

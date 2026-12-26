@@ -203,7 +203,7 @@ fn read_charges<'de, D: serde::Deserializer<'de>>(
 ) -> Result<Option<indexmap::IndexMap<String, Charge>>, D::Error> {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
-#[cfg_attr(not(target_arch="wasm32"),serde(deny_unknown_fields))]
+    #[cfg_attr(not(target_arch = "wasm32"), serde(deny_unknown_fields))]
     struct Entry {
         charge: f64,
         ready_charge: f64,
@@ -228,7 +228,7 @@ fn read_charges<'de, D: serde::Deserializer<'de>>(
     }))
 }
 #[derive(Clone, Copy, Deserialize, Serialize)]
-#[cfg_attr(not(target_arch="wasm32"),serde(deny_unknown_fields))]
+#[cfg_attr(not(target_arch = "wasm32"), serde(deny_unknown_fields))]
 pub struct AbilityUsage {
     pub once: bool,
     pub free: f64,
@@ -257,7 +257,7 @@ impl AbilityUsage {
 
 #[derive(Clone, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
-#[cfg_attr(not(target_arch="wasm32"),serde(deny_unknown_fields))]
+#[cfg_attr(not(target_arch = "wasm32"), serde(deny_unknown_fields))]
 pub struct Effect {
     #[serde(rename = "type")]
     pub kind: EffectKind,
@@ -384,7 +384,7 @@ impl Unit {
 /// 反应持有当时的实体快照；后续活实体修改由 Rc 写入隔离，不重新解析 JSON。
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
-#[cfg_attr(not(target_arch="wasm32"),serde(deny_unknown_fields))]
+#[cfg_attr(not(target_arch = "wasm32"), serde(deny_unknown_fields))]
 pub struct Reaction {
     pub kind: String,
     pub owner: usize,
@@ -414,14 +414,14 @@ impl Reaction {
     }
 }
 #[derive(Clone, Deserialize, Serialize)]
-#[cfg_attr(not(target_arch="wasm32"),serde(deny_unknown_fields))]
+#[cfg_attr(not(target_arch = "wasm32"), serde(deny_unknown_fields))]
 pub struct ClockFrame {
     pub ply: f64,
     pub turns: Sides<f64>,
     pub units: Vec<Unit>,
 }
 #[derive(Clone, Default, Deserialize, Serialize)]
-#[cfg_attr(not(target_arch="wasm32"),serde(deny_unknown_fields))]
+#[cfg_attr(not(target_arch = "wasm32"), serde(deny_unknown_fields))]
 pub struct ClockFrames {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub current: Option<Rc<ClockFrame>>,
