@@ -308,6 +308,9 @@ class NativePool:
                 raise RuntimeError(f"原生搜索版本不匹配，请重建 {SEARCH_VERSION} 原生库")
             if values.get("training_batches") and not status.get("training_batches"):
                 raise RuntimeError("当前原生库不支持训练合批与同轮预取，请重建原生库")
+            self.unit_retention = status.get("unit_retention")
+            if values.get("training_batches"):
+                self._check_training_samples()
             self.compact_values = status.get("compact_values", False)
             self.graph_indices = status.get("graph_indices", False)
         except BaseException:
@@ -334,7 +337,14 @@ class NativePool:
             status = self.control("status")
             raise RuntimeError(f"原生线程池操作失败: {status}")
 
+    def _check_training_samples(self):
+        # v9.10 和 v9.11 的搜索版本相同，旧库只认棋子 ID，会把策反后的生命算给原阵营。
+        if self.unit_retention != "side-id":
+            raise RuntimeError("原生库缺少按阵营和棋子身份匹配的留存标签，请重建原生库")
+
     def assign(self, lane, game, restored=None, rng=None, *, opening=None):
+        if game.get("evaluation") is not True:
+            self._check_training_samples()
         # 回放缓冲只属于 Python；不得复制数组或将其送入原生 JSON 控制协议。
         previous = (
             {k: v for k, v in restored.items() if k != "buffer"} if restored else None

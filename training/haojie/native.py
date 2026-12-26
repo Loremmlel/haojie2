@@ -99,7 +99,9 @@ class Environment:
 
     def tensor(self, count):
         data = np.empty(count, np.float32)
-        assert self.lib.hc_tensor(self.handle, data.ctypes.data, data.size) == data.size
+        actual = self.lib.hc_tensor(self.handle, data.ctypes.data, data.size)
+        if actual != data.size:
+            raise RuntimeError(f"原生张量长度不符，预期 {data.size}，实际 {actual}")
         return data
 
     def encode(self, position=0):

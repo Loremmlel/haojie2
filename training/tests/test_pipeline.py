@@ -19,7 +19,7 @@ import numpy as np
 
 from training.haojie.native import ENTITY_WIDTH, POLICY_WIDTH, Environment
 from training.haojie.native_pool import NativePool
-from training.haojie.runtime.config import Config
+from training.haojie.runtime.config import Config, SEARCH_VERSION
 from training.haojie.runtime.gpu import Local
 from training.tests.helpers import equal_tree, tiny_config, tiny_snapshot, tiny_trainer_config
 
@@ -74,6 +74,32 @@ def command(pool, *, bias=0, value=0.125):
 class PipelineTests(unittest.TestCase):
     config = Config(workers=1, games_per_worker=1, simulations=4, depth=2, slow_search_fraction=1)
     game = dict(id=0, seed=713, learner=1, opponent="self", ply_limit=200)
+
+    def test_environment_requires_the_reported_tensor_length(self):
+        with Environment(713) as env:
+            count = env.call("encode")["floats"]
+            for size in (count - 1, count + 1):
+                with self.assertRaisesRegex(RuntimeError, "张量长度"):
+                    env.tensor(size)
+            np.testing.assert_array_equal(env.tensor(count)[[0, 128, 256]], [0, 1, 1])
+
+    def test_training_requires_side_aware_retention_even_for_the_same_search_version(self):
+        settings = dict(vars(self.config), training_batches=True)
+        for capability in ({}, {"unit_retention": "id"}):
+            status = dict(search_version=SEARCH_VERSION, training_batches=True, **capability)
+            with patch.object(NativePool, "control", return_value=status):
+                with self.assertRaisesRegex(RuntimeError, "阵营"):
+                    with NativePool(settings):
+                        pass
+                # 非合批的诊断也可能采集样本。纯评测不生成样本，仍能使用旧原生库。
+                with NativePool(self.config) as pool:
+                    with self.assertRaisesRegex(RuntimeError, "阵营"):
+                        pool.assign(0, self.game)
+                    pool.assign(0, dict(self.game, evaluation=True))
+        status = dict(search_version=SEARCH_VERSION, training_batches=True, unit_retention="side-id")
+        with patch.object(NativePool, "control", return_value=status), NativePool(settings) as pool:
+            self.assertFalse(pool.compact_values or pool.graph_indices)
+            pool.assign(0, self.game)
 
     def test_empty_root_reports_game_and_prefix_without_fabricating_a_result(self):
         with Environment(713) as env:
