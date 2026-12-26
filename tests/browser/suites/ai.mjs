@@ -398,6 +398,18 @@ export async function run({
       'all four modes finish AI opening through the inline offline Worker without receiving true RNG',
     );
 
+    await button('普通召唤').click();
+    await button('普通召唤').click();
+    const drawn = await readSession();
+    await button('完成召唤，开始行动').click();
+    await button('悔棋').click();
+    await button('继续AI').click();
+    await button('悔棋').click();
+    await button('重做').click();
+    assert.deepEqual(await readSession(), drawn);
+    assert.ok(await button('重做').isDisabled());
+    record('继续 AI 后再悔棋与重做，已经丢弃的旧命令不会恢复');
+
     const verifyEndTurnValue = async (backend) => {
       await load('synthesis');
       const synthesized = await waitForState((s) => s.present.active === 2);

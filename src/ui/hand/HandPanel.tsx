@@ -13,6 +13,7 @@ export function HandPanel({
   cardId,
   chooseCard,
   chooseAction,
+  cancelPlacement,
   run,
   readOnly = false,
   viewer,
@@ -22,6 +23,7 @@ export function HandPanel({
   cardId: string | null;
   chooseCard: (id: string) => void;
   chooseAction: (a: ActionSpec) => void;
+  cancelPlacement: () => void;
   run: (command: Command) => void;
   readOnly?: boolean;
   viewer?: Player;
@@ -51,10 +53,12 @@ export function HandPanel({
           state={s}
           run={run}
           chooseAction={chooseAction}
+          cancelPlacement={cancelPlacement}
           readOnly={readOnly}
         />
       )}
       <ShrinePanel
+        key={s.phase === 'shrine-draft' ? (viewer ?? s.active) : 'battle'}
         viewer={viewer}
         state={s}
         match={match}

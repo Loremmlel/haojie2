@@ -29,6 +29,23 @@ export async function run({ browser, screenshotDir, record, errors, network, tra
     const { button, cell, readState, loadSession, waitForState } = createGameDriver(page);
     const load = (name) => loadSession(scenarios[name], { name: `${name}.json` });
 
+    // 种子 30 双方都有玉碎。同屏换席后不能从下拉框读出第一方的秘密选择。
+    await button('新对局').click();
+    await page.getByLabel('规则模式').selectOption('shrine');
+    await page.getByPlaceholder('例如 20260907').fill('30');
+    await button('开始正式对局').click();
+    const jade = page.locator('.shrine-choice').filter({ hasText: '玉碎' });
+    await jade.click();
+    await page.getByLabel('玉碎生效序号').selectOption('even');
+    await button('锁定神龛').click();
+    await jade.click();
+    assert.equal(await page.getByLabel('玉碎生效序号').inputValue(), 'odd');
+    await button('锁定神龛').click();
+    const { choices } = (await readState()).shrineDraft;
+    assert.equal(choices[1].parity, 'even');
+    assert.equal(choices[2].parity, 'odd');
+    record('同屏双方分别选择玉碎，未揭示的奇偶草稿不跨席位');
+
     await button('新对局').click();
     await page.getByLabel('规则模式').selectOption('shrine');
     await page.getByPlaceholder('例如 20260907').fill('90');

@@ -69,7 +69,9 @@ export function Match() {
 }
 ```
 
-`initialState` 和 `initialMatch` 在初次挂载读取；替换对局使用新的 React `key`。多个实例使用不同 `storageKey`，或设为 `null` 交给宿主持久化。`onStateChange` 接收完整 GameState。
+`initialState` 和 `initialMatch` 在本地会话挂载时读取。切换 `storageKey` 会销毁旧会话及其 Worker、选点和文件读取，按新键初始化。宿主显式提供的 `initialState` 优先于本机存档。同键下替换对局使用新的 React `key`。多个实例使用不同 `storageKey`，或设为 `null` 交给宿主持久化。`onStateChange` 接收完整 GameState。
+
+联机视图和本地 AI 使用同一份逐层公开投影，覆盖手牌、反应来源、特性、效果及两份时钟快照。联机展示再附加允许公开的战报与事件。录像指纹保留历史字段顺序，搜索内部键沿用规范顺序，两者都不负责向外传递对象。
 
 联机入口 `HaojieOnlineGame` 接收宿主修订快照和明确回执，与本地入口共用 GameSurface、交互和表现。服务端使用 `applyPlayerCommand` 校验结构及操作者权限，以 `getPlayerView` 生成各玩家的嵌套公开视图。账号、房间、WebSocket、去重、重连和持久化由宿主负责，见[联机协议](ONLINE-ADAPTATION.md)。
 

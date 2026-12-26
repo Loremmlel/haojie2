@@ -144,11 +144,13 @@ export function GameSurface({
                 />
                 <div className="hand-scroll" tabIndex={0} aria-label="手牌与战报">
                   <HandPanel
+                    key={local?.handRevision}
                     match={game.match}
                     state={state}
                     cardId={game.cardId}
                     chooseCard={game.chooseCard}
                     chooseAction={game.chooseAction}
+                    cancelPlacement={game.cancel}
                     run={game.run}
                     viewer={online?.viewer}
                     readOnly={

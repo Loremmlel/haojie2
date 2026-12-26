@@ -20,6 +20,7 @@ export function readStoredSession(storage: StoragePort, key: string, fallback: (
         const session = parseSession(raw);
         return {
           session,
+          restored: true,
           notice:
             session.record?.origin === 'opening'
               ? '已恢复浩劫对局及开局以来的完整记录。'
@@ -29,6 +30,7 @@ export function readStoredSession(storage: StoragePort, key: string, fallback: (
       } catch {
         return {
           session: fallback(),
+          restored: false,
           notice:
             '旧存档无法读取，已暂停自动保存以免覆盖。可导入有效存档，或明确新建一局后恢复保存。',
           writable: false,
@@ -38,12 +40,14 @@ export function readStoredSession(storage: StoragePort, key: string, fallback: (
     const old = storage.getItem('haojie2.session.v1');
     return {
       session: fallback(),
+      restored: false,
       writable: true,
       notice: old ? '检测到1.x存档，旧存档保留不动，当前创建浩劫2.0新局。' : '',
     };
   } catch {
     return {
       session: fallback(),
+      restored: false,
       writable: false,
       notice: '浏览器无法读取本机存档，请使用导入和导出保存对局。',
     };

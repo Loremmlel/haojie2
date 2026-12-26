@@ -105,6 +105,30 @@ export async function run({
     await button('悔棋').click();
     assert.deepEqual(await readState(), beforeRestore);
     await button('重做').click();
+    // 只挂起下一份本地文件，精确控制它在后一次导入或落子之后才完成。
+    async function deferImport() {
+      await page.evaluate(() => {
+        const read = File.prototype.text;
+        File.prototype.text = async function () {
+          File.prototype.text = read;
+          const text = await read.call(this);
+          await new Promise((resolve) => (window.finishRead = resolve));
+          return text;
+        };
+      });
+      await page.locator('input[type=file]').setInputFiles({
+        name: 'slow.json',
+        mimeType: 'application/json',
+        buffer: Buffer.from(JSON.stringify(scenarios.archer)),
+      });
+      await page.waitForFunction(() => typeof window.finishRead === 'function');
+      return () =>
+        page.evaluate(() => {
+          window.finishRead();
+          delete window.finishRead;
+        });
+    }
+    const finishOlder = await deferImport();
     const corruptRecord = structuredClone(recording);
     corruptRecord.present.rng++;
     await page.locator('input[type=file]').setInputFiles({
@@ -112,6 +136,7 @@ export async function run({
       buffer: Buffer.from(JSON.stringify(corruptRecord)),
     });
     await page.waitForFunction(() => document.querySelector('input[type=file]')?.value === '');
+    await finishOlder();
     assert.deepEqual(await readState(), savedPosition);
     assert.match(await page.locator('.toast').innerText(), /不一致|损坏/);
     record(
@@ -119,11 +144,14 @@ export async function run({
     );
 
     await load('summon');
+    const finishAfterMove = await deferImport();
     await page.getByRole('button', { name: /^终极召唤/ }).click();
+    await finishAfterMove();
     let state = await readState();
     assert.equal(state.heads[1], 2);
     assert.equal(state.summonSlots, 1);
     assert.ok(state.hands[1].every((c) => String(c.kind).startsWith('u')));
+    record('慢文件读取不得覆盖后一次导入结果或刚执行的命令');
     await button('悔棋').click();
     assert.equal((await readState()).heads[1], 4);
     await button('重做').click();
@@ -263,9 +291,16 @@ export async function run({
     await cancel();
     assert.deepEqual(await readState(), beforeFusion);
     await button('选择落点 · 合成至圣先师').click();
+    await materials.nth(0).uncheck();
+    await materials.nth(3).check();
+    assert.equal(await button('取消当前操作').count(), 0);
     await choose(2, 3);
+    assert.deepEqual(await readState(), beforeFusion);
+    await button('选择落点 · 合成至圣先师').click();
+    await choose(3, 3);
     const fused = await readState();
     assert.equal(fused.units.filter((u) => u.kind === 'u21').length, 1);
+    assert.equal(fused.units.find((u) => u.kind === 'u21').x, 2);
     assert.equal(fused.units.find((u) => u.kind === 'sage').hp, 100);
     assert.equal(fused.units.find((u) => u.kind === 26).hp, 1);
     assert.equal(fused.deaths.length, 0);

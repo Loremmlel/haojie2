@@ -133,6 +133,32 @@ export async function run({ browser, record, errors, network, trackPage }) {
       '0px',
     );
     record('embedded styles stay scoped');
+
+    // 同一个宿主实例切换存储键。读取旧 v2 后保持其悔棋快照，损坏键仍应阻止自动保存。
+    const legacy = JSON.stringify({
+      ...archerScenario,
+      present: playing.present,
+      past: [first.present],
+    });
+    await page.evaluate((text) => {
+      localStorage.setItem('slot-a', text);
+      localStorage.setItem('slot-b', '{broken');
+      window.renderHost('slot-a');
+    }, legacy);
+    await page.waitForFunction((seed) => window.testStates[0].seed === seed, playing.present.seed);
+    assert.deepEqual(await page.evaluate(() => window.testStates[0]), playing.present);
+    assert.equal(await page.evaluate(() => localStorage.getItem('slot-a')), legacy);
+    await page.evaluate(() => window.renderHost('slot-b'));
+    await left.locator('.log-footer').filter({ hasText: '暂停' }).waitFor();
+    assert.equal(await page.evaluate(() => localStorage.getItem('slot-b')), '{broken');
+    await page.evaluate(() => window.renderHost('slot-a'));
+    await left.getByRole('button', { name: '悔棋', exact: true }).click();
+    assert.deepEqual(await page.evaluate(() => window.testStates[0]), first.present);
+    await page.evaluate(() => window.renderHost());
+    await page.waitForFunction((seed) => window.testStates[0].seed === seed, newSave.present.seed);
+    assert.deepEqual(await page.evaluate(() => window.testStates[0]), newSave.present);
+    assert.equal(await page.evaluate(() => localStorage.getItem('slot-b')), '{broken');
+    record('切换宿主存储键重新读取各自会话，保留只读旧档、损坏保护及默认键');
   } finally {
     await context.close();
     await new Promise((resolve) => server.close(resolve));

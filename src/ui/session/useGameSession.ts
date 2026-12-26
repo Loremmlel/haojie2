@@ -3,7 +3,7 @@ import type { Command, Session } from '../../engine';
 import { createGame, createSession, dispatch } from '../../engine';
 import type { HaojieGameProps } from '../game/interaction/types';
 import type { SaveStatus } from './storage';
-import { DEFAULT_STORAGE_KEY, readStoredSession, SAVE_LABELS, writeStoredSession } from './storage';
+import { readStoredSession, SAVE_LABELS, writeStoredSession } from './storage';
 import { useGamePresentation } from './useGamePresentation';
 
 export function randomSeed(): number {
@@ -18,16 +18,21 @@ function boot(props: HaojieGameProps, key: string | null) {
       props.initialMatch,
     );
   if (props.initialState || !key || typeof window === 'undefined')
-    return { session: fallback(), notice: '', writable: true };
+    return { session: fallback(), notice: '', writable: true, restored: false };
   try {
     return readStoredSession(window.localStorage, key, fallback);
   } catch {
-    return { session: fallback(), notice: '浏览器禁止本机保存，请导出对局。', writable: false };
+    return {
+      session: fallback(),
+      notice: '浏览器禁止本机保存，请导出对局。',
+      writable: false,
+      restored: false,
+    };
   }
 }
 /** 仅用于本地权威局面；受控入口不挂载此 Hook，也不启动其存档和 AI。 */
 export function useGameSession(props: HaojieGameProps) {
-  const storageKey = props.storageKey === undefined ? DEFAULT_STORAGE_KEY : props.storageKey;
+  const { storageKey = null } = props;
   const [initial] = useState(() => boot(props, storageKey));
   const presentation = useGamePresentation(initial.notice);
   const { setNotice } = presentation;
@@ -48,6 +53,8 @@ export function useGameSession(props: HaojieGameProps) {
       setStatus('blocked');
       return;
     }
+    // 自动恢复时保留原文件，尤其是没有命令记录的旧 v2 悔棋快照。
+    if (initial.restored && session === initial.session) return;
     let result: SaveStatus;
     try {
       result = writeStoredSession(window.localStorage, storageKey, session);
@@ -57,7 +64,7 @@ export function useGameSession(props: HaojieGameProps) {
     setStatus(result);
     if (result === 'snapshot') setNotice('空间有限，仅保存当前局面；完整历史请导出。');
     if (result === 'unavailable') setNotice('浏览器禁止本机保存，请用“导出存档”保存对局。');
-  }, [session, storageKey, writable]);
+  }, [initial, session, storageKey, writable]);
   useEffect(() => {
     callback.current?.(session.present);
   }, [session]);

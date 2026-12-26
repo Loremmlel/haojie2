@@ -20,6 +20,7 @@ export function useGameController(props: HaojieGameProps) {
   const { session, live, setNotice } = game;
   const [modal, setModal] = useState<GameModal>(null);
   const [referenceOpen, setReferenceOpen] = useState(false);
+  const [handRevision, setHandRevision] = useState(0);
   const cancelComputer = useRef<() => void>(() => {});
   const computerTurn = ownsComputerDecision(session);
   const interaction = useGameInteraction({
@@ -62,6 +63,8 @@ export function useGameController(props: HaojieGameProps) {
     computer.cancel();
     game.replace(next, explicit);
     interaction.reset();
+    // 不同局面可能拥有相同的回合号和序号，局部勾选与暗选草稿不能随替换保留。
+    setHandRevision((n) => n + 1);
   }
   function rewind(forward = false) {
     const next = rewindMatch(live.current, forward);
@@ -113,6 +116,7 @@ export function useGameController(props: HaojieGameProps) {
     ...game,
     ...interaction,
     computer,
+    handRevision,
     match: matchSettings(session),
     controller: session.present.pending[0]?.owner ?? session.present.active,
     modal,
@@ -122,7 +126,16 @@ export function useGameController(props: HaojieGameProps) {
     importSession,
     newGame,
     resumeComputer: () => {
-      if (live.current.future.length) replace({ ...live.current, future: [] });
+      const current = live.current;
+      if (current.future.length) {
+        // 继续后丢弃整条重做分支；只删快照会在下一次悔棋时从命令重建旧路线。
+        const route = current.record;
+        replace({
+          ...current,
+          future: [],
+          record: route && { ...route, commands: route.commands.slice(0, route.cursor) },
+        });
+      }
       computer.resume();
     },
   };

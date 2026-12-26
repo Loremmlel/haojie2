@@ -14,6 +14,7 @@ export function SaveTools({
   onError: (message: string) => void;
 }) {
   const file = useRef<HTMLInputElement>(null);
+  const readId = useRef(0);
   function exportSave() {
     try {
       const current = live.current;
@@ -31,14 +32,20 @@ export function SaveTools({
   }
   async function importSave(input: HTMLInputElement) {
     const f = input.files?.[0];
+    const id = ++readId.current;
+    const source = live.current;
+    // 后选文件、换局、落子或卸载后，早先的读取不能再覆盖局面或提示。
+    const current = () => file.current === input && readId.current === id;
     try {
       if (!f) return;
       if (f.size > SAVE_SIZE_LIMIT) throw new Error('存档超过24MB。');
-      onImport(parseSession(await f.text()));
+      const text = await f.text();
+      if (current() && live.current === source) onImport(parseSession(text));
     } catch (e) {
-      onError(e instanceof Error ? e.message : '载入失败。');
+      if (current() && live.current === source)
+        onError(e instanceof Error ? e.message : '载入失败。');
     } finally {
-      input.value = '';
+      if (current()) input.value = '';
     }
   }
   return (

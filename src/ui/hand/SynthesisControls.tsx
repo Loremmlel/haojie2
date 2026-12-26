@@ -7,11 +7,13 @@ export function SynthesisControls({
   state: s,
   run,
   chooseAction,
+  cancelPlacement,
   readOnly,
 }: {
   state: GamePosition;
   run: (c: Command) => void;
   chooseAction: (a: ActionSpec) => void;
+  cancelPlacement: () => void;
   readOnly: boolean;
 }) {
   const options = availableSyntheses(s);
@@ -31,6 +33,7 @@ export function SynthesisControls({
             disabled={disabled}
             aria-pressed={recipeId === recipe.id}
             onClick={() => {
+              cancelPlacement();
               setRecipeId(recipe.id);
               setSelected([]);
             }}
@@ -64,11 +67,13 @@ export function SynthesisControls({
                     type="checkbox"
                     checked={selected.includes(id)}
                     disabled={!selected.includes(id) && selected.length >= 3}
-                    onChange={() =>
+                    onChange={() => {
+                      // 点选落位时已复制材料 ID，改选必须撤销旧的落位命令。
+                      cancelPlacement();
                       setSelected((old) =>
                         old.includes(id) ? old.filter((v) => v !== id) : [...old, id],
-                      )
-                    }
+                      );
+                    }}
                   />
                   <span>
                     <UnitText>{definition(option.recipe.material).name}</UnitText>
