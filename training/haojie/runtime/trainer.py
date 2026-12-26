@@ -26,6 +26,30 @@ DEFAULT_STEP_LIMIT = 96
 ENDGAME_CAPACITY = 128
 
 
+def _check_random_states(saved):
+    """保存与恢复共用同一检查，含缩容后尚未重新分配的对局。"""
+    def fits(value, bits):
+        return type(value) is int and 0 <= value < (1 << bits)
+
+    def check(rng, source):
+        state = rng.get("state") if isinstance(rng, dict) else None
+        if (not isinstance(state, dict) or rng.get("bit_generator") != "PCG64"
+                or not fits(state.get("state"), 128) or not fits(state.get("inc"), 128)
+                or state["inc"] % 2 == 0 or not fits(rng.get("has_uint32"), 1)
+                or not fits(rng.get("uinteger"), 32)):
+            raise ValueError(f"{source} PCG64 状态无效")
+
+    check(saved.get("rng"), "建局")
+    # v9.7 才将回放抽样与建局分开。老档在恢复时从建局流跳跃派生。
+    if "replay_rng" in saved or saved.get("training_version") not in (
+        None, "v9.4.1", "v9.4.2", "v9.4.3", "v9.5", "v9.6"
+    ):
+        check(saved.get("replay_rng"), "回放")
+    for worker, lanes in saved["workers"].items():
+        for index, lane in enumerate(lanes):
+            check(lane.get("rng"), f"对局 {worker}/{index}")
+
+
 class Trainer:
     def __init__(self, directory, config: Config | dict, resume=False, *, initial_weights=None):
         self.directory = Path(directory).resolve()
@@ -35,6 +59,7 @@ class Trainer:
             saved_config = Config.from_checkpoint(saved)
             if saved.get("optimizer") is None:
                 raise ValueError("续训检查点缺少 AdamW 学习状态")
+            _check_random_states(saved)
         # 覆盖字典与训练状态取自同一次读取的保存点；续训默认不继承上次的停止上限。
         if isinstance(config, dict):
             overrides = {"seconds": 0, "games": 0, "updates": 0, **config} if resume else config
@@ -419,6 +444,7 @@ class Trainer:
         from .compute import validate_checkpoint_state
 
         started = time.perf_counter()
+        _check_random_states(payload)
         validate_checkpoint_state(payload)
         path = self.directory / "checkpoint.pt"
         torch.save(payload, path.with_suffix(".tmp"), pickle_module=CheckpointPickle)

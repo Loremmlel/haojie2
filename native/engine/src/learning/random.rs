@@ -55,6 +55,33 @@ mod tests {
         single.random();
         assert_eq!(single.snapshot(), rng.snapshot());
     }
+
+    #[test]
+    fn pcg64_rejects_invalid_streams_before_sampling() {
+        // 零状态合法，零增量会让拒绝采样永远只能取得零。
+        let mut value = json!({"bit_generator":"PCG64","state":{"state":0,"inc":1}});
+        let first = Random::from_value(&value).unwrap().snapshot();
+        assert_eq!(first["has_uint32"], 0);
+        assert_eq!(first["uinteger"], 0);
+        for inc in [json!(0), json!("2"), json!([4, 1])] {
+            value["state"]["inc"] = inc;
+            assert!(Random::from_value(&value).is_err());
+        }
+        value["state"]["inc"] = json!([1, 0]);
+        value["has_uint32"] = json!(1);
+        assert!(Random::from_value(&value).is_err());
+        value["uinteger"] = json!(u32::MAX);
+        assert_eq!(Random::from_value(&value).unwrap().next_u32(), u32::MAX);
+        for flag in [json!(2), json!(-1), json!(true), Value::Null] {
+            value["has_uint32"] = flag;
+            assert!(Random::from_value(&value).is_err());
+        }
+        value["has_uint32"] = json!(0);
+        for cache in [json!(1_u64 << 32), json!(-1), json!("2")] {
+            value["uinteger"] = cache;
+            assert!(Random::from_value(&value).is_err());
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -82,11 +109,31 @@ impl Random {
         if value["bit_generator"] != "PCG64" {
             return Err("仅支持 NumPy PCG64 状态".into());
         }
+        let increment = integer(&value["state"]["inc"])?;
+        // PCG64 的流增量必须为奇数。全零状态配零增量会卡在 simulation_seed 的拒绝采样中。
+        if increment & 1 == 0 {
+            return Err("PCG64 流增量必须为奇数".into());
+        }
+        let has_uint32 = match value.get("has_uint32") {
+            None => false,
+            Some(flag) => match flag.as_u64() {
+                Some(0) => false,
+                Some(1) => true,
+                _ => return Err("PCG64 半字标记无效".into()),
+            },
+        };
+        let uinteger = match value.get("uinteger") {
+            None if !has_uint32 => 0,
+            cache => cache
+                .and_then(Value::as_u64)
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or("PCG64 半字缓存无效")?,
+        };
         Ok(Self {
             state: integer(&value["state"]["state"])?,
-            increment: integer(&value["state"]["inc"])?,
-            has_uint32: value["has_uint32"].as_u64().unwrap_or(0) != 0,
-            uinteger: value["uinteger"].as_u64().unwrap_or(0) as u32,
+            increment,
+            has_uint32,
+            uinteger,
         })
     }
 

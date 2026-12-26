@@ -186,7 +186,8 @@ class StorageTests(unittest.TestCase):
             self.assertEqual(monitor["teacher"], [1, .421875, .421875**2, .546875, .546875**2])
             self.assertNotIn("multistep", monitor)
             self.assertEqual(monitor["calibration"], [2, .75, .25**2+.5**2, .890625, .34375**2+.546875**2])
-            workers = {0: [dict(game=writer.game, buffer=writer.data)]}
+            workers = {0: [dict(game=writer.game, buffer=writer.data,
+                                rng=np.random.default_rng(1).bit_generator.state)]}
             payload = trainer.checkpoint_snapshot(workers, tiny_snapshot())
             trainer.write_checkpoint(payload)
             restored = Trainer(folder, cfg, resume=True)
@@ -518,6 +519,37 @@ class StorageTests(unittest.TestCase):
             self.assertFalse(restored.search_costs)
             self.assertEqual(restored.rng.bit_generator.state, payload["rng"])
             self.assertEqual(restored.replay_rng.bit_generator.state, original.replay_rng.bit_generator.state)
+
+    def test_checkpoint_rejects_corrupt_pcg64_before_restore_or_replacement(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = tiny_trainer_config()
+            trainer = Trainer(tmp, cfg)
+            rng = np.random.default_rng(23)
+            rng.integers(1, 2**32)
+            lane = dict(buffer=GameBuffer(dict(id=3)).flush(), rng=rng.bit_generator.state)
+            payload = trainer.checkpoint_snapshot({-1: [lane]}, tiny_snapshot())
+            trainer.write_checkpoint(payload)
+            path = Path(tmp) / "checkpoint.pt"
+            before = path.read_bytes()
+            restored = Trainer(tmp, cfg, resume=True)
+            self.assertEqual(restored.saved_workers[-1][0]["rng"], rng.bit_generator.state)
+            for stream in (payload["rng"], payload["replay_rng"], payload["workers"][-1][0]["rng"]):
+                for damage in (dict(state=dict(state=0, inc=0)), dict(state=dict(state=1 << 128, inc=1)),
+                               dict(has_uint32=2), dict(uinteger=1 << 32)):
+                    with self.subTest(damage=damage), patch.dict(stream, damage):
+                        with self.assertRaisesRegex(ValueError, "PCG64"):
+                            trainer.write_checkpoint(payload)
+                        with patch.object(torch, "load", return_value=payload):
+                            with self.assertRaisesRegex(ValueError, "PCG64"):
+                                Trainer(tmp, cfg, resume=True)
+            without_replay = payload.copy()
+            del without_replay["replay_rng"]
+            with self.assertRaisesRegex(ValueError, "回放 PCG64"):
+                trainer.write_checkpoint(without_replay)
+            del payload["workers"][-1][0]["rng"]
+            with self.assertRaisesRegex(ValueError, "PCG64"):
+                trainer.write_checkpoint(payload)
+            self.assertEqual(path.read_bytes(), before)
 
     def test_invalid_snapshot_keeps_last_checkpoint(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1022,7 +1054,8 @@ class StorageTests(unittest.TestCase):
     def test_old_queued_roots_keep_saved_depth_when_resuming_with_new_budget(self):
         with tempfile.TemporaryDirectory() as root:
             trainer = Trainer(root, tiny_trainer_config(depth=2))
-            lanes = [dict(root_slow=slow, buffer=GameBuffer(dict(id=i)).flush())
+            lanes = [dict(root_slow=slow, buffer=GameBuffer(dict(id=i)).flush(),
+                          rng=np.random.default_rng(i).bit_generator.state)
                      for i, slow in enumerate((False, True, None))]
             payload = trainer.checkpoint_snapshot({-1: lanes}, tiny_snapshot())
             payload["search_version"] = "v9.4"
