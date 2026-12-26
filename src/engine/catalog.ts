@@ -1,11 +1,11 @@
-import type {Definition,Kind,Point} from './types';
+import type { Definition, Kind, Point } from './types';
 import rules from '../../native/engine/data/rules.json';
-export const RULESET_ID=rules.ruleset;
-export const COMBAT_RULES=rules.combat;
-export const CATALOG=rules.catalog as Definition[];
-export const SUMMON_POOL=rules.summonPools.normal as Kind[];
-export const ULTIMATE_POOL=rules.summonPools.ultimate as Kind[];
-export const SHRINE_POOL=rules.summonPools.shrine as Kind[];
+export const RULESET_ID = rules.ruleset;
+export const COMBAT_RULES = rules.combat;
+export const CATALOG = rules.catalog as Definition[];
+export const SUMMON_POOL = rules.summonPools.normal as Kind[];
+export const ULTIMATE_POOL = rules.summonPools.ultimate as Kind[];
+export const SHRINE_POOL = rules.summonPools.shrine as Kind[];
 export const LIBRARY = Object.fromEntries(CATALOG.map((d) => [String(d.id), d])) as Record<
   string,
   Definition
@@ -15,7 +15,7 @@ export function definition(kind: Kind): Definition {
   if (!d) throw new Error(`未知棋子：${kind}`);
   return d;
 }
-export const FLAG_CELLS:Point[]=definition('s8').landmark!.allowed!;
+export const FLAG_CELLS: Point[] = definition('s8').landmark!.allowed!;
 export const isStored = (d: Definition) =>
   d.spell !== undefined || d.weapon !== undefined || !!d.aura || d.tier === 'shrine';
 export const RULE_NOTES = [

@@ -1,4 +1,10 @@
-import {addEffect,addUnit,demolish,captureClockFrame,installEquipment} from '../../fixtures/operations';
+import {
+  addEffect,
+  addUnit,
+  demolish,
+  captureClockFrame,
+  installEquipment,
+} from '../../fixtures/operations';
 /** 仅浏览器验收使用的内存场景夹具；生产游戏不包含场景覆盖或作弊入口。 */
 import assert from 'node:assert/strict';
 import {
@@ -13,9 +19,7 @@ import {
   type Session,
 } from '../../../src/engine';
 
-
 import { refreshDeployment } from '../../../src/engine/core/geometry';
-
 
 import type { MatchSettings } from '../../../src/match/settings';
 import { beforeEnd } from '../../fixtures/ai/end-turn';

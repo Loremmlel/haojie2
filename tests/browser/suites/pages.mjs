@@ -10,7 +10,7 @@ import { createGameDriver, installExportProbe, testContext } from '../support/ha
 
 export async function run({ browser, record, errors, network, trackPage }) {
   const html = await readFile('index.html', 'utf8');
-  assert.equal(html, await readFile('dist/index.html', 'utf8'));
+  assert.ok(html === (await readFile('dist/index.html', 'utf8')), '根发行页与本轮产物不同');
   assert.ok(existsSync('.nojekyll'));
 
   const { js, css } = await bundlePage('tests/browser/fixtures/host.tsx', { minify: false });

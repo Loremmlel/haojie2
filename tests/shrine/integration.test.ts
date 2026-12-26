@@ -222,7 +222,7 @@ test('3.0 inherited fractional movement has a selectable charge, not an unpayabl
 });
 
 test('3.0 神龛四档固定预算冒烟对局使用真实 RNG 与公开观察顺利推进', () => {
-  const seed=90;
+  const seed = 90;
   for (const difficulty of ['easy', 'medium', 'hard', 'extreme'] as Difficulty[]) {
     const arena = new Arena(createSession(createGame(seed, 'shrine')));
     let commands = 0;

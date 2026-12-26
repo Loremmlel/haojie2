@@ -74,7 +74,10 @@ export class AiClient {
           if (data.id !== request.id) return;
           if (data.progress) {
             clearTimeout(timer);
-            timer = setTimeout(fallback, Math.max(8000,(request.limits?.milliseconds??0)+3000));
+            timer = setTimeout(
+              fallback,
+              Math.max(8000, (request.limits?.milliseconds ?? 0) + 3000),
+            );
             return;
           }
           if (data.error) {
@@ -88,7 +91,7 @@ export class AiClient {
           fallback();
         };
         timer = setTimeout(fallback, Math.max(4000, (request.limits?.milliseconds ?? 1000) + 3000));
-        worker.postMessage({...request,kernel:kernelModule()});
+        worker.postMessage({ ...request, kernel: kernelModule() });
       } catch {
         fallback();
       }

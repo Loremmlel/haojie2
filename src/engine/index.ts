@@ -53,7 +53,13 @@ export {
   landmarkAt,
   landmarkSquare,
 } from './core/geometry';
-export { unitActions, cardActions, reactionAction, actionError } from './commands/options';
+export {
+  unitActions,
+  cardActions,
+  reactionAction,
+  actionError,
+  canSelectParameter,
+} from './commands/options';
 export type { ActionSpec, SelectionStep } from './commands/options';
 
 export {

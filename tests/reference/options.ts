@@ -7,7 +7,7 @@ import {
 } from '../../src/engine/commands/options';
 import { createCommandInspector, type CommandInspection } from '../../src/engine/commands/game';
 import { actorCommandError } from '../../src/engine/commands/protocol';
-import {call} from '../../src/engine/wasm';
+import { call } from '../../src/engine/wasm';
 import { allPieces, hasTrait } from '../../src/engine/core/traits';
 import { getStats } from '../../src/engine/core/state';
 import { definition } from '../../src/engine/catalog';
@@ -90,7 +90,7 @@ export function classicActions(
       if (action) add(action);
       simple({ type: 'react' });
     } else {
-      for (const c of call<Command[]>("turn")) simple({ ...c });
+      for (const c of call<Command[]>('turn')) simple({ ...c });
       for (const piece of allPieces(s)) {
         if (piece.owner !== actor) continue;
         const giant = hasTrait(piece, 'u7');

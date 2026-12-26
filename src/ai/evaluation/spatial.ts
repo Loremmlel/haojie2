@@ -1,4 +1,4 @@
-import {borrowPosition} from '../../engine/wasm';
+import { borrowPosition } from '../../engine/wasm';
 import { allPieces, allegiance, piercing, hasWeapon } from '../../engine/core/traits';
 import {
   attackRoutes,

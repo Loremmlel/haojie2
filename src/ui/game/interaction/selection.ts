@@ -1,22 +1,19 @@
 import type { ActionSpec, Command, GamePosition, Point } from '../../../engine';
 import {
   actionError,
-  expansionAnchors,
+  canSelectParameter,
   validAttackRoute,
   allPieces,
   allegiance,
-  attackPath,
   selectableAttackRoutes,
   targets,
   getStats,
   canAttemptCommand,
-  movementPath,
   occupants,
   targetAt,
   landmarkAt,
   liveLandmark,
   asTarget,
-  isHookImmune,
 } from '../../../engine';
 export type TargetLayer = 'unit' | 'landmark';
 /** 叠放身份只对当前一次选格有效，实际命令仍只写入目标 ID。 */
@@ -141,40 +138,7 @@ function canChooseOne(s: GamePosition, i: Intent, p: SelectionPoint): boolean {
   }
   const complete = commandFor(s, i, p);
   if (complete) return canAttemptCommand(s, complete);
-  const u = allPieces(s).find((u) => u.id === i.draft.unitId),
-    t = selectedTarget(s, i, p);
-  if (step.kind === 'point') {
-    if (i.action.id === 'dash' && u) return !!movementPath(s, u, p, 6);
-    return true;
-  }
-  if (step.kind === 'target') {
-    if (!t || (step.unitOnly && !t.unit)) return false;
-    const owner = u?.owner ?? s.active,
-      side = t.unit ? allegiance(s, t.unit) : t.owner;
-    if (
-      (step.relation === 'friend' && side !== owner) ||
-      (step.relation === 'enemy' && side === owner)
-    )
-      return false;
-    if (
-      step.field === 'sacrificeIds' &&
-      (t.unit?.kind === 'u25' ||
-        !t.unit ||
-        t.unit.hp * 2 < t.unit.maxHp ||
-        i.draft.sacrificeIds?.includes(t.id))
-    )
-      return false;
-    if (i.draft.type === 'attack' && !canAttemptCommand(s, { ...i.draft, targetId: t.id }))
-      return false;
-    const action = i.action.id.split(':')[0];
-    if (action === 'hook' && t.unit && isHookImmune(t.unit)) return false;
-    if (action === 'sacrifice' && (t.id === u?.id || t.unit?.kind === 'u25')) return false;
-    if (action === 'giant' && (!t.unit || t.id === u?.id || !expansionAnchors(s, t.unit).length))
-      return false;
-    if (step.range && u && !attackPath(s, u, t, getStats(s, u).range)) return false;
-    return true;
-  }
-  return false;
+  return canSelectParameter(s, i.draft, i.action.id, selectedTarget(s, i, p)?.id, p);
 }
 export function instruction(s: GamePosition, i: Intent): string {
   if (i.kind === 'select') return i.action.steps[i.index]?.label ?? i.action.hint ?? i.action.label;

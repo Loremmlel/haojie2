@@ -1,4 +1,4 @@
-import {addUnit} from '../fixtures/operations';
+import { addUnit } from '../fixtures/operations';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {

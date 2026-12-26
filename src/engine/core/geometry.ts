@@ -1,7 +1,7 @@
-import {allPieces} from './traits';
-import {definition} from '../catalog';
-import {call,query,entity} from '../wasm';
-import type {AttackDirection,GamePosition,Kind,Player,Point,Target,Unit} from '../types';
+import { allPieces } from './traits';
+import { definition } from '../catalog';
+import { call, query, entity } from '../wasm';
+import type { AttackDirection, GamePosition, Kind, Player, Point, Target, Unit } from '../types';
 export const WIDTH = 9;
 const index = (p: Point) => (p.y - 1) * WIDTH + p.x - 1;
 const gridPoint = (cell: number): Point => ({
@@ -17,7 +17,7 @@ export const equal = (a: Point, b: Point) => a.x === b.x && a.y === b.y;
 export const distance = (a: Point, b: Point) => Math.abs(a.x - b.x) + Math.abs(a.y - b.y);
 export const key = (p: Point) => `${p.x},${p.y}`;
 export const landmarkAt = (s: GamePosition, p: Point) => s.landmarks?.find((l) => equal(l, p));
-export const landmarkSquare=(k:Kind,p:Point)=>call<boolean>('landmark',k,p);
+export const landmarkSquare = (k: Kind, p: Point) => call<boolean>('landmark', k, p);
 export function cells(u: { kind: Unit['kind']; x: number; y: number; size?: number }): Point[] {
   const size = u.size ?? definition(u.kind).size ?? 1;
   // 常见占位直接构造新坐标，保留逐行顺序与调用方可独立修改返回值的约定。
@@ -53,7 +53,7 @@ export function targets(s: GamePosition): Target[] {
 }
 /** 按普通棋子、有效地标、基地的原顺序定位，只为命中目标创建包装；unit 保持原引用。 */
 export function targetById(s: GamePosition, id?: string): Target | undefined {
-  const unit = allPieces(s).find(u=>u.id===id);
+  const unit = allPieces(s).find((u) => u.id === id);
   if (unit) return { id: unit.id, owner: unit.owner, x: unit.x, y: unit.y, unit };
   const owner = id === 'base-1' ? 1 : id === 'base-2' ? 2 : undefined;
   return owner ? { id: `base-${owner}`, owner, ...basePoint(owner) } : undefined;
@@ -62,11 +62,12 @@ export function targetAt(s: GamePosition, p: Point): Target | undefined {
   return targets(s).find((t) => (t.unit ? covers(t.unit, p) : equal(t, p)));
 }
 
-function aim(s:GamePosition,t:Target|Point){
- if('unit' in t && t.unit && entity(s,t.unit)===t.id && t.unit.x===t.x && t.unit.y===t.y)return t.id;
- return t;
+function aim(s: GamePosition, t: Target | Point) {
+  if ('unit' in t && t.unit && entity(s, t.unit) === t.id && t.unit.x === t.x && t.unit.y === t.y)
+    return t.id;
+  return t;
 }
-export const topTarget=(s:GamePosition,t:Target)=>query<boolean>(s,'top',aim(s,t));
+export const topTarget = (s: GamePosition, t: Target) => query<boolean>(s, 'top', aim(s, t));
 export function adjacent(a: Unit, b: Unit) {
   const as = a.size ?? definition(a.kind).size ?? 1,
     bs = b.size ?? definition(b.kind).size ?? 1;
@@ -96,36 +97,53 @@ export const neighbors = (p: Point): Point[] =>
     { x: p.x - 1, y: p.y },
   ].filter(inside);
 
-
-export const canPlace=(s:GamePosition,u:Unit,p:Point,deployment=false,ignore:string[]=[])=>query<boolean>(s,'place',entity(s,u),{x:p.x,y:p.y},deployment,ignore);
-export const movementPath=(s:GamePosition,u:Unit,p:Point,limit:number,straight=false)=>query<Point[]|null>(s,'move',entity(s,u),{x:p.x,y:p.y},limit,straight);
-export function createPlacementQuery(s:GamePosition){
- const fields=new WeakMap<Unit,Map<string,boolean[]>>();
- return {
-    canPlace:(u:Unit,p:Point,deployment=false,ignore:string[]=[])=>{
-      if(ignore.length)return canPlace(s,u,p,deployment,ignore);
-      let cache=fields.get(u);
-      if(!cache)fields.set(u,cache=new Map());
-      const k=String(deployment);
-      if(!cache.has(k))cache.set(k,query<boolean[]>(s,'places',entity(s,u),null,deployment));
-      return inside(p)&&cache.get(k)![index(p)];
+export const canPlace = (
+  s: GamePosition,
+  u: Unit,
+  p: Point,
+  deployment = false,
+  ignore: string[] = [],
+) => query<boolean>(s, 'place', entity(s, u), { x: p.x, y: p.y }, deployment, ignore);
+export const movementPath = (s: GamePosition, u: Unit, p: Point, limit: number, straight = false) =>
+  query<Point[] | null>(s, 'move', entity(s, u), { x: p.x, y: p.y }, limit, straight);
+export function createPlacementQuery(s: GamePosition) {
+  const fields = new WeakMap<Unit, Map<string, boolean[]>>();
+  return {
+    canPlace: (u: Unit, p: Point, deployment = false, ignore: string[] = []) => {
+      if (ignore.length) return canPlace(s, u, p, deployment, ignore);
+      let cache = fields.get(u);
+      if (!cache) fields.set(u, (cache = new Map()));
+      const k = String(deployment);
+      if (!cache.has(k))
+        cache.set(k, query<boolean[]>(s, 'places', entity(s, u), null, deployment));
+      return inside(p) && cache.get(k)![index(p)];
     },
-    movementPath:(u:Unit,p:Point,limit:number,straight=false)=>movementPath(s,u,p,limit,straight),
-    movementField:(u:Unit,limit:number,straight=false)=>{
-      const paths=query<(Point[]|null)[]>(s,'moveField',entity(s,u),limit,straight);
-      const read=(p:Point)=>inside(p)?paths[index(p)]:null;
-      return Object.assign((p:Point)=>read(p)?.map(x=>({...x}))??null,{has:(p:Point)=>!!read(p)});
-    }
- };
+    movementPath: (u: Unit, p: Point, limit: number, straight = false) =>
+      movementPath(s, u, p, limit, straight),
+    movementField: (u: Unit, limit: number, straight = false) => {
+      const paths = query<(Point[] | null)[]>(s, 'moveField', entity(s, u), limit, straight);
+      const read = (p: Point) => (inside(p) ? paths[index(p)] : null);
+      return Object.assign((p: Point) => read(p)?.map((x) => ({ ...x })) ?? null, {
+        has: (p: Point) => !!read(p),
+      });
+    },
+  };
 }
-export const attackPath=(s:GamePosition,u:Unit,t:Target|Point,limit:number,direction?:AttackDirection,pierce=false)=>query<Point[]|null>(s,'path',entity(s,u),aim(s,t),limit,pierce,direction);
+export const attackPath = (
+  s: GamePosition,
+  u: Unit,
+  t: Target | Point,
+  limit: number,
+  direction?: AttackDirection,
+  pierce = false,
+) => query<Point[] | null>(s, 'path', entity(s, u), aim(s, t), limit, pierce, direction);
 export function frontal(path: Point[], owner: Player) {
   if (path.length < 2) return false;
   const a = path.at(-2)!,
     b = path.at(-1)!;
   return owner === 1 ? b.y < a.y : b.y > a.y;
 }
-export const deploymentRows=(s:GamePosition,owner:Player)=>query<number[]>(s,'rows',owner);
+export const deploymentRows = (s: GamePosition, owner: Player) => query<number[]>(s, 'rows', owner);
 export function refreshDeployment(s: GamePosition, owner: Player) {
   s.deployRows[owner] = deploymentRows(s, owner);
 }
@@ -138,19 +156,36 @@ export interface AttackRoute {
   path: Point[];
 }
 
-export const attackRoutes=(s:GamePosition,u:Unit,t:Target|Point,limit:number,pierce=false)=>query<AttackRoute[]>(s,'routes',entity(s,u),aim(s,t),limit,pierce);
-export function createAttackQuery(s:GamePosition){
- const routes=(u:Unit,t:Target,limit:number,pierce=false)=>attackRoutes(s,u,t,limit,pierce);
- return {routes,directions:(u:Unit,t:Target,limit:number,pierce=false)=>routes(u,t,limit,pierce).map(v=>v.direction),
- path:(u:Unit,t:Target,limit:number,direction?:AttackDirection,pierce=false)=>attackPath(s,u,t,limit,direction,pierce)};
+export const attackRoutes = (
+  s: GamePosition,
+  u: Unit,
+  t: Target | Point,
+  limit: number,
+  pierce = false,
+) => query<AttackRoute[]>(s, 'routes', entity(s, u), aim(s, t), limit, pierce);
+export function createAttackQuery(s: GamePosition) {
+  const routes = (u: Unit, t: Target, limit: number, pierce = false) =>
+    attackRoutes(s, u, t, limit, pierce);
+  return {
+    routes,
+    directions: (u: Unit, t: Target, limit: number, pierce = false) =>
+      routes(u, t, limit, pierce).map((v) => v.direction),
+    path: (u: Unit, t: Target, limit: number, direction?: AttackDirection, pierce = false) =>
+      attackPath(s, u, t, limit, direction, pierce),
+  };
 }
-export function createPointAttackQuery(s:GamePosition,u:Unit,limit:number){
- const field=query<boolean[]>(s,'pointField',entity(s,u),limit);
- return {has:(p:Point)=>inside(p)&&field[index(p)]};
+export function createPointAttackQuery(s: GamePosition, u: Unit, limit: number) {
+  const field = query<boolean[]>(s, 'pointField', entity(s, u), limit);
+  return { has: (p: Point) => inside(p) && field[index(p)] };
 }
-export const directionSensitive=(u:Unit,t:Target)=>call<boolean>('sensitive',u,t);
-export const expansionAnchors=(s:GamePosition,u:Unit)=>query<Point[]>(s,'expand',entity(s,u));
-export const validAttackRoute=(s:GamePosition,u:Unit,path:Point[],limit:number)=>query<boolean>(s,'validPath',entity(s,u),path,limit);
-export function piercingTargets(s:GamePosition,u:Unit,path:Point[]){
- return query<[string,Point[]][]>(s,'hits',entity(s,u),path).map(([id,path])=>({target:targetById(s,id)!,path}));
+export const directionSensitive = (u: Unit, t: Target) => call<boolean>('sensitive', u, t);
+export const expansionAnchors = (s: GamePosition, u: Unit) =>
+  query<Point[]>(s, 'expand', entity(s, u));
+export const validAttackRoute = (s: GamePosition, u: Unit, path: Point[], limit: number) =>
+  query<boolean>(s, 'validPath', entity(s, u), path, limit);
+export function piercingTargets(s: GamePosition, u: Unit, path: Point[]) {
+  return query<[string, Point[]][]>(s, 'hits', entity(s, u), path).map(([id, path]) => ({
+    target: targetById(s, id)!,
+    path,
+  }));
 }

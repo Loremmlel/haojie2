@@ -7,64 +7,7 @@ use crate::{
 use std::borrow::Cow;
 use std::rc::Rc;
 
-// 同一不可变局面先排除几何上不可能完成的组合。继承技能有资源投影，仍走通用预检。
-fn skill_target(
-    s: &State,
-    c: &Command,
-    action: &str,
-    t: &geometry::Target,
-    catalog: &Catalog,
-    queries: &mut Queries,
-) -> bool {
-    if !matches!(
-        action,
-        "dash" | "siphon" | "hook" | "sacrifice" | "sacrifice-summon"
-    ) {
-        return true;
-    }
-    let Some(u) = c.unit_id.as_deref().and_then(|id| s.unit(id)) else {
-        return false;
-    };
-    let range = queries.attributes(s, u, catalog).range;
-    match action {
-        "dash" => {
-            let mut moved = u.fork();
-            moved.x = c.x.unwrap();
-            moved.y = c.y.unwrap();
-            // 原位置的遮挡语义与正式神行突袭一致，只移动射程查询的来源。
-            return geometry::attack_path(s, &moved, t, range, None, false).is_some();
-        }
-        "siphon" => {
-            if c.target_id.as_deref() == Some(t.id.as_str())
-                || (t.owner != u.owner && !geometry::top_target(s, t, catalog))
-            {
-                return false;
-            }
-        }
-        "hook" => {
-            if !geometry::top_target(s, t, catalog)
-                || t.unit
-                    .as_ref()
-                    .is_none_or(|v| catalog.traits.hook_immune(v))
-            {
-                return false;
-            }
-        }
-        _ => {
-            if t.id == u.id
-                || u.max_hp < catalog.combat.sacrifice_max_hp_cost
-                || t.unit.as_ref().is_none_or(|v| {
-                    v.kind.is("u25") || (action == "sacrifice-summon" && !v.kind.is("14"))
-                })
-            {
-                return false;
-            }
-        }
-    }
-    queries.attacks.path(s, u, t, range, None, false).is_some()
-}
-
-/// 与 TS commandDomain 一致。只有需要训练专用参数的动作才分离静态步骤。
+/// 只有需要训练专用参数的动作才分离静态步骤。
 pub(super) fn bind_steps(s: &State, a: &mut Action) {
     let materials = if a.materials.is_empty() { 0 } else { 3 };
     let chosen = !a.chosen.is_empty();
@@ -421,7 +364,7 @@ pub(super) fn expand(
                     unit: None,
                 });
             for t in pieces.chain(bases) {
-                if !skill_target(s, c, &action.id, &t, catalog, queries) {
+                if !options::skill_target(s, c, &action.id, &t, catalog, queries) {
                     continue;
                 }
                 let mut next = c.clone();

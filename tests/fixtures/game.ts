@@ -36,4 +36,4 @@ export function card(s: GameState, kind: Kind): string {
   });
   return id;
 }
-export {seedFor} from './operations';
+export { seedFor } from './operations';

@@ -26,6 +26,7 @@ export const commandKinds = [
 ] as const;
 export type CommandKind = (typeof commandKinds)[number];
 
-import {call} from '../wasm';
-let supported:Set<string>|undefined;
-export const isCommandKind=(value:string):value is CommandKind=>(supported??=new Set(call<string[]>('commands'))).has(value);
+import { call } from '../wasm';
+let supported: Set<string> | undefined;
+export const isCommandKind = (value: string): value is CommandKind =>
+  (supported ??= new Set(call<string[]>('commands'))).has(value);

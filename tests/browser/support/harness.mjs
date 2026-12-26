@@ -90,10 +90,12 @@ export function createGameDriver(page) {
     let current;
     for (let n = 0; n < max; n++) {
       // 先等待存储变化，命中后仍经真实导出按钮验收，避免展示等待期间不断触发下载。
-      current = renderOnly?await readSession():await page.evaluate(()=>JSON.parse(localStorage.getItem('haojie.session.v2')));
+      current = renderOnly
+        ? await readSession()
+        : await page.evaluate(() => JSON.parse(localStorage.getItem('haojie.session.v2')));
       if (current && predicate(current)) {
-        const exported=await readSession();
-        if(predicate(exported))return exported;
+        const exported = await readSession();
+        if (predicate(exported)) return exported;
       }
       await page.waitForTimeout(90);
     }

@@ -1,6 +1,6 @@
 import { definition } from '../catalog';
 import { ensure } from '../core/state';
-import {query} from '../wasm';
+import { query } from '../wasm';
 import type { Command, GamePosition, Kind, Player } from '../types';
 import { isCommandKind } from './timing';
 
@@ -75,5 +75,5 @@ export function parseCommand(input: unknown): Command {
 
 /** 仅检查操作者权限，允许未完成的界面意图；费用、目标和阶段仍归引擎规则负责。 */
 export function actorCommandError(s: GamePosition, actor: Player, c: Command): string | null {
-  return query(s,'actor',actor,c);
+  return query(s, 'actor', actor, c);
 }

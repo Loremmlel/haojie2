@@ -23,7 +23,11 @@ test('公开规则入口无运行时依赖环，基础查询与部署不反向�
     for (const { path, external } of metafile.inputs[file].imports) {
       const edge = `${file} → ${path}`;
       assert.ok(
-        !external && (path.startsWith('src/engine/') || path === 'src/match/settings.ts'||path==='artifacts/wasm/kernel.ts'||path==='native/engine/data/rules.json'),
+        !external &&
+          (path.startsWith('src/engine/') ||
+            path === 'src/match/settings.ts' ||
+            path === 'artifacts/wasm/kernel.ts' ||
+            path === 'native/engine/data/rules.json'),
         edge,
       );
       if (file.startsWith('src/engine/core/'))

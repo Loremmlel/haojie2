@@ -5,19 +5,24 @@ import {
   createCommandInspector,
   inspectCommand,
 } from '../../src/engine/commands/game';
-import {addEffect,kill} from '../fixtures/operations';
-import {ALL_CELLS} from '../../src/engine/core/geometry';
-import {getStats,RuleError} from '../../src/engine/core/state';
+import { addEffect, kill } from '../fixtures/operations';
+import { ALL_CELLS } from '../../src/engine/core/geometry';
+import { getStats, RuleError } from '../../src/engine/core/state';
 import { imagined, observe } from '../../src/ai/observation';
 import type { Command, GameState, Kind } from '../../src/engine/types';
 import { add, card, fixture } from '../helpers';
 
-test('预检拒绝缺失来源和坐标后，正式结算保留事件与序号',()=>{
- const s=fixture(),u=add(s,'u24',1,4,4),before=structuredClone(s);
- compare(s,[{type:'skill',unitId:u.id},{type:'charge',unitId:'missing',mode:'move'}]);
- const next=applyCommand(s,{type:'skill',unitId:u.id,x:4,y:5});
- assert.ok(next.events.length && next.serial>s.serial);
- assert.deepEqual(s,before);
+test('预检拒绝缺失来源和坐标后，正式结算保留事件与序号', () => {
+  const s = fixture(),
+    u = add(s, 'u24', 1, 4, 4),
+    before = structuredClone(s);
+  compare(s, [
+    { type: 'skill', unitId: u.id },
+    { type: 'charge', unitId: 'missing', mode: 'move' },
+  ]);
+  const next = applyCommand(s, { type: 'skill', unitId: u.id, x: 4, y: 5 });
+  assert.ok(next.events.length && next.serial > s.serial);
+  assert.deepEqual(s, before);
 });
 
 /** 使用正式命令入口作为参照；遇到随机请求即中断，不编造随机结果。 */
@@ -45,7 +50,6 @@ function compare(s: GameState, commands: Command[]) {
   assert.deepEqual(s, before);
   assert.deepEqual(position, publicBefore);
 }
-
 
 test('未自选召唤保持费用拒绝与首次随机边界，自选仍由正式规则验证', () => {
   for (const shrine of [false, true])
@@ -565,7 +569,7 @@ test('攻击投影属性只属于原预检批次，击杀成长和失败模拟�
     probe: Command = { ...kill, targetId: runner.id };
 
   const before = structuredClone(s),
-    inspect=createCommandInspector(s);
+    inspect = createCommandInspector(s);
   compare(s, [kill, probe, { ...probe, direction: 'up' }, { ...kill, targetId: 'missing' }, probe]);
   for (const command of [
     { ...probe, mode: 'invalid' },
@@ -579,7 +583,7 @@ test('攻击投影属性只属于原预检批次，击杀成长和失败模拟�
 
   const next = applyCommand(s, kill);
   assert.equal(next.units.find((u) => u.id === attacker.id)!.attackBonus, attacker.attackBonus + 5);
-  const nextInspect=createCommandInspector(next);
+  const nextInspect = createCommandInspector(next);
   assert.equal(nextInspect(probe).status, 'uncertain');
 
   assert.equal(inspect(probe).status, 'available');

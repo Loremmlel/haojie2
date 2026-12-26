@@ -1,8 +1,7 @@
-import {addEffect} from '../fixtures/operations';
+import { addEffect } from '../fixtures/operations';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { applyCommand, createSession, parseSession, type GameEvent } from '../../src/engine';
-
 
 import {
   MAX_BATCHES,
@@ -131,7 +130,6 @@ test('伤害数字对齐因果命中、吸血紧随回流、反击保持父子�
     owner: 1 as const,
   };
   assert.equal(planEffects([old])[0].family, 'bolt');
-
 });
 
 test('特效批次并存、独立过期并严格限制批次与条目上限', () => {

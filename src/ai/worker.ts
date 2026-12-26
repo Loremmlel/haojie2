@@ -1,8 +1,8 @@
-import {attachKernel} from '../engine/wasm';
+import { attachKernel } from '../engine/wasm';
 import { search } from './planning/search';
 import type { SearchRequest, SearchResponse } from './types';
 const port = self as unknown as {
-  onmessage: ((e: MessageEvent<SearchRequest & {kernel:WebAssembly.Module}>) => void) | null;
+  onmessage: ((e: MessageEvent<SearchRequest & { kernel: WebAssembly.Module }>) => void) | null;
   postMessage: (r: SearchResponse) => void;
 };
 port.onmessage = ({ data }) => {

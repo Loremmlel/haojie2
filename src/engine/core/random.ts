@@ -1,1 +1,1 @@
-export type RandomSource=(boundaries:readonly number[])=>number;
+export type RandomSource = (boundaries: readonly number[]) => number;

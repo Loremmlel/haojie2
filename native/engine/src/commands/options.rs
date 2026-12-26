@@ -1,11 +1,11 @@
-//! 引擎命令说明，对应 TS commands/options；只表达规则资格与参数域。
+//! 操作资格与参数域，供交互、预检及策略共用。
 use crate::command::CommandKind;
 use crate::inspection::{AttackGoal, Queries};
 use crate::model::{AbilityUsage, Catalog, Command, Failure, Point, State, Unit, Winner};
 use crate::movement::{charge_kind, reserve};
 use crate::preparation::kind;
 use crate::stats::Stats;
-use crate::{abilities, combat};
+use crate::{abilities, combat, geometry};
 use serde_json::{Value, json};
 use std::borrow::Cow;
 use std::rc::Rc;
@@ -54,7 +54,7 @@ fn action(id: impl Into<Cow<'static, str>>, c: Command, steps: &'static [Step]) 
         chosen: vec![],
     }
 }
-/// 只绑定运行时实体。参数顺序、命令模式与免费标记来自同一份 TS 动作定义。
+/// 只绑定运行时实体。参数顺序、命令模式与免费标记来自内核动作表。
 #[derive(Clone, Copy)]
 enum Aim {
     None,
@@ -570,10 +570,7 @@ pub fn actions(
             }
         }
     }
-    let can_choose = s
-        .auras(actor)
-        .iter()
-        .any(|a| a.kind.is("laoqian") && a.used_ply != Some(s.ply));
+    let can_choose = crate::preparation::choice_slot(s, actor).is_some();
     let mut result = vec![];
     for mut a in candidates {
         if allowed(s, actor, &mut a, catalog, queries)? {
@@ -592,4 +589,66 @@ pub(crate) fn turn_commands() -> Vec<Command> {
         .iter()
         .map(|p| p.bind(None, None).command)
         .collect()
+}
+
+// 同一不可变局面先排除几何上不可能完成的组合。继承技能有资源投影，仍走通用预检。
+pub(crate) fn skill_target(
+    s: &State,
+    c: &Command,
+    action: &str,
+    t: &geometry::Target,
+    catalog: &Catalog,
+    queries: &mut Queries,
+) -> bool {
+    if !matches!(
+        action,
+        "dash" | "siphon" | "hook" | "sacrifice" | "sacrifice-summon"
+    ) {
+        return true;
+    }
+    let Some(u) = c.unit_id.as_deref().and_then(|id| s.unit(id)) else {
+        return false;
+    };
+    let range = queries.attributes(s, u, catalog).range;
+    match action {
+        "dash" => {
+            let mut moved = u.fork();
+            moved.x = c.x.unwrap();
+            moved.y = c.y.unwrap();
+            // 原位置的遮挡语义与正式神行突袭一致，只移动射程查询的来源。
+            return geometry::attack_path(s, &moved, t, range, None, false).is_some();
+        }
+        "siphon" => {
+            if c.target_id.as_deref() == Some(t.id.as_str())
+                || (t.owner != u.owner && !geometry::top_target(s, t, catalog))
+            {
+                return false;
+            }
+        }
+        "hook" => {
+            if !geometry::top_target(s, t, catalog)
+                || t.unit
+                    .as_ref()
+                    .is_none_or(|v| catalog.traits.hook_immune(v))
+            {
+                return false;
+            }
+        }
+        _ => {
+            if t.id == u.id
+                || u.max_hp < catalog.combat.sacrifice_max_hp_cost
+                || t.unit.as_ref().is_none_or(|v| {
+                    v.kind.is("u25") || (action == "sacrifice-summon" && !v.kind.is("14"))
+                })
+            {
+                return false;
+            }
+        }
+    }
+    queries.attacks.path(s, u, t, range, None, false).is_some()
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn known_reaction(name: &str) -> bool {
+    plans::reaction(name).is_some()
 }

@@ -1,4 +1,10 @@
-import {addEffect,damage,resolution,withRandomSource,installEquipment} from '../fixtures/operations';
+import {
+  addEffect,
+  damage,
+  resolution,
+  withRandomSource,
+  installEquipment,
+} from '../fixtures/operations';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
@@ -32,8 +38,6 @@ import {
   type Kind,
   type Source,
 } from '../../src/engine';
-
-
 
 import { chargeFor } from '../../src/engine/core/traits';
 

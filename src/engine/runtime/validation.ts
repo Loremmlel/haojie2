@@ -1,6 +1,6 @@
 import { definition, SHRINE_POOL } from '../catalog';
 import { validId } from '../commands/protocol';
-import { captions } from '../commands/action-plans';
+import { call } from '../wasm';
 import { EVENT_ACTIONS } from '../core/event-facts';
 import { cells, inside, key, basePoint, equal, landmarkSquare } from '../core/geometry';
 import { canDeployKind, hasTrait, isLandmark } from '../core/traits';
@@ -437,7 +437,7 @@ function validPosition(s: Record<string, any>, viewer?: Player): boolean {
       (r: any) =>
         object(r) &&
         typeof r.kind === 'string' &&
-        Object.hasOwn(captions,r.kind) && ['hit-pull','reflect','death-shot','hut-spawn','bounce'].includes(r.kind) &&
+        call<boolean>('isReaction', r.kind) &&
         (r.targetId === undefined ? r.kind !== 'hit-pull' : validId(r.targetId)) &&
         player(r.owner) &&
         validUnit(r.source, true) &&

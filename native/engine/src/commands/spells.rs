@@ -56,6 +56,18 @@ struct Prepared {
     target: Option<Target>,
 }
 /// 对应 TS prepareCast；选择校验完整保留在反制随机数与支付之前。
+pub(crate) fn reforge_material(v: &Unit, owner: usize) -> bool {
+    v.side() == owner && v.hp * 2. >= v.max_hp && !v.kind.is("u25")
+}
+pub(crate) fn counter_chance(u: &Unit, catalog: &Catalog) -> f64 {
+    if u.has("archmage") {
+        catalog.combat.archmage_counter_chance
+    } else if u.has("u3") {
+        1. / 3.
+    } else {
+        0.
+    }
+}
 fn prepare(s: &State, c: &Command, catalog: &Catalog) -> Result<Prepared, Failure> {
     let owner = s.active;
     let card = card(s, c)
@@ -116,9 +128,7 @@ fn prepare(s: &State, c: &Command, catalog: &Catalog) -> Result<Prepared, Failur
             .map(|id| unit(s, Some(id)))
             .collect::<Result<Vec<_>, _>>()?;
         ensure(
-            units
-                .iter()
-                .all(|v| v.side() == owner && v.hp * 2.0 >= v.max_hp && !v.kind.is("u25")),
+            units.iter().all(|v| reforge_material(v, owner)),
             "不可献祭克隆军团，且友方需至少半血。",
         )?;
     }
@@ -231,11 +241,7 @@ fn resolve(
     let mut mages: Vec<_> = counters(s, owner).cloned().collect();
     mages.sort_by(|a, b| extra_number(a, "deployedAt").total_cmp(&extra_number(b, "deployedAt")));
     for mage in mages {
-        let chance = if mage.has("archmage") {
-            catalog.combat.archmage_counter_chance
-        } else {
-            1.0 / 3.0
-        };
+        let chance = counter_chance(&mage, catalog);
         if s.random_with(ctx.preview, &[0., chance, 1.])? < chance {
             if mage.has("archmage") {
                 s.unit_mut(&mage.id).unwrap().max_hp += catalog.combat.archmage_counter_health;

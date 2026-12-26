@@ -1,4 +1,4 @@
-import {borrowPosition} from '../../engine/wasm';
+import { borrowPosition } from '../../engine/wasm';
 import { applyCommand, applySimulationCommand, hasRandomState } from '../../engine/commands/game';
 import type { RandomSource } from '../../engine/core/random';
 import { RuleError } from '../../engine/core/state';

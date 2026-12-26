@@ -26,7 +26,7 @@ import { actionWindow, statsFor } from '../evaluation/spatial';
 import { allegiance } from '../../engine/core/traits';
 import { asTarget, template } from '../../engine/core/state';
 import { evaluate, explainEvaluation, materialValue } from '../evaluation/evaluate';
-import { assertObservation,decisionOwner, imagined } from '../observation';
+import { assertObservation, decisionOwner, imagined } from '../observation';
 import { structuredKey, structuredSeed } from '../simulation/structured-key';
 import { createStateKeys } from '../simulation/state-key';
 import { distribution as rawDistribution } from '../simulation/simulate';
@@ -564,10 +564,22 @@ export function* search(
   difficulty: Difficulty,
   limits: Partial<SearchLimits> = {},
 ): Generator<void, Decision> {
-  if(!observation.mode && !limits.trace && (limits.mode==='work'|| (limits.mode===undefined && difficulty!=='extreme') || (difficulty==='extreme' && (limits.milliseconds??5000)===5000))){
+  if (
+    !observation.mode &&
+    !limits.trace &&
+    (limits.mode === 'work' ||
+      (limits.mode === undefined && difficulty !== 'extreme') ||
+      (difficulty === 'extreme' && (limits.milliseconds ?? 5000) === 5000))
+  ) {
     assertObservation(observation);
-    const timed=difficulty==='extreme' && limits.mode!=='work';
-    return call<Decision>('decide',observation,side,difficulty,timed?null:limits.simulations??DIFFICULTIES[difficulty].nodes);
+    const timed = difficulty === 'extreme' && limits.mode !== 'work';
+    return call<Decision>(
+      'decide',
+      observation,
+      side,
+      difficulty,
+      timed ? null : (limits.simulations ?? DIFFICULTIES[difficulty].nodes),
+    );
   }
   const start = time(),
     extreme = difficulty === 'extreme',

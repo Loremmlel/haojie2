@@ -1,4 +1,15 @@
-import {addUnit,demolish,rebuildLandmarks,addEffect,damage,heal,kill,resolution,captureClockFrame,installEquipment} from '../fixtures/operations';
+import {
+  addUnit,
+  demolish,
+  rebuildLandmarks,
+  addEffect,
+  damage,
+  heal,
+  kill,
+  resolution,
+  captureClockFrame,
+  installEquipment,
+} from '../fixtures/operations';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {

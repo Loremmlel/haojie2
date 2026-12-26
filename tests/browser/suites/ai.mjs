@@ -349,54 +349,79 @@ export async function run({
     await page.setViewportSize({ width: 1440, height: 1080 });
 
     // 四档开局相互独立，极难所在页面继续覆盖随后的人类操作和重做。
-    async function opening(page,difficulty){
-       const {button,waitForState}=createGameDriver(page);
-    await page.evaluate(() => {
-      const Native = window.Worker;
-      window.workerMessages = [];window.workerResults=0;window.workerFailures=[];
-      window.Worker = class extends Native {
-        postMessage(message, ...args) {
-          window.workerMessages.push({...message,kernel:message.kernel instanceof WebAssembly.Module});
-          this.addEventListener('message',({data})=>{
-            if(data.decision)window.workerResults++;
-            if(data.error)window.workerFailures.push(data.error);
-          });
-          super.postMessage(message, ...args);
-        }
-      };
-    });
+    async function opening(page, difficulty) {
+      const { button, waitForState } = createGameDriver(page);
+      await page.evaluate(() => {
+        const Native = window.Worker;
+        window.workerMessages = [];
+        window.workerResults = 0;
+        window.workerFailures = [];
+        window.Worker = class extends Native {
+          postMessage(message, ...args) {
+            window.workerMessages.push({
+              ...message,
+              kernel: message.kernel instanceof WebAssembly.Module,
+            });
+            this.addEventListener('message', ({ data }) => {
+              if (data.decision) window.workerResults++;
+              if (data.error) window.workerFailures.push(data.error);
+            });
+            super.postMessage(message, ...args);
+          }
+        };
+      });
 
-    {
-      await button('新对局').click();
-      await page.getByRole('radio', { name: '人机对战', exact: true }).check();
-      await page.getByLabel('AI难度').selectOption(difficulty);
-      await page.getByLabel('你的阵营').selectOption('2');
-      await page.getByPlaceholder('例如 20260907').fill('7');
-      await button('开始正式对局').click();
-      const save = await waitForState((s) => s.present.active === 2 && s.present.ply === 2);
-      assert.equal(save.match.mode, 'ai');
-      assert.equal(save.match.difficulty, difficulty);
-      assert.equal(save.match.human, 2);
-      assert.ok(save.present.units.length > 0);
-      assert.equal(
-        save.present.hands[1].some(
-          (c) => typeof c.kind === 'number' && ![8, 17, 18, 22, 25].includes(c.kind),
-        ),
-        false,
+      {
+        await button('新对局').click();
+        await page.getByRole('radio', { name: '人机对战', exact: true }).check();
+        await page.getByLabel('AI难度').selectOption(difficulty);
+        await page.getByLabel('你的阵营').selectOption('2');
+        await page.getByPlaceholder('例如 20260907').fill('7');
+        await button('开始正式对局').click();
+        const save = await waitForState((s) => s.present.active === 2 && s.present.ply === 2);
+        assert.equal(save.match.mode, 'ai');
+        assert.equal(save.match.difficulty, difficulty);
+        assert.equal(save.match.human, 2);
+        assert.ok(save.present.units.length > 0);
+        assert.equal(
+          save.present.hands[1].some(
+            (c) => typeof c.kind === 'number' && ![8, 17, 18, 22, 25].includes(c.kind),
+          ),
+          false,
+        );
+      }
+
+      const status = await page.evaluate(() => ({
+        messages: window.workerMessages,
+        results: window.workerResults,
+        failures: window.workerFailures,
+      }));
+      assert.deepEqual(status.failures, []);
+      assert.ok(
+        status.results > 0 && status.messages.every((m) => m.kernel && m.difficulty === difficulty),
       );
+      return status.messages;
     }
-
-       const status=await page.evaluate(()=>({messages:window.workerMessages,results:window.workerResults,failures:window.workerFailures}));
-       assert.deepEqual(status.failures,[]);
-       assert.ok(status.results>0 && status.messages.every(m=>m.kernel && m.difficulty===difficulty));
-       return status.messages;
-    }
-    const messages=(await Promise.all(['easy','medium','hard','extreme'].map(async difficulty=>{
-       if(difficulty==='extreme')return opening(page,difficulty);
-       const other=await testContext(browser,{viewport:{width:1440,height:1080},reducedMotion:'reduce'},{errors,network});
-       try{const tab=await other.newPage();await openFile(tab);await installExportProbe(tab);return await opening(tab,difficulty)}
-       finally{await other.close()}
-    }))).flat();
+    const messages = (
+      await Promise.all(
+        ['easy', 'medium', 'hard', 'extreme'].map(async (difficulty) => {
+          if (difficulty === 'extreme') return opening(page, difficulty);
+          const other = await testContext(
+            browser,
+            { viewport: { width: 1440, height: 1080 }, reducedMotion: 'reduce' },
+            { errors, network },
+          );
+          try {
+            const tab = await other.newPage();
+            await openFile(tab);
+            await installExportProbe(tab);
+            return await opening(tab, difficulty);
+          } finally {
+            await other.close();
+          }
+        }),
+      )
+    ).flat();
     const extreme = messages.filter((m) => m.difficulty === 'extreme');
     assert.ok(extreme.length >= 2);
     assert.ok(extreme.every((m) => m.limits.mode === 'timed' && m.limits.milliseconds === 5000));

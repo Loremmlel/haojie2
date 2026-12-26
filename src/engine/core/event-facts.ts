@@ -44,4 +44,3 @@ export interface EventFacts {
   causeId?: string;
   parentId?: string;
 }
-

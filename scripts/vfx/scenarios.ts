@@ -1,4 +1,4 @@
-import {addEffect} from '../../tests/fixtures/operations';
+import { addEffect } from '../../tests/fixtures/operations';
 /** 仅开发使用的真实命令场景，不进入生产构建。 */
 import { applyCommand, type Command, type GameState } from '../../src/engine';
 

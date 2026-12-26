@@ -1,4 +1,4 @@
-import {eventActor} from '../fixtures/operations';
+import { eventActor } from '../fixtures/operations';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { observe } from '../../src/ai/observation';

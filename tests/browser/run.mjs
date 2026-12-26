@@ -115,16 +115,20 @@ try {
       throw err;
     }
   }
-  const jobs=[...suites].sort((a,b)=>Number(b==='ai')-Number(a==='ai'));
-  const failures=[];
-  async function runNext(){
-    while(jobs.length){
-      try{await runSuite(jobs.shift())}catch(error){failures.push(error)}
+  const jobs = [...suites].sort((a, b) => Number(b === 'ai') - Number(a === 'ai'));
+  const failures = [];
+  async function runNext() {
+    while (jobs.length) {
+      try {
+        await runSuite(jobs.shift());
+      } catch (error) {
+        failures.push(error);
+      }
     }
   }
-  await Promise.all(Array.from({length:Math.min(3,suites.length)},runNext));
+  await Promise.all(Array.from({ length: Math.min(3, suites.length) }, runNext));
   report.elapsedMs = Date.now() - startedAt;
-  if(failures.length)throw new AggregateError(failures,'浏览器验收失败');
+  if (failures.length) throw new AggregateError(failures, '浏览器验收失败');
   console.log(
     `\n浏览器验收完成：${suites.length} 个套件共 ${report.totalChecks} 项通过，耗时 ${(report.elapsedMs / 1000).toFixed(1)}s (${report.mode})`,
   );

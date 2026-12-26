@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
-import rules from '../../native/engine/data/rules.json' with {type:'json'};
+import rules from '../../native/engine/data/rules.json' with { type: 'json' };
 import { RULESET_ID } from '../../src/engine/catalog';
 
 /** 实验用常驻进程，一次一个请求；超时或异常直接失败，禁止隐式回退到 TS。 */
@@ -55,7 +55,7 @@ export async function nativeClient(executable: string, timeoutMs = 60_000) {
   };
   try {
     const hello = await request(rules);
-    assert.equal(hello.protocol,rules.protocol);
+    assert.equal(hello.protocol, rules.protocol);
     assert.equal(hello.ruleset, RULESET_ID);
     assert.equal(hello.completeEngine, true);
     assert.ok(

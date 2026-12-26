@@ -1,38 +1,16 @@
-# Rust 原生规则引擎
+# 浩劫共享规则内核
 
-crate 输出 `haojie-engine` 可信开发验证程序及 `haojie_native` 动态库/rlib。`learning/` 提供普通局合法参数解码树、实体/局部记录/几何编码、神经搜索状态机及固定工作线程池。`ai/` 等价移植网页四档手工 AI 的普通局路径。训练由一个 Python 进程通过批量 C ABI 驱动 Rust 线程池和 PyTorch。
-
-| 位置                                  | 职责                                     |
-| ------------------------------------- | ---------------------------------------- |
-| `src/main.rs`、`src/library.rs`       | CLI 与库模块入口                         |
-| `src/development.rs`                  | 可信开发协议与规则差分                   |
-| `src/core/`、`commands/`、`setup/`    | 正式规则、原子提交、状态所有权与公开观察 |
-| `src/learning/search.rs`、`random.rs` | 完整命令 PUCT 状态机与可恢复 PCG64       |
-| `src/learning/pool/`                  | 固定归属线程、对局推进与批量 C ABI       |
-| `data/`                               | 随源码交付的规则包与清单                 |
-| `../../scripts/native/engine/`        | 规则包生成、TS/Rust 差分与规则夹具       |
+`src/library.rs` 组合 `core/`、`commands/`、`setup/` 与 `ai/`。训练直接使用 Rust 的内部状态、条件解码、神经搜索和线程池。网页和 CLI 通过独立的 `src/web.rs` 调用相同内核，接口和状态所有权见[运行内核](../../docs/ai/RUNTIME.md)。
 
 ## 构建与验证
 
-需要 rustup 和平台链接器，Rust 版本和组件由根目录的 [rust-toolchain.toml](../../rust-toolchain.toml) 指定。Windows/Linux 使用同一实现。
+Rust 工具链由 [rust-toolchain.toml](../../rust-toolchain.toml) 固定。直接维护 `data/action-plans.rs`、`data/command-timing.rs` 与 `data/rules.json`，后者的字节摘要沿用既有 `manifest.json` 协议。TS 从此数据读取图鉴、召唤池和合成配方。动作名称、图标及分步文案在 `src/engine/commands/action-plans.ts`。
 
-[动作定义](../../src/engine/commands/action-plans.ts)和[命令时序](../../src/engine/commands/timing.ts)与图鉴一起生成原生规则包。修改后在仓库根运行 `node --import tsx scripts/native/engine/rules-package.ts`，将 `data/action-plans.rs`、`data/command-timing.rs` 与其他变化的规则包文件一并提交。Rust 编译时直接引用静态表，发布库和自对弈无 Node 运行时依赖。
+- `npm run build` 编译 WASM 并生成独立的离线 HTML。
+- `npm run native:build` 生成正式原生动态库、rlib 和 CLI，输出在 `artifacts/native-target/release`。
+- `npm test` 使用独立的 `artifacts/check-target` 和 `artifacts/fixture-target`，覆盖原生、Web 与训练集成。见[测试说明](../../docs/maintenance/TESTING.md)。
 
-```sh
-npm run native:rules:check
-npm run native:test
-npm run native:check
-npm run native:build
-npm run native:validate
-```
-
-输出位于 `artifacts/native-target/release`：Windows CLI 为 `haojie-engine.exe`，Linux 为 `haojie-engine`；动态库为 `haojie_native.dll` / `libhaojie_native.so`。公开模块供仓库内部复用，不承诺稳定的外部 Rust API。
-
-`npm run native:validate` 在同一原生进程内依次运行规则差分（`--rules`）、普通局校验（`--classic`，可用 `--decoder`、`--evaluation`、`--candidates`、`--search` 单选）与手工 AI 轨迹对拍（`--teacher`）。规则差分默认把报告写入新建的系统临时目录并打印路径，也可通过 `--output <dir>` 指定输出目录。
-
-`haojie-engine --version` 返回规则与构建身份；`--development` 接收受信任的规范状态和规则包，用于预检、命令执行、观察、驻留恢复和差分。它不是联网服务的输入鉴权边界。
-
-所有正式命令经过共用规则内核，成功后提交新分支。公开视图不包含真实 RNG。状态中的 `Rc` 保持线程所有权，不跨线程共享可变局面。
+`haojie-engine --version` 返回构建身份，`--development` 提供受信任的驻留、观察与批处理协议。联机宿主使用 [applyPlayerCommand](../../src/engine/online/authority.ts) 处理不可信命令及认证席位。
 
 ## 训练线程池
 

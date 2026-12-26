@@ -2,7 +2,7 @@ import { structuredKey } from './simulation/structured-key';
 import { publicPosition, visibleShrineDraft } from '../engine/online/player-view';
 import { deploymentRows } from '../engine/core/geometry';
 import { ensure } from '../engine/core/state';
-import {borrowPosition} from '../engine/wasm';
+import { borrowPosition } from '../engine/wasm';
 import type { GamePosition, Player } from '../engine/types';
 import type { Observation } from './types';
 
@@ -50,16 +50,16 @@ export function observe<S extends GamePosition>(
   s: Readonly<S>,
   viewer: Player = decisionOwner(s),
 ): Observation {
-  const position=publicPosition(s, viewer);
+  const position = publicPosition(s, viewer);
   // v1 录像对属性顺序敏感。展示与搜索使用同一投影，按旧协议排列顶层字段。
   return ordered(position) as Observation;
 }
 /** 只读查询借用观察的子对象。JS 或结构类型绕过编译检查时也拒绝私有状态。 */
-export function assertObservation(o:Observation){
+export function assertObservation(o: Observation) {
   for (const key of ['seed', 'rng', 'log', 'events', 'past', 'future', 'present'])
     ensure(!(key in o), `训练观察禁止携带 ${key}。`);
 }
-export function observationPosition(o:Observation):GamePosition{
+export function observationPosition(o: Observation): GamePosition {
   assertObservation(o);
   const s = { ...o, events: [], log: [] };
   // 即使宿主传来已提交方的观察，也只能按当前决策者的席位查看暗选。
@@ -77,7 +77,7 @@ function hash(text: string): number {
   return result >>> 0;
 }
 // v1 录像的 JSON 顺序属于存储协议。Rust 的对象键顺序不参与新局面的规则和搜索。
-const wireOrders=[
+const wireOrders = [
   'id kind owner x y hp maxHp size born offset deployedAt chargedOnDeploy mode operations shots moves attacked bonusAttacks bonusSequence weaponFirstUsed charge readyCharge chargeType lastCharge upgrades kills attackBonus rangeBonus guardUsed effects equipment silenced freeUsed onceUsed group bannerHp equipmentIds bladeQualified receivedDamage overMaxFromBanner dormantSince rebuildTicks',
   'id kind drawnAt summonedPly summonPool expiresAt group rerolled parity',
   'id kind owner ply revived group',
@@ -87,23 +87,53 @@ const wireOrders=[
   'owner groups count',
   'ply amount',
   'kind parity usedPly',
-].map(keys=>keys.split(' '));
-const rootFields='version serial ply active phase summonSlots transitUnitId turns bases baseEffects heads hands bonus deployRows units pending deaths hazards siphons iceMarks mode landmarks auras regularSummons summonOffer shrineSetupDone clockFrames shrineDraft winner'.split(' ');
-function ordered(position:Observation){
- return Object.fromEntries(rootFields.filter(k=>Object.hasOwn(position,k)).map(k=>[k,position[k as keyof Observation]]));
+].map((keys) => keys.split(' '));
+const rootFields =
+  'version serial ply active phase summonSlots transitUnitId turns bases baseEffects heads hands bonus deployRows units pending deaths hazards siphons iceMarks mode landmarks auras regularSummons summonOffer shrineSetupDone clockFrames shrineDraft winner'.split(
+    ' ',
+  );
+function ordered(position: Observation) {
+  return Object.fromEntries(
+    rootFields
+      .filter((k) => Object.hasOwn(position, k))
+      .map((k) => [k, position[k as keyof Observation]]),
+  );
 }
-function legacyOrder(_key:string,v:unknown){
-  if(!v||typeof v!=='object'||Array.isArray(v))return v;
-  const order= 'deployedAt' in v?0:'drawnAt' in v?1:'revived' in v?2:'until' in v?3:
-    'axis' in v?4:'committed' in v?5:'groups' in v?6:'amount' in v && 'ply' in v?7:'kind' in v?8:-1;
-  if(order<0)return v;
-  const fields=wireOrders[order];
-  return Object.fromEntries(Object.entries(v).sort(([a],[b])=>
-    (fields.includes(a)?fields.indexOf(a):999)-(fields.includes(b)?fields.indexOf(b):999)));
+function legacyOrder(_key: string, v: unknown) {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return v;
+  const order =
+    'deployedAt' in v
+      ? 0
+      : 'drawnAt' in v
+        ? 1
+        : 'revived' in v
+          ? 2
+          : 'until' in v
+            ? 3
+            : 'axis' in v
+              ? 4
+              : 'committed' in v
+                ? 5
+                : 'groups' in v
+                  ? 6
+                  : 'amount' in v && 'ply' in v
+                    ? 7
+                    : 'kind' in v
+                      ? 8
+                      : -1;
+  if (order < 0) return v;
+  const fields = wireOrders[order];
+  return Object.fromEntries(
+    Object.entries(v).sort(
+      ([a], [b]) =>
+        (fields.includes(a) ? fields.indexOf(a) : 999) -
+        (fields.includes(b) ? fields.indexOf(b) : 999),
+    ),
+  );
 }
 /** 历史录像和 Arena 使用的原版指纹。 */
 export function fingerprint(s: GamePosition | Observation): string {
-  const text = JSON.stringify(s.events ? keyFields(s) : s,legacyOrder);
+  const text = JSON.stringify(s.events ? keyFields(s) : s, legacyOrder);
   return `${hash(text).toString(36)}:${text.length}`;
 }
 export function planKey(s: GamePosition | Observation): string {

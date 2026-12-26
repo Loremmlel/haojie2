@@ -93,7 +93,7 @@ test('无私有随机状态的搜索根只接收显式概率带，成功和中�
     o = observe(original),
     root = imagined(o),
     command = { type: 'summon' } as const;
-  assert.notEqual(root.units,o.units);
+  assert.notEqual(root.units, o.units);
   assert.ok(!('seed' in root) && !('rng' in root));
   assert.equal(fingerprint(root), fingerprint(o));
   assert.equal(planKey(root), planKey(o));

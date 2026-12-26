@@ -273,7 +273,10 @@ impl Port {
                 if op == "error" {
                     return Ok(json!(result.err().map(error)));
                 }
-                self.save(to, result.map_err(error)?, true)
+                let next = result.map_err(error)?;
+                let patch = changes(s, &next);
+                self.save(to, next, false)?;
+                Ok(patch)
             }
             _ => queries::read(&op, s, q, a, cat),
         }
@@ -351,4 +354,28 @@ fn projection(s: &State, viewer: usize, display: bool) -> Result<Value, String> 
         );
     }
     Ok(p)
+}
+
+// 仅输出发生改变的字段。单位列表中未改变的同索引项用空值表示，宿主从旧快照独立复制。
+fn changes(before: &State, after: &State) -> Value {
+    let old = json!(before);
+    let mut set = json!(after);
+    let remove: Vec<_> = old
+        .as_object()
+        .unwrap()
+        .keys()
+        .filter(|k| set.get(k.as_str()).is_none())
+        .collect();
+    let fields = set.as_object_mut().unwrap();
+    fields.retain(|k, v| old.get(k) != Some(v));
+    for key in ["units", "landmarks", "deaths"] {
+        if let Some(items) = fields.get_mut(key).and_then(Value::as_array_mut) {
+            for (i, row) in items.iter_mut().enumerate() {
+                if old[key][i] == *row {
+                    *row = Value::Null;
+                }
+            }
+        }
+    }
+    json!({"set":set,"remove":remove})
 }

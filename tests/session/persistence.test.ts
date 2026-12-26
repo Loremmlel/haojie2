@@ -1,4 +1,4 @@
-import {addEffect} from '../fixtures/operations';
+import { addEffect } from '../fixtures/operations';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';

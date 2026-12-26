@@ -1,7 +1,24 @@
-import {call} from '../wasm';
-import type {Kind} from '../types';
-export interface DamagePacket{damage:number;probability:number}
-export const attackProfile=(kind:Kind,attack:number,kills:number,silenced:boolean,base:boolean)=>call<{packets:DamagePacket[],cuts?:number[]}>('profile',kind,attack,kills,silenced,base);
+import { call } from '../wasm';
+import type { Kind } from '../types';
+export interface DamagePacket {
+  damage: number;
+  probability: number;
+}
+export const attackProfile = (
+  kind: Kind,
+  attack: number,
+  kills: number,
+  silenced: boolean,
+  base: boolean,
+) =>
+  call<{ packets: DamagePacket[]; cuts?: number[] }>(
+    'profile',
+    kind,
+    attack,
+    kills,
+    silenced,
+    base,
+  );
 export function combinedAttackPackets(
   kinds: readonly Kind[],
   attack: number,

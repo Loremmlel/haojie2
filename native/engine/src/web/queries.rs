@@ -34,8 +34,13 @@ fn target(s: &State, v: &Value) -> Result<g::Target, String> {
     Ok(g::point_target(parse(v.clone())?))
 }
 fn action(a: options::Action) -> Value {
+    let id = a.id.split(':').next().unwrap();
+    let range = !matches!(
+        id,
+        "giant" | "superhook" | "cast" | "equip" | "reforge-two" | "reflect" | "death-shot"
+    );
     let steps:Vec<_>=a.steps.iter().map(|step|{
-        if step.kind=="target"{json!({"kind":"target","relation":step.relation,"field":step.field,"unitOnly":step.unit_only})}
+        if step.kind=="target"{json!({"kind":"target","range":range,"relation":step.relation,"field":step.field,"unitOnly":step.unit_only})}
         else{json!({"kind":step.kind})}
     }).collect();
     json!({"id":a.id,"command":a.command,"free":a.free,"steps":steps})
@@ -72,7 +77,9 @@ pub(super) fn read(
     let pierce = || a[3] == true;
     let rows =
         |actions: Vec<options::Action>| Value::Array(actions.into_iter().map(action).collect());
-    Ok(match op{
+    let output=match op {
+        "partial"=>json!(partial(s,q,a,cat)?),
+        "isReaction"=>json!(options::known_reaction(text(&a[0]))),
         "commands"=>json!(crate::model::COMMANDS),
         "turn"=>json!(options::turn_commands()),
         "template"=>{
@@ -158,11 +165,54 @@ pub(super) fn read(
             out
         }
         "effectAmount"=>json!(first()?.attack_effect_amount(&parse(a[1].clone())?)),
-        "counterChance"=>{let u=first()?;json!(if u.has("archmage"){cat.combat.archmage_counter_chance}else if u.has("u3"){1./3.}else{0.})}
+        "counterChance"=>json!(spells::counter_chance(&first()?,cat)),
         "friendly"=>json!(cat.traits.friendly(&first()?,&unit(s,&a[1])?,cat)),
-        "traits"=>{let u=first()?;json!({"signed":cat.traits.signed(&u),"healing":combat::healing_attack(&u,cat),"piercing":u.piercing(),"immune":cat.traits.hook_immune(&u)})}
+        "traits"=>{let u=first()?;json!({"signed":cat.traits.signed(&u),"healing":combat::healing_attack(&u,cat),"piercing":u.piercing(),"immune":cat.traits.hook_immune(&u),"runner":u.runner(),"refusesConversion":u.has("5")})}
         "consume"=>{let mut u=first()?;movement::consume(&mut u,&parse(a[1].clone())?,cat);json!(u)}
         "reserve"=>json!(movement::reserve(&first()?,&parse(a[1].clone())?,cat)),
         _=>return Err(format!("未知查询 {op}"))
-    })
+    };
+    Ok(output)
+}
+
+// 多步操作只筛选下一项，最后一步始终执行正式预检。
+fn partial(s: &State, q: &mut Queries, mut a: Value, cat: &Catalog) -> Result<bool, String> {
+    let c: Command = parse(a[0].take())?;
+    let action = text(&a[1]).split(':').next().unwrap();
+    let u = c.unit_id.as_deref().and_then(|id| s.unit(id));
+    if action == "dash" {
+        let p: Point = parse(a[3].take())?;
+        return Ok(u.is_some_and(|u| g::movement_path(s, u, p, 6., false, cat).is_some()));
+    }
+    let Some(target) = a[2].as_str().and_then(|id| g::find_target(s, id)) else {
+        return Ok(false);
+    };
+    if action == "attack" {
+        let mut complete = c;
+        complete.target_id = Some(target.id.into());
+        return Ok(matches!(
+            q.inspect(s, &complete, cat),
+            Ok(()) | Err(Failure::Uncertain)
+        ));
+    }
+    if action == "reforge-two" {
+        return Ok(target
+            .unit
+            .as_ref()
+            .is_some_and(|v| spells::reforge_material(v, s.active))
+            && !c.sacrifice_ids.iter().flatten().any(|id| id == &target.id));
+    }
+    let Some(u) = u else { return Ok(false) };
+    if action == "giant" {
+        return Ok(target.id != u.id
+            && target
+                .unit
+                .as_ref()
+                .is_some_and(|t| !g::expansion_anchors(s, t, cat).is_empty()));
+    }
+    let side = target.unit.as_ref().map_or(target.owner, Unit::side);
+    if action == "hook" && side == u.owner || action == "sacrifice" && side != u.owner {
+        return Ok(false);
+    }
+    Ok(options::skill_target(s, &c, action, &target, cat, q))
 }

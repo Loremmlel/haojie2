@@ -1,4 +1,4 @@
-import {captureClockFrame} from '../operations';
+import { captureClockFrame } from '../operations';
 import { CATALOG } from '../../../src/engine/catalog';
 import { ALL_CELLS } from '../../../src/engine/core/geometry';
 import { createGame, applyCommand } from '../../../src/engine/commands/game';

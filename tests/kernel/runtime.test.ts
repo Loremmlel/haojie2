@@ -1,9 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {nativeClient} from '../native/client';
+import { nativeClient } from '../native/client';
 import type { Observation } from '../../src/ai/types';
-import {reactionProbes} from '../fixtures/rules/combat';
-import {moveProbes} from '../fixtures/rules/movement';
+import { reactionProbes } from '../fixtures/rules/combat';
+import { moveProbes } from '../fixtures/rules/movement';
 import { fixtures } from '../fixtures/rules/movement';
 import { combatFixtures } from '../fixtures/rules/combat';
 import { completeFixtures } from '../fixtures/rules/phases';
@@ -14,9 +14,9 @@ import {
   createGame,
   inspectCommand,
 } from '../../src/engine/commands/game';
-import {readFileSync} from 'node:fs';
-import {gunzipSync} from 'node:zlib';
-import type {CommandInspection} from '../../src/engine/commands/game';
+import { readFileSync } from 'node:fs';
+import { gunzipSync } from 'node:zlib';
+import type { CommandInspection } from '../../src/engine/commands/game';
 import { ALL_CELLS, createPlacementQuery, movementPath } from '../../src/engine/core/geometry';
 import { allPieces } from '../../src/engine/core/traits';
 import { observe } from '../../src/ai/observation';
@@ -33,68 +33,96 @@ function boardLayoutKey(s: GameState) {
   ]);
 }
 
-test('1193 组历史夹具的输入、批量预检、逐命令结果与原子性',async t=>{
- const client=await nativeClient('artifacts/check-target/release/haojie-engine'+(process.platform==='win32'?'.exe':''));
- t.after(()=>client.close());
- const {golden,network}:{network:[Observation,{entities:number;relations:number[];affiliations:number[][]}][];golden:[string,GameState,CommandInspection[],(GameState|string)[]][]}=JSON.parse(gunzipSync(readFileSync('tests/fixtures/rust-migration.json.gz')).toString());
- assert.equal(cases.length,golden.length);
- for(const [observation,reference] of network){
-    const row=await client.request({op:'classic-relations',observation});
-    assert.deepEqual(row.affiliations,reference.affiliations);
-    assert.equal(row.entities,reference.entities);
-    assert.deepEqual(row.relations.map(Math.fround),reference.relations);
- }
- for(const [i,{name,job}] of cases.entries()){
-  const [label,input,previews,results]=golden[i];
-  assert.equal(label,name);
-  const s=job.state;
-  assert.deepEqual(plain(s),input,name);
-  assert.deepEqual(createCommandInspector(s).many(job.probes),previews,name);
-  const commands=job.command?[...job.probes,job.command]:job.probes;
-  assert.equal(results.length,commands.length);
-  const [batch]=await client.request({op:'run',jobs:[job]});
-  assert.deepEqual(batch.inspections,previews,name);
-  const reacted=new Set<string>();
-  for(const [j,c] of commands.entries()){
-    const expected=results[j];
-    let actual;
-    try{actual=applyCommand(s,c)}catch(e){actual=(e as Error).message}
-    assert.deepEqual(actual,expected,name+' '+j);
-    if(typeof expected==='string')continue;
-    const reaction=expected.pending[0]?.kind;
-    if(reaction && !reacted.has(reaction)){
-       reacted.add(reaction);
-       const probes=reactionProbes(expected);
-       const native=await client.request({op:'run',jobs:probes.map(command=>({state:expected,command}))});
-       assert.deepEqual(native.map((v:{result:unknown})=>v.result),probes.map(command=>{
-         try{return {status:'available',state:applyCommand(expected,command)}}catch(e){return {status:'invalid',message:(e as Error).message}}
-       }),name);
+test('1193 组历史夹具的输入、批量预检、逐命令结果与原子性', async (t) => {
+  const client = await nativeClient(
+    'artifacts/check-target/release/haojie-engine' + (process.platform === 'win32' ? '.exe' : ''),
+  );
+  t.after(() => client.close());
+  const {
+    golden,
+    network,
+  }: {
+    network: [Observation, { entities: number; relations: number[]; affiliations: number[][] }][];
+    golden: [string, GameState, CommandInspection[], (GameState | string)[]][];
+  } = JSON.parse(gunzipSync(readFileSync('tests/fixtures/rust-migration.json.gz')).toString());
+  assert.equal(cases.length, golden.length);
+  for (const [observation, reference] of network) {
+    const row = await client.request({ op: 'classic-relations', observation });
+    assert.deepEqual(row.affiliations, reference.affiliations);
+    assert.equal(row.entities, reference.entities);
+    assert.deepEqual(row.relations.map(Math.fround), reference.relations);
+  }
+  for (const [i, { name, job }] of cases.entries()) {
+    const [label, input, previews, results] = golden[i];
+    assert.equal(label, name);
+    const s = job.state;
+    assert.deepEqual(plain(s), input, name);
+    assert.deepEqual(createCommandInspector(s).many(job.probes), previews, name);
+    const commands = job.command ? [...job.probes, job.command] : job.probes;
+    assert.equal(results.length, commands.length);
+    const [batch] = await client.request({ op: 'run', jobs: [job] });
+    assert.deepEqual(batch.inspections, previews, name);
+    const reacted = new Set<string>();
+    for (const [j, c] of commands.entries()) {
+      const expected = results[j];
+      let actual;
+      try {
+        actual = applyCommand(s, c);
+      } catch (e) {
+        actual = (e as Error).message;
+      }
+      assert.deepEqual(actual, expected, name + ' ' + j);
+      if (typeof expected === 'string') continue;
+      const reaction = expected.pending[0]?.kind;
+      if (reaction && !reacted.has(reaction)) {
+        reacted.add(reaction);
+        const probes = reactionProbes(expected);
+        const native = await client.request({
+          op: 'run',
+          jobs: probes.map((command) => ({ state: expected, command })),
+        });
+        assert.deepEqual(
+          native.map((v: { result: unknown }) => v.result),
+          probes.map((command) => {
+            try {
+              return { status: 'available', state: applyCommand(expected, command) };
+            } catch (e) {
+              return { status: 'invalid', message: (e as Error).message };
+            }
+          }),
+          name,
+        );
+      }
     }
+    const picked = previews.findIndex((row) => row.status === 'available');
+    if (picked >= 0) {
+      const next = results[picked] as GameState,
+        chosen = job.probes[picked];
+      const probes = chosen.type === 'move' ? moveProbes(chosen.unitId!) : job.probes;
+      const [row] = await client.request({ op: 'run', jobs: [{ state: next, probes }] });
+      assert.deepEqual(createCommandInspector(next).many(probes), row.inspections, name);
+    }
+    if (job.command)
+      assert.deepEqual(batch.result.state ?? batch.result.message, results.at(-1), name);
+    for (const actor of [1, 2] as const) {
+      const view = observe(s, actor);
+      assert.ok(!('rng' in view) && !('seed' in view) && !('log' in view) && !('events' in view));
+    }
+    assert.deepEqual(plain(s), input, name);
   }
-  const picked=previews.findIndex(row=>row.status==='available');
-  if(picked>=0){
-    const next=results[picked] as GameState,chosen=job.probes[picked];
-    const probes=chosen.type==='move'?moveProbes(chosen.unitId!):job.probes;
-    const [row]=await client.request({op:'run',jobs:[{state:next,probes}]});
-    assert.deepEqual(createCommandInspector(next).many(probes),row.inspections,name);
-  }
-  if(job.command)assert.deepEqual(batch.result.state??batch.result.message,results.at(-1),name);
-  for(const actor of [1,2] as const){
-    const view=observe(s,actor);
-    assert.ok(!('rng' in view)&&!('seed' in view)&&!('log' in view)&&!('events' in view));
-  }
-  assert.deepEqual(plain(s),input,name);
- }
 });
-test('覆盖局面槽后可恢复旧分支，外部同长替换不复用旧实体',()=>{
- const s=fixture(),u=add(s,26,1,4,4),v=add(s,1,2,4,5);
- const attack={type:'attack' as const,unitId:u.id,targetId:v.id};
- const expected=applyCommand(s,attack);
- for(let i=0;i<140;i++)createGame(i);
- assert.deepEqual(applyCommand(s,attack),expected);
- s.units[1]={...v,id:'changed'};s.units.reverse();
- assert.equal(inspectCommand(s,attack).status,'invalid');
- assert.equal(inspectCommand(s,{...attack,targetId:'changed'}).status,'available');
+test('覆盖局面槽后可恢复旧分支，外部同长替换不复用旧实体', () => {
+  const s = fixture(),
+    u = add(s, 26, 1, 4, 4),
+    v = add(s, 1, 2, 4, 5);
+  const attack = { type: 'attack' as const, unitId: u.id, targetId: v.id };
+  const expected = applyCommand(s, attack);
+  for (let i = 0; i < 140; i++) createGame(i);
+  assert.deepEqual(applyCommand(s, attack), expected);
+  s.units[1] = { ...v, id: 'changed' };
+  s.units.reverse();
+  assert.equal(inspectCommand(s, attack).status, 'invalid');
+  assert.equal(inspectCommand(s, { ...attack, targetId: 'changed' }).status, 'available');
 });
 
 test('移动可达场在全部不同棋盘布局上保留精确路径、顺序和分数距离边界', () => {
@@ -132,7 +160,7 @@ test('移动可达场在全部不同棋盘布局上保留精确路径、顺序�
   assert.ok(seen.size >= 250);
 });
 
-test('导出快照与正式输入、兄弟分支完全隔离',()=>{
+test('导出快照与正式输入、兄弟分支完全隔离', () => {
   const opening = createGame(423470002),
     openingBefore = structuredClone(opening);
   assert.deepEqual(
@@ -233,7 +261,7 @@ test('满死亡历史的复活与施法者死亡隔离原局面、兄弟分支�
   const aliased = Object.assign(structuredClone(s), { deathAlias: s.deaths.at(-1)! });
   aliased.deaths[239] = aliased.deathAlias;
   const result = applyCommand(aliased, command) as typeof aliased;
-  assert.equal(result.deathAlias.revived,false);
-  assert.equal(result.deaths.at(-2)!.revived,true);
+  assert.equal(result.deathAlias.revived, false);
+  assert.equal(result.deaths.at(-2)!.revived, true);
   assert.equal(aliased.deathAlias.revived, false);
 });

@@ -1,4 +1,13 @@
-import {addEffect,addUnit,draw,damage,kill,resolution,withRandomSource,installEquipment} from '../fixtures/operations';
+import {
+  addEffect,
+  addUnit,
+  draw,
+  damage,
+  kill,
+  resolution,
+  withRandomSource,
+  installEquipment,
+} from '../fixtures/operations';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
@@ -25,11 +34,6 @@ import {
   type GameState,
   type Kind,
 } from '../../src/engine';
-
-
-
-
-
 
 import { candidateGroups } from '../../src/ai/planning/candidates';
 import {

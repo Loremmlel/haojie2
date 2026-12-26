@@ -1,11 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { resolve } from 'node:path';
-import {
-  applyRuntimeCommand,
-  commandError,
-  createGame,
-} from '../../src/engine/commands/game';
+import { applyRuntimeCommand, commandError, createGame } from '../../src/engine/commands/game';
 import { definition } from '../../src/engine/catalog';
 import { allocateBudget, emptyBudget } from '../../src/ai/budget';
 import { decoderFrontier, decoderTree } from '../reference/decoder';
@@ -24,14 +20,23 @@ import { preparationFixtures } from '../fixtures/rules/preparation';
 import { nativeClient } from './client';
 import { validateResidentProtocol } from './resident';
 
-const difficulties=['easy','medium','hard','extreme'] as const;
-const executable=resolve('artifacts/check-target/release/haojie-engine'+(process.platform==='win32'?'.exe':''));
-test('原生开发协议、历史网络输入及 WASM 跨端结果',async t=>{
- const client=await nativeClient(executable);
- t.after(()=>client.close());
- await t.test('驻留、批量执行、恢复与公开投影',async()=>{await validateResidentProtocol(client)});
- const allFixtures=[...fixtures(),...combatFixtures(),...preparationFixtures(),...completeFixtures()];
- await t.test('普通局解码、关系数值、四档候选与决策',async()=>{
+const difficulties = ['easy', 'medium', 'hard', 'extreme'] as const;
+const executable = resolve(
+  'artifacts/check-target/release/haojie-engine' + (process.platform === 'win32' ? '.exe' : ''),
+);
+test('原生开发协议、历史网络输入及 WASM 跨端结果', async (t) => {
+  const client = await nativeClient(executable);
+  t.after(() => client.close());
+  await t.test('驻留、批量执行、恢复与公开投影', async () => {
+    await validateResidentProtocol(client);
+  });
+  const allFixtures = [
+    ...fixtures(),
+    ...combatFixtures(),
+    ...preparationFixtures(),
+    ...completeFixtures(),
+  ];
+  await t.test('普通局解码、关系数值、四档候选与决策', async () => {
     let prefixes = 0,
       relationValues = 0,
       checked = 0,
@@ -169,12 +174,12 @@ test('原生开发协议、历史网络输入及 WASM 跨端结果',async t=>{
         relationValues,
       }),
     );
-  
- assert.equal(checked,629);
- assert.equal(prefixes,19545);
- assert.equal(relationValues,301104);
- });
- await t.test('两粒种子四档连续搜索，预算和缓存计划与原生训练对手相同',async()=>{
+
+    assert.equal(checked, 629);
+    assert.equal(prefixes, 19545);
+    assert.equal(relationValues, 301104);
+  });
+  await t.test('两粒种子四档连续搜索，预算和缓存计划与原生训练对手相同', async () => {
     let checked = 0;
     for (const difficulty of difficulties) {
       for (const seed of [731, 719]) {
@@ -228,7 +233,7 @@ test('原生开发协议、历史网络输入及 WASM 跨端结果',async t=>{
         );
       }
     }
-  
- assert.ok(checked>0);
- });
+
+    assert.ok(checked > 0);
+  });
 });

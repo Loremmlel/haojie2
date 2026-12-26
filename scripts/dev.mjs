@@ -42,13 +42,15 @@ const server = createServer((req, res) => {
   res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
   res.end(html);
 });
-const watcher = watch('src', { recursive: true }, () => {
-  clearTimeout(timer);
-  timer = setTimeout(() => void rebuild(), 100);
-});
+const watchers = ['src', 'native/engine/src', 'native/engine/data'].map((path) =>
+  watch(path, { recursive: true }, () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => void rebuild(), 100);
+  }),
+);
 server.listen(port, '127.0.0.1', () => console.log(`Haojie is ready at http://127.0.0.1:${port}`));
 for (const signal of ['SIGINT', 'SIGTERM'])
   process.on(signal, () => {
-    watcher.close();
+    for (const watcher of watchers) watcher.close();
     server.close();
   });
