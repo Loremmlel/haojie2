@@ -1,7 +1,5 @@
 use crate::geometry::{adjacent, can_place, distance, empty_for};
-use crate::model::{
-    COMMANDS, Catalog, Command, Failure, Kind, Point, State, Unit, ensure, extra_number,
-};
+use crate::model::{Catalog, Command, Failure, Kind, Point, State, Unit, ensure, extra_number};
 use serde_json::json;
 
 pub struct Prepared {
@@ -120,9 +118,6 @@ pub fn mobility(s: &State, u: &Unit, catalog: &Catalog) -> Mobility {
         inner_fire,
     }
 }
-pub fn stage(s: &State, c: &Command, catalog: &Catalog) -> Result<(), Failure> {
-    stage_with_transit(s, c, || transit(s, catalog).map(str::to_owned))
-}
 pub fn transit<'a>(s: &'a State, catalog: &Catalog) -> Option<&'a str> {
     if let Some(id) = s.transit_unit_id.as_deref() {
         return Some(id);
@@ -154,86 +149,6 @@ pub fn refresh_transit(s: &mut State, c: &Command, catalog: &Catalog) {
         })
         .map(|u| u.id.clone());
     s.transit_unit_id = moving.map(Into::into).into();
-}
-pub fn stage_with_transit(
-    s: &State,
-    c: &Command,
-    transit: impl FnOnce() -> Option<String>,
-) -> Result<(), Failure> {
-    if !COMMANDS.contains(&c.kind.as_str()) {
-        return Err(Failure::Unsupported("command-kind"));
-    }
-    ensure(
-        s.version == 2,
-        "此命令只接受浩劫2.0局面；旧版对局不会被静默迁移。",
-    )?;
-    ensure(
-        !s.winner.is_some_and(crate::model::Winner::terminal),
-        "对局已经结束，可悔棋或开新局。",
-    )?;
-    ensure(
-        s.pending.is_empty() || c.kind == "react",
-        "请先处理当前待结算效果。",
-    )?;
-    ensure(
-        s.summon_slots != -1.0 || c.kind == "react",
-        "当前正在结算回合结束效果。",
-    )?;
-    let transit = transit();
-    ensure(
-        c.kind == "react"
-            || transit
-                .as_deref()
-                .is_none_or(|id| c.kind == "move" && c.unit_id.as_deref() == Some(id)),
-        "冲撞移动正在经过其他占位，必须先完成弹出或回到空地。",
-    )?;
-    let giant = c.kind == "skill"
-        && c.ability
-            .as_ref()
-            .or_else(|| s.unit(c.unit_id.as_deref().unwrap_or("")).map(|u| &u.kind))
-            .is_some_and(|k| k.is("u7"));
-    ensure(
-        s.phase != "shrine-draft" || c.kind == "choose-shrine",
-        "请先秘密选择神龛。",
-    )?;
-    ensure(
-        s.phase != "shrine-setup"
-            || ["deploy", "equip", "activate-aura", "finish-shrine-setup"]
-                .contains(&c.kind.as_str()),
-        "第0回合仅能部署、装备、启用或储存神龛。",
-    )?;
-    ensure(
-        s.summon_offer.is_none() || c.kind == "choose-summons",
-        "请先从候选召唤中选出两个结果。",
-    )?;
-    ensure(
-        s.phase != "synthesis"
-            || giant
-            || ["react", "skip-synthesis", "synthesize", "craft"].contains(&c.kind.as_str()),
-        "请先选择合成，或跳过合成进入召唤。",
-    )?;
-    ensure(
-        giant
-            || s.phase == "play"
-            || s.phase == "shrine-setup"
-            || [
-                "activate-aura",
-                "extra-summon",
-                "choose-summons",
-                "summon",
-                "begin",
-                "reroll",
-                "react",
-                "skip-synthesis",
-                "choose-shrine",
-                "finish-shrine-setup",
-                "synthesize",
-                "craft",
-            ]
-            .contains(&c.kind.as_str()),
-        "先完成回合开始的召唤选择，再进入行动阶段。",
-    )?;
-    Ok(())
 }
 pub fn actor<'a>(s: &'a State, c: &Command, catalog: &Catalog) -> Result<&'a Unit, Failure> {
     let u = s

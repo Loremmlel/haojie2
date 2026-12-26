@@ -41,10 +41,10 @@ impl Queries {
         )
     }
     fn stage(&self, s: &State, c: &Command, catalog: &Catalog) -> Result<(), Failure> {
-        movement::stage_with_transit(s, c, || {
+        crate::command::stage_with_transit(s, c, || {
             self.transit
                 .get_or_init(|| movement::transit(s, catalog).map(str::to_owned))
-                .clone()
+                .as_deref()
         })
     }
 

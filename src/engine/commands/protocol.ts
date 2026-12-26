@@ -2,32 +2,8 @@ import { definition } from '../catalog';
 import { ensure } from '../core/state';
 import { allPieces, hasTrait } from '../core/traits';
 import type { Command, GamePosition, Kind, Player } from '../types';
+import { isCommandKind } from './timing';
 
-const commandTypes = new Set<Command['type']>([
-  'end',
-  'summon',
-  'begin',
-  'reroll',
-  'deploy',
-  'move',
-  'attack',
-  'charge',
-  'skill',
-  'cast',
-  'equip',
-  'craft',
-  'synthesize',
-  'skip-synthesis',
-  'react',
-  'finish-mode',
-  'choose-shrine',
-  'finish-shrine-setup',
-  'activate-aura',
-  'extra-summon',
-  'choose-summons',
-  'clock',
-  'shatter',
-]);
 const idFields = new Set(['unitId', 'cardId', 'targetId', 'secondId', 'deathId', 'recipeId']);
 const kindFields = new Set(['shrineKind', 'chosenKind', 'ability']);
 const idsFields = new Set(['materialIds', 'cardIds', 'sacrificeIds']);
@@ -55,10 +31,7 @@ function validKind(v: unknown): boolean {
 /** 解析不可信 JSON，不能只用 TypeScript 类型断言；宿主另行限制传输字节数。 */
 export function parseCommand(input: unknown): Command {
   ensure(record(input), '命令必须是普通JSON对象。');
-  ensure(
-    typeof input.type === 'string' && commandTypes.has(input.type as Command['type']),
-    '无法识别的游戏命令。',
-  );
+  ensure(typeof input.type === 'string' && isCommandKind(input.type), '无法识别的游戏命令。');
   const output: Record<string, unknown> = { type: input.type };
   for (const [key, value] of Object.entries(input)) {
     if (key === 'type') continue;

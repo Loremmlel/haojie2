@@ -12,7 +12,7 @@ import {
   SHRINE_POOL,
 } from '../../../src/engine/catalog';
 import { SYNTHESIS_RECIPES } from '../../../src/engine/setup/synthesis';
-import { nativeActionPlans } from './action-plans';
+import { nativeActionPlans, nativeCommandTiming } from './action-plans';
 
 // 仅开发/CI 使用；原生引擎读取随源码提交的规则包。
 export const protocol = 'haojie-native-engine-v4';
@@ -46,6 +46,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
     [path, content],
     ['native/engine/data/manifest.json', manifest],
     ['native/engine/data/action-plans.rs', nativeActionPlans()],
+    ['native/engine/data/command-timing.rs', nativeCommandTiming()],
   ];
   const check = process.argv.includes('--check');
   if (!check) mkdirSync('native/engine/data', { recursive: true });

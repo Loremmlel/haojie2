@@ -1,5 +1,6 @@
 import { own, isRuntimePosition, exportOwnedPosition } from '../runtime/position';
 import { emptyFor, transitUnit } from './movement';
+import { timingError } from './timing';
 import {
   ALL_CELLS,
   createAttackQuery,
@@ -281,51 +282,34 @@ export function createGame(seed = 20260907, mode: 'classic' | 'shrine' = 'classi
   return s;
 }
 /** 共用命令族的阶段资格；同一只读批次中的落点不改变这些条件。 */
-function prepareTransition(previous: GamePosition, c: Command, queries?: InspectionQueries) {
-  ensure(previous.version === 2, '此命令只接受浩劫2.0局面；旧版对局不会被静默迁移。');
-  ensure(!previous.winner, '对局已经结束，可悔棋或开新局。');
-  ensure(!previous.pending.length || c.type === 'react', '请先处理当前待结算效果。');
-  ensure(previous.summonSlots !== -1 || c.type === 'react', '当前正在结算回合结束效果。');
-  const transit = queries ? queries.transit(undefined) : transitUnit(previous);
-  ensure(
-    !transit || c.type === 'react' || (c.type === 'move' && c.unitId === transit.id),
-    '冲撞移动正在经过其他占位，必须先完成弹出或回到空地。',
-  );
-  const s = previous;
+function prepareTransition(s: GamePosition, c: Command, queries?: InspectionQueries) {
+  ensure(s.version === 2, '此命令只接受浩劫2.0局面；旧版对局不会被静默迁移。');
+  ensure(!s.winner, '对局已经结束，可悔棋或开新局。');
   const giant =
     c.type === 'skill' && (c.ability ?? allPieces(s).find((u) => u.id === c.unitId)?.kind) === 'u7';
-  if (s.phase === 'shrine-draft') ensure(c.type === 'choose-shrine', '请先秘密选择神龛。');
-  if (s.phase === 'shrine-setup')
-    ensure(
-      ['deploy', 'equip', 'activate-aura', 'finish-shrine-setup'].includes(c.type),
-      '第0回合仅能部署、装备、启用或储存神龛。',
-    );
-  if (s.summonOffer) ensure(c.type === 'choose-summons', '请先从候选召唤中选出两个结果。');
-  if (s.phase === 'synthesis')
-    ensure(
-      giant || ['synthesize', 'skip-synthesis', 'craft', 'react'].includes(c.type),
-      '请先选择合成，或跳过合成进入召唤。',
-    );
-  if (
-    ![
-      'choose-shrine',
-      'finish-shrine-setup',
-      'activate-aura',
-      'extra-summon',
-      'choose-summons',
-      'summon',
-      'begin',
-      'reroll',
-      'react',
-      'synthesize',
-      'skip-synthesis',
-      'craft',
-    ].includes(c.type)
-  )
-    ensure(
-      s.phase === 'play' || s.phase === 'shrine-setup' || giant,
-      '先完成回合开始的召唤选择，再进入行动阶段。',
-    );
+  const error = timingError(c.type, (condition) => {
+    switch (condition) {
+      case 'pending':
+        return s.pending.length > 0;
+      case 'closing':
+        return s.summonSlots === -1;
+      case 'transit': {
+        const moving = queries ? queries.transit(undefined) : transitUnit(s);
+        return !!moving && (c.type !== 'move' || c.unitId !== moving.id);
+      }
+      case 'draft':
+        return s.phase === 'shrine-draft';
+      case 'setup':
+        return s.phase === 'shrine-setup';
+      case 'offer':
+        return !!s.summonOffer;
+      case 'synthesis':
+        return s.phase === 'synthesis' && !giant;
+      case 'beforePlay':
+        return s.phase !== 'play' && s.phase !== 'shrine-setup' && !giant;
+    }
+  });
+  if (error) throw new RuleError(error);
 }
 /**
  * 在内部状态分支上执行一次完整命令，包括同步触发的反应和回合切换。

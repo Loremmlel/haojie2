@@ -9,6 +9,7 @@ import {
   type ActionPlan,
   type SelectionStep,
 } from '../../../src/engine/commands/action-plans';
+import { commandKinds, timingRules } from '../../../src/engine/commands/timing';
 
 // 只编译已知协议词和布尔字段，用户内容、中文标签与动态实例均不进入生成代码。
 function word(value: string) {
@@ -86,5 +87,29 @@ export function nativeActionPlans() {
   for (const [key, { action, skip }] of Object.entries(reactionPlans))
     lines.push(`        ${word(key)} => Some((${pattern(action)}, Skip::${variant(skip)})),`);
   lines.push('        _ => None,', '    }', '}');
+  return lines.join('\n') + '\n';
+}
+
+/** 与动作模板共用命令编号。仅编译仓库内的阶段顺序、例外和拒绝原因。 */
+export function nativeCommandTiming() {
+  const lines = [
+    '// 由 src/engine/commands/timing.ts 生成，请勿手改。',
+    'command_kinds! {',
+    ...commandKinds.map((kind) => `    ${variant(kind)} => ${word(kind)},`),
+    '}',
+    'enum Condition {',
+    ...timingRules.map((rule) => `    ${variant(rule.condition)},`),
+    '}',
+    'fn check_timing(kind: CommandKind, mut active: impl FnMut(Condition) -> bool) -> Result<(), Failure> {',
+  ];
+  for (const { condition, message, allowed } of timingRules) {
+    const exceptions = allowed.map((kind) => 'CommandKind::' + variant(kind)).join(' | ');
+    lines.push(
+      `    if !matches!(kind, ${exceptions}) && active(Condition::${variant(condition)}) {`,
+      `        return Err(Failure::Invalid(${JSON.stringify(message)}));`,
+      '    }',
+    );
+  }
+  lines.push('    Ok(())', '}');
   return lines.join('\n') + '\n';
 }

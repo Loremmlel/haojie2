@@ -1,3 +1,4 @@
+import type { CommandKind } from './commands/timing';
 import type { EventFacts } from './core/event-facts';
 import type { KeywordId } from './library/keywords';
 /** 游戏状态完全由数据表示，不依赖渲染器、网络或墙钟。 */
@@ -228,30 +229,7 @@ export interface GameState extends GamePosition {
 }
 /** 界面、存档回放及服务器适配共用的命令载荷类型。 */
 export interface Command {
-  type:
-    | 'end'
-    | 'summon'
-    | 'begin'
-    | 'reroll'
-    | 'deploy'
-    | 'move'
-    | 'attack'
-    | 'charge'
-    | 'skill'
-    | 'cast'
-    | 'equip'
-    | 'craft'
-    | 'synthesize'
-    | 'skip-synthesis'
-    | 'react'
-    | 'finish-mode'
-    | 'choose-shrine'
-    | 'finish-shrine-setup'
-    | 'activate-aura'
-    | 'extra-summon'
-    | 'choose-summons'
-    | 'clock'
-    | 'shatter';
+  type: CommandKind;
   player?: Player;
   shrineKind?: Kind;
   parity?: 'odd' | 'even';

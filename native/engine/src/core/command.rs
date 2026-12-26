@@ -23,15 +23,48 @@ macro_rules! command_kinds {
         }
     };
 }
-command_kinds! {
-    Move => "move", FinishMode => "finish-mode", Attack => "attack", React => "react",
-    Summon => "summon", ExtraSummon => "extra-summon", ChooseSummons => "choose-summons",
-    Deploy => "deploy", Charge => "charge", Equip => "equip", ActivateAura => "activate-aura",
-    Reroll => "reroll", Begin => "begin", SkipSynthesis => "skip-synthesis", End => "end",
-    Synthesize => "synthesize", Craft => "craft", ChooseShrine => "choose-shrine",
-    FinishShrineSetup => "finish-shrine-setup", Skill => "skill", Cast => "cast",
-    Clock => "clock", Shatter => "shatter",
+include!("../../data/command-timing.rs");
+
+/// 命令时序由裁判和预检共用。两端只提取本地局面事实，限制顺序和例外由规则包决定。
+pub(crate) fn stage(s: &State, c: &Command, catalog: &Catalog) -> Result<(), Failure> {
+    stage_with_transit(s, c, || movement::transit(s, catalog))
 }
+
+pub(crate) fn stage_with_transit<'a>(
+    s: &State,
+    c: &Command,
+    transit: impl Fn() -> Option<&'a str>,
+) -> Result<(), Failure> {
+    use crate::model::{Phase, Winner, ensure};
+    if c.kind == CommandKind::Unknown {
+        return Err(Failure::Unsupported("command-kind"));
+    }
+    ensure(
+        s.version == 2,
+        "此命令只接受浩劫2.0局面；旧版对局不会被静默迁移。",
+    )?;
+    ensure(
+        !s.winner.is_some_and(Winner::terminal),
+        "对局已经结束，可悔棋或开新局。",
+    )?;
+    let giant = c.kind == CommandKind::Skill
+        && c.ability
+            .as_ref()
+            .or_else(|| s.unit(c.unit_id.as_deref().unwrap_or("")).map(|u| &u.kind))
+            .is_some_and(|k| k.is("u7"));
+    check_timing(c.kind, |condition| match condition {
+        Condition::Pending => !s.pending.is_empty(),
+        Condition::Closing => s.summon_slots == -1.0,
+        Condition::Transit => transit()
+            .is_some_and(|id| c.kind != CommandKind::Move || c.unit_id.as_deref() != Some(id)),
+        Condition::Draft => s.phase == Phase::Draft,
+        Condition::Setup => s.phase == Phase::Setup,
+        Condition::Offer => s.summon_offer.is_some(),
+        Condition::Synthesis => s.phase == Phase::Synthesis && !giant,
+        Condition::BeforePlay => !matches!(s.phase, Phase::Play | Phase::Setup) && !giant,
+    })
+}
+
 impl Default for CommandKind {
     fn default() -> Self {
         Self::Unknown
@@ -114,7 +147,7 @@ pub(crate) fn preview(
 
 /// 正式结算沿用根的随机流。手工 AI 的概率带由 random_with 优先消费。
 pub fn apply_runtime(s: &State, c: &Command, catalog: &Catalog) -> Result<State, Failure> {
-    movement::stage(s, c, catalog)?;
+    stage(s, c, catalog)?;
     Draft::new(s).resolve(c, catalog, false, None)
 }
 
@@ -130,7 +163,7 @@ impl Draft {
         if self.0.mode.is_some() {
             return Err(Failure::Unsupported("classic-simulation-only"));
         }
-        movement::stage(&self.0, c, catalog)?;
+        stage(&self.0, c, catalog)?;
         let mut next = self.resolve(c, catalog, false, None)?;
         next.rng = Default::default();
         Ok(next)

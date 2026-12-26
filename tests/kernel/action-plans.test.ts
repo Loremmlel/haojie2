@@ -1,7 +1,34 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { CATALOG, cardActions, canDeployKind, parseCommand, unitActions } from '../../src/engine';
+import { commandKinds, timingError } from '../../src/engine/commands/timing';
 import { add, card, fixture } from '../helpers';
+
+test('命令类型与协议共源，时序按优先级判定且每项例外只放行本项', () => {
+  assert.equal(new Set(commandKinds).size, commandKinds.length);
+  for (const type of commandKinds) assert.deepEqual(parseCommand({ type }), { type });
+  const calls: string[] = [];
+  assert.equal(
+    timingError('end', (condition) => {
+      calls.push(condition);
+      return true;
+    }),
+    '请先处理当前待结算效果。',
+  );
+  assert.deepEqual(calls, ['pending']);
+  assert.equal(
+    timingError('react', (k) => k !== 'draft' && k !== 'setup' && k !== 'offer'),
+    undefined,
+  );
+  assert.equal(
+    timingError('react', (k) => k === 'pending' || k === 'offer'),
+    '请先从候选召唤中选出两个结果。',
+  );
+  assert.equal(
+    timingError('deploy', (k) => k === 'setup'),
+    undefined,
+  );
+});
 
 test('共享动作定义只携带静态规则，返回的每份命令、路径和点选步骤独立', () => {
   const s = fixture();

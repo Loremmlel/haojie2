@@ -111,7 +111,7 @@ pub(super) fn completable(
     }
     let stats = queries.attributes(s, u, catalog);
     // 治疗攻击和未完成过境等全局限制与选哪条路径无关。
-    if stats.attack < 0. || u.side() != s.active || crate::movement::stage(s, c, catalog).is_err() {
+    if stats.attack < 0. || u.side() != s.active || crate::command::stage(s, c, catalog).is_err() {
         return Ok(false);
     }
     let limit = (stats.range + 1.).min(117.) as usize;
