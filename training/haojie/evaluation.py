@@ -225,9 +225,6 @@ class FrozenNetworks(Inference):
         self.models = [model.eval() for model in models]
         self.init_graphs()
 
-    def inference_model(self, version):
-        return self.models[version]
-
     def report(self):
         return dict(
             batches=self.stats["inference_batches"],

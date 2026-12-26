@@ -220,7 +220,7 @@ class Inference:
         start = time.perf_counter()
         d, b = batch.desc, batch.count
         with self.profile.stage("inference.model_lookup"):
-            model = self.inference_model(d.version)
+            model = self.models[d.version]
             head = getattr(model, "_frozen_head", None)
             if head is None or head.version != d.version:
                 head = model._frozen_head = FrozenHead(
@@ -240,7 +240,7 @@ class Inference:
         group = index = None
         values_only = getattr(batch, "values_only", False)
         if self.batch_mix is not None:
-            group = ("published" if d.version == self.published else
+            group = ("published" if d.version == self.models.published else
                      "frozen_small" if b <= SMALL_FROZEN_BATCH else "frozen_large")
             counts = self.batch_mix[group]
             index = counts["batches"]

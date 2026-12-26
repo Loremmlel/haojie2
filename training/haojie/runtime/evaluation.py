@@ -234,7 +234,7 @@ class EvaluationSchedule:
                 self.next_at = now + (interval - (now - self.next_at) % interval)
                 return
             self.next_at = now + interval
-            self.snapshot = local.submit("evaluation")
+            self.snapshot = local.submit("freeze")
         except Exception as error:
             self.snapshot = self.launch = None
             self.next_at = time.monotonic() + interval

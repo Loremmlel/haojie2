@@ -16,7 +16,7 @@ from .opponents import Opponents
 from .memory_guard import sample
 from .profile_log import ProfileLog
 from .config import CHECKPOINT_FORMAT, DEFAULT_SAVE_SECONDS, SEARCH_VERSION, TRAINING_VERSION, Config
-from .storage import CheckpointPickle, GameBuffer, Replay, TrainingSample, atomic_json, replace_saved_file
+from .storage import CheckpointPickle, GameBuffer, Replay, TrainingSample, atomic_json, replace_saved_file, write_archive
 from .value_monitor import ValueMonitor
 
 WARMUP_SIMULATIONS = 4
@@ -297,9 +297,10 @@ class Trainer:
         return game
 
     def publish(self):
-        self.published = self.stats["updates"]
+        version = self.stats["updates"]
         started = time.perf_counter()
-        self.remote.publish(self.published)
+        self.remote.call("publish", version=version)
+        self.published = version
         if self.profile_log:
             self.profile_log.event("publish", started, self.published)
         if self.published and (
@@ -314,7 +315,12 @@ class Trainer:
             return
         if any(e["version"] == self.published for e in self.pool.entries):
             return
-        self.remote.call("archive", version=self.published)
+        # 只有协调线程发起发布与归档。写盘时设备可继续服务已交付的根，当前版仍受保护。
+        frozen = self.remote.call("freeze")
+        if frozen["version"] != self.published:
+            raise RuntimeError("归档与当前发布版本不一致")
+        write_archive(self.models, self.published, frozen["model"])
+        self.remote.call("archived", version=self.published)
         self.pool.add(self.published, self.stats["completed"])
 
     def training_batch(self):

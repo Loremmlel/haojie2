@@ -757,7 +757,7 @@ class EvaluationTests(unittest.TestCase):
             schedule.next_at = 0
             schedule.tick(local)
             schedule.tick(local)
-            local.submit.assert_called_once_with("evaluation")
+            local.submit.assert_called_once_with("freeze")
             pending.set_exception(RuntimeError("snapshot failed"))
             schedule.tick(local)
             self.assertEqual(read_evaluation(directory)["error"], "snapshot failed")
@@ -787,7 +787,7 @@ class EvaluationTests(unittest.TestCase):
             self.assertEqual(schedule.round_index, 0)
             clock.return_value = 43200.
             schedule.tick(local)
-            local.submit.assert_called_once_with("evaluation")
+            local.submit.assert_called_once_with("freeze")
 
     def test_long_snapshot_skips_multiple_intervals_without_catchup_or_seed_change(self):
         with tempfile.TemporaryDirectory() as directory, patch("time.monotonic", return_value=0.) as clock:
@@ -802,7 +802,7 @@ class EvaluationTests(unittest.TestCase):
             schedule.tick(local)
             self.assertEqual(schedule.next_at, 50.)
             self.assertEqual(schedule.round_index, 0)
-            local.submit.assert_called_once_with("evaluation")
+            local.submit.assert_called_once_with("freeze")
 
     def test_restart_waits_a_full_interval_and_preserves_seed_sequence(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -824,7 +824,7 @@ class EvaluationTests(unittest.TestCase):
                 local.submit.assert_not_called()
                 clock.return_value = 14500.
                 schedule.tick(local)
-                local.submit.assert_called_once_with("evaluation")
+                local.submit.assert_called_once_with("freeze")
                 shared.launch.assert_not_called()
 
     def test_resume_respects_live_evaluator_and_detects_dead_startup(self):

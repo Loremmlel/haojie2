@@ -671,7 +671,7 @@ class PipelineTests(unittest.TestCase):
     def test_read_controls_leave_waves_running_and_release_waits_for_callbacks(self):
         pool, ex, waves = Mock(), Mock(), Mock()
         local = Local(pool)
-        for op in ("stats", "evaluation", "archive", "publish", "round_infer"):
+        for op in ("stats", "freeze", "archived", "publish", "round_infer"):
             payload = (
                 dict(runner=Mock(), batch=Mock())
                 if op == "round_infer"
@@ -683,22 +683,98 @@ class PipelineTests(unittest.TestCase):
         waves.drain.assert_not_called()
         order = []
         waves.drain.side_effect = lambda: order.append("回调完成")
-        ex.release.side_effect = lambda owner: order.append(owner)
+        ex.models.release.side_effect = lambda lanes: order.extend(lanes)
         future = local.submit("release", lanes=[3])
         local.execute_one(ex, waves)
         future.result()
         self.assertEqual(order, ["回调完成", 3])
         self.assertEqual(pool.wake.call_count, 6)
         # 评测权重快照失败后，同一控制通道仍须继续响应后续统计请求。
-        failing = Mock(published=7)
-        failing.weights.get.side_effect = RuntimeError("weights unavailable")
-        failed = local.submit("evaluation")
+        failing = Mock()
+        failing.models.freeze.side_effect = RuntimeError("weights unavailable")
+        failed = local.submit("freeze")
         local.execute_one(failing)
         with self.assertRaisesRegex(RuntimeError, "weights unavailable"):
             failed.result()
         stats = local.submit("stats")
         local.execute_one(failing)
         self.assertEqual(stats.result(), failing.report.return_value)
+
+    def test_archive_allows_inference_before_commit_and_only_then_enters_the_pool(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from queue import Queue
+        from training.haojie.runtime import storage
+        from training.haojie.runtime.gpu import Executor
+        from training.haojie.runtime.pipeline import Coordinator
+
+        for fail in (False, True):
+            with self.subTest(fail=fail), tempfile.TemporaryDirectory() as directory:
+                cfg = tiny_trainer_config(warmup=0)
+                trainer = Trainer(directory, cfg)
+                trainer.published = 3
+                executor = Executor(directory, cfg, dict(trainer.initial, published=3, history=[], stats={}))
+                notifications = Queue()
+                control = Mock()
+                control.wake.side_effect = lambda: notifications.put(None)
+                coordinator = Coordinator(trainer, control, time.monotonic())
+                trainer.remote = local = coordinator.local
+                self.addCleanup(coordinator.checkpoint_writer.shutdown)
+                self.addCleanup(coordinator.rounds.close)
+                self.addCleanup(coordinator.evaluation.close)
+                self.addCleanup(coordinator.history_evaluation.close)
+                coordinator.history_evaluation.enqueue = Mock()
+                target = trainer.models / "model-00000003.pt"
+                writing, release = threading.Event(), threading.Event()
+                device_thread = threading.get_ident()
+                replace = storage.replace_saved_file
+
+                def hold(staged, path):
+                    self.assertNotEqual(threading.get_ident(), device_thread)
+                    writing.set()
+                    if not release.wait(5):
+                        raise TimeoutError("测试未释放归档")
+                    if fail:
+                        raise OSError("写盘失败")
+                    replace(staged, path)
+
+                with ThreadPoolExecutor(max_workers=1) as writer, patch.object(storage, "replace_saved_file", hold):
+                    future = writer.submit(trainer.archive)
+                    try:
+                        notifications.get(timeout=5)
+                        local.execute_one(executor)
+                        self.assertTrue(writing.wait(5))
+                        self.assertFalse(target.exists() or trainer.pool.entries or executor.models.cpu.history)
+                        # 归档尚未发布。设备线程仍可完成真实的原生取批、CPU 前向与回填。
+                        with NativePool(cfg) as pool:
+                            pool.assign(0, self.game)
+                            with pool.take_requests(1, wait_ms=1000, published=executor.models.published) as batch:
+                                executor.bind(batch)
+                                executor.infer(batch)
+                                self.assertEqual(batch.desc.version, 3)
+                        self.assertFalse(future.done())
+                        release.set()
+                        if fail:
+                            with self.assertRaisesRegex(OSError, "写盘失败"):
+                                future.result(timeout=5)
+                        else:
+                            notifications.get(timeout=5)
+                            self.assertTrue(target.exists())
+                            self.assertFalse(trainer.pool.entries or executor.models.cpu.history)
+                            local.execute_one(executor)
+                            future.result(timeout=5)
+                    finally:
+                        release.set()
+                        if not future.done():
+                            local.fail(RuntimeError("测试终止"))
+                coordinator.evaluate_archives()
+                expected = set() if fail else {3}
+                self.assertEqual(executor.models.cpu.history, expected)
+                self.assertEqual({entry["version"] for entry in trainer.pool.entries}, expected)
+                self.assertEqual(coordinator.history_evaluation.enqueue.call_count, int(not fail))
+                self.assertEqual(set(executor.models.snapshot()), {3} - expected)
+                self.assertEqual(target.exists(), not fail)
+                if not fail:
+                    equal_tree(torch.load(target, weights_only=True), executor.models[3].state_dict(), exact=True)
 
     def test_warmup_upgrades_simulations_archives_on_exit_and_survives_save(self):
         from collections import deque
@@ -712,6 +788,8 @@ class PipelineTests(unittest.TestCase):
             coordinator = Coordinator(trainer, Mock(), time.monotonic())
             self.addCleanup(coordinator.checkpoint_writer.shutdown)
             trainer.remote = Mock()
+            self.enterContext(patch("training.haojie.runtime.trainer.write_archive"))
+            trainer.remote.call.side_effect = lambda op, **kwargs: dict(version=trainer.published, model={})
             self.assertEqual(
                 (trainer.simulations, trainer.game()["ply_limit"]), (4, 200)
             )
@@ -745,10 +823,9 @@ class PipelineTests(unittest.TestCase):
             self.assertEqual(trainer.published, 10)
             trainer.published = 5
             trainer.stats["updates"] = 5
-            trainer.remote.publish.call_args_list.pop()
             self.assertEqual(
-                [call.args for call in trainer.remote.publish.call_args_list],
-                [(4,), (5,)],
+                [c.kwargs["version"] for c in trainer.remote.call.call_args_list if c.args == ("publish",)],
+                [4, 5, 10],
             )
             self.assertEqual([e["version"] for e in trainer.pool.entries], [5])
             self.assertEqual(
@@ -774,6 +851,7 @@ class PipelineTests(unittest.TestCase):
             aligned_coord = Coordinator(aligned, Mock(), time.monotonic())
             self.addCleanup(aligned_coord.checkpoint_writer.shutdown)
             aligned.remote = Mock()
+            aligned.remote.call.return_value = dict(version=4, model={})
             aligned.stats["completed"] = config.warmup_games
             aligned.replay.contributions["terminal"]["positions"] = config.warmup_positions
             aligned_coord.local.completed = deque(
@@ -787,7 +865,8 @@ class PipelineTests(unittest.TestCase):
                 ]
             )
             aligned_coord.complete_learning()
-            aligned.remote.publish.assert_called_once_with(4)
+            aligned.remote.call.assert_any_call("publish", version=4)
+            self.assertEqual(aligned.remote.call.call_count, 3)
             self.assertEqual([e["version"] for e in aligned.pool.entries], [4])
             frozen = tiny_snapshot()
             for active in (True, False):
@@ -1138,6 +1217,53 @@ class PipelineTests(unittest.TestCase):
             create.assert_called_once()
             self.assertEqual(ex.report()["cuda_graphs"]["state"]["fallback"], {"frozen_oom": 2})
 
+    def test_cpu_graph_routing_preserves_bound_heads_during_eager_fallback(self):
+        from training.haojie.model import collate_states
+        from training.haojie.runtime.gpu import Executor
+        from training.tests.helpers import empty_bundle
+
+        cfg = tiny_trainer_config(inference_model_limit=1)
+        initial = Network(tiny_config(expansion=4)).state_dict()
+        initial["projection.bias"].fill_(3)
+        old = {**initial, "projection.bias": torch.ones_like(initial["projection.bias"])}
+        with tempfile.TemporaryDirectory() as directory:
+            ex = Executor(directory, cfg, dict(
+                model=initial, optimizer=None, torch_rng=None, stats={},
+                published=3, history=[1], weights={1: old},
+            ))
+            ex.bind(SimpleNamespace(desc=SimpleNamespace(roots=1, version=3), count=1,
+                                    rows=[SimpleNamespace(lane=0, game=1, step=0)]))
+            # 模拟图桶尚未预热。核实两槽实际收到的权重，随后用真实 CPU Eager 完成推理。
+            changes = []
+            ex.graphs_enabled = True
+            ex.bucket_version = 3
+            ex.state_graphs = Mock(model=ex.model)
+            ex.frozen_graphs = Mock(model=ex.model)
+            for label, graph in (("published", ex.state_graphs), ("frozen", ex.frozen_graphs)):
+                graph.evaluate.return_value = None
+                graph.publish.side_effect = lambda model, name=label: changes.append(
+                    (name, model.projection.bias[0].item()))
+            ex.packed_inputs = Mock()
+            ex.packed_inputs.pack.return_value = collate_states([empty_bundle(8)], ex.device)
+            for versions in ((3, 1), (4, 3), (4, 4)):
+                replies = []
+                for slot, version in enumerate(versions):
+                    if version == 1:
+                        with torch.no_grad():
+                            ex.model.projection.bias.fill_(4)
+                        ex.publish(4)
+                    desc = SimpleNamespace(version=version, n=8, m=0, graph_b=4, graph_n=8, graph_m=0,
+                                           entities=8, records=0, pairs=64, boundaries=0)
+                    batch = SimpleNamespace(count=1, slot=slot, desc=desc, reply=Mock())
+                    _, finish = ex.infer(batch, asynchronous=True)
+                    replies.append((batch, finish))
+                for batch, finish in reversed(replies):
+                    finish()
+                    _, head, padded = batch.reply.call_args.args
+                    self.assertEqual(head.version, batch.desc.version)
+                    self.assertFalse(padded)
+            self.assertEqual(changes, [("frozen", 1), ("published", 4), ("frozen", 3)])
+
     @unittest.skipUnless(torch.cuda.is_available(), "需要 CUDA 验证双槽冻结权重切换")
     def test_frozen_graph_switch_across_waves_and_publish(self):
         from training.haojie.model import collate_states
@@ -1164,11 +1290,11 @@ class PipelineTests(unittest.TestCase):
             ex.packed_inputs.pack.return_value = tensors
             ex.outputs = [None, None]
             # 两个异步回复在版本切换后消费。发布前的根仍要用旧权重完成。
-            ex.bindings[0] = ((0, 1), 3)
+            ex.models.bindings[0] = 3
             for versions in ((1, 2), (2, 1), (3, 3), (3, 4)):
                 replies = []
                 for slot, version in enumerate(versions):
-                    model = ex.inference_model(version)
+                    model = ex.models[version]
                     if version in (1, 2):
                         self.assertEqual(bool(model.local_policy.spatial.count_nonzero()), version == 2)
                     with torch.inference_mode():
@@ -1199,8 +1325,8 @@ class PipelineTests(unittest.TestCase):
             self.assertEqual(stats["frozen"]["batches"], 5)
             self.assertEqual(stats["frozen"]["switches"], 4)
             self.assertEqual(stats["frozen"]["reuse"], 3)
-            self.assertEqual(ex.cache["builds"], 1)
-            self.assertGreater(ex.cache["evictions"], 3)
+            self.assertEqual(ex.models.cache["builds"], 1)
+            self.assertGreater(ex.models.cache["evictions"], 3)
             self.assertEqual(ex.frozen_graphs.max_graphs, 192)
             self.assertEqual(list(ex.frozen_graphs.buckets), [(1, 8, 0)])
             # 冻结大批独立预热，不能覆盖主槽。两波都提交完再反序回填。
@@ -1210,7 +1336,7 @@ class PipelineTests(unittest.TestCase):
             for versions in ((2, 4), (1, 2), (4, 1)):
                 replies = []
                 for slot, version in enumerate(versions):
-                    model = ex.inference_model(version)
+                    model = ex.models[version]
                     with torch.inference_mode():
                         (z, h), v, wdl = model.evaluate(*big)
                         ref = torch.cat((v[:, None], wdl, z.flatten(1), h.flatten(1)), 1)
@@ -1234,7 +1360,7 @@ class PipelineTests(unittest.TestCase):
                     self.assertIs(head, original)
                     self.assertEqual(head.version, batch.desc.version)
                     np.testing.assert_array_equal(values, ref.cpu().numpy())
-            self.assertEqual(ex.published, 4)
+            self.assertEqual(ex.models.published, 4)
             self.assertEqual(ex.bucket_version, 4)
             self.assertEqual(ex.bucket_switches, 1)
             self.assertEqual(ex.report()["inference_mix"], {
@@ -1244,7 +1370,7 @@ class PipelineTests(unittest.TestCase):
             })
             self.assertEqual(ex.state_graphs.captures, 1)
             self.assertEqual(ex.frozen_version, 1)
-            self.assertIs(ex.bind_frozen_graphs(1, ex.inference_model(1)), first)
+            self.assertIs(ex.bind_frozen_graphs(1, ex.models[1]), first)
             self.assertEqual(ex.frozen_switches, 8)
             self.assertEqual(ex.report()["cuda_graphs"]["frozen"]["batches"], 9)
 

@@ -11,8 +11,9 @@ import torch
 from ..model import Network
 from .compute import Compute, validate_weights
 from .memory_guard import Progress, cuda_fault
-from .state_graph import StateGraphs, frozen_slot
+from .state_graph import StateGraphs
 from .storage import Weights
+from .versions import FrozenVersions
 
 GPU_KEYS = (
     "updates",
@@ -43,7 +44,6 @@ GPU_KEYS = (
 class Executor(Compute):
     def __init__(self, directory, config, initial):
         self.config = config
-        self.models = Path(directory) / "models"
         # 恢复参数组时就需要已完成步数。用户可能在第一次更新之前立即保存。
         self.stats = {k: initial["stats"].get(k, 0) for k in GPU_KEYS if k != "loss"}
         if initial["optimizer"] is not None:
@@ -57,125 +57,29 @@ class Executor(Compute):
             torch.set_rng_state(initial["torch_rng"])
         if self.device.type == "cuda" and initial["cuda_rng"] is not None:
             torch.cuda.set_rng_state_all(initial["cuda_rng"])
-        self.inference_models, self.bindings = {}, {}
-        self.spare = []
-        self.cache = dict(requests=0, misses=0, evictions=0, builds=0, build_seconds=0.,
-                          reload_seconds=0., peak_active=0)
-        self.published = initial["published"]
-        self.pending_versions = initial.get("pending_versions", {})
-        self.weights = Weights(
-            self.models,
-            initial["weights"],
-            initial["history"],
-            resident=self.inference_models,
+        self.models = FrozenVersions(
+            self.model, Weights(Path(directory) / "models", initial["weights"], initial["history"]),
+            limit=config.inference_model_limit, published=initial["published"],
+            pending=initial.get("pending_versions", {}),
         )
         self.init_graphs(training=True)
         if initial["optimizer"] is None:
-            self.publish(self.published)
+            self.publish(self.models.published)
         # 续训时发布版可能落后于学习器，图槽从实际发布权重初始化。
-        self.state_graphs = StateGraphs.create(self.inference_model(self.published), self.device)
+        self.state_graphs = StateGraphs.create(self.models[self.models.published], self.device)
         if self.state_graphs is not None:
-            self.bucket_version = self.published
+            self.bucket_version = self.models.published
         self.queued_requests = initial["stats"].get("inference_queue_requests", 0)
 
-    def active_versions(self):
-        return {self.published, *(v for _, v in self.bindings.values())}
-
-    def live_versions(self):
-        # 等待恢复的局仍需保留冻结权重，真正绑定到运行槽后才占用发布限额。
-        return self.active_versions().union(self.pending_versions.values())
-
-    def _retire(self, version, live):
-        # 活跃的临时版没有归档可回读，覆盖参数之前先留一份 CPU 权重。
-        if version in live and version not in self.weights.history:
-            self.weights.get(version)
-        slot = self.inference_models.pop(version)
-        head = getattr(slot, "_frozen_head", None)
-        if head is not None and version in self.weights.states:
-            self.weights.heads[version] = head
-        slot._frozen_head = None
-        self.spare.append(slot)
-
-    def trim_inference_models(self, limit):
-        live = self.live_versions()
-        while len(self.inference_models) > limit:
-            self._retire(self._victim(live), live)
-            self.cache["evictions"] += 1
-        del self.spare[limit - len(self.inference_models):]
-
-    def _victim(self, live):
-        # 先回收没有根引用的版本。全部活跃时仅轮换最近载入的历史槽，
-        # 避免按版本轮询 17 组请求时，把 16 个槽按相同次序逐一挤掉。
-        for version in self.inference_models:
-            if version not in live:
-                return version
-        for version in reversed(self.inference_models):
-            if version != self.published and version in self.weights.history:
-                return version
-        return next(iter(self.inference_models))
-
-    def prune_models(self):
-        live = self.live_versions()
-        self.cache["peak_active"] = max(self.cache["peak_active"], len(live))
-        self.weights.prune(live)
-        for version in list(self.inference_models):
-            if version not in live and version not in self.weights.history:
-                self._retire(version, live)
-
-    def _slot(self):
-        if len(self.inference_models) >= self.config.inference_model_limit:
-            live = self.live_versions()
-            self._retire(self._victim(live), live)
-            self.cache["evictions"] += 1
-        if self.spare:
-            return self.spare.pop()
-        start = time.perf_counter()
-        slot = frozen_slot(self.model, initialized=False)
-        self.cache["builds"] += 1
-        self.cache["build_seconds"] += time.perf_counter() - start
-        return slot
-
-    @torch.inference_mode()
-    def inference_model(self, version):
-        self.cache["requests"] += 1
-        model = self.inference_models.pop(version, None)
-        if model is None:
-            start = time.perf_counter()
-            self.cache["misses"] += 1
-            packed = self.weights.prepare(version, self.model)
-            model = self._slot()
-            # 同一推理流严格排序。已提交的回复独立持有原版本 Rust 头及输出缓冲。
-            model._flat.copy_(packed, non_blocking=True)
-            model._frozen_head = self.weights.heads.pop(version, None)
-            self.weights.prune(self.live_versions() | {version})
-            self.cache["reload_seconds"] += time.perf_counter() - start
-        self.inference_models[version] = model
-        return model
-
     def bind(self, batch):
-        # 首次请求已由原生取批锁定版本。内节点随根推进，不再为其构造 Python 对象。
-        if batch.desc.roots:
-            for i in range(batch.desc.roots):
-                row = batch.rows[i]
-                self.bindings[row.lane] = ((row.game, row.step), batch.desc.version)
-                self.pending_versions.pop(row.game, None)
-            self.prune_models()
+        self.models.bind(batch)
         self.queued_requests += batch.count
 
-    def release(self, lane):
-        self.bindings.pop(lane, None)
-        self.prune_models()
-
-    @torch.inference_mode()
     def publish(self, version):
-        self.published = version
-        slot = self._slot()
-        torch._foreach_copy_(slot._frozen_parameters, tuple(self.model.parameters()))
-        self.inference_models[version] = slot
+        self.models.publish(version, self.model)
         # 下一批再按根版本切换，发布时可能仍有旧根排队。
         if self.bucket_version == version:
             self.bucket_version = None
-        self.prune_models()
 
     def report(self, *, include_learning=False, advance_interval=False):
         host_stats = (
@@ -196,10 +100,7 @@ class Executor(Compute):
             ),
             "pinned_host_bytes": host_stats.get("allocated_bytes.current"),
             "pinned_host_peak_bytes": host_stats.get("allocated_bytes.peak"),
-            "cpu_weight_versions": len(self.weights.states),
-            "model_cache": dict(self.cache, resident=len(self.inference_models), active=len(self.live_versions()),
-                                disk_reads=self.weights.disk_reads),
-            "live_temp_versions": len(self.active_versions() - self.weights.history),
+            **self.models.report(),
         }
         if include_learning or advance_interval:
             result["learning"] = self.learning_metrics.report(advance=advance_interval)
@@ -234,7 +135,7 @@ class Executor(Compute):
                 torch.cuda.get_rng_state_all() if self.device.type == "cuda" else None
             ),
             "stats": self.report(include_learning=True),
-            "weights": self.weights.snapshot(self.live_versions()),
+            "weights": self.models.snapshot(),
         }
 
 
@@ -290,7 +191,7 @@ class InferenceWaves:
             ex.config.inference_batch,
             0 if self.pending else wait_ms,
             profile=ex.profile,
-            published=ex.published,
+            published=ex.models.published,
             slot=slot,
             prefetch=bool(self.pending),
         )
@@ -350,9 +251,6 @@ class Local:
             self.completed.append(self.pending.result())
             self.pending = None
 
-    def publish(self, version):
-        self.call("publish", version=version)
-
     def fail(self, error):
         self.error = error
         if self.updating is not None:
@@ -401,8 +299,8 @@ class Local:
             if waves is not None and op not in (
                 "learn",
                 "stats",
-                "evaluation",
-                "archive",
+                "freeze",
+                "archived",
                 "publish",
                 "round_models",
                 "round_infer",
@@ -426,8 +324,7 @@ class Local:
                     executor.update(payload["batch"])
                 result = {"stats": executor.report(), "samples": len(payload["batch"])}
             elif op == "inference_model_limit":
-                executor.trim_inference_models(payload["value"])
-                executor.config.inference_model_limit = payload["value"]
+                executor.models.resize(payload["value"])
                 result = None
             elif op == "learning_rate":
                 executor.config.learning_rate = payload["value"]
@@ -438,7 +335,7 @@ class Local:
                 from ..model import collate_states
 
                 with torch.inference_mode():
-                    model = executor.inference_model(executor.published)
+                    model = executor.models[executor.models.published]
                     _, logits, _ = model.encode(
                         *collate_states([payload["state"]], executor.device)
                     )
@@ -446,12 +343,11 @@ class Local:
             elif op == "publish":
                 executor.publish(payload["version"])
                 result = None
-            elif op == "archive":
-                executor.weights.archive(payload["version"])
+            elif op == "archived":
+                executor.models.archived(payload["version"])
                 result = None
             elif op == "release":
-                for lane in payload["lanes"]:
-                    executor.release(lane)
+                executor.models.release(payload["lanes"])
                 result = None
             elif op == "drain":
                 while (
@@ -459,7 +355,7 @@ class Local:
                         executor.config.inference_batch,
                         0,
                         profile=executor.profile,
-                        published=executor.published,
+                        published=executor.models.published,
                         drain=True,
                     )
                 ) is not None:
@@ -472,12 +368,8 @@ class Local:
                 result = None
             elif op == "snapshot":
                 result = executor.snapshot()
-            elif op == "evaluation":
-                # 已发布的 CPU 权重不可变；评测持有引用，不暂停原生池或复制回放。
-                result = {
-                    "version": executor.published,
-                    "model": executor.weights.get(executor.published),
-                }
+            elif op == "freeze":
+                result = executor.models.freeze()
             elif op == "round_models":
                 from ..evaluation import load
 
@@ -517,9 +409,9 @@ class Local:
                 self.progress.evaluations += 1
         except BaseException as error:
             future.set_exception(error)
-            # 评测取权重失败由调度器报告，不终止训练执行循环。
+            # 评测取权重失败由调度器报告。归档同步等待 freeze，失败时由协调器停止训练。
             if op not in (
-                "evaluation",
+                "freeze",
                 "round_models",
                 "round_infer",
             ) or not isinstance(error, Exception) or cuda_fault(error):

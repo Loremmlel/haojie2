@@ -2,6 +2,7 @@
 
 from dataclasses import replace
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 import numpy as np
@@ -50,13 +51,14 @@ class TrainingTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             ex = Executor(tmp, cfg, dict(model=states[5], optimizer=None, weights=states, torch_rng=None,
                           stats={}, published=5, history=list(range(5))))
-            ex.bindings = {v: ((v, 1), v) for v in range(6)}
-            ex.prune_models()
+            for v in range(6):
+                ex.bind(SimpleNamespace(desc=SimpleNamespace(roots=1, version=v), count=1,
+                                        rows=[SimpleNamespace(lane=v, game=v, step=1)]))
             heads = {}
             slots = set()
             with patch.object(Network, "from_weights", side_effect=AssertionError("重复建模")):
                 for v in list(range(6)) * 4:
-                    model = ex.inference_model(v)
+                    model = ex.models[v]
                     slots.add(id(model))
                     self.assertEqual(model.projection.bias[0].item(), v)
                     self.assertEqual(model.policy.weight[0, 0].item(), v)
@@ -64,17 +66,16 @@ class TrainingTests(unittest.TestCase):
                         model._frozen_head = heads[v] = FrozenHead(v, model.policy_weights())
                     self.assertIs(model._frozen_head, heads[v])
             self.assertEqual(len(slots), 3)
-            self.assertEqual(ex.cache["builds"], 3)
+            self.assertEqual(ex.models.cache["builds"], 3)
             self.assertEqual(ex.report()["model_cache"]["peak_active"], 6)
-            self.assertGreater(ex.cache["evictions"], 0)
-            self.assertLess(ex.cache["misses"], 24)
-            self.assertIn(5, ex.inference_models)
-            ex.trim_inference_models(1)
-            ex.config.inference_model_limit = 1
+            self.assertGreater(ex.models.cache["evictions"], 0)
+            self.assertLess(ex.models.cache["misses"], 24)
+            self.assertIn(5, ex.models.resident)
+            ex.models.resize(1)
             for v in (1, 2, 5):
-                self.assertIs(ex.inference_model(v)._frozen_head, heads[v])
-            self.assertEqual(len(ex.inference_models) + len(ex.spare), 1)
-            self.assertEqual(ex.cache["builds"], 3)
+                self.assertIs(ex.models[v]._frozen_head, heads[v])
+            self.assertEqual(len(ex.models.resident) + len(ex.models.spare), 1)
+            self.assertEqual(ex.models.cache["builds"], 3)
 
     def test_archived_slot_checks_layout_before_replacing_a_live_model(self):
         cfg = tiny_trainer_config(width=16, inference_model_limit=1)
@@ -83,15 +84,13 @@ class TrainingTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             ex = Executor(tmp, cfg, dict(model=None, optimizer=None, weights={1: bad}, torch_rng=None,
                           stats={}, published=2, history=[1]))
-            original = ex.inference_model(2)
+            original = ex.models[2]
             with self.assertRaisesRegex(ValueError, "布局"):
-                ex.inference_model(1)
-            self.assertIs(ex.inference_model(2), original)
-            self.assertFalse(ex.weights.packed)
+                ex.models[1]
+            self.assertIs(ex.models[2], original)
+            self.assertFalse(ex.models.packed)
 
     def test_waiting_versions_survive_publication_without_blocking_it(self):
-        from types import SimpleNamespace
-
         cfg = tiny_trainer_config(inference_model_limit=1)
         model = Network(tiny_config()).state_dict()
         with tempfile.TemporaryDirectory() as tmp:
@@ -107,8 +106,8 @@ class TrainingTests(unittest.TestCase):
                 rows=[SimpleNamespace(lane=0, game=10, step=7)],
             ))
             self.assertEqual(ex.report()["live_temp_versions"], 2)
-            self.assertEqual(ex.pending_versions, {11: 2})
-            ex.release(0)
+            self.assertEqual(ex.models.pending, {11: 2})
+            ex.models.release([0])
             self.assertEqual(set(ex.snapshot()["weights"]), {2, 4})
 
     def test_public_rng_restore_and_compact_records(self):
@@ -396,10 +395,13 @@ class TrainingTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             t = Trainer(directory, Config(history_updates=4, history_games=2, warmup=0))
             t.remote = Mock()
+            t.remote.call.side_effect = lambda op, **kwargs: dict(version=t.published, model={})
             for version in (2, 4, 6):
                 t.stats["updates"] = version
                 t.publish()
             self.assertEqual([e["version"] for e in t.pool.entries], [2, 6])
+            t.archive()
+            self.assertFalse(list(t.models.glob("previous-*.pt")))
             t.stats["updates"] = 8
             t.publish()
             for _ in range(2):
@@ -485,8 +487,7 @@ class TrainingTests(unittest.TestCase):
             self.assertFalse(hasattr(t, "model") or hasattr(t, "optimizer"))
             initial = dict(t.initial, stats={}, published=0, history=[])
             ex = Executor(tmp, config, initial)
-            self.assertFalse(ex.weights.states)
-            from types import SimpleNamespace
+            self.assertFalse(ex.models.cpu.states)
             def bind(lane, game, step, version):
                 ex.bind(SimpleNamespace(rows=[SimpleNamespace(lane=lane,game=game,step=step)],
                                         desc=SimpleNamespace(roots=1,version=version),count=1))
@@ -496,20 +497,20 @@ class TrainingTests(unittest.TestCase):
                 ex.model.state.weight.add_(1)
             first_weights = ex.model.state.weight.detach().clone()
             ex.publish(1)
-            self.assertEqual(ex.bindings[0][1], 0)
+            self.assertEqual(ex.models.bindings[0], 0)
             bind(0,1,1,1)
-            self.assertEqual(ex.bindings[0][1],1)
-            ex.inference_model(0)
+            self.assertEqual(ex.models.bindings[0], 1)
+            self.assertFalse(ex.models[0].training)
             with torch.no_grad():
                 ex.model.state.weight.zero_()
             ex.publish(2)
-            self.assertEqual(list(ex.inference_models), [0, 2])
+            self.assertEqual(list(ex.models.resident), [0, 2])
             torch.testing.assert_close(
-                ex.inference_model(1).state.weight, first_weights, rtol=0, atol=0
+                ex.models[1].state.weight, first_weights, rtol=0, atol=0
             )
-            self.assertEqual(list(ex.inference_models), [2, 1])
+            self.assertEqual(list(ex.models.resident), [2, 1])
             torch.testing.assert_close(
-                ex.weights.get(0)["state.weight"],
+                ex.models.cpu.get(0)["state.weight"],
                 initial["model"]["state.weight"],
                 rtol=0,
                 atol=0,

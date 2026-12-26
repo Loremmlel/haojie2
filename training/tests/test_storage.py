@@ -18,7 +18,8 @@ from training.haojie.runtime.config import Config
 from training.haojie.model import Network
 from training.haojie.native import ACTION_FEATURES, RELATION_WIDTH
 from training.haojie.transfer import export_run
-from training.haojie.runtime.storage import GameBuffer, Replay, Weights, atomic_json
+from training.haojie.runtime.storage import GameBuffer, Replay, Weights, atomic_json, write_archive
+from training.haojie.runtime.versions import FrozenVersions
 from training.haojie.runtime.trainer import Trainer
 from training.tests.helpers import empty_bundle, equal_tree, tiny_config, tiny_snapshot, tiny_trainer_config
 
@@ -673,12 +674,12 @@ class StorageTests(unittest.TestCase):
         np.testing.assert_array_equal(row.auxiliary, np.full(4, -0.4, np.float32))
         with tempfile.TemporaryDirectory() as directory, torch.no_grad():
             net = Network(tiny_config())
-            weights = Weights(directory)
+            versions = FrozenVersions(net, Weights(directory), limit=1, published=0, pending={})
             original = net.state.weight.clone()
-            weights.publish(0, net)
+            versions.publish(0, net)
             net.state.weight.add_(1.0)
             torch.testing.assert_close(
-                weights.get(0)["state.weight"], original, rtol=0, atol=0
+                versions.freeze()["model"]["state.weight"], original, rtol=0, atol=0
             )
 
     def test_atomic_status_retries_windows_reader_lock(self):
@@ -713,10 +714,7 @@ class StorageTests(unittest.TestCase):
             for value in (1, 2, 3):
                 # 模拟两次从入池前的检查点恢复。步号相同，学习状态可以不同。
                 state = {"value": torch.tensor([value], dtype=torch.bfloat16)}
-                weights = Weights(models, {17: state})
-                weights.archive(17)
-                weights.archive(17)
-                self.assertEqual(weights.history, {17})
+                write_archive(models, 17, state)
                 self.assertEqual(Weights(models, history=[17]).get(17)["value"].item(), value)
                 self.assertEqual([canonical], list(models.glob("model-*.pt")))
                 backups = list(models.glob("previous-00000017-*.pt"))
@@ -729,12 +727,11 @@ class StorageTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             canonical = Path(directory) / "model-00000017.pt"
             canonical.write_bytes(b"uncommitted")
-            weights = Weights(directory, {17: {"value": torch.tensor([2])}})
+            weights = {"value": torch.tensor([2])}
             for target in ("torch.save", "shutil.copyfileobj", "training.haojie.runtime.storage.replace_saved_file"):
                 with self.subTest(target=target), patch(target, side_effect=OSError("写入失败")):
                     with self.assertRaisesRegex(OSError, "写入失败"):
-                        weights.archive(17)
-                self.assertNotIn(17, weights.history)
+                        write_archive(directory, 17, weights)
                 self.assertEqual(canonical.read_bytes(), b"uncommitted")
                 self.assertEqual(list(Path(directory).iterdir()), [canonical])
 
@@ -744,7 +741,7 @@ class StorageTests(unittest.TestCase):
 
             with patch("training.haojie.runtime.storage.replace_saved_file", interrupt_after_replace):
                 with self.assertRaises(KeyboardInterrupt):
-                    weights.archive(17)
+                    write_archive(directory, 17, weights)
             previous, = Path(directory).glob("previous-*.pt")
             self.assertEqual(previous.read_bytes(), b"uncommitted")
             self.assertEqual(Weights(directory, history=[17]).get(17)["value"].item(), 2)

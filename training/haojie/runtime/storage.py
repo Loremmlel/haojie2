@@ -15,7 +15,7 @@ from collections import OrderedDict
 from itertools import islice
 from operator import itemgetter
 from pathlib import Path
-from dataclasses import astuple, dataclass
+from dataclasses import dataclass
 import numpy as np
 import torch
 from ..native import ACTION_FEATURES, RELATION_WIDTH
@@ -680,30 +680,15 @@ def weight_storage(parameters, device, *, pinned=False):
 
 
 class Weights:
-    """临时发布只在内存；历史文件按需读入 CPU 缓存。"""
+    """按保存点中的临时权重和历史索引读入 CPU 权重，不持有设备或原生句柄。"""
 
-    def __init__(
-        self,
-        directory,
-        states=None,
-        history=(),
-        cache_bytes=256 * 1024**2,
-        *,
-        resident=None,
-    ):
+    def __init__(self, directory, states=None, history=()):
         self.directory = Path(directory)
         self.states = OrderedDict(states or {})
         self.history = set(history)
-        self.cache_bytes = cache_bytes
-        self.resident = resident if resident is not None else {}
-        self.packed = {}
-        self.heads = {}
-        self.sizes = {}
         self.disk_reads = 0
 
     def get(self, version):
-        if version not in self.states and version in self.resident:
-            self.publish(version, self.resident[version])
         if version not in self.states:
             if version not in self.history:
                 raise KeyError(f"临时模型 {version} 已无存活引用")
@@ -716,91 +701,33 @@ class Weights:
         self.states.move_to_end(version)
         return self.states[version]
 
-    def publish(self, version, model):
-        self._forget(version)
-        self.states[version] = {
-            k: v.detach().to("cpu", copy=True) for k, v in model.state_dict().items()
-        }
 
-    def _forget(self, version):
-        self.states.pop(version, None)
-        self.packed.pop(version, None)
-        self.heads.pop(version, None)
-        self.sizes.pop(version, None)
-
-    def prepare(self, version, template):
-        """按目标网络的参数顺序打包一次，重复切入时只传输一段连续 BF16。"""
-        from ..model import Network
-
-        state = self.get(version)
-        if version in self.packed:
-            return self.packed[version]
-        state = Network.upgrade_weights(state, frozen=True)
-        marker = Network.architecture_key
-        params = dict(template.named_parameters())
-        if (state.keys() != params.keys() | {marker}
-                or tuple(state[marker].tolist()) != astuple(template.config)
-                or any(state[k].shape != v.shape for k, v in params.items())):
-            raise ValueError("冻结权重与当前网络布局不符")
-        flat, tensors = weight_storage(params.values(), "cpu", pinned=template.state.weight.is_cuda)
-        # 各版本独占不可变存储，保留在途异步拷贝的源。归档只在内存中升级，不写回文件。
-        views = {marker: state[marker]}
-        for name, tensor in zip(params, tensors, strict=True):
-            views[name] = tensor.copy_(state[name])
-        self.states[version] = views
-        self.sizes[version] = flat.nbytes + state[marker].nbytes
-        self.packed[version] = flat
-        return flat
-
-    def archive(self, version):
-        if version in self.history:
-            return
-        path = self.directory / f"model-{version:08d}.pt"
-        staged = tempfile.NamedTemporaryFile(dir=self.directory, suffix=".tmp", delete=False)
-        previous = None
+def write_archive(directory, version, weights):
+    """由协调线程发布本次收到的 CPU 权重。成功返回后才可把该版本登记为历史对手。"""
+    path = Path(directory) / f"model-{version:08d}.pt"
+    staged = tempfile.NamedTemporaryFile(dir=directory, suffix=".tmp", delete=False)
+    previous = None
+    try:
+        with staged:
+            torch.save(weights, staged)
+        # 归档先于检查点发布。回退后再次走到同一步时，先保留未入池分支的原始字节。
         try:
-            with staged:
-                torch.save(self.get(version), staged)
-            # 归档先于检查点发布。回退后再次走到同一步时，先保留未入池分支的原始字节。
-            try:
-                existing = path.lstat()
-            except FileNotFoundError:
-                pass
-            else:
-                if not stat.S_ISREG(existing.st_mode):
-                    raise ValueError(f"归档路径不是普通文件：{path}")
-                previous = tempfile.NamedTemporaryFile(
-                    dir=self.directory, prefix=f"previous-{version:08d}-", suffix=".pt", delete=False
-                )
-                with previous, path.open("rb") as source:
-                    shutil.copyfileobj(source, previous)
-            replace_saved_file(staged.name, path)
-        except BaseException:
-            # 替换完成后若被中断，旧分支已只剩备份，不能再清理它。
-            if Path(staged.name).exists():
-                Path(staged.name).unlink()
-                if previous is not None and path.is_file():
-                    Path(previous.name).unlink()
-            raise
-        self.history.add(version)
-
-    def prune(self, live):
-        for version in list(self.states):
-            if version not in live and version not in self.history:
-                self._forget(version)
-        # 全部版本都在使用时没有可淘汰项，无需在每次换根时遍历权重张量。
-        if self.states.keys() <= live:
-            return
-        for key, state in self.states.items():
-            if key not in self.sizes:
-                self.sizes[key] = sum(v.numel() * v.element_size() for v in state.values())
-        size = sum(self.sizes.values())
-        for version in list(self.states):
-            if size <= self.cache_bytes:
-                break
-            if version not in live:
-                size -= self.sizes[version]
-                self._forget(version)
-
-    def snapshot(self, live):
-        return {v: self.get(v) for v in live if v not in self.history}
+            existing = path.lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            if not stat.S_ISREG(existing.st_mode):
+                raise ValueError(f"归档路径不是普通文件：{path}")
+            previous = tempfile.NamedTemporaryFile(
+                dir=directory, prefix=f"previous-{version:08d}-", suffix=".pt", delete=False
+            )
+            with previous, path.open("rb") as source:
+                shutil.copyfileobj(source, previous)
+        replace_saved_file(staged.name, path)
+    except BaseException:
+        # 替换完成后若被中断，旧分支已只剩备份，不能再清理它。
+        if Path(staged.name).exists():
+            Path(staged.name).unlink()
+            if previous is not None and path.is_file():
+                Path(previous.name).unlink()
+        raise
