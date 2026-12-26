@@ -17,7 +17,7 @@ from ..profiling import Profile, TraceWindow
 from .gpu import Executor, Local, InferenceWaves
 from .evaluation import EvaluationSchedule, HistoryEvaluationSchedule, SharedRounds
 from .storage import GameBuffer, atomic_json
-from .memory_guard import FINISHING, LOADING, SAVING, TRAINING, cuda_fault, sample
+from .memory_guard import FINISHING, LOADING, SAVING, TRAINING, cuda_fault, cuda_illegal_access, sample
 from .config import HOT_FIELDS, SEARCH_FIELDS, SEARCH_VERSION, TRAINING_VERSION
 from .trainer import DEFAULT_STEP_LIMIT
 from .profile_log import ProfileLog
@@ -47,6 +47,8 @@ class Coordinator:
         self.finished = threading.Event()
         self.hot = SimpleQueue()
         self.error = None
+        self.error_lock = threading.Lock()
+        self.cuda_exit_error = None
         self.gpu_failure = None
         self.thread_id = None
         self.profile = Profile()
@@ -67,6 +69,29 @@ class Coordinator:
             trainer.directory, trainer.config, self.rounds
         )
         self.archived_versions = {e["version"] for e in trainer.pool.entries}
+
+    def remember_error(self, error):
+        # 取消搜索和唤醒等待者均可能在另一线程触发异常。先记首错，锁外再唤醒。
+        with self.error_lock:
+            if self.cuda_exit_error is None and cuda_illegal_access(error):
+                self.cuda_exit_error = error
+            if self.error is not None:
+                return self.error
+            self.error = error
+            progress = self.progress
+            progress.cuda_error = bool(progress.cuda and progress.phase != FINISHING and cuda_fault(error))
+        if self.trainer.memory_guard:
+            self.trainer.memory_guard.failed.set()
+        return error
+
+    def finish_step(self, operation, *args):
+        # 单项收尾失败仍须通知其他线程并释放其余资源。正常退出时的第一个错误照常抛出。
+        try:
+            operation(*args)
+        except BaseException as error:
+            first = self.remember_error(error)
+            if error is not first and error is not self.cuda_exit_error:
+                first.add_note(f"收尾时另有异常 {error!r}")
 
     def evaluate_archives(self):
         entries = self.trainer.pool.entries
@@ -534,12 +559,8 @@ class Coordinator:
                 trainer.stats["profile_coordinator"] = self.profile.report()
             trainer.status("saved", self.started, self.initial)
         except BaseException as error:
-            self.error = self.local.error or error
-            recoverable = self.progress.cuda and self.progress.phase != FINISHING and cuda_fault(self.error)
-            kind = "cuda" if recoverable else "fatal"
-            if trainer.memory_guard:
-                self.progress.cuda_error = bool(recoverable)
-                trainer.memory_guard.failed.set()
+            self.remember_error(error)
+            kind = "cuda" if self.progress.cuda_error else "fatal"
             trainer.stop_requested = True
             try:
                 self.pool.control("cancel")
@@ -561,18 +582,13 @@ class Coordinator:
             )
             trainer.status("failed", self.started, self.initial, error=str(self.error), failure_kind=kind)
         finally:
-            try:
-                self.rounds.stopping.set()
-                self.history_evaluation.close()
-                self.evaluation.close()
-                self.rounds.close()
-            except Exception as error:
-                if self.error is None:
-                    self.error = error
-            finally:
-                self.checkpoint_writer.shutdown(wait=True)
-                self.finished.set()
-                self.pool.wake()
+            self.rounds.stopping.set()
+            self.finish_step(self.history_evaluation.close)
+            self.finish_step(self.evaluation.close)
+            self.finish_step(self.rounds.close)
+            self.finish_step(self.checkpoint_writer.shutdown)
+            self.finished.set()
+            self.finish_step(self.pool.wake)
 
 
 def run(trainer):
@@ -640,29 +656,30 @@ def run(trainer):
                 with executor.profile.stage("runtime.control"):
                     coordinator.local.execute_one(executor, waves)
             trace.complete(executor.stats)
-        if coordinator.error is not None:
-            raise coordinator.error
-        if executor.profile.enabled:
+        if coordinator.error is None and executor.profile.enabled:
             trainer.stats["profile_gpu"] = executor.profile.report()
-        return trainer.stats
     except BaseException as error:
-        if trainer.memory_guard:
-            if coordinator.progress.cuda and cuda_fault(error):
-                coordinator.progress.cuda_error = 1
-            trainer.memory_guard.failed.set()
-        coordinator.gpu_failure = dict(
-            learning=coordinator.local.updating is not None,
-            graphs=executor.state_graphs is not None,
-            batches=waves.diagnostic(),
-        )
-        coordinator.local.fail(error)
-        trainer.stop_requested = True
-        pool.wake_records()
-        pool.wake()
-        raise
+        first = coordinator.remember_error(error)
+        if error is first:
+            coordinator.gpu_failure = dict(
+                learning=coordinator.local.updating is not None,
+                graphs=executor.state_graphs is not None,
+                batches=waves.diagnostic(),
+            )
     finally:
+        if coordinator.error is not None:
+            coordinator.local.fail(coordinator.error)
+            trainer.stop_requested = True
+            coordinator.finish_step(pool.wake_records)
+            coordinator.finish_step(pool.wake)
         thread.join()
-        pool.close()
-        trace.close(executor.stats)
+        coordinator.finish_step(pool.close)
+        coordinator.finish_step(trace.close, executor.stats)
         del trainer.remote
         signal.signal(signal.SIGINT, previous)
+    # 等待报告写完再重新抛出。若退出期间另有非法访存，命令行仍需跳过 CUDA 析构。
+    if coordinator.cuda_exit_error is not None and coordinator.cuda_exit_error is not coordinator.error:
+        raise coordinator.cuda_exit_error from coordinator.error
+    if coordinator.error is not None:
+        raise coordinator.error
+    return trainer.stats

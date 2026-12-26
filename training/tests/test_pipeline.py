@@ -1248,6 +1248,122 @@ class PipelineTests(unittest.TestCase):
             self.assertEqual(ex.frozen_switches, 8)
             self.assertEqual(ex.report()["cuda_graphs"]["frozen"]["batches"], 9)
 
+    def test_first_failure_survives_cancellation_and_wakes_device_waiters(self):
+        from concurrent.futures import Future
+        from training.haojie.runtime import pipeline
+        from training.haojie.runtime.memory_guard import Progress
+
+        illegal = "CUDA error: an illegal memory access was encountered"
+        for case, message, fast_exit in (
+            ("coordinator", "原生搜索已取消", False),
+            ("device", illegal, True),
+            ("both", illegal, True),
+            ("short", "CUDA error: illegal memory access", True),
+            ("timeout", "CUDA error: the launch timed out", False),
+        ):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as directory:
+                trainer = Trainer(directory, tiny_trainer_config())
+                trainer.memory_guard = SimpleNamespace(progress=Progress(), failed=threading.Event())
+                entered, cancelled = threading.Event(), threading.Event()
+                pending = Future()
+                queued = []
+                storage_error = OSError("保存失败")
+                device_error = RuntimeError(message)
+                first = device_error if case == "device" else storage_error
+
+                def fill(coordinator, lane):
+                    # 一个学习批正在设备上执行，另一个请求仍在队列。
+                    coordinator.progress.cuda = 1
+                    coordinator.local.updating = (None, None, pending, 1)
+                    queued.append(coordinator.local.submit("stats"))
+                    if case == "device":
+                        entered.set()
+                        pending.result(timeout=3)
+                    else:
+                        self.assertTrue(entered.wait(3))
+                        raise storage_error
+
+                def step(wait_ms):
+                    if case == "device":
+                        self.assertTrue(entered.wait(3))
+                    else:
+                        entered.set()
+                        self.assertTrue(cancelled.wait(3))
+                    raise device_error
+
+                pool = Mock()
+                pool.control.side_effect = lambda op: cancelled.set() if op == "cancel" else None
+                executor = Mock(state_graphs=None, profile=pipeline.Profile())
+                executor.model.description.return_value = {"parameters": 0}
+                waves = Mock(step=step)
+                waves.diagnostic.return_value = []
+                trace = Mock()
+                if case == "device":
+                    trace.close.side_effect = OSError("跟踪写入失败")
+                with (
+                    patch.object(pipeline, "Executor", return_value=executor),
+                    patch.object(pipeline, "NativePool", return_value=pool),
+                    patch.object(pipeline, "InferenceWaves", return_value=waves),
+                    patch.object(pipeline, "TraceWindow", return_value=trace),
+                    patch.object(pipeline.Coordinator, "fill", fill),
+                    patch("sys.stdout", new_callable=io.StringIO),
+                    self.assertRaises((OSError, RuntimeError)) as caught,
+                ):
+                    trainer.run()
+                # 另一次独立的 CUDA 非法访存须传至命令行的专用退出路径。
+                self.assertIs(caught.exception, device_error if fast_exit else first)
+                if fast_exit and first is not device_error:
+                    self.assertIs(caught.exception.__cause__, first)
+                self.assertIs(pending.exception(timeout=1), first)
+                self.assertIs(queued[0].exception(timeout=1), first)
+                report = json.loads((Path(directory) / "failed-native.json").read_text(encoding="utf-8"))
+                self.assertEqual(report["error"], repr(first))
+                self.assertEqual(report["failure_kind"], "cuda" if case == "device" else "fatal")
+                self.assertEqual(bool(trainer.memory_guard.progress.cuda_error), case == "device")
+                pool.close.assert_called_once()
+
+    def test_cleanup_reports_first_error_and_finishes_remaining_steps(self):
+        import signal
+        from concurrent.futures import Future
+        from training.haojie.runtime import pipeline
+
+        previous = signal.getsignal(signal.SIGINT)
+        self.addCleanup(signal.signal, signal.SIGINT, previous)
+        for stage in range(3):
+            with self.subTest(stage=stage), tempfile.TemporaryDirectory() as directory:
+                trainer = Trainer(directory, tiny_trainer_config())
+                trainer.stop_requested = True
+                writer, pool, trace = Mock(), Mock(), Mock()
+                closing = [writer.shutdown, pool.close, trace.close]
+                for close in closing[stage:]:
+                    close.side_effect = OSError("收尾失败")
+                executor = Mock(state_graphs=None, profile=pipeline.Profile())
+                executor.model.description.return_value = {"parameters": 0}
+                finished = Future()
+
+                def step(wait_ms):
+                    # 写盘线程关闭出错时也要通知主线程。用限时等待防止回归时测试挂死。
+                    self.assertTrue(finished.result(timeout=3).wait(3))
+
+                with (
+                    patch.object(pipeline, "ThreadPoolExecutor", return_value=writer),
+                    patch.object(pipeline, "Executor", return_value=executor),
+                    patch.object(pipeline, "NativePool", return_value=pool),
+                    patch.object(pipeline, "InferenceWaves", return_value=Mock(step=step)),
+                    patch.object(pipeline, "TraceWindow", return_value=trace),
+                    patch.object(pipeline.Coordinator, "fill", lambda c, _: finished.set_result(c.finished)),
+                    patch.object(pipeline.Coordinator, "save"),
+                    patch("sys.stdout", new_callable=io.StringIO),
+                    self.assertRaises(OSError) as caught,
+                ):
+                    trainer.run()
+                self.assertIs(caught.exception, closing[stage].side_effect)
+                for close in closing:
+                    close.assert_called_once()
+                self.assertTrue(finished.result().is_set())
+                self.assertFalse(hasattr(trainer, "remote"))
+                self.assertIs(signal.getsignal(signal.SIGINT), previous)
+
     def test_gpu_failure_records_original_error_without_checkpoint(self):
         from training.haojie.runtime.gpu import Executor
 

@@ -50,6 +50,14 @@ def training_writer(directory, *, clear_stop=False):
         yield
 
 
+def cuda_illegal_access(error):
+    # 非法访存后必须跳过失效上下文的正常析构。是否允许自动重试单独判断。
+    if not isinstance(error, RuntimeError):
+        return False
+    text = str(error).lower()
+    return "cuda" in text and "illegal memory access" in text
+
+
 def cuda_fault(error):
     # 仅接受 CUDA 明确报告的设备/上下文故障，避免误重试显存不足、越界断言或规则错误。
     if not isinstance(error, RuntimeError):
