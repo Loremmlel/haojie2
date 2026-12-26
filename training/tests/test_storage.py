@@ -635,6 +635,52 @@ class StorageTests(unittest.TestCase):
             self.assertEqual(attempts, ["1", "1"])
             self.assertEqual(path.read_text(encoding="utf-8"), "2")
 
+    def test_archive_keeps_uncommitted_branches_outside_the_current_pool(self):
+        with tempfile.TemporaryDirectory() as directory:
+            models = Path(directory)
+            canonical = models / "model-00000017.pt"
+            stale = canonical.with_suffix(".tmp")
+            stale.write_bytes(b"interrupted")
+            previous = set()
+            for value in (1, 2, 3):
+                # 模拟两次从入池前的检查点恢复。步号相同，学习状态可以不同。
+                state = {"value": torch.tensor([value], dtype=torch.bfloat16)}
+                weights = Weights(models, {17: state})
+                weights.archive(17)
+                weights.archive(17)
+                self.assertEqual(weights.history, {17})
+                self.assertEqual(Weights(models, history=[17]).get(17)["value"].item(), value)
+                self.assertEqual([canonical], list(models.glob("model-*.pt")))
+                backups = list(models.glob("previous-00000017-*.pt"))
+                self.assertEqual(len(backups), len(previous))
+                self.assertEqual({p.read_bytes() for p in backups}, previous)
+                previous.add(canonical.read_bytes())
+            self.assertEqual(stale.read_bytes(), b"interrupted")
+
+    def test_archive_failure_preserves_the_previous_branch(self):
+        with tempfile.TemporaryDirectory() as directory:
+            canonical = Path(directory) / "model-00000017.pt"
+            canonical.write_bytes(b"uncommitted")
+            weights = Weights(directory, {17: {"value": torch.tensor([2])}})
+            for target in ("torch.save", "shutil.copyfileobj", "training.haojie.runtime.storage.replace_saved_file"):
+                with self.subTest(target=target), patch(target, side_effect=OSError("写入失败")):
+                    with self.assertRaisesRegex(OSError, "写入失败"):
+                        weights.archive(17)
+                self.assertNotIn(17, weights.history)
+                self.assertEqual(canonical.read_bytes(), b"uncommitted")
+                self.assertEqual(list(Path(directory).iterdir()), [canonical])
+
+            def interrupt_after_replace(source, target):
+                os.replace(source, target)
+                raise KeyboardInterrupt
+
+            with patch("training.haojie.runtime.storage.replace_saved_file", interrupt_after_replace):
+                with self.assertRaises(KeyboardInterrupt):
+                    weights.archive(17)
+            previous, = Path(directory).glob("previous-*.pt")
+            self.assertEqual(previous.read_bytes(), b"uncommitted")
+            self.assertEqual(Weights(directory, history=[17]).get(17)["value"].item(), 2)
+
     def test_memory_sampling_and_releases_evicted_arrays(self):
         with tempfile.TemporaryDirectory() as directory:
             replay = Replay(capacity=2)

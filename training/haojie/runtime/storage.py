@@ -5,6 +5,9 @@ import json
 import math
 import os
 import pickle
+import shutil
+import stat
+import tempfile
 import time
 import zlib
 from bisect import bisect_left, bisect_right
@@ -750,11 +753,36 @@ class Weights:
         return flat
 
     def archive(self, version):
-        if version not in self.history:
-            path = self.directory / f"model-{version:08d}.pt"
-            torch.save(self.get(version), path.with_suffix(".tmp"))
-            replace_saved_file(path.with_suffix(".tmp"), path)
-            self.history.add(version)
+        if version in self.history:
+            return
+        path = self.directory / f"model-{version:08d}.pt"
+        staged = tempfile.NamedTemporaryFile(dir=self.directory, suffix=".tmp", delete=False)
+        previous = None
+        try:
+            with staged:
+                torch.save(self.get(version), staged)
+            # 归档先于检查点发布。回退后再次走到同一步时，先保留未入池分支的原始字节。
+            try:
+                existing = path.lstat()
+            except FileNotFoundError:
+                pass
+            else:
+                if not stat.S_ISREG(existing.st_mode):
+                    raise ValueError(f"归档路径不是普通文件：{path}")
+                previous = tempfile.NamedTemporaryFile(
+                    dir=self.directory, prefix=f"previous-{version:08d}-", suffix=".pt", delete=False
+                )
+                with previous, path.open("rb") as source:
+                    shutil.copyfileobj(source, previous)
+            replace_saved_file(staged.name, path)
+        except BaseException:
+            # 替换完成后若被中断，旧分支已只剩备份，不能再清理它。
+            if Path(staged.name).exists():
+                Path(staged.name).unlink()
+                if previous is not None and path.is_file():
+                    Path(previous.name).unlink()
+            raise
+        self.history.add(version)
 
     def prune(self, live):
         for version in list(self.states):
