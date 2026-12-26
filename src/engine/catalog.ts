@@ -3,6 +3,9 @@ export const RULESET_ID = '3.0-feedback5-live-deployment-2026-09-23';
 /** 结算与 AI 只读估算共用的战斗数值。 */
 export const COMBAT_RULES = {
   sacrificeMaxHpCost: 20,
+  wardMaxHpCost: 15,
+  siphonLimit: 3,
+  siphonAmount: 20,
   revivalWindow: 4,
   sageAuraAttack: 5,
   slayerReflectRate: 0.5,
@@ -644,8 +647,7 @@ export const CATALOG: Definition[] = [
     range: 5,
     actions: 1,
     move: 1,
-    description:
-      '技能，每个实际己方回合最多一次，消耗一次完整操作。选择射程内两个不同目标（含自己、双方、中立和基地），建立虹吸：回合结束第一目标−20、第二目标+20生命，最多3条。任一端离开施法者射程，整条连接立刻失效。',
+    description: `技能，每个实际己方回合最多一次，消耗一次完整操作。选择射程内两个不同目标（含自己、双方、中立和基地），建立虹吸：回合结束第一目标−${COMBAT_RULES.siphonAmount}、第二目标+${COMBAT_RULES.siphonAmount}生命，最多${COMBAT_RULES.siphonLimit}条。任一端离开施法者射程，整条连接立刻失效。`,
     skill: '建立虹吸',
     mage: true,
   },
@@ -660,8 +662,7 @@ export const CATALOG: Definition[] = [
     range: 4,
     actions: 1,
     move: 0.5,
-    description:
-      '范围内友方可避免一次法术或敌方技能的效果。每次成功阻挡，塔生命上限−15；上限归零时离场。半速移动需要蓄力。',
+    description: `范围内友方可避免一次法术或敌方技能的效果。每次成功阻挡，塔生命上限−${COMBAT_RULES.wardMaxHpCost}；上限归零时离场。半速移动需要蓄力。`,
   },
   {
     id: 'u16',

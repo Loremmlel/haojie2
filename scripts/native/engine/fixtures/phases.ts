@@ -124,6 +124,24 @@ export function completeFixtures(): { name: string; job: Job }[] {
       { type: 'skill', unitId: mage.id, targetId: ally.id, secondId: base },
     ]);
   }
+  for (const mode of ['last', 'survives', 'silenced', 'inherited'] as const) {
+    const s = fixture(),
+      mage = add(s, mode === 'inherited' ? 4 : 'u14', 1, 4, 5),
+      ally = add(s, 1, 1, 3, 5),
+      enemy = add(s, 26, 2, 4, 6),
+      tower = add(s, mode === 'inherited' ? 4 : 'u15', 2, 5, 6);
+    if (mode === 'inherited') mage.traits = ['u14'];
+    tower.hp = tower.maxHp = mode === 'survives' ? 16 : 15;
+    tower.traits = mode === 'inherited' ? ['u15', 20] : [20];
+    tower.silenced = mode === 'silenced';
+    const cast = { type: 'skill', unitId: mage.id, ability: 'u14' } as const;
+    push(`siphon-ward-${mode}`, s, [
+      { ...cast, targetId: ally.id, secondId: enemy.id },
+      { ...cast, targetId: enemy.id, secondId: ally.id },
+      { ...cast, targetId: tower.id, secondId: enemy.id },
+      { ...cast, targetId: ally.id, secondId: ally.id },
+    ]);
+  }
   {
     const s = fixture(),
       healer = add(s, 'u21', 1, 4, 6),

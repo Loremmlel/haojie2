@@ -850,6 +850,75 @@ test('纯增益和冰痕技能的原生与继承预检保留完整资格及落�
     }
 });
 
+test('虹吸按方向检查两个端点，继承资源、栈顶和免疫塔离场保留完整预检', () => {
+  for (const kind of ['u14', 4] as const) {
+    const s = fixture(),
+      mage = add(s, kind, 1, 4, 5),
+      ally = add(s, 1, 1, 3, 5),
+      enemy = add(s, 26, 2, 4, 6),
+      bottom = add(s, 'u25', 2, 3, 6),
+      top = add(s, 'u25', 2, 3, 6);
+    if (kind === 4) mage.traits = ['u14'];
+    const ids = [mage.id, ally.id, enemy.id, bottom.id, top.id, 'base-1', 'base-2', 'missing'];
+    const cast = (targetId: string, secondId: string): Command => ({
+      type: 'skill',
+      ability: 'u14',
+      unitId: mage.id,
+      targetId,
+      secondId,
+    });
+    const pairs = ids.flatMap((a) => ids.map((b) => cast(a, b)));
+    compare(s, pairs);
+    const command = cast(ally.id, enemy.id);
+    for (const [from, to] of [
+      [ally, enemy],
+      [enemy, ally],
+    ]) {
+      const link = applyCommand(s, cast(from.id, to.id)).siphons[0];
+      assert.deepEqual([link.fromId, link.toId], [from.id, to.id]);
+    }
+    const tower = add(s, 'u15', 2, 5, 6);
+    tower.hp = tower.maxHp = 15;
+    tower.traits = [20];
+    assert.equal(inspectCommand(s, command).status, 'uncertain');
+    compare(s, pairs);
+    tower.silenced = true;
+    assert.equal(inspectCommand(s, command).status, 'available');
+    s.siphons = [1, 2, 3].map((n) => ({
+      id: 'link' + n,
+      owner: 1,
+      sourceId: mage.id,
+      fromId: ally.id,
+      toId: enemy.id,
+    }));
+    compare(s, pairs);
+    assert.deepEqual(inspectCommand(s, command), {
+      status: 'invalid',
+      message: '最多存在3条虹吸。',
+    });
+  }
+});
+
+test('灵魂法师五格边界包含己方基地，八个在场单位共 72 条有向虹吸', () => {
+  const s = fixture(),
+    mage = add(s, 'u14', 1, 5, 6);
+  for (let x = 2; x <= 8; x++) add(s, 1, 1, x, 5);
+  const ids = [...s.units.map((v) => v.id), 'base-1'];
+  const inspector = createCommandInspector(s);
+  const commands = ids.flatMap((targetId) =>
+    ids.map(
+      (secondId): Command => ({
+        type: 'skill',
+        unitId: mage.id,
+        targetId,
+        secondId,
+      }),
+    ),
+  );
+  compare(s, commands);
+  assert.equal(commands.filter((c) => inspector(c).status === 'available').length, 72);
+});
+
 test('复活仅在支付后必定存活时省去模拟，最后生命保留继承死亡随机边界', () => {
   const s = fixture(),
     u = add(s, 'u19', 1, 4, 4);

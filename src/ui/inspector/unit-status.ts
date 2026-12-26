@@ -7,12 +7,11 @@ import {
   COMBAT_RULES,
   asTarget,
   attackEffectAmount,
-  attackPath,
   cells,
   definition,
   effectClock,
-  getStats,
   guardProtections,
+  wardCovers,
   now,
   passive,
 } from '../../engine';
@@ -155,13 +154,9 @@ export function unitStatus(s: GamePosition, u: Unit): StatusEntry[] {
       label: '名刀保护 · 剩余 0 次',
       detail: '已消耗来源不会恢复；当前没有可用的名刀来源。',
     });
+  const target = asTarget(u);
   for (const tower of s.units) {
-    if (
-      tower.kind === 'u15' &&
-      tower.owner === u.owner &&
-      passive(s, tower) &&
-      attackPath(s, tower, asTarget(u), getStats(s, tower).range)
-    )
+    if (wardCovers(s, tower, target))
       rows.push({
         key: `tower-${tower.id}`,
         keywords: ['protection'],

@@ -29,7 +29,7 @@ import {
   passive,
   allegiance,
 } from '../../engine/core/state';
-import { availableGuardians } from '../../engine/core/protection';
+import { availableGuardians, wardCovers } from '../../engine/core/protection';
 import type { AttackDirection, GameState, Player, Target, Unit } from '../../engine/types';
 import { actionWindow, hitDistance, isFrontHit, statsFor } from './spatial';
 /** 伤害与效用估计，不能替代搜索节点中的精确 distribution() 概率分布。 */
@@ -261,32 +261,23 @@ export function analyzePayload(
   if (!carrier || !activeEffect(view, effect, carrier) || !readyAttack(view, carrier))
     return result;
   for (const victim of view.units) {
+    const target = asTarget(victim);
     if (
       allegiance(view, victim) === u.owner ||
       (type === 'convert' && !allegiance(view, victim)) ||
-      !topTarget(view, asTarget(victim))
+      !topTarget(view, target)
     )
       continue;
     let reason = '可兑现';
     if (has(view, victim, 'immune')) reason = '金身保护';
-    else if (!Number.isFinite(hitDistance(view, carrier, asTarget(victim))))
-      reason = '无合法攻击路径';
-    else if (
-      view.units.some(
-        (v) =>
-          hasTrait(v, 'u15') &&
-          v.owner === allegiance(view, victim) &&
-          passive(view, v) &&
-          attackPath(view, v, asTarget(victim), statsFor(view, v).range),
-      )
-    )
-      reason = '免疫塔保护';
+    else if (!Number.isFinite(hitDistance(view, carrier, target))) reason = '无合法攻击路径';
+    else if (view.units.some((v) => wardCovers(view, v, target))) reason = '免疫塔保护';
     const probability =
       reason !== '可兑现'
         ? 0
         : type === 'execute'
           ? 1
-          : hitPackets(view, carrier, asTarget(victim)).reduce(
+          : hitPackets(view, carrier, target).reduce(
               (n, p) =>
                 n +
                 (p.damage > 0 &&

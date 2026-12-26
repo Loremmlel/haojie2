@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   CATALOG,
+  applyCommand,
   KEYWORD_IDS,
   definition,
   effectKeyword,
@@ -99,6 +100,27 @@ test('投石机保留鼓舞记录但界面不显示虚假的攻击加成，减�
   assert.match(rows[0].detail, /不生效/);
   assert.doesNotMatch(rows[0].detail, /生效中|攻击 \+10/);
   assert.match(rows[1].detail, /攻击 -15/);
+});
+
+test('强夺继承的免疫塔与实际阻挡一致，沉默和中立墓地不显示保护', () => {
+  const s = fixture(),
+    mage = add(s, 'u14', 1, 4, 5),
+    target = add(s, 1, 2, 4, 6),
+    tower = add(s, 4, 2, 5, 6),
+    grave = add(s, 'grave', 2, 6, 6);
+  tower.traits = ['u15'];
+  const cast = { type: 'skill', unitId: mage.id, targetId: target.id, secondId: mage.id } as const;
+  const blocked = applyCommand(s, cast);
+  assert.equal(blocked.siphons.length, 0);
+  assert.equal(blocked.units.find((u) => u.id === tower.id)?.maxHp, tower.maxHp - 15);
+  assert.ok(unitStatus(s, target).some((v) => v.key === `tower-${tower.id}`));
+  assert.ok(!unitStatus(s, grave).some((v) => v.keywords?.includes('protection')));
+  tower.silenced = true;
+  assert.ok(!unitStatus(s, target).some((v) => v.keywords?.includes('protection')));
+  assert.equal(applyCommand(s, cast).siphons.length, 1);
+  tower.kind = 'u15';
+  tower.silenced = false;
+  assert.ok(!unitStatus(s, grave).some((v) => v.keywords?.includes('protection')));
 });
 
 test('待生效附魔与同值多层效果各自可查，不生成额外局面数据', () => {

@@ -1,4 +1,5 @@
 import type { Effect, Kind } from '../types';
+import { COMBAT_RULES } from '../catalog';
 
 /** 只描述规则知识，不保存状态实例或参与结算；具体数值、时钟和来源仍由引擎局面决定。 */
 export interface KeywordDefinition {
@@ -179,8 +180,7 @@ export const KEYWORDS = {
   protection: {
     name: '免疫塔保护',
     category: '战斗与保护',
-    description:
-      '为范围内友方阻挡敌方法术或技能效果。每次成功由来源支付15点生命上限；上限归零时来源离场。',
+    description: `为范围内友方阻挡敌方法术或技能效果。每次成功由来源支付${COMBAT_RULES.wardMaxHpCost}点生命上限；上限归零时来源离场。`,
     sources: ['u15'],
   },
   'freeze-immunity': {

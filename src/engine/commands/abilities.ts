@@ -309,6 +309,12 @@ function hookDestination(
   );
   return { t, to };
 }
+export function siphonSlotAvailable(s: GamePosition, u: Unit): boolean {
+  let count = 0;
+  for (const link of s.siphons)
+    if (link.sourceId === u.id && ++count >= COMBAT_RULES.siphonLimit) return false;
+  return true;
+}
 function prepareSacrifice(s: GamePosition, u: Unit, c: Command, range: number) {
   const victim = skillFriend(s, u, c.targetId, range);
   ensure(victim.id !== u.id && victim.kind !== 'u25', '不可献祭自身或克隆军团。');
@@ -652,7 +658,7 @@ function resolveSkill(s: GamePosition, c: Command, ctx: Resolution) {
         attackPath(s, u, a, range) && attackPath(s, u, b, range),
         '虹吸两个目标均须在射程内。',
       );
-      ensure(s.siphons.filter((l) => l.sourceId === u.id).length < 3, '最多存在3条虹吸。');
+      ensure(siphonSlotAvailable(s, u), `最多存在${COMBAT_RULES.siphonLimit}条虹吸。`);
       ensure(
         (a.owner === u.owner || topTarget(s, a)) && (b.owner === u.owner || topTarget(s, b)),
         '敌方叠放目标只能选栈顶。',

@@ -1,7 +1,18 @@
 import { hasTrait } from './traits';
 import { attackPath } from './geometry';
 import { allegiance, asTarget, getStats, passive } from './state';
-import type { GamePosition, Unit } from '../types';
+import type { GamePosition, Target, Unit } from '../types';
+
+/** 免疫塔和继承其能力的棋子按实际阵营保护目标。来源顺序与扣费由结算负责。 */
+export function wardCovers(s: GamePosition, tower: Unit, target: Target): boolean {
+  return (
+    hasTrait(tower, 'u15') &&
+    !!target.unit &&
+    tower.owner === allegiance(s, target.unit) &&
+    passive(s, tower) &&
+    !!attackPath(s, tower, target, getStats(s, tower).range)
+  );
+}
 
 /** 旧档不能还原总保护标志由哪个来源消耗，保守地将当时已有友方来源标为已用；新部署来源仍可使用。 */
 export function spentGuardSources(s: GamePosition, u: Unit): readonly string[] {

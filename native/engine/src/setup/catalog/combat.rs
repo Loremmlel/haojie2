@@ -43,6 +43,9 @@ pub struct Accumulator {
 #[serde(rename_all = "camelCase")]
 pub struct CombatRules {
     pub sacrifice_max_hp_cost: f64,
+    pub ward_max_hp_cost: f64,
+    pub siphon_limit: usize,
+    pub siphon_amount: f64,
     pub revival_window: f64,
     pub sage_aura_attack: f64,
     pub slayer_reflect_rate: f64,

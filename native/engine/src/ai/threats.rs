@@ -306,20 +306,11 @@ fn payload_detail(
         {
             continue;
         }
-        if view.units.iter().any(|v| {
-            v.has("u15")
-                && v.owner == victim.side()
-                && passive(&view, v)
-                && geometry::attack_path(
-                    &view,
-                    v,
-                    &target,
-                    stats_for(&view, v, c).range,
-                    None,
-                    false,
-                )
-                .is_some()
-        }) {
+        if view
+            .units
+            .iter()
+            .any(|v| crate::resolution::ward_covers(&view, v, &target, c))
+        {
             continue;
         }
         let guarded = victim.hp > 1. && crate::resolution::guardian(&view, victim, c).is_some();

@@ -424,8 +424,8 @@ pub fn giant_once(used: bool) -> Result<(), Failure> {
 pub fn cross_available(charge: Charge, once_used: bool) -> bool {
     !once_used && charge.ready(1.0)
 }
-pub fn siphon_slot_available(s: &State, u: &Unit) -> bool {
-    s.siphons.iter().filter(|l| l.source_id == u.id).count() < 3
+pub fn siphon_slot_available(s: &State, u: &Unit, catalog: &Catalog) -> bool {
+    s.siphons.iter().filter(|l| l.source_id == u.id).count() < catalog.combat.siphon_limit
 }
 pub fn superhook_window(s: &State, u: &Unit, ready: Option<f64>) -> bool {
     let now = s.ply + u.offset;
@@ -777,7 +777,12 @@ fn resolve_skill(
                     && attack_path(s, &u, &b, range, None, false).is_some(),
                 "虹吸两个目标均须在射程内。",
             )?;
-            ensure(siphon_slot_available(s, &u), "最多存在3条虹吸。")?;
+            if !siphon_slot_available(s, &u, catalog) {
+                return Err(Failure::InvalidOwned(format!(
+                    "最多存在{}条虹吸。",
+                    catalog.combat.siphon_limit
+                )));
+            }
             ensure(
                 (a.owner == u.owner || top_target(s, &a, catalog))
                     && (b.owner == u.owner || top_target(s, &b, catalog)),

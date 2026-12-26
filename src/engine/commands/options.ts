@@ -9,13 +9,13 @@ import {
   signedAttack,
 } from '../core/traits';
 import { canShatter } from '../setup/shrines';
-/** 与渲染器无关的命令说明；界面负责选值，引擎负责验证。 */
-/** 与渲染器无关的命令说明；界面负责选值，引擎负责验证。 */
-import { definition } from '../catalog';
+import { COMBAT_RULES, definition } from '../catalog';
+import { siphonSlotAvailable } from './abilities';
 import { rerollCommands } from '../setup/summoning';
 import { queryCommandError } from './game';
 import { getStats, now, healingAttack, hasWeapon } from '../core/state';
 import type { Card, Command, GamePosition, Unit } from '../types';
+/** 与渲染器无关的命令说明；界面负责选值，引擎负责验证。 */
 export interface SelectionStep {
   kind: 'target' | 'point' | 'row' | 'column' | 'death' | 'direction' | 'path';
   field?: 'targetId' | 'secondId' | 'sacrificeIds';
@@ -259,8 +259,20 @@ function abilityActions(u: Unit): ActionSpec[] {
             '虹吸 · 每回合一次',
             skill,
             [
-              target('虹吸 1/2：选择每回合扣20血的目标', 'any', 'targetId', true, false),
-              target('虹吸 2/2：选择每回合回复20血的目标', 'any', 'secondId', true, false),
+              target(
+                `虹吸 1/2：选择每回合扣${COMBAT_RULES.siphonAmount}血的目标`,
+                'any',
+                'targetId',
+                true,
+                false,
+              ),
+              target(
+                `虹吸 2/2：选择每回合回复${COMBAT_RULES.siphonAmount}血的目标`,
+                'any',
+                'secondId',
+                true,
+                false,
+              ),
             ],
             'spark',
           ),
@@ -466,11 +478,8 @@ export function actionError(
     return '需2层已就绪的技能蓄力，且生命大于10。';
   if (id === 'cross' && (reserve.readyCharge < 1 || onceUsed))
     return '需要就绪的技能蓄力，且未使用过十字浩劫。';
-  if (
-    id === 'siphon' &&
-    (freeUsed === s.ply || s.siphons.filter((l) => l.sourceId === u.id).length >= 3)
-  )
-    return '本回合虹吸已用，或已有3条连接。';
+  if (id === 'siphon' && (freeUsed === s.ply || !siphonSlotAvailable(s, u)))
+    return `本回合虹吸已用，或已有${COMBAT_RULES.siphonLimit}条连接。`;
   if (a.free && (freeUsed === now(s, u) || (id === 'giant' && onceUsed)))
     return '免费能力的次数已经用完。';
   if (

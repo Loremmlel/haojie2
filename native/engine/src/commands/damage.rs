@@ -1,7 +1,7 @@
 use crate::geometry::{Target, attack_path, covers, find_target, frontal};
 use crate::model::{Catalog, Failure, State, Unit, extra_number};
 use crate::movement::sync_banners as sync;
-use crate::resolution::{Resolution, active_target, add_unit, faction, guardian};
+use crate::resolution::{Resolution, active_target, add_unit, faction, guardian, ward_covers};
 use crate::stats::stats;
 use serde_json::json;
 use std::rc::Rc;
@@ -159,17 +159,12 @@ pub fn protected(
     let tower = s
         .units
         .iter()
-        .find(|v| {
-            v.has("u15")
-                && v.owner == u.side()
-                && !v.silenced
-                && attack_path(s, v, &t, stats(s, v, catalog).range, None, false).is_some()
-        })
+        .find(|v| ward_covers(s, v, &t, catalog))
         .cloned();
     ctx.protection.insert(key, tower.is_some());
     if let Some(tower) = tower {
         ctx.emit(s,json!({"type":"shield","to":t.actor(),"from":tower.actor_event(),"owner":t.owner,"action":"ward","stage":"blocked","text":"免疫塔"}),None);
-        lower_max(s, &tower.id, 15.0, catalog, ctx)?;
+        lower_max(s, &tower.id, catalog.combat.ward_max_hp_cost, catalog, ctx)?;
         return Ok(true);
     }
     Ok(false)

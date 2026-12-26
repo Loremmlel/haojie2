@@ -180,8 +180,14 @@ export function endTurn(s: GamePosition, ctx: Resolution) {
         subject: eventActor(to),
       }),
       () => {
-        damage(s, from, 20, { owner: link.owner, unit: source, kind: 'skill' }, ctx);
-        heal(s, to, 20, ctx);
+        damage(
+          s,
+          from,
+          COMBAT_RULES.siphonAmount,
+          { owner: link.owner, unit: source, kind: 'skill' },
+          ctx,
+        );
+        heal(s, to, COMBAT_RULES.siphonAmount, ctx);
       },
     );
   }

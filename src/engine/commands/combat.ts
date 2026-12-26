@@ -21,7 +21,7 @@ import {
   syncBanners,
 } from '../setup/shrines';
 import { eventActor, withEventFacts } from '../core/event-facts';
-import { availableGuardians, spentGuardSources } from '../core/protection';
+import { availableGuardians, spentGuardSources, wardCovers } from '../core/protection';
 import { definition, COMBAT_RULES } from '../catalog';
 import { attackProfile, attackRollKind, vampireRate } from '../core/attack-profile';
 import {
@@ -109,13 +109,7 @@ export function protectedEffect(
   if (!['spell', 'skill'].includes(source.kind)) return false;
   const key = `${ctx.token}:${source.owner}:${t.id}`;
   if (ctx.protection.has(key)) return ctx.protection.get(key)!;
-  const tower = s.units.find(
-    (u) =>
-      hasTrait(u, 'u15') &&
-      allegiance(s, t.unit!) === u.owner &&
-      passive(s, u) &&
-      attackPath(s, u, t, getStats(s, u).range),
-  );
+  const tower = s.units.find((u) => wardCovers(s, u, t));
   ctx.protection.set(key, !!tower);
   if (tower) {
     emit(s, {
@@ -127,7 +121,7 @@ export function protectedEffect(
       stage: 'blocked',
       text: '免疫塔',
     });
-    lowerMax(s, tower, 15, ctx);
+    lowerMax(s, tower, COMBAT_RULES.wardMaxHpCost, ctx);
     return true;
   }
   return false;

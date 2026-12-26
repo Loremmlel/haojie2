@@ -243,8 +243,15 @@ pub fn end(s: &mut State, catalog: &Catalog, ctx: &mut Resolution) -> Result<(),
             let prev = ctx.replace_facts(|| json!({"action":"siphon","stage":"trigger","actor":from.actor(),"subject":to.actor()}));
             let mut packet = Source::new(&source, "skill");
             packet.owner = link.owner;
-            damage(s, &from, 20.0, &packet, catalog, ctx)?;
-            heal(s, &to, 20.0, catalog, ctx)?;
+            damage(
+                s,
+                &from,
+                catalog.combat.siphon_amount,
+                &packet,
+                catalog,
+                ctx,
+            )?;
+            heal(s, &to, catalog.combat.siphon_amount, catalog, ctx)?;
             ctx.facts = prev;
         }
     }

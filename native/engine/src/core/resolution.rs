@@ -223,6 +223,13 @@ pub fn normalize_guards(s: &mut State) {
         }
     }
 }
+/// 免疫塔和继承能力的来源共用真实阵营、沉默和路径判断。
+pub fn ward_covers(s: &State, tower: &Unit, t: &Target, catalog: &Catalog) -> bool {
+    tower.has("u15")
+        && t.unit.as_ref().is_some_and(|u| u.side() == tower.owner)
+        && !tower.silenced
+        && attack_path(s, tower, t, stats(s, tower, catalog).range, None, false).is_some()
+}
 pub fn guardian(s: &State, u: &Unit, catalog: &Catalog) -> Option<String> {
     if u.side() == 0 {
         return None;

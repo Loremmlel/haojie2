@@ -234,7 +234,8 @@ pub(crate) fn allowed(
     if id == "cross" && !abilities::cross_available(r, usage.once) {
         return Ok(false);
     }
-    if id == "siphon" && (!usage.free_at(s.ply) || !abilities::siphon_slot_available(s, u)) {
+    if id == "siphon" && (!usage.free_at(s.ply) || !abilities::siphon_slot_available(s, u, catalog))
+    {
         return Ok(false);
     }
     if a.free

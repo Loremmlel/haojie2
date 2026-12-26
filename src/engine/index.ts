@@ -71,7 +71,7 @@ export {
   canCounterSpell,
 } from './core/state';
 export { hitPullDestination, hutSpawnPoints, canSkipReaction } from './commands/reactions';
-export { availableGuardians, guardProtections } from './core/protection';
+export { availableGuardians, guardProtections, wardCovers } from './core/protection';
 export { canRerollWith, rerollCommands, summonRerolls, summonPool } from './setup/summoning';
 
 export { SHRINE_POOL, FLAG_CELLS } from './catalog';
