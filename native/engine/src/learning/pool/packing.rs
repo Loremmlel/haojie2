@@ -1,6 +1,6 @@
 //! 将一组请求直接写入可复用锁页张量，每行写有效数据并清零自己的填充。
 use super::{
-    Pool,
+    Pool, RequestEnvelope,
     ffi::{checked, output, pool_ref, span},
 };
 use crate::learning::encoding::RELATION_WIDTH;
@@ -94,7 +94,7 @@ pub(super) struct Batch {
 }
 
 impl Batch {
-    pub(super) fn describe(items: &[super::RequestEnvelope]) -> Result<Self, String> {
+    fn describe(items: &[RequestEnvelope]) -> Result<Self, String> {
         let mut batch = Self {
             version: items.first().ok_or("空推理批")?.model,
             ..Self::default()
@@ -146,6 +146,69 @@ impl Batch {
         Ok(batch)
     }
 }
+
+// 版本绑定和大小局拆分完成后封批。描述、拼批和回填只读同一份行序与布局。
+#[derive(Default)]
+pub(super) struct RequestSlot {
+    rows: Vec<RequestEnvelope>,
+    sealed: Option<Sealed>,
+}
+
+struct Sealed {
+    layout: Batch,
+    replied: bool,
+}
+
+impl RequestSlot {
+    pub fn vacant(&mut self) -> Result<&mut Vec<RequestEnvelope>, String> {
+        if self.sealed.is_some() || !self.rows.is_empty() {
+            return Err("前一请求批次尚未释放".into());
+        }
+        Ok(&mut self.rows)
+    }
+
+    pub fn seal(&mut self) -> Result<(), String> {
+        if self.sealed.is_some() {
+            return Err("前一请求批次尚未释放".into());
+        }
+        if !self.rows.is_empty() {
+            self.sealed = Some(Sealed {
+                layout: Batch::describe(&self.rows)?,
+                replied: false,
+            });
+        }
+        Ok(())
+    }
+
+    pub fn view(&self) -> Result<(&Batch, &[RequestEnvelope]), String> {
+        let batch = self.sealed.as_ref().ok_or("空推理批")?;
+        Ok((&batch.layout, &self.rows))
+    }
+
+    // 先校验全部行并构建回包，交给各线程前一次性消费。发送中断会终止整个池。
+    pub fn reply<T>(
+        &mut self,
+        prepare: impl FnOnce(&Batch, &[RequestEnvelope]) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let batch = self.sealed.as_mut().ok_or("空推理批")?;
+        if batch.replied {
+            return Err("重复神经回应".into());
+        }
+        let replies = prepare(&batch.layout, &self.rows)?;
+        batch.replied = true;
+        Ok(replies)
+    }
+
+    pub fn release(&mut self) -> Result<(), String> {
+        if self.sealed.as_ref().is_some_and(|batch| !batch.replied) {
+            return Err("未回应的神经请求不可释放".into());
+        }
+        self.sealed = None;
+        self.rows.clear();
+        Ok(())
+    }
+}
+
 #[repr(C)]
 pub(super) struct BatchRow {
     lane: u64,
@@ -168,11 +231,11 @@ pub unsafe extern "C" fn hc_pool_describe(
     count: usize,
 ) -> i32 {
     checked(unsafe { pool_ref(pool) }, 0, |pool| {
-        let held = pool.request_batch(slot)?.lock().unwrap();
+        let slot = pool.request_batch(slot)?.lock().unwrap();
+        let (batch, held) = slot.view()?;
         if held.len() != count {
             return Err("推理批量不符".into());
         }
-        let batch = Batch::describe(&held)?;
         span(out, 1)?;
         let dst = unsafe { output(roots, count)? };
         let (mut first, mut inner) = (0, batch.roots);
@@ -194,7 +257,7 @@ pub unsafe extern "C" fn hc_pool_describe(
             *i += 1;
         }
         unsafe {
-            out.write(batch);
+            out.write(*batch);
         }
         Ok(1)
     })
@@ -217,8 +280,8 @@ pub unsafe extern "C" fn hc_pool_pack(
     len: usize,
 ) -> i32 {
     checked(unsafe { pool_ref(pool) }, 0, |pool| {
-        let requests = pool.request_batch(slot)?.lock().unwrap();
-        let batch = Batch::describe(&requests)?;
+        let slot = pool.request_batch(slot)?.lock().unwrap();
+        let (batch, requests) = slot.view()?;
         let (n, m) = (batch.n, batch.m);
         if !matches!(len, 10 | 11) {
             return Err("拼批缓冲段数错误".into());
@@ -291,23 +354,25 @@ pub unsafe extern "C" fn hc_pool_pack(
 mod tests {
     use super::super::ffi::input;
     use super::*;
-    use crate::learning::{ffi::Host, pool::RequestEnvelope, search::Request};
+    use crate::learning::{ffi::Host, search::Request};
     use serde_json::json;
     use std::time::Instant;
+
     #[test]
     fn encode_and_value_pack_into_identical_rows_in_the_explicit_slot() {
         let pool = Pool::new(json!({"workers":1})).unwrap();
         let mut host = Host::new(713).unwrap();
         let (_, bundle) = host.encode_typed(0).unwrap();
+        let mut slot = pool.requests[1].lock().unwrap();
+        let rows = slot.vacant().unwrap();
         for id in 0..2 {
-            pool.requests[1].lock().unwrap().push(RequestEnvelope {
+            rows.push(RequestEnvelope {
                 id,
                 lane: 0,
                 game_id: 0,
                 step: 0,
                 model: 7,
                 at: Instant::now(),
-                replied: false,
                 relations: relations(&bundle),
                 request: Request {
                     context: id,
@@ -316,9 +381,11 @@ mod tests {
                 },
             });
         }
-        let desc = Batch::describe(&pool.requests[1].lock().unwrap()).unwrap();
+        slot.seal().unwrap();
+        let (desc, _) = slot.view().unwrap();
         let (n, m) = (desc.n, desc.m);
         assert_eq!((desc.roots, desc.boundaries), (1, 1));
+        drop(slot);
         assert!(!valid_ids(&[32, 1, 0]) && !valid_ids(&[0, -1, 0]));
         let strides = [
             n * 128,
@@ -382,6 +449,6 @@ mod tests {
             },
             0
         );
-        assert!(pool.requests[1].lock().unwrap().iter().all(|r| !r.replied));
+        assert!(pool.requests[1].lock().unwrap().release().is_err());
     }
 }

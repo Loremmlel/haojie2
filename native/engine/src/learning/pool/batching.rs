@@ -9,7 +9,7 @@ const FAIR_WAIT: Duration = Duration::from_millis(200);
 const SMALL_BOARD: usize = 48;
 const MIN_SMALL: usize = 8;
 const MIN_LARGE: usize = 5;
-// 与训练端 SMALL_FROZEN_BATCH 一致。更大的冻结批借主图，不覆盖小批槽。
+// 与训练端 SMALL_FROZEN_BATCH 一致。大小批共用冻结图槽，仅小批出队设置复用提示。
 const SMALL_FROZEN_BATCH: usize = 3;
 
 #[derive(Clone, Default, serde::Serialize)]

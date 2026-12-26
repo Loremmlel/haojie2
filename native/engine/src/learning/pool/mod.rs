@@ -12,6 +12,7 @@ use crate::learning::{
     timing::{self, Phase},
 };
 use lane::{Advanced, Lane};
+use packing::RequestSlot;
 use records::{Record, RecordBatch};
 use serde_json::{Value, json};
 use std::{
@@ -136,7 +137,6 @@ struct RequestEnvelope {
     request: Request,
     relations: packing::Relations,
     at: Instant,
-    replied: bool,
 }
 #[derive(Clone, Copy, PartialEq)]
 enum Take {
@@ -422,7 +422,6 @@ fn worker(
                             relations: packing::relations(&request.bundle),
                             request,
                             at: Instant::now(),
-                            replied: false,
                         }
                     };
                     let first = envelope(0, request);
@@ -467,7 +466,7 @@ pub struct Pool {
     shared: Arc<Shared>,
     senders: Vec<mpsc::Sender<Control>>,
     threads: Vec<JoinHandle<()>>,
-    requests: [Mutex<Vec<RequestEnvelope>>; 2],
+    requests: [Mutex<RequestSlot>; 2],
     records: Mutex<RecordBatch>,
     response: Mutex<Vec<u8>>,
 }
@@ -514,7 +513,7 @@ impl Pool {
         })
     }
 
-    fn request_batch(&self, slot: usize) -> Result<&Mutex<Vec<RequestEnvelope>>, String> {
+    fn request_batch(&self, slot: usize) -> Result<&Mutex<RequestSlot>, String> {
         self.requests
             .get(slot)
             .ok_or_else(|| "神经批次槽号越界".into())
@@ -696,13 +695,11 @@ impl Pool {
         mode: Take,
     ) -> Result<usize, String> {
         let locking = (self.config.profile_every > 0).then(Instant::now);
-        let mut held = self.request_batch(slot)?.lock().unwrap();
+        let mut slot = self.request_batch(slot)?.lock().unwrap();
         if maximum == 0 {
             return Err("神经批量必须为正".into());
         }
-        if !held.is_empty() {
-            return Err("前一请求批次尚未释放".into());
-        }
+        let held = slot.vacant()?;
         let wait = if mode == Take::Wait { wait_ms } else { 0 };
         let published = published.unwrap_or(0);
         let deadline = Instant::now() + Duration::from_millis(wait);
@@ -728,18 +725,20 @@ impl Pool {
             let (selected, batch_deadline) = queues.select(&plan, now, deadline);
             if flush || selected.is_some() || queues.wake_requests || now >= deadline {
                 if let Some((version, n)) = selected {
-                    queues.take_group(&plan, version, maximum.min(n), &mut held);
+                    queues.take_group(&plan, version, maximum.min(n), held);
                 }
                 let count = held.len();
                 let wait_ns = if self.config.profile_every > 0 {
                     let wake = queues.wake_requests;
-                    queues.batching.record(&plan, &held, now, available, wake)
+                    queues.batching.record(&plan, held, now, available, wake)
                 } else {
                     held.iter()
                         .map(|r| now.duration_since(r.at).as_nanos() as u64)
                         .sum()
                 };
                 queues.wake_requests = false;
+                drop(queues);
+                slot.seal()?;
                 self.shared
                     .requests_taken
                     .fetch_add(count as u64, Ordering::Relaxed);
@@ -852,7 +851,40 @@ mod wave_tests {
                 bundle,
             },
             at,
-            replied: false,
+        }
+    }
+
+    #[test]
+    fn request_slot_binds_layout_until_the_whole_reply_is_released() {
+        let mut slot = RequestSlot::default();
+        slot.seal().unwrap();
+        assert!(slot.view().is_err());
+        slot.release().unwrap();
+        for version in [17, 3] {
+            let rows = slot.vacant().unwrap();
+            for id in 0..2 {
+                rows.push(queued(id, version, Instant::now()));
+            }
+            slot.seal().unwrap();
+            let (layout, rows) = slot.view().unwrap();
+            assert_eq!((layout.version, layout.roots, rows.len()), (version, 2, 2));
+            let address = std::ptr::from_ref(layout);
+            assert!(slot.vacant().is_err());
+            assert!(slot.release().is_err());
+            assert!(slot.reply::<()>(|_, _| Err("无效矩阵".into())).is_err());
+            assert!(slot.release().is_err());
+            slot.reply(|layout, rows| {
+                assert_eq!(address, std::ptr::from_ref(layout));
+                assert_eq!((rows[0].id, rows[1].id), (0, 1));
+                Ok(())
+            })
+            .unwrap();
+            assert!(slot.seal().is_err());
+            assert!(slot.reply::<()>(|_, _| unreachable!()).is_err());
+            assert_eq!(slot.view().unwrap().0.version, version);
+            assert!(slot.vacant().is_err());
+            slot.release().unwrap();
+            assert!(slot.view().is_err());
         }
     }
 
@@ -905,6 +937,9 @@ mod wave_tests {
             pool.requests[0]
                 .lock()
                 .unwrap()
+                .view()
+                .unwrap()
+                .1
                 .iter()
                 .map(|r| (r.id, r.model))
                 .collect::<Vec<_>>(),
