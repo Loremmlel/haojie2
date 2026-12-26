@@ -35,6 +35,8 @@
 
 所有游戏变化通过引擎命令边界。`applyCommand(state, command)` 成功时返回新局面；非法命令保留原状态、手牌、资源及正式随机数。内部连续采样共用同一个规则内核和提交边界。UI 只暂存未选完的目标、落点、路径和材料，完整命令仍由引擎校验。
 
+[动作定义](../src/engine/commands/action-plans.ts)给出有序命令模板、选点流程和反应的放弃权限。网页直接绑定局面与展示信息，[生成器](../scripts/native/engine/action-plans.ts)在构建规则包时为 Rust 生成静态表。棋子当前能力、几何、队首反应是否强制以及执行后的连锁效果仍由规则查询和结算判断。客户端与 AI 可以据此提出命令，裁判独立检验合法性。
+
 全局 `ply`、各方 `turns`、单位 `offset` 和实际 `deployedAt` 分开。完整操作、连续攻击、冲撞步数、武器额外攻击各有预算，不能混用。`pending` 保存需要玩家决策的反应，支持在连锁中暂停、保存与恢复。
 
 占位查询统一处理叠放和 2×2 棋子；单体目标、区域作用和覆盖格遵循各自规则。图鉴、属性和规则描述来自同一个 catalog；状态词条来自 `engine/library/keywords.ts`。来源优先级和具体规则见[维护约束](maintenance/ENGINEERING-CONSTRAINTS.md)及[规则手册](RULES.md)。

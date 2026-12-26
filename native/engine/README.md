@@ -16,6 +16,8 @@ crate 输出 `haojie-engine` 可信开发验证程序及 `haojie_native` 动态�
 
 需要 rustup 和平台链接器，Rust 版本和组件由根目录的 [rust-toolchain.toml](../../rust-toolchain.toml) 指定。Windows/Linux 使用同一实现。
 
+[动作定义](../../src/engine/commands/action-plans.ts)与图鉴一起生成原生规则包。修改后在仓库根运行 `node --import tsx scripts/native/engine/rules-package.ts`，将 `data/action-plans.rs` 与其他变化的规则包文件一并提交。Rust 编译时直接引用静态表，发布库和自对弈无 Node 运行时依赖。
+
 ```sh
 npm run native:rules:check
 npm run native:test

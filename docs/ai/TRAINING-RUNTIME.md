@@ -4,6 +4,8 @@
 
 Rust 工作线程各自拥有棋局、模拟 PCG64 与搜索树。默认 8×8 局，神经请求可挂起并让出线程。Python 设备执行器独占学习网络、FP32 主权重、AdamW 与冻结推理网络。协调线程管理内存回放、训练额度、归档和保存。独立评测通过同一设备队列提交工作。
 
+[FrozenVersions](../../training/haojie/runtime/versions.py) 管理当前发布、已绑定根、待恢复根与设备槽。临时版本若仍有持有者，换槽前先保留 CPU 快照。只有发布与运行中的根占用发布限额，排队根也须能在检查点中找到权重。归档与评测取得同一发布版的只读 CPU 权重，评测在轮次内另编号。协调器负责写盘并原子替换，设备确认归档后才加入历史池。写盘失败时该版本仍按临时版本处理。
+
 Rust 把实体与附属记录直接写入各自的连续缓冲，收齐实体后再统一缩放引用。普通学习样本和内部比较共用不可变的局面、候选和监督目标。原生记录批持有这些数组直到 Python 确认接收，空记录也保留列数。见[关系编码](../../native/engine/src/learning/encoding/relations.rs)、[记录交接](../../native/engine/src/learning/pool/records.rs)和[前缀监督](../../native/engine/src/learning/search/supervision.rs)。
 
 ## 搜索与随机数
