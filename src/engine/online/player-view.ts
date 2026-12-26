@@ -178,11 +178,10 @@ export function visibleShrineDraft(d: ShrineDraft, viewer: Player): ShrineDraft 
   };
 }
 
-/** 服务端投影禁止直接展开 GameState 或 Session；公开手牌仍保持公开。 */
-export function getPlayerView(s: GameState, viewer: Player): PlayerView {
+/** AI 与联机共用完整的逐层白名单。只有展示层可再附加公开战报和事件。 */
+export function publicPosition(s: GameState, viewer: Player): Omit<GamePosition, 'log' | 'events'> {
   ensure(viewer === 1 || viewer === 2, '玩家视图需要有效席位。');
-  const hiddenDraft = !!s.shrineDraft && !s.shrineDraft.revealed;
-  const state: GamePosition = {
+  return {
     version: s.version,
     serial: s.serial,
     ply: s.ply,
@@ -232,6 +231,13 @@ export function getPlayerView(s: GameState, viewer: Player): PlayerView {
       : {}),
     ...(s.shrineDraft ? { shrineDraft: visibleShrineDraft(s.shrineDraft, viewer) } : {}),
     ...(s.winner ? { winner: s.winner } : {}),
+  };
+}
+
+export function getPlayerView(s: GameState, viewer: Player): PlayerView {
+  const hiddenDraft = !!s.shrineDraft && !s.shrineDraft.revealed;
+  const state: GamePosition = {
+    ...publicPosition(s, viewer),
     // 暗选阶段刻意限制展示文案的来源，防止未来新增调试消息
     // 或事件快照通过其他渠道意外泄露选择。
     log: hiddenDraft

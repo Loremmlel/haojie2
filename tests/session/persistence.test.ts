@@ -148,8 +148,11 @@ test('旧版、损坏数值/图字段及增量记录篡改均被原子拒绝', (
   assert.throws(() => parseSession('{oops'));
   for (const change of [
     (s: any) => (s.present.units[0].hp = -1),
+    (s: any) => (s.present.units[0].kind = [9]),
+    (s: any) => (s.present.units[0].kind = '9'),
     (s: any) => (s.present.units[0].offset = 1),
     (s: any) => (s.present.units[0].size = 9),
+    (s: any) => (s.present.summonSlots = -1),
     (s: any) => (s.present.hazards = [{ axis: 'row', line: 200 }]),
     (s: any) => (s.present.events = [null]),
     (s: any) => (s.present.units[0].equipment = ['missing']),
@@ -194,14 +197,28 @@ test('运行时游标保留重做分支并校验后续命令，导出档始终�
   const first = dispatch(start, { type: 'summon' });
   const end = dispatch(dispatch(first, { type: 'summon' }), { type: 'begin' });
   const back = undo(undo(end));
+  back.future[0] = { ...back.future[0], rng: 1234 };
   const restored = parseSession(JSON.stringify(back));
   assert.deepEqual(restored.present, first.present);
   assert.deepEqual(redo(redo(restored)).present, end.present);
 
   const forged = { ...sessionSave(end), cursor: 1, present: first.present };
   assert.throws(() => parseSession(JSON.stringify(forged)), /当前局面不一致/);
+  // 游标后的第二步结构合法，但在召唤阶段不能移动，必须在导入时发现。
+  back.record!.commands[2] = { type: 'move', x: 1, y: 1, unitId: 'missing' };
+  assert.throws(() => parseSession(JSON.stringify(back)), /先完成回合开始的召唤/);
   back.record!.commands[2] = { type: 'move', x: -1 };
   assert.throws(() => parseSession(JSON.stringify(back)), /命令参数/);
+});
+
+test('会话只接收可重新导入的命令，省略未设置的可选参数', () => {
+  const session = createSession(createGame(7));
+  const before = serializeSession(session);
+  assert.throws(() => dispatch(session, JSON.parse('{"type":"summon","unknown":7}')), /unknown/);
+  assert.equal(serializeSession(session), before);
+  const next = dispatch(session, { type: 'summon', ultimate: undefined });
+  assert.deepEqual(sessionSave(next).commands, [{ type: 'summon' }]);
+  assert.deepEqual(parseSession(serializeSession(next)).present, next.present);
 });
 
 test('完整79步路线跨越60步缓存，紧凑存档重放、续玩和CLI共用结果', () => {
@@ -302,6 +319,14 @@ test('人机悔棋整段回退，超过60步的AI响应及旧人机档锚点均�
     },
   );
   const { record: _, humanAnchorCursor: __, ...legacy } = played;
+  // 旧档中的锚点尚在缓存时，短回应也须越过新命令起点，并保留原有重做快照。
+  const old = parseSession(JSON.stringify({ ...legacy, humanAnchorCursor: 9999 }));
+  assert.equal(old.humanAnchorCursor, undefined);
+  const resumed = dispatch(dispatch(old, { type: 'summon' }), { type: 'summon' });
+  const oldBack = rewindMatch(resumed);
+  assert.deepEqual(oldBack.present, legacyState);
+  assert.equal(oldBack.record, undefined);
+  assert.deepEqual(rewindMatch(oldBack, true).present, resumed.present);
   let legacySession = parseSession(JSON.stringify(legacy));
   for (let i = 0; i < 70; i++) legacySession = dispatch(legacySession, { type: 'summon' });
   const legacyBack = rewindMatch(legacySession);
@@ -309,6 +334,41 @@ test('人机悔棋整段回退，超过60步的AI响应及旧人机档锚点均�
   assert.deepEqual(parseSession(serializeSession(legacyBack)).present, legacyState);
   assert.equal(sessionSave(legacyBack).commands.length, 0);
   assert.deepEqual(rewindMatch(legacyBack, true).present, legacySession.present);
+});
+
+test('人类执后时可一次撤回与重做完整 AI 先手，未知旧历史不补命令', () => {
+  const start = createSession(createGame(7), { mode: 'ai', human: 2, difficulty: 'easy' });
+  const opening = dispatch(dispatch(start, { type: 'summon' }), { type: 'summon' });
+  const back = rewindMatch(opening);
+  assert.equal(back.record?.cursor, 0);
+  assert.deepEqual(back.present, start.present);
+  assert.deepEqual(rewindMatch(back, true).present, opening.present);
+});
+
+test('回合外巨大化是独立的人类决策点，导入、整段悔棋与重做均保留边界', () => {
+  const s = fixture();
+  const source = add(s, 'u7', 1, 2, 3);
+  const target = add(s, 1, 2, 5, 7);
+  const start = createSession(s, { mode: 'ai', human: 1, difficulty: 'easy' });
+  let before = dispatch(start, { type: 'end' });
+  before = dispatch(dispatch(before, { type: 'summon' }), { type: 'summon' });
+  const after = dispatch(before, {
+    type: 'skill',
+    unitId: source.id,
+    targetId: target.id,
+    x: 4,
+    y: 6,
+  });
+  const end = dispatch(after, { type: 'begin' });
+  for (const session of [end, parseSession(serializeSession(end))]) {
+    const interrupt = rewindMatch(session);
+    assert.deepEqual(interrupt.present, before.present);
+    const first = rewindMatch(interrupt);
+    assert.deepEqual(first.present, start.present);
+    const revisit = rewindMatch(first, true);
+    assert.deepEqual(revisit.present, before.present);
+    assert.deepEqual(rewindMatch(revisit, true).present, end.present);
+  }
 });
 
 test('旧v2无限号令迁移、haojie.session.v2 本地存储、损坏保护、配额降级与AI设置往返', () => {

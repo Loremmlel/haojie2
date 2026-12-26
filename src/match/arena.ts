@@ -1,5 +1,6 @@
 /** 无界面的命令入口，不使用 readline、DOM 或计时器；CLI 与测试运行真实对局引擎。 */
-import { createGame, createSession, dispatch, parseSession } from '../engine';
+import { actorCommandError, createGame, createSession, dispatch, parseSession } from '../engine';
+import { commandOwner } from '../engine/session/recording';
 import type { Command, GameState, Session } from '../engine';
 import { decisionOwner, fingerprint, observe } from '../ai/observation';
 import { decide } from '../ai/planning/search';
@@ -23,8 +24,8 @@ export class Arena {
   session: Session;
   private budget = emptyBudget();
   private cache: PlanStep[] = [];
-  constructor(session: Session) {
-    this.session = parseSession(JSON.stringify(session));
+  constructor(session: Session | string) {
+    this.session = parseSession(typeof session === 'string' ? session : JSON.stringify(session));
   }
   static create(seed: number, match: MatchSettings) {
     return new Arena(createSession(createGame(seed, match.rules), match));
@@ -33,20 +34,20 @@ export class Arena {
     return ownsComputerDecision(this.session);
   }
   play(command: Command, actor: 'human' | 'ai' = 'human', decision?: Decision): ArenaEntry {
-    if (actor === 'human' && !humanCommandAllowed(this.session, command))
-      throw new Error('当前是AI的决策；使用 go 或 step。');
-    if (actor === 'ai' && !this.computerTurn) throw new Error('当前决策属于人类，AI不能代选。');
     const before = this.session.present;
+    if (actor === 'human' && !humanCommandAllowed(this.session, command))
+      throw new Error(this.computerTurn ? '当前是AI的决策；使用 go 或 step。' : '不能替AI操作。');
+    if (actor === 'ai') {
+      if (!this.computerTurn) throw new Error('当前决策属于人类，AI不能代选。');
+      const error = actorCommandError(before, decisionOwner(before), command);
+      if (error) throw new Error(error);
+    }
     const next = dispatch(this.session, command);
     this.session = next;
     if (actor === 'human') this.cache = [];
     return {
       actor,
-      owner:
-        command.type === 'skill' &&
-        (command.ability ?? before.units.find((u) => u.id === command.unitId)?.kind) === 'u7'
-          ? before.units.find((u) => u.id === command.unitId)!.owner
-          : decisionOwner(before),
+      owner: commandOwner(before, command),
       ply: before.ply,
       command,
       before: fingerprint(before),

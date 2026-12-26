@@ -1,5 +1,6 @@
-import { redo, undo } from '../engine/session/history';
-import { HISTORY_LIMIT, restoreRecord } from '../engine/session/recording';
+import { redo, rewindRecord, undo } from '../engine/session/history';
+import { commandOwner, HISTORY_LIMIT } from '../engine/session/recording';
+import { actorCommandError } from '../engine/online/authority';
 import type { Session } from '../engine/session/history';
 import type { Command, GameState } from '../engine/types';
 import { LOCAL_MATCH } from './settings';
@@ -8,14 +9,14 @@ export const ownsComputerDecision = (s: Session) =>
   matchSettings(s).mode === 'ai' &&
   !s.present.winner &&
   (s.present.pending[0]?.owner ?? s.present.active) !== matchSettings(s).human;
-const humanNode = (s: GameState, human: number) =>
-  (s.pending[0]?.owner ?? s.active) === human && !s.winner;
+const humanNode = (s: GameState, human: number, next?: Command) =>
+  commandOwner(s, next) === human && !s.winner;
 /** 撤销整段电脑回应并回到最近的人类决策点，不只撤销 AI 最后一发原子命中。 */
 export function rewindMatch(s: Session, forward = false): Session {
   if (matchSettings(s).mode === 'local') return forward ? redo(s) : undo(s);
   const human = matchSettings(s).human;
   if (!forward && s.record && s.humanAnchorCursor !== undefined)
-    return restoreRecord({ ...s.record, cursor: s.humanAnchorCursor }, s.match);
+    return rewindRecord(s, s.humanAnchorCursor);
   if (!forward && s.humanAnchor && !s.past.some((state) => humanNode(state, human))) {
     return {
       ...s,
@@ -28,8 +29,17 @@ export function rewindMatch(s: Session, forward = false): Session {
       future: [...s.past, s.present].slice(-HISTORY_LIMIT),
     };
   }
+  if (!forward && s.record && s.record.cursor > 0) {
+    // 尚未有过人类命令，整段 AI 先手可直接退回起点；旧档还能继续撤销已知快照。
+    s = rewindRecord(s, 0);
+    if (!s.past.length) return s;
+  }
   let next = forward ? redo(s) : undo(s);
-  while (next !== s && !humanNode(next.present, human) && !next.present.winner) {
+  while (
+    next !== s &&
+    !next.present.winner &&
+    !humanNode(next.present, human, next.record?.commands[next.record.cursor])
+  ) {
     const after = forward ? redo(next) : undo(next);
     if (after === next) break;
     next = after;
@@ -45,18 +55,10 @@ export function rewindMatch(s: Session, forward = false): Session {
   };
 }
 
-/** 只有人类自己的免费巨大化能打断 AI 回合；引擎仍验证费用和目标。 */
+/** 人机局按本地顺序暗选，其他权限与联机共用，含反应、地标和回合外巨大化。 */
 export function humanCommandAllowed(s: Session, c: Command): boolean {
   const match = matchSettings(s);
   if (match.mode === 'local') return true;
-  const u = s.present.units.find((u) => u.id === c.unitId);
-  if (c.unitId && u?.owner !== match.human) return false;
-  if (!ownsComputerDecision(s)) return true;
-  return (
-    !s.present.pending.length &&
-    c.type === 'skill' &&
-    !!u &&
-    u.owner === match.human &&
-    (c.ability ?? u.kind) === 'u7'
-  );
+  if (s.present.phase === 'shrine-draft' && s.present.active !== match.human) return false;
+  return actorCommandError(s.present, match.human, c) === null;
 }

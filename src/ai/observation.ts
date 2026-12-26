@@ -1,13 +1,13 @@
 import { structuredKey } from './simulation/structured-key';
-import { visibleShrineDraft } from '../engine/online/player-view';
+import { publicPosition, visibleShrineDraft } from '../engine/online/player-view';
 import { deploymentRows } from '../engine/core/geometry';
 import type { GameState, Player } from '../engine/types';
 import type { Observation } from './types';
 
 export const decisionOwner = (s: Pick<GameState, 'pending' | 'active'>): Player =>
   s.pending[0]?.owner ?? s.active;
-function fields(s: GameState, viewer: Player = decisionOwner(s)): Observation {
-  // 明确使用白名单：未来在 GameState 添加秘密字段，也不能自动向 AI 暴露。
+// 只供原版录像指纹和搜索内部键读取，保持历史属性顺序，不跨观察边界传递引用。
+function keyFields(s: GameState): Observation {
   return {
     version: s.version,
     serial: s.serial,
@@ -38,14 +38,14 @@ function fields(s: GameState, viewer: Player = decisionOwner(s)): Observation {
     ...(s.clockFrames ? { clockFrames: s.clockFrames } : {}),
     ...(s.shrineDraft
       ? {
-          shrineDraft: visibleShrineDraft(s.shrineDraft, viewer),
+          shrineDraft: visibleShrineDraft(s.shrineDraft, decisionOwner(s)),
         }
       : {}),
     ...(s.winner ? { winner: s.winner } : {}),
   };
 }
 export function observe(s: GameState, viewer: Player = decisionOwner(s)): Observation {
-  return structuredClone(fields(s, viewer));
+  return publicPosition(s, viewer);
 }
 export function imagined(o: Observation): GameState {
   return { ...structuredClone(o), seed: 1, rng: 1, events: [], log: [] };
@@ -57,14 +57,14 @@ function hash(text: string): number {
 }
 /** 历史录像和 Arena 使用的原版指纹。 */
 export function fingerprint(s: GameState | Observation): string {
-  const text = JSON.stringify('rng' in s ? fields(s) : s);
+  const text = JSON.stringify('rng' in s ? keyFields(s) : s);
   return `${hash(text).toString(36)}:${text.length}`;
 }
 export function planKey(s: GameState | Observation): string {
-  return structuredKey('events' in s ? fields(s) : s);
+  return structuredKey('events' in s ? keyFields(s) : s);
 }
 export function positionKey(s: GameState): string {
-  const o = fields(s);
+  const o = keyFields(s);
   // 事件标识影响 serial，但不影响规则；保留对象 ID 及反应、死亡记录的关联。
   return structuredKey({ ...o, serial: 0 });
 }

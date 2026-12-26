@@ -1,14 +1,14 @@
 import { RULESET_ID } from '../catalog';
 import { applyCommand, createGame } from '../commands/game';
 import { ensure } from '../core/state';
-import { parseCommand } from '../online/authority';
-import type { Command, GameState } from '../types';
+import { allPieces } from '../core/traits';
+import type { Command, GameState, Player } from '../types';
 import type { MatchSettings } from '../../match/settings';
-import { createSession, validState, type Session } from './history';
+import type { Session } from './history';
 
 export const HISTORY_LIMIT = 60;
 export const SAVE_SIZE_LIMIT = 24_000_000;
-const COMMAND_LIMIT = 100_000;
+export const COMMAND_LIMIT = 100_000;
 
 export interface CommandRecord {
   ruleset: string;
@@ -42,13 +42,23 @@ function stateText(value: unknown): string {
   );
 }
 
+export function sameRecordedState(a: GameState, b: GameState): boolean {
+  return stateText(a) === stateText(b);
+}
+
+/** 命令归属只用于已通过规则的历史或下一条重做，不代替执行前的席位校验。 */
+export function commandOwner(s: GameState, c?: Command): Player {
+  if (c?.type === 'choose-shrine' && c.player) return c.player;
+  if (c?.type === 'skill') return allPieces(s).find((u) => u.id === c.unitId)?.owner ?? s.active;
+  return s.pending[0]?.owner ?? s.active;
+}
+
 export function startRecord(initial: GameState): CommandRecord {
   return {
     ruleset: RULESET_ID,
-    origin:
-      stateText(initial) === stateText(createGame(initial.seed, initial.mode))
-        ? 'opening'
-        : 'position',
+    origin: sameRecordedState(initial, createGame(initial.seed, initial.mode))
+      ? 'opening'
+      : 'position',
     initial: structuredClone(initial),
     commands: [],
     cursor: 0,
@@ -65,7 +75,7 @@ export function restoreRecord(record: CommandRecord, match?: MatchSettings): Ses
   let humanAnchor: GameState | undefined;
   let humanAnchorCursor: number | undefined;
   for (let i = 0; i < record.cursor; i++) {
-    if (match?.mode === 'ai' && (present.pending[0]?.owner ?? present.active) === match.human) {
+    if (match?.mode === 'ai' && commandOwner(present, record.commands[i]) === match.human) {
       humanAnchor = present;
       humanAnchorCursor = i;
     }
@@ -73,7 +83,8 @@ export function restoreRecord(record: CommandRecord, match?: MatchSettings): Ses
     present = applyCommand(present, record.commands[i]);
   }
   return {
-    ...createSession(present, match),
+    format: 'haojie-session-v2',
+    ...(match ? { match: { ...match } } : {}),
     present,
     past,
     future:
@@ -105,38 +116,4 @@ export function serializeSession(session: Session): string {
   const text = JSON.stringify(save);
   ensure(text.length <= SAVE_SIZE_LIMIT, '存档超过24MB，无法导出为当前存档格式。');
   return text;
-}
-
-/**
- * 不可信存档在替换会话之前完成结构、命令、规则版本及完整终态校验。
- * 旧规则记录不能静默套用新规则；恢复续玩缓存与校验使用同一次顺序重放。
- */
-export function parseRecordedSave(value: RecordedSave | Session): Session {
-  const record = value.format === 'haojie-record-v1' ? value : value.record;
-  ensure(record, '存档命令游标损坏。');
-  const { ruleset, origin, initial, commands } = record;
-  ensure(ruleset === RULESET_ID, '存档规则版本与当前游戏不匹配，请使用对应版本打开。');
-  ensure(origin === 'opening' || origin === 'position', '存档记录起点无效。');
-  ensure(validState(initial) && validState(value.present), '存档局面损坏。');
-  ensure(Array.isArray(commands) && commands.length <= COMMAND_LIMIT, '存档命令记录无效或过长。');
-  // 只有运行时会话有重做分支。导出文件必须重放到底，不能接受额外的游标字段。
-  const cursor = value.format === 'haojie-record-v1' ? commands.length : value.record!.cursor;
-  ensure(
-    Number.isSafeInteger(cursor) && cursor >= 0 && cursor <= commands.length,
-    '存档命令游标损坏。',
-  );
-  if (origin === 'opening')
-    ensure(
-      stateText(initial) === stateText(createGame(initial.seed, initial.mode)),
-      '存档开局与种子不一致。',
-    );
-  const session = restoreRecord(
-    { ruleset, origin, initial, commands: commands.map(parseCommand), cursor },
-    value.match,
-  );
-  ensure(
-    stateText(session.present) === stateText(value.present),
-    '存档命令记录与当前局面不一致，文件可能损坏。',
-  );
-  return session;
 }

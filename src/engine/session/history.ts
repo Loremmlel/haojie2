@@ -1,7 +1,9 @@
 import { validMatch, type MatchSettings } from '../../match/settings';
-import { applyCommand } from '../commands/game';
+import { applyCommand, createGame } from '../commands/game';
 import { normalizeHornStorage } from './migrations';
-import { definition, SHRINE_POOL } from '../catalog';
+import { definition, RULESET_ID, SHRINE_POOL } from '../catalog';
+import { ensure } from '../core/state';
+import { parseCommand } from '../online/authority';
 import { canDeployKind, hasTrait, isLandmark } from '../core/traits';
 import { landmarkSquare } from '../setup/shrines';
 import { cells, inside, key, basePoint, equal, deploymentRows } from '../core/geometry';
@@ -9,10 +11,13 @@ import type { Command, GameState, Player, Unit, Landmark } from '../types';
 import {
   startRecord,
   restoreRecord,
-  parseRecordedSave,
+  commandOwner,
+  sameRecordedState,
+  COMMAND_LIMIT,
   HISTORY_LIMIT,
   SAVE_SIZE_LIMIT,
   type CommandRecord,
+  type RecordedSave,
 } from './recording';
 /** 运行时会话含悔棋缓存；持久化请使用 serializeSession，不能直接序列化缓存。 */
 export interface Session {
@@ -35,30 +40,63 @@ export const createSession = (present: GameState, match?: MatchSettings): Sessio
   past: [],
   future: [],
 });
-/** 先成功执行规则，再记录旧局面并清空重做；异常不会留下半份历史。 */
-export function dispatch(s: Session, c: Command): Session {
-  const present = applyCommand(s.present, c);
-  const record = s.record ?? startRecord(s.present);
+/** 新操作和重做都以实际执行者为准，包括人类在 AI 回合内插入的免费技能。 */
+function advance(
+  s: Session,
+  present: GameState,
+  record: CommandRecord,
+  future: GameState[],
+): Session {
+  const index = record.cursor - 1;
   return {
     ...s,
     present,
-    ...(s.match?.mode === 'ai' &&
-    (s.present.pending[0]?.owner ?? s.present.active) === s.match.human
-      ? { humanAnchor: s.present, humanAnchorCursor: record.cursor }
+    ...(s.match?.mode === 'ai' && commandOwner(s.present, record.commands[index]) === s.match.human
+      ? { humanAnchor: s.present, humanAnchorCursor: index }
       : {}),
     past: [...s.past, s.present].slice(-HISTORY_LIMIT),
-    future: [],
-    record: {
+    future,
+    record,
+  };
+}
+/** 入录前先按导入协议校验并复制命令。可选参数为 undefined 时与 JSON 一样省略。 */
+export function dispatch(s: Session, c: Command): Session {
+  const command = parseCommand(
+    Object.fromEntries(Object.entries(c).filter(([, v]) => v !== undefined)),
+  );
+  const present = applyCommand(s.present, command);
+  const record = s.record ?? startRecord(s.present);
+  return advance(
+    s,
+    present,
+    {
       ...record,
-      commands: [...record.commands.slice(0, record.cursor), structuredClone(c)],
+      commands: [...record.commands.slice(0, record.cursor), command],
       cursor: record.cursor + 1,
     },
-  };
+    [],
+  );
+}
+/** 旧 v2 从中途起录，命令只能重建起点之后的历史；缓存内的更早快照仍可撤销。 */
+export function rewindRecord(s: Session, cursor: number): Session {
+  const record = s.record!;
+  const next = restoreRecord({ ...record, cursor }, s.match);
+  const prefix = s.past.length - record.cursor;
+  if (prefix > 0) {
+    next.past.unshift(...s.past.slice(0, prefix));
+    // 越过起点后会脱离命令路线，须保留可用的重做快照。
+    next.future = [...s.past.slice(prefix + cursor + 1), s.present, ...s.future].slice(
+      0,
+      HISTORY_LIMIT,
+    );
+  }
+  if (s.humanAnchor && s.humanAnchorCursor === undefined) next.humanAnchor = s.humanAnchor;
+  return next;
 }
 export function undo(s: Session): Session {
   if (!s.past.length) return s;
   if (s.record && s.record.cursor > 0 && s.match?.mode === 'ai')
-    return restoreRecord({ ...s.record, cursor: s.record.cursor - 1 }, s.match);
+    return rewindRecord(s, s.record.cursor - 1);
   return {
     ...s,
     present: s.past.at(-1)!,
@@ -74,18 +112,16 @@ export function undo(s: Session): Session {
 export function redo(s: Session): Session {
   if (!s.future.length) return s;
   if (s.record && s.record.cursor < s.record.commands.length) {
-    const next = dispatch(s, s.record.commands[s.record.cursor]);
+    // 撤销和导入已保留下一步的权威结果；沿原路线前进无需反复复制整段命令。
+    const present = s.future[0];
     const record = { ...s.record, cursor: s.record.cursor + 1 };
-    return {
-      ...next,
-      record,
-      future:
-        s.future.length > 1
-          ? s.future.slice(1)
-          : record.cursor < record.commands.length
-            ? [applyCommand(next.present, record.commands[record.cursor])]
-            : [],
-    };
+    const future =
+      s.future.length > 1
+        ? s.future.slice(1)
+        : record.cursor < record.commands.length
+          ? [applyCommand(present, record.commands[record.cursor])]
+          : [];
+    return advance(s, present, record, future);
   }
   return {
     ...s,
@@ -107,7 +143,7 @@ const list = (v: unknown, max = 2000): v is any[] => Array.isArray(v) && v.lengt
 const validKind = (k: unknown, unit = false) => {
   try {
     const d = definition(k as Unit['kind']);
-    return !unit || canDeployKind(d.id);
+    return d.id === k && (!unit || canDeployKind(d.id));
   } catch {
     return false;
   }
@@ -463,6 +499,8 @@ export function validState(s: unknown): s is GameState {
     !list(s.pending, 2000)
   )
     return false;
+  // -1 表示回合末等待反应。无反应又未终局时所有命令都会被永久阻塞。
+  if (s.summonSlots === -1 && !s.pending.length && !s.winner) return false;
   const ids = new Set<string>(),
     occupied = new Map<string, Unit[]>();
   for (const raw of s.units) {
@@ -601,6 +639,38 @@ export function validState(s: unknown): s is GameState {
         (list(e.path, 200) && e.path.every((p: any) => object(p) && inside({ x: p.x, y: p.y })))),
   );
 }
+/** 只在导入时校验整条路线，游标以后的局面依次丢弃，不信任外部重做缓存。 */
+function parseRecordedSave(value: RecordedSave | Session): Session {
+  const record = value.format === 'haojie-record-v1' ? value : value.record;
+  ensure(record, '存档命令游标损坏。');
+  const { ruleset, origin, initial, commands } = record;
+  ensure(ruleset === RULESET_ID, '存档规则版本与当前游戏不匹配，请使用对应版本打开。');
+  ensure(origin === 'opening' || origin === 'position', '存档记录起点无效。');
+  ensure(validState(initial) && validState(value.present), '存档局面损坏。');
+  ensure(Array.isArray(commands) && commands.length <= COMMAND_LIMIT, '存档命令记录无效或过长。');
+  // 只有运行时会话有重做分支。导出文件必须重放到底，不能用附加游标缩短校验范围。
+  const cursor = value.format === 'haojie-record-v1' ? commands.length : value.record!.cursor;
+  ensure(
+    Number.isSafeInteger(cursor) && cursor >= 0 && cursor <= commands.length,
+    '存档命令游标损坏。',
+  );
+  if (origin === 'opening')
+    ensure(
+      sameRecordedState(initial, createGame(initial.seed, initial.mode)),
+      '存档开局与种子不一致。',
+    );
+  const route = commands.map(parseCommand);
+  const session = restoreRecord({ ruleset, origin, initial, commands: route, cursor }, value.match);
+  ensure(
+    sameRecordedState(session.present, value.present),
+    '存档命令记录与当前局面不一致，文件可能损坏。',
+  );
+  // restoreRecord 已重建到当前位置并执行了紧邻游标的一步，剩余分支只需顺序校验一次。
+  let next = session.future[0];
+  for (let i = cursor + 1; i < route.length; i++) next = applyCommand(next, route[i]);
+  return session;
+}
+
 /**
  * 解析外部存档并验证现在、过去、未来及人类决策锚点，最后应用已确认兼容修正。
  * 格式或任一快照不合法时抛出中文错误；调用方应保留现有会话和原始存档。
@@ -620,7 +690,7 @@ export function parseSession(text: string): Session {
   if (object(value) && value.format === 'haojie-record-v1') {
     if (value.match !== undefined && !validMatch(value.match))
       throw new Error('存档对局设置损坏。');
-    return parseRecordedSave(value as unknown as import('./recording').RecordedSave);
+    return parseRecordedSave(value as unknown as RecordedSave);
   }
   if (
     !object(value) ||
@@ -635,5 +705,7 @@ export function parseSession(text: string): Session {
   )
     throw new Error('存档结构不兼容或数据损坏，当前棋局未被替换。');
   if (value.record !== undefined) return parseRecordedSave(value as Session);
+  // 旧档无命令路线，残留游标不能作为下一条新路线的人类决策点。
+  delete value.humanAnchorCursor;
   return normalizeHornStorage(value as Session);
 }

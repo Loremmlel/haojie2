@@ -3,11 +3,12 @@ import { gunzipSync } from 'node:zlib';
 import { createInterface } from 'node:readline';
 import { stdin, stdout } from 'node:process';
 import { existsSync, readFileSync, writeFileSync, renameSync, mkdirSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { dirname, relative } from 'node:path';
 import { Arena } from '../../src/match/arena';
 import type { ArenaEntry } from '../../src/match/arena';
-import { parseSession, serializeSession } from '../../src/engine';
+import { serializeSession } from '../../src/engine';
 import { candidateGroups } from '../../src/ai/planning/candidates';
+import { imagined, observe } from '../../src/ai/observation';
 import { commandError } from '../../src/engine/commands/game';
 import type { Command } from '../../src/engine/types';
 import { validMatch } from '../../src/match/settings';
@@ -50,8 +51,15 @@ const source = flag(
   'load',
   args.includes('--new') ? undefined : existsSync(save) ? save : undefined,
 );
-let arena = source
-  ? new Arena(parseSession(readFileSync(source, 'utf8')))
+const temporary = save + '.tmp';
+if (
+  !relative(save, record) ||
+  !relative(temporary, record) ||
+  (source && (!relative(source, record) || !relative(source, temporary)))
+)
+  throw new Error('存档、回放与临时写入路径不能重叠。');
+const arena = source
+  ? new Arena(readFileSync(source, 'utf8'))
   : Arena.create(integer('seed', 20260907, 1, 4294967295), match);
 const mode = flag('mode', flag('ms') ? 'timed' : undefined);
 if (mode !== undefined && mode !== 'work' && mode !== 'timed')
@@ -64,8 +72,8 @@ const limits: Partial<import('../../src/ai/types').SearchLimits> = {
 };
 function persist() {
   mkdirSync(dirname(save), { recursive: true });
-  writeFileSync(save + '.tmp', serializeSession(arena.session));
-  renameSync(save + '.tmp', save);
+  writeFileSync(temporary, serializeSession(arena.session));
+  renameSync(temporary, save);
 }
 function log(entry: ArenaEntry) {
   appendEntry(record, entry);
@@ -173,7 +181,9 @@ function run(line: string): boolean {
     const id = line.split(/\s+/)[1],
       s = arena.session.present;
     let n = 0;
-    for (const g of candidateGroups(s, arena.session.match?.difficulty ?? 'hard'))
+    // 生成候选只用公开观察，最终显示前由本地规则复核实际合法性。
+    const position = imagined(observe(s));
+    for (const g of candidateGroups(position, arena.session.match?.difficulty ?? 'hard'))
       for (const c of g.commands)
         if ((!id || id === c.unitId || id === c.cardId) && !commandError(s, c)) {
           console.log(describe(s, c), JSON.stringify(c));
@@ -205,7 +215,8 @@ function run(line: string): boolean {
 }
 {
   startRecord();
-  persist();
+  // 读取原路径时保持源文件不变，尤其不能仅因查看就把旧 v2 的悔棋历史转存丢失。
+  if (!source || relative(source, save)) persist();
   const single = flag('command');
   if (single) run(single);
   else {

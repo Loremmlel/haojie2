@@ -2,6 +2,7 @@ import { RULESET_ID } from '../../../src/engine/catalog';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { applyCommand, parseSession, createSession, sessionSave } from '../../../src/engine';
+import { sameRecordedState } from '../../../src/engine/session/recording';
 import type { Session } from '../../../src/engine';
 import type { ArenaEntry } from '../../../src/match/arena';
 import { fingerprint } from '../../../src/ai/observation';
@@ -21,6 +22,9 @@ export function replayTranscript(text: string) {
       return { state: session.present, commands: session.record!.cursor };
     }
   }
+  return replayLines(text);
+}
+function replayLines(text: string) {
   const rows = text
     .trim()
     .split('\n')
@@ -39,9 +43,15 @@ export function replayTranscript(text: string) {
 export function prepareTranscript(path: string, session: Session, replace: boolean) {
   mkdirSync(dirname(path), { recursive: true });
   if (!replace && existsSync(path)) {
-    const last = replayTranscript(readFileSync(path, 'utf8'));
-    if (fingerprint(last.state) !== fingerprint(session.present))
+    // 只有 JSONL 可继续追加；公开指纹不包含随机状态和未揭示的对手选择。
+    const text = readFileSync(path, 'utf8');
+    const last = replayLines(text);
+    if (
+      fingerprint(last.state) !== fingerprint(session.present) ||
+      !sameRecordedState(last.state, session.present)
+    )
       throw new Error('存档与回放末尾不一致；请指定新的 --record 路径，未覆盖旧记录。');
+    if (!text.endsWith('\n')) appendFileSync(path, '\n');
     return;
   }
   writeFileSync(

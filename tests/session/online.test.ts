@@ -166,6 +166,7 @@ test('unrevealed Jade parity stays private through observation, public logs and 
 test('nested unit, reaction, clock, effect and event snapshots are explicitly projected and detached', () => {
   const s = fixture(),
     u = add(s, 1, 1, 4, 5);
+  Object.assign(s.turns, { seed: 42 });
   Object.assign(u, { secret: 'not public', rng: 77 });
   u.effects.push(
     Object.assign(
@@ -189,6 +190,12 @@ test('nested unit, reaction, clock, effect and event snapshots are explicitly pr
   const before = JSON.stringify(s);
   const view = wire(getPlayerView(s, 2));
   assertNoPrivate(view);
+  const observation = observe(s, 2);
+  assertNoPrivate(observation);
+  const { events: _events, log: _log, ...publicState } = view.state;
+  assert.deepEqual(wire(observation), publicState);
+  observation.pending[0].source.effects[0].amount = 0;
+  observation.clockFrames![1].current!.units[0].hp = 0;
   assert.equal(view.state.units[0].effects[0].amount, 5);
   assert.equal(view.state.clockFrames![1].current!.units[0].id, u.id);
   view.state.units[0].hp = 1;
