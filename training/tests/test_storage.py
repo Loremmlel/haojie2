@@ -505,6 +505,20 @@ class StorageTests(unittest.TestCase):
             self.assertEqual(restored, expected)
             self.assertEqual(Trainer(tmp, {"games": 4}, resume=True).config, expected)
 
+    def test_earliest_v9_checkpoint_predates_the_search_cost_window(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = tiny_trainer_config()
+            original = Trainer(tmp, cfg)
+            payload = original.checkpoint_snapshot({}, tiny_snapshot())
+            for key in ("training_version", "search_version", "search_costs", "replay_rng",
+                        "value_monitor", "default_save_seconds", "default_inference_model_limit"):
+                del payload[key]
+            with patch.object(torch, "load", return_value=payload):
+                restored = Trainer(tmp, cfg, resume=True)
+            self.assertFalse(restored.search_costs)
+            self.assertEqual(restored.rng.bit_generator.state, payload["rng"])
+            self.assertEqual(restored.replay_rng.bit_generator.state, original.replay_rng.bit_generator.state)
+
     def test_invalid_snapshot_keeps_last_checkpoint(self):
         with tempfile.TemporaryDirectory() as tmp:
             trainer = Trainer(tmp, tiny_trainer_config())

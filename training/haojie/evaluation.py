@@ -51,7 +51,8 @@ def average_recent_weights(directory, output, count=4):
     saved = torch.load(
         directory / "checkpoint.pt", map_location="cpu", weights_only=False
     )
-    current = checkpoint_weights(saved)
+    # 平均的是各冻结对手的实际参数。早期 v9 没有的局部策略头按冻结语义补零。
+    current = checkpoint_weights(saved, frozen=True)
     if type(count) is not int or count < 1:
         raise ValueError("平均份数须为正整数")
     latest = saved["stats"]["updates"]
@@ -65,7 +66,7 @@ def average_recent_weights(directory, output, count=4):
     def snapshots():
         for version in versions:
             weights = current if version == latest else read_weights(
-                directory / "models" / f"model-{version:08d}.pt"
+                directory / "models" / f"model-{version:08d}.pt", frozen=True
             )
             if weights.keys() != current.keys():
                 raise ValueError("所选历史版本的模型结构不同")

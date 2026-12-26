@@ -97,7 +97,9 @@ class Trainer:
             self.warmup_active = saved["warmup_active"]
             self.stats.update(saved["stats"])
             self.stats.pop("learning", None)
-            self.search_costs.extend(saved["search_costs"])
+            # 最早的 v9 还没有按命令保存搜索开销。只为该格式从空窗口重新累计。
+            if previous_search != "v9" or "search_costs" in saved:
+                self.search_costs.extend(saved["search_costs"])
             self.pool = Opponents(saved["pool"])
             self.endgames = saved["endgames"]
             self.course_starts = saved["course_starts"]

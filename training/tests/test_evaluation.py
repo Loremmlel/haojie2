@@ -39,7 +39,7 @@ from training.haojie.runtime.evaluation import (
     read_evaluation,
 )
 from training.haojie.runtime.storage import atomic_json
-from training.tests.helpers import tiny_config
+from training.tests.helpers import legacy_inputs, tiny_config
 
 
 class EvaluationTests(unittest.TestCase):
@@ -449,6 +449,29 @@ class EvaluationTests(unittest.TestCase):
                     load(path, "cpu")
                 with self.assertRaisesRegex(ValueError, "v9"):
                     read_weights(path)
+
+    def test_average_migrates_both_checkpoint_and_archives_as_frozen_models(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "models").mkdir()
+            current = Network(tiny_config()).state_dict()
+            old = legacy_inputs(current)
+            # 老模型没有局部策略头。混合时它对每个新增参数的贡献都应为零。
+            for name in current:
+                if name.startswith("local_policy."):
+                    current[name].fill_(.25)
+            for i, (archive, latest) in enumerate(((old, current), (current, old))):
+                torch.save(archive, root / "models" / "model-00000001.pt")
+                torch.save(dict(format="haojie-selfplay-training-v9", stats={"updates": 2},
+                                pool=[dict(version=1)], model=latest), root / "checkpoint.pt")
+                out = root / f"mean-{i}.pt"
+                before = torch.get_rng_state()
+                self.assertEqual(average_recent_weights(root, out, 2), [1, 2])
+                self.assertTrue(torch.equal(before, torch.get_rng_state()))
+                mean = torch.load(out, weights_only=True)
+                for name, value in mean.items():
+                    if name.startswith("local_policy."):
+                        self.assertTrue(torch.equal(value, torch.full_like(value, .125)), name)
 
     def check_average(self):
         network = Network
