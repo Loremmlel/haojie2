@@ -17,11 +17,9 @@ LOADING, TRAINING, SAVING, FINISHING = range(1, 5)
 
 
 @contextmanager
-def training_writer(directory, *, clear_stop=False):
+def writer_lock(path):
     """进程退出时操作系统释放锁。保留锁文件，避免两个写者锁住不同的文件。"""
-    root = Path(directory)
-    root.mkdir(parents=True, exist_ok=True)
-    with (root / ".training.lock").open("a+b") as lock:
+    with path.open("a+b") as lock:
         try:
             if sys.platform == "win32":
                 import msvcrt
@@ -33,7 +31,15 @@ def training_writer(directory, *, clear_stop=False):
 
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except (PermissionError, BlockingIOError) as error:
-            raise RuntimeError(f"训练目录已被其他进程占用：{root}") from error
+            raise RuntimeError(f"目录已被其他写者占用：{path.parent}") from error
+        yield
+
+
+@contextmanager
+def training_writer(directory, *, clear_stop=False):
+    root = Path(directory)
+    root.mkdir(parents=True, exist_ok=True)
+    with writer_lock(root / ".training.lock"):
         if clear_stop:
             (root / "STOP").unlink(missing_ok=True)
         yield

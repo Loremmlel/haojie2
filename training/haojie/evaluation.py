@@ -16,6 +16,7 @@ from .profiling import Profile
 from .runtime.compute import Inference
 from .runtime.config import CHECKPOINT_FORMAT, SEARCH_VERSION, Config
 from .runtime.evaluation import SCHEDULED_OPPONENTS, read_evaluation, round_status
+from .runtime.memory_guard import writer_lock
 from .runtime.storage import atomic_json, replace_saved_file
 
 
@@ -422,12 +423,19 @@ def _review_move(record):
 
 def evaluate_round(directory, shared=None, publish=None):
     directory = Path(directory)
+    # 定时评测与手工补赛可能指向同一轮。先独占，再读取已完成集合和创建棋谱。
+    with writer_lock(directory / ".evaluation.lock"):
+        return _evaluate_round(directory, shared, publish)
+
+
+def _evaluate_round(directory, shared, publish):
     manifest = json.loads((directory / "round.json").read_text(encoding="utf-8"))
     history = manifest.get("kind") == "history"
     opponents = manifest["opponents"] if history else SCHEDULED_OPPONENTS
     status = round_status(directory, manifest, "running")
     temperature = manifest.get("value_temperature", Config.value_temperature)
     ledger = directory / "results.jsonl"
+    # 未开打的历史任务可沿用冻结权重。首条已提交结果决定补赛的搜索协议。
     if any(r.get("search_version") != SEARCH_VERSION or r.get("value_temperature") != temperature
            for r in status["results"]):
         if status["completed"] == status["total"]:

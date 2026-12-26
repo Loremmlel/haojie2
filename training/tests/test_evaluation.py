@@ -273,6 +273,31 @@ class EvaluationTests(unittest.TestCase):
             finally:
                 shared.close()
 
+    def test_round_owns_ledger_until_publish_and_empty_history_can_start(self):
+        with tempfile.TemporaryDirectory() as directory:
+            job = Path(directory) / "evaluations" / "round-test"
+            job.mkdir(parents=True)
+            manifest = dict(version=17, started_at=time.time(), seed=71, games=2,
+                            simulations=2, depth=2, max_commands=5, device="cpu")
+            shared = SharedRounds(Mock())
+            self.addCleanup(shared.close)
+            # 未开打的旧任务可用新搜索开始。写入第一行结果后不能再混用搜索版本。
+            atomic_json(job / "round.json", dict(manifest, search_version="v9.6"))
+
+            def while_running(*args, **kwargs):
+                # 另一补赛入口不能重算相同镜像局或改写当前进度。
+                before = (job / "status.json").read_bytes()
+                self.assertEqual(json.loads(before)["search_version"], SEARCH_VERSION)
+                shared.stopping.set()
+                with self.assertRaisesRegex(RuntimeError, "占用"):
+                    evaluate_round(job, shared)
+                self.assertEqual((job / "status.json").read_bytes(), before)
+                return []
+
+            with patch("training.haojie.evaluation.play_frozen_pairs", side_effect=while_running):
+                self.assertFalse(evaluate_round(job, shared))
+            self.assertFalse(evaluate_round(job, shared))
+
     def test_partial_v9_round_keeps_its_results_and_does_not_block_the_queue(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory) / "history-evaluations"
