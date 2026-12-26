@@ -484,6 +484,40 @@ class StorageTests(unittest.TestCase):
         replay.add(live)
         self.assertFalse(replay.terminals)
 
+    def test_opponent_window_continues_across_checkpoint_and_rotations(self):
+        def games(t, count):
+            return [(g["id"], g["seed"], g["opponent"], g.get("version"), g["learner"])
+                    for g in (t.game() for _ in range(count))]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = tiny_trainer_config(warmup=0, history_fraction=1, opponent_window=4)
+            original = Trainer(tmp, cfg)
+            for i in range(1, 25):
+                original.pool.add(i * 100, i)
+            games(original, 19)
+            payload = original.checkpoint_snapshot({}, tiny_snapshot())
+            self.assertEqual(payload["opponent_window"]["left"], 45)
+            expected = games(original, 128)
+            original.write_checkpoint(payload)
+            resumed = Trainer(tmp, {}, resume=True)
+            self.assertEqual(games(resumed, 128), expected)
+            self.assertEqual(resumed.rng.bit_generator.state, original.rng.bit_generator.state)
+            self.assertEqual(resumed.pool.window_state(), original.pool.window_state())
+
+            # 旧档与主动切换窗口都从原随机状态开始，不因加载本身额外消耗一次抽签。
+            for size in (0, 2):
+                changed = Trainer(tmp, {"opponent_window": size}, resume=True)
+                self.assertIsNone(changed.pool.window_state())
+                self.assertEqual(changed.rng.bit_generator.state, payload["rng"])
+            del payload["opponent_window"]
+            original.write_checkpoint(payload)
+            legacy = Trainer(tmp, {}, resume=True)
+            self.assertIsNone(legacy.pool.window_state())
+            self.assertEqual(legacy.rng.bit_generator.state, payload["rng"])
+            for versions, left in [([100, 100], 1), ([999], 3), ([100], 64)]:
+                with self.assertRaisesRegex(ValueError, "历史对手窗口"):
+                    legacy.pool.restore_window(dict(versions=versions, left=left), 4)
+
     def test_cli_resume_loads_once_and_only_overrides_current_options(self):
         from training.haojie.__main__ import main
 

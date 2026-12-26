@@ -2,6 +2,8 @@
 
 
 class Opponents:
+    ROTATION = 64
+
     def __init__(self, entries=None):
         self.entries = entries or []
         self._window = []
@@ -25,7 +27,24 @@ class Opponents:
             choices = self.entries[-8:]
         return choices[int(rng.integers(len(choices)))]["version"]
 
-    def choose_windowed(self, rng, window, *, rotate_games=64):
+    def window_state(self):
+        if not self._window_left:
+            return None
+        return dict(versions=self._window.copy(), left=self._window_left)
+
+    def restore_window(self, state, size):
+        # 抽签使用窗口内下标。重排或重抽都会改变后续对手，重抽还会推进建局随机流。
+        versions = state.get("versions") if isinstance(state, dict) else None
+        left = state.get("left") if isinstance(state, dict) else None
+        known = {entry["version"] for entry in self.entries}
+        if (not isinstance(versions, list) or not 0 < len(versions) <= size
+                or any(type(v) is not int or v not in known for v in versions)
+                or len(set(versions)) != len(versions)
+                or type(left) is not int or not 0 < left < self.ROTATION):
+            raise ValueError("历史对手窗口的版本或剩余次数无效")
+        self._window, self._window_left = versions.copy(), left
+
+    def choose_windowed(self, rng, window, *, rotate_games=ROTATION):
         """按窗口集中激活少数历史版本，降低高并发下历史推理版本碎片化。"""
         if not self.entries:
             return None

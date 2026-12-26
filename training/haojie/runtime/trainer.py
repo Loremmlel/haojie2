@@ -113,6 +113,10 @@ class Trainer:
             self.stats.pop("learning", None)
             self.search_costs.extend(saved["search_costs"])
             self.pool = Opponents(saved["pool"])
+            # 旧档缺少窗口时沿用原有首次抽取行为。显式调整窗口大小只影响此后新局。
+            if (config.opponent_window and config.opponent_window == saved_config.opponent_window
+                    and saved.get("opponent_window") is not None):
+                self.pool.restore_window(saved["opponent_window"], config.opponent_window)
             self.endgames = saved["endgames"]
             self.course_starts = saved["course_starts"]
             self.published, self.next_game = saved["published"], saved["next_game"]
@@ -426,6 +430,7 @@ class Trainer:
             rng=self.rng.bit_generator.state,
             replay_rng=self.replay_rng.bit_generator.state,
             pool=[entry.copy() for entry in self.pool.entries],
+            opponent_window=self.pool.window_state(),
             endgames=self.endgames.copy(),
             course_starts=self.course_starts.copy(),
             published=self.published,
