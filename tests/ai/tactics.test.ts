@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import position from '../fixtures/ai/end-turn-20260915.json';
+import { beforeDeploy, beforeEnd, endTurnPosition } from '../fixtures/ai/end-turn';
 import { add, card, fixture, round } from '../helpers';
 import {
   applyCommand,
@@ -17,11 +17,11 @@ import { allocateBudget, emptyBudget } from '../../src/ai/budget';
 import { evaluate, materialValue } from '../../src/ai/evaluation/evaluate';
 import { actionWindow, attackField, hitDistance } from '../../src/ai/evaluation/spatial';
 import { incoming, payloadOpportunity } from '../../src/ai/evaluation/threats';
-import { fingerprint, imagined, observe, planKey } from '../../src/ai/observation';
+import { fingerprint, observe, planKey } from '../../src/ai/observation';
 import { cachedDecision } from '../../src/ai/planning/plan-cache';
 import { decide } from '../../src/ai/planning/search';
 import { distribution } from '../../src/ai/simulation/simulate';
-import type { Decision, Difficulty, Observation } from '../../src/ai/types';
+import type { Decision, Difficulty } from '../../src/ai/types';
 
 const levels: Difficulty[] = ['easy', 'medium', 'hard'];
 const limits = { simulations: 900, milliseconds: 100000 };
@@ -31,15 +31,6 @@ const execute = (s: GameState, d: Decision) => {
   for (const step of d.plan) s = applyCommand(s, step.command);
   return s;
 };
-const beforeDeploy = () => imagined(position as Observation);
-const beforeEnd = () =>
-  applyCommand(beforeDeploy(), {
-    type: 'deploy',
-    cardId: 'c424',
-    charge: false,
-    x: 5,
-    y: 12,
-  });
 const arenaFor = (s: GameState, difficulty: Difficulty = 'hard') =>
   new Arena({
     ...createSession(s),
@@ -496,7 +487,7 @@ test('核心战术决策：集火、逃生/先奶、防策反截击、破盾连�
 
 test('结束前复核（2026-09-15 录像）：不缓存 END、同预算同边界比较、收割/治疗/蓄力、掩护与避亏', (t) => {
   const initial = beforeDeploy();
-  assert.equal(fingerprint(position as Observation), '151ngyz:14340');
+  assert.equal(fingerprint(endTurnPosition), '151ngyz:14340');
   const entries = finishTurn(arenaFor(initial));
   assert.ok(entries.some((e) => e.command.type === 'deploy'));
   assert.equal(entries.at(-1)!.command.type, 'end');
@@ -617,6 +608,6 @@ test('结束前复核（2026-09-15 录像）：不缓存 END、同预算同边�
   s.rng = 3321123;
   assert.deepEqual(decide(observe(s), 2, 'hard', { simulations: 40, trace: true }), result);
   assert.deepEqual(observation, observe(snap));
-  assert.equal('rng' in position, false);
-  assert.equal('seed' in position, false);
+  assert.equal('rng' in endTurnPosition, false);
+  assert.equal('seed' in endTurnPosition, false);
 });

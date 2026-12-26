@@ -9,19 +9,15 @@ import { createCommandInspector, type CommandInspection } from '../../engine/com
 import { actorCommandError } from '../../engine/commands/protocol';
 import { turnCommands } from '../../engine/commands/action-plans';
 import { allPieces, hasTrait } from '../../engine/core/traits';
-import { ensure, getStats } from '../../engine/core/state';
+import { getStats } from '../../engine/core/state';
 import { definition } from '../../engine/catalog';
 import { availableSyntheses } from '../../engine/setup/synthesis';
 import { canChooseSummon, commandSummonPool, selectableSummons } from '../../engine/setup/shrines';
 import type { Command, GamePosition, Player } from '../../engine/types';
 import type { Observation } from '../types';
+import { observationPosition as classicPosition } from '../observation';
 
-/** 仅接受策略观察；即使 JS 绕过 TS 类型也拒绝夹带正式随机状态/历史。查询不修改嵌套对象。 */
-export function classicPosition(observation: Observation): GamePosition {
-  for (const key of ['seed', 'rng', 'log', 'events', 'past', 'future', 'present'])
-    ensure(!Object.hasOwn(observation, key), `训练观察禁止携带 ${key}。`);
-  return { ...observation, log: [], events: [] };
-}
+export { classicPosition };
 
 /** 解码器只提交规范命令；预检停在随机边界，同一观察复用规则查询缓存。 */
 export function createClassicCommandInspector(

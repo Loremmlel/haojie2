@@ -1,7 +1,7 @@
 import { DIFFICULTIES } from './difficulty';
 import { decisionOwner } from './observation';
 import { getStats } from '../engine/core/state';
-import type { GameState } from '../engine/types';
+import type { GamePosition } from '../engine/types';
 import type { Difficulty, SearchLimits } from './types';
 export interface TurnBudget {
   ply: number;
@@ -12,7 +12,7 @@ export interface TurnBudget {
 export const emptyBudget = (): TurnBudget => ({ ply: -1, nodes: 0, ms: 0, commands: 0 });
 /** 浏览器调度和命令行对战共用预算分配；展示延迟不计入计算预算。 */
 export function allocateBudget(
-  s: GameState,
+  s: GamePosition,
   difficulty: Difficulty,
   spent: TurnBudget,
 ): SearchLimits {

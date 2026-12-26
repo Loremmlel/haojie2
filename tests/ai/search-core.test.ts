@@ -8,16 +8,28 @@ import {
   validState,
   type Kind,
 } from '../../src/engine';
-import { applyRuntimeCommand } from '../../src/engine/commands/game';
+import {
+  applyRuntimeCommand,
+  applySimulationCommand,
+  canAttemptCommand,
+  inspectCommand,
+} from '../../src/engine/commands/game';
 import { attackProfile } from '../../src/engine/core/attack-profile';
 import { basePoint } from '../../src/engine/core/geometry';
 import { asTarget } from '../../src/engine/core/state';
-import { importRuntimePosition } from '../../src/engine/runtime/position';
+import { importRuntimePosition, isRuntimePosition } from '../../src/engine/runtime/position';
 import { allocateBudget, emptyBudget } from '../../src/ai/budget';
 import { attackPressure, baseThreat, hitPackets, incoming } from '../../src/ai/evaluation/threats';
 import { siege } from '../../src/ai/evaluation/exchange';
 import { explainEvaluation } from '../../src/ai/evaluation/evaluate';
-import { decisionOwner, imagined, observe, planKey, positionKey } from '../../src/ai/observation';
+import {
+  decisionOwner,
+  fingerprint,
+  imagined,
+  observe,
+  planKey,
+  positionKey,
+} from '../../src/ai/observation';
 import { decide } from '../../src/ai/planning/search';
 import { advance, differentPlans, pairedValue, schedule } from '../../src/ai/planning/reply-tree';
 import { distribution } from '../../src/ai/simulation/simulate';
@@ -54,7 +66,20 @@ test('公开观察白名单剥离 RNG/seed/log 与未知字段，搜索不修改
   add(s, 9, 1, 5, 10);
   add(twin, 9, 1, 5, 10);
   assert.deepEqual(plan(s, 'easy'), plan(twin, 'easy'));
-  assert.equal(imagined(o).rng, 1);
+  // @ts-expect-error 完整状态与观察共享规则字段，类型和运行时都必须拒绝冒充观察。
+  assert.throws(() => decide(s, 1, 'easy'), /观察禁止携带/);
+  for (const key of ['seed', 'rng', 'log', 'events', 'present', 'past', 'future'])
+    assert.throws(() => imagined({ ...o, [key]: undefined }), /观察禁止携带/);
+  const initial = createGame(90, 'shrine');
+  const locked = applyCommand(initial, {
+    type: 'choose-shrine',
+    player: 2,
+    shrineKind: initial.shrineDraft!.offers[2][0],
+    parity: 'even',
+  });
+  const own = observe(locked, 2);
+  assert.deepEqual(imagined(own).shrineDraft, observe(locked, 1).shrineDraft);
+  assert.ok(own.shrineDraft!.choices[2]);
 
   const imm = fixture();
   add(imm, 1, 1, 3, 4);
@@ -62,6 +87,42 @@ test('公开观察白名单剥离 RNG/seed/log 与未知字段，搜索不修改
   const before = structuredClone(imm);
   plan(imm);
   assert.deepEqual(imm, before);
+});
+
+test('无私有随机状态的搜索根只接收显式概率带，成功和中断均隔离原观察与兄弟分支', () => {
+  const original = createGame(119),
+    o = observe(original),
+    root = imagined(o),
+    command = { type: 'summon' } as const;
+  assert.ok(isRuntimePosition(root));
+  assert.ok(!('seed' in root) && !('rng' in root));
+  assert.equal(fingerprint(root), fingerprint(o));
+  assert.equal(planKey(root), planKey(o));
+  assert.equal(inspectCommand(root, command).status, 'uncertain');
+  assert.ok(canAttemptCommand(root, command));
+  assert.throws(() => applySimulationCommand(original, command, () => 0), /禁止携带/);
+  // @ts-expect-error JS 省略概率带时也必须明确失败。
+  assert.throws(() => applySimulationCommand(root, command), /显式随机源/);
+  // @ts-expect-error 搜索结果不能用作正式结算输入。
+  assert.throws(() => applyCommand(root, command), /完整随机状态/);
+  const saved = structuredClone(root);
+  o.bases[1]--;
+  const first = applySimulationCommand(root, command, () => 0.25);
+  assert.deepEqual(observe(first), observe(applyCommand(original, command, () => 0.25)));
+  const sibling = structuredClone(first);
+  assert.throws(
+    () =>
+      applySimulationCommand(root, command, () => {
+        throw new Error('带耗尽');
+      }),
+    /带耗尽/,
+  );
+  const next = applySimulationCommand(root, command, () => 0.75);
+  assert.deepEqual(observe(next), observe(applyCommand(original, command, () => 0.75)));
+  assert.ok(!('seed' in next) && !('rng' in next));
+  assert.notDeepEqual(first.hands, next.hands);
+  assert.deepEqual(first, sibling);
+  assert.deepEqual(root, saved);
 });
 
 test('必定暴击不占用后续免疫的分支，正式掷骰与超限抽样仍保留原随机槽位', () => {
@@ -686,10 +747,18 @@ test('搜索快照键、结构化键向量与运行分支分布保持协议和�
 
   const original = createGame(19),
     saved = structuredClone(original),
-    runtime = importRuntimePosition(original);
+    runtime = importRuntimePosition(original),
+    root = imagined(observe(original));
   for (const limit of [2, 64]) {
     const expected = distribution(original, { type: 'summon' }, limit, 3);
     assert.ok(expected.outcomes.length > 0);
+    assert.deepEqual(distribution(root, { type: 'summon' }, limit, 3), {
+      ...expected,
+      outcomes: expected.outcomes.map(({ state: { seed, rng, ...state }, weight }) => ({
+        state,
+        weight,
+      })),
+    });
     assert.deepEqual(
       distribution(
         original,

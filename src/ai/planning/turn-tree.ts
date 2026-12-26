@@ -1,4 +1,4 @@
-import type { GameState, Player } from '../../engine/types';
+import type { GamePosition, Player } from '../../engine/types';
 import type { Outcome } from '../simulation/simulate';
 import type { PlanStep } from '../types';
 import { decisionOwner } from '../observation';
@@ -40,7 +40,7 @@ interface Choice {
 }
 
 /** 每名攻击者只取一次已模拟的最低伤害。合计可斩杀时优先验证，实际胜负仍逐分支回传。 */
-function directFinish(state: GameState, actions: Action[], side: Player) {
+function directFinish(state: GamePosition, actions: Action[], side: Player) {
   if (state.active !== side || state.pending.length) return;
   const enemy = side === 1 ? 2 : 1;
   const hp = state.bases[enemy];
@@ -72,14 +72,14 @@ function directFinish(state: GameState, actions: Action[], side: Player) {
 /** 保留已展开的分支，每次沿一条路径追算若干决策点，再向上回传期望值。 */
 export function* searchTurn(
   roots: Node[],
-  initial: GameState,
+  initial: GamePosition,
   side: Player,
   limits: {
     depth: number;
     stopped: () => boolean;
-    value: (state: GameState) => number;
-    key: (state: GameState) => string;
-    expand: (state: GameState, path: PlanStep[]) => Generator<void, Node[]>;
+    value: (state: GamePosition) => number;
+    key: (state: GamePosition) => string;
+    expand: (state: GamePosition, path: PlanStep[]) => Generator<void, Node[]>;
   },
 ) {
   const stats = { treeExpansions: 0, chanceExpansions: 0, opposingExpansions: 0 };
@@ -98,7 +98,7 @@ export function* searchTurn(
     }
   }
 
-  function make(state: GameState, nodes: Node[]): Choice {
+  function make(state: GamePosition, nodes: Node[]): Choice {
     const seen = new Set<string>();
     const actions: Action[] = [];
     for (const node of nodes) {

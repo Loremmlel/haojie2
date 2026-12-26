@@ -14,10 +14,8 @@ import {
 import { addEffect, addUnit } from '../../../src/engine/core/state';
 import { refreshDeployment } from '../../../src/engine/core/geometry';
 import { captureClockFrame, demolish, installEquipment } from '../../../src/engine/setup/shrines';
-import { imagined } from '../../../src/ai/observation';
-import type { Observation } from '../../../src/ai/types';
 import type { MatchSettings } from '../../../src/match/settings';
-import endTurnPosition from '../../fixtures/ai/end-turn-20260915.json';
+import { beforeEnd } from '../../fixtures/ai/end-turn';
 import { add, card, fixture, seedFor } from '../../helpers';
 
 export type ScenarioMap = Record<string, Session>;
@@ -322,14 +320,7 @@ export function aiScenarios(): ScenarioMap {
   put('pacing', paced, { mode: 'ai', human: 2, difficulty: 'medium' });
 
   // 按录像将 c424 部署到 (5,12)，从这个分支验证结束回合前的剩余攻击。
-  const afterDeploy = applyCommand(imagined(endTurnPosition as Observation), {
-    type: 'deploy',
-    cardId: 'c424',
-    charge: false,
-    x: 5,
-    y: 12,
-  });
-  put('end-turn-value', afterDeploy, { mode: 'ai', human: 1, difficulty: 'hard' });
+  put('end-turn-value', beforeEnd(), { mode: 'ai', human: 1, difficulty: 'hard' });
 
   const fusion = fixture();
   fusion.phase = 'synthesis';

@@ -3,14 +3,14 @@ import { classicPosition } from './options';
 import { imagined } from '../observation';
 import { distribution } from '../simulation/simulate';
 import { SUMMON_POOL } from '../../engine/catalog';
-import { applyCommand } from '../../engine/commands/game';
+import { applySimulationCommand } from '../../engine/commands/game';
 import { emptyFor, transitUnit } from '../../engine/commands/movement';
 import { hutSpawnPoints } from '../../engine/commands/reactions';
 import { neighbors, occupants, targets } from '../../engine/core/geometry';
 import { has, isRunner, piercing } from '../../engine/core/state';
 import { anyTrait, hasTrait } from '../../engine/core/traits';
 import type { Step } from './parameters';
-import type { Command, GameState } from '../../engine/types';
+import type { Command, GamePosition } from '../../engine/types';
 import type { Observation } from '../types';
 
 function canForceSpawn(o: Observation) {
@@ -91,13 +91,13 @@ function canBlockTransit(o: Observation, c: Command) {
   );
 }
 
-function exactLegal(s: GameState, c: Command, checkExit: boolean): boolean {
+function exactLegal(s: GamePosition, c: Command, checkExit: boolean): boolean {
   // 重铸到达抽牌池时两次献祭均已完成。牌面不影响合法性与落脚，只在预检时取代表值。
   const result =
     c.type === 'cast' && c.mode === 'double'
       ? distribution(s, c, 64, 0, 0, undefined, undefined, (state, cmd, roll) =>
-          applyCommand(state, cmd, (cuts) =>
-            cuts.length === SUMMON_POOL.length + 1 ? 0 : roll!(cuts),
+          applySimulationCommand(state, cmd, (cuts) =>
+            cuts.length === SUMMON_POOL.length + 1 ? 0 : roll(cuts),
           ),
         )
       : distribution(s, c, 64, 0);
@@ -108,7 +108,11 @@ function exactLegal(s: GameState, c: Command, checkExit: boolean): boolean {
   );
 }
 
-function hasExit(next: GameState): boolean {
+function deterministicReaction(): never {
+  throw new Error('冲撞途中的确定性反应请求了随机数。');
+}
+
+function hasExit(next: GamePosition): boolean {
   const runner = transitUnit(next);
   if (next.winner || !runner) return true;
   const r = next.pending[0];
@@ -117,10 +121,14 @@ function hasExit(next: GameState): boolean {
     // 王城有落点就必须召唤。每次扣费后都要重新读取棋盘和队列，最后十点可能腾出原格。
     const city = r.kind === 'hut-spawn' && hasTrait(r.source, 'citadel');
     const points = city ? hutSpawnPoints(next, r) : undefined;
-    if (!points?.length && hasExit(applyCommand(next, { type: 'react' }))) return true;
+    if (
+      !points?.length &&
+      hasExit(applySimulationCommand(next, { type: 'react' }, deterministicReaction))
+    )
+      return true;
     if (r.kind === 'hut-spawn')
       return (points ?? hutSpawnPoints(next, r)).some((at) =>
-        hasExit(applyCommand(next, { type: 'react', ...at })),
+        hasExit(applySimulationCommand(next, { type: 'react', ...at }, deterministicReaction)),
       );
     // 放弃后无路时，牵引、死亡射击或伤害转化仍可能解围。任一选项的所有随机结果都须安全。
     if (r.kind === 'hit-pull') return exactLegal(next, { type: 'react', mode: 'pull' }, true);
@@ -134,6 +142,9 @@ function hasExit(next: GameState): boolean {
 /** Rust 分层解码的同算法参考；各参数选择不改变实际局面。 */
 function decoder(observation: Observation) {
   const { actions, inspect, expand, needsDirection } = commandDomain(observation);
+  // 只有越过预检的精确模拟才需要独立运行根，同一观察的各次试走只读复用。
+  let simulation: GamePosition | undefined;
+  const simulationRoot = () => (simulation ??= imagined(observation));
   const steps = actions.map(
     (a) =>
       [
@@ -179,11 +190,11 @@ function decoder(observation: Observation) {
       if (reforge && !checkExit) {
         const first = observation.units.find((v) => v.id === c.sacrificeIds?.[0]);
         if (!first || first.silenced || !anyTrait(first, ['sage', 'u21'])) return true;
-        const s = imagined(observation);
+        const s = simulationRoot();
         if (!s.units.some((v) => v.owner === s.active && has(s, v, 'mark'))) return true;
       }
       if (!checkExit && !reforge && c.type !== 'move' && !checkHits) return true;
-      return exactLegal(imagined(observation), c, checkExit);
+      return exactLegal(simulationRoot(), c, checkExit);
     }
     return expand(c, actions[a], steps[a][offset], offset + 1 === steps[a].length).some(
       ([next, repeat]) => possible(a, next, nextOffset(a, offset, next, repeat), depth + 1),

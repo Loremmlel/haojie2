@@ -47,7 +47,7 @@ import {
   topTarget,
 } from '../../engine/core/geometry';
 import { allegiance, asTarget, getStats, isRunner, template } from '../../engine/core/state';
-import type { Command, GameState, Point, Target, Unit } from '../../engine/types';
+import type { Command, GamePosition, Point, Target, Unit } from '../../engine/types';
 import { DIFFICULTIES } from '../difficulty';
 import type { Difficulty } from '../types';
 import { placementValue, unitValue, materialValue } from '../evaluation/evaluate';
@@ -67,9 +67,9 @@ export interface CandidateGroup {
   keep: number;
   priority?: number;
 }
-const releaseCache = new WeakMap<GameState, Map<string, number>>();
+const releaseCache = new WeakMap<GamePosition, Map<string, number>>();
 /** 移走廉价掩护可能为已蓄力友方打开原本被阻挡的基地射线。 */
-function laneRelease(s: GameState, blocker: Unit): number {
+function laneRelease(s: GamePosition, blocker: Unit): number {
   let cache = releaseCache.get(s);
   if (!cache) {
     cache = new Map();
@@ -94,7 +94,7 @@ function laneRelease(s: GameState, blocker: Unit): number {
   cache.set(blocker.id, value);
   return value;
 }
-function targetRank(s: GameState, a: ActionSpec, c: Command, t: Target): number {
+function targetRank(s: GamePosition, a: ActionSpec, c: Command, t: Target): number {
   const owner = decisionOwner(s),
     friend = (t.unit ? allegiance(s, t.unit) : t.owner) === owner;
   const caster =
@@ -151,7 +151,7 @@ function targetRank(s: GameState, a: ActionSpec, c: Command, t: Target): number 
   return friend ? value : value + 30;
 }
 /** 为窄策略推演提供低成本排序，不能替代引擎校验。 */
-export function commandPriority(s: GameState, c: Command): number {
+export function commandPriority(s: GamePosition, c: Command): number {
   const u = allPieces(s).find((v) => v.id === c.unitId);
   const t = targets(s).find((v) => v.id === c.targetId);
   const owner = decisionOwner(s);
@@ -192,7 +192,7 @@ export function commandPriority(s: GameState, c: Command): number {
   if (c.type === 'cast' || c.type === 'equip') return 12;
   return 6;
 }
-function pointRank(s: GameState, a: ActionSpec, c: Command, p: Point, u?: Unit): number {
+function pointRank(s: GamePosition, a: ActionSpec, c: Command, p: Point, u?: Unit): number {
   if (
     c.type === 'move' ||
     c.type === 'deploy' ||
@@ -290,7 +290,7 @@ interface FinalFilter {
 }
 // 过滤器仅在最后的参数选择步骤下推，不能改变中间步骤的 partial 截断结果。
 function points(
-  s: GameState,
+  s: GamePosition,
   a: ActionSpec,
   c: Command,
   filter?: FinalFilter,
@@ -350,7 +350,7 @@ function points(
   return ranked.sort((a, b) => b.score - a.score).map((v) => v.p);
 }
 function choices(
-  s: GameState,
+  s: GamePosition,
   a: ActionSpec,
   c: Command,
   step: SelectionStep,
@@ -508,7 +508,7 @@ function choices(
     }, 0);
   return lines.sort((a, b) => lineValue(b) - lineValue(a));
 }
-function expand(s: GameState, a: ActionSpec, partial: number, filter?: FinalFilter): Command[] {
+function expand(s: GamePosition, a: ActionSpec, partial: number, filter?: FinalFilter): Command[] {
   let drafts = [a.command];
   for (let i = 0; i < a.steps.length; i++) {
     const last = i === a.steps.length - 1;
@@ -528,7 +528,7 @@ function expand(s: GameState, a: ActionSpec, partial: number, filter?: FinalFilt
 }
 /** 炎魔之心允许绕路。保留按不同次序命中多个目标的短路径，避免大量空格走法占满候选。 */
 function piercingLines(
-  s: GameState,
+  s: GamePosition,
   command: Command,
   family: string,
   keep: number,
@@ -584,7 +584,7 @@ function piercingLines(
 }
 /** 所有难度共用的候选分组，每条最终命令仍由引擎验证。分组保留准备技能和多个行动者，不只按即时伤害裁剪。 */
 export function* iterateCandidateGroups(
-  s: GameState,
+  s: GamePosition,
   difficulty: Difficulty,
   deferPointRanking = false,
 ): Generator<CandidateGroup> {
@@ -803,12 +803,12 @@ export function* iterateCandidateGroups(
   }
   yield { family: 'end', commands: [{ type: 'end' }], keep: 1 };
 }
-export function candidateGroups(s: GameState, difficulty: Difficulty): CandidateGroup[] {
+export function candidateGroups(s: GamePosition, difficulty: Difficulty): CandidateGroup[] {
   return [...iterateCandidateGroups(s, difficulty)];
 }
 
 /** 推进行权后的短续招，只枚举新开放行的合法部署，仍复用手牌模式与落点评分。 */
-export function deploymentCandidates(s: GameState, rows: number[]): Command[] {
+export function deploymentCandidates(s: GamePosition, rows: number[]): Command[] {
   return s.hands[s.active].flatMap((card) =>
     cardActions(s, card)
       .filter((a) => a.command.type === 'deploy')
@@ -821,7 +821,7 @@ export function deploymentCandidates(s: GameState, rows: number[]): Command[] {
 }
 
 /** 低成本战术续招：复用目标规则，不枚举全部移动。 */
-export function attackCandidates(s: GameState, id: string, targetId?: string): Command[] {
+export function attackCandidates(s: GamePosition, id: string, targetId?: string): Command[] {
   const unit = allPieces(s).find((u) => u.id === id);
   if (!unit || s.pending.length) return [];
   const action = unitActions(s, unit).find((a) => a.command.type === 'attack');

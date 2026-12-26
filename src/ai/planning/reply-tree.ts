@@ -1,4 +1,4 @@
-import type { Command, GameState } from '../../engine/types';
+import type { Command, GamePosition } from '../../engine/types';
 import type { Node } from './turn-tree';
 
 /** 每层将每个已有场景推进一整轮，再引入一对新场景。 */
@@ -9,14 +9,14 @@ export function* schedule(layers: number) {
 }
 
 export interface Trajectory {
-  state: GameState;
+  state: GamePosition;
   value: number;
   score: number;
 }
 
 /** 从己方再次取得行动权的位置比较，只加入更远一轮的增量。终局直接取胜负。 */
 export function advance(
-  state: GameState,
+  state: GamePosition,
   value: number,
   old: Trajectory | undefined,
   depth: number,

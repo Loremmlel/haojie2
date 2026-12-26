@@ -1,7 +1,7 @@
 /** 策略先验而非规则数值；暗选策略看不到对方已锁定选择。 */
 import { definition } from '../../engine/catalog';
 import { canChooseSummon, selectableSummons } from '../../engine/setup/shrines';
-import type { Command, GameState, Kind, Player } from '../../engine/types';
+import type { Command, GamePosition, Kind, Player } from '../../engine/types';
 import type { Decision } from '../types';
 import { planKey } from '../observation';
 export const auraValue: Partial<Record<Kind, number>> = {
@@ -35,7 +35,7 @@ export function shrinePrior(kind: Kind): number {
       Math.min(8, d.range) * 2
   );
 }
-export function draftDecision(s: GameState, side: Player): Decision {
+export function draftDecision(s: GamePosition, side: Player): Decision {
   const draft = s.shrineDraft;
   const kind =
     draft && !draft.committed[side]
@@ -63,7 +63,7 @@ export function draftDecision(s: GameState, side: Player): Decision {
   };
 }
 /** 枚举实际来源池，保留随机召唤选项及每回合次数限制。 */
-export function summonChoices(s: GameState, command: Command, ultimate: boolean): Command[] {
+export function summonChoices(s: GamePosition, command: Command, ultimate: boolean): Command[] {
   if (!canChooseSummon(s)) return [command];
   const score = (kind: Kind) => {
     const d = definition(kind);
@@ -81,7 +81,7 @@ export function summonChoices(s: GameState, command: Command, ultimate: boolean)
       .map((chosenKind) => ({ ...command, chosenKind })),
   ];
 }
-export function regularSummonCommands(s: GameState): Command[] {
+export function regularSummonCommands(s: GamePosition): Command[] {
   if (s.mode === 'shrine') return summonChoices(s, { type: 'summon', ultimate: true }, true);
   return [
     ...summonChoices(s, { type: 'summon', ultimate: false }, false),

@@ -9,9 +9,8 @@ import {
   type Trajectory,
 } from './reply-tree';
 import { basePoint, deploymentRows, distance, other } from '../../engine/core/geometry';
-import { applyRuntimeCommand } from '../../engine/commands/game';
-import { importRuntimePosition } from '../../engine/runtime/position';
-import type { Command, GameState, Player, Point } from '../../engine/types';
+import { applySimulationCommand } from '../../engine/commands/game';
+import type { Command, GamePosition, Player, Point } from '../../engine/types';
 import {
   iterateCandidateGroups,
   attackCandidates,
@@ -50,7 +49,7 @@ interface Context {
 // 候选之间共用随机场景以降低抽样噪声，绝不使用正式 PRNG。
 function scenarioKey(
   ctx: Context,
-  s: GameState,
+  s: GamePosition,
   command: import('../../engine/types').Command,
   sample: number,
 ): string {
@@ -74,7 +73,7 @@ const time = () => (typeof performance === 'undefined' ? Date.now() : performanc
 function stopped(ctx: Context): boolean {
   return ctx.count >= ctx.stopAt || time() >= ctx.deadline;
 }
-function value(ctx: Context, s: GameState): number {
+function value(ctx: Context, s: GamePosition): number {
   const position = ctx.keys.positionKey(s);
   const key = ctx.first ? ctx.first + position : position;
   let v = ctx.cache.get(key);
@@ -93,7 +92,7 @@ function expectation(ctx: Context, out: Outcome[]): number {
   return mean - risk * out.reduce((v, o, i) => v + o.weight * Math.max(0, mean - scores[i]), 0);
 }
 /** 多张手牌连放时，威胁图按每次落子更新。保留挡线选项，并提前考虑能活到行动的落点。 */
-function coverDeployment(s: GameState, commands: Command[], lean: boolean) {
+function coverDeployment(s: GamePosition, commands: Command[], lean: boolean) {
   const first = commands[0];
   if (first?.type !== 'deploy' || first.charge || commands.length < 2) return;
   const card = s.hands[s.active].find((c) => c.id === first.cardId);
@@ -152,7 +151,7 @@ function coverDeployment(s: GameState, commands: Command[], lean: boolean) {
 /** 每次 yield 都是取消与协作调度边界；Worker 和主线程回退运行相同代码。 */
 function* expand(
   ctx: Context,
-  s: GameState,
+  s: GamePosition,
   path: PlanStep[],
   level: Difficulty = ctx.difficulty,
   trial?: number,
@@ -297,7 +296,7 @@ function* expand(
 /** 避免即时部署的物质收益挤掉“先移动开行、再落子”。只接续确定且无反应的移动，共用原预算；完整结果仍接受危险与对手回应评估。 */
 function* deploymentContinuations(
   ctx: Context,
-  before: GameState,
+  before: GamePosition,
   roots: Node[],
 ): Generator<void, Node[]> {
   const added: Node[] = [];
@@ -444,10 +443,10 @@ function drawOutcome(outcomes: Outcome[], draw: number) {
 /** 在预算内合法推演完整回合；对手反应按对抗处理，不能假定合作。概率节点只能在观察到该次样本结果后调整策略。 */
 function* rollout(
   ctx: Context,
-  initial: GameState,
+  initial: GamePosition,
   owner: Player,
   scenario: number,
-): Generator<void, GameState> {
+): Generator<void, GamePosition> {
   let state = initial;
   for (let i = 0; i < 100 && !state.winner; i++) {
     if (stopped(ctx)) break;
@@ -470,7 +469,7 @@ function provenWin(node: Node, side: Player): boolean {
   return !node.sampled && node.outcomes.every((o) => o.state.winner === side);
 }
 /** 只比较已结算的回合结束局面；未决反应、未部署召唤和某条幸运分支都不算完整备选结果。 */
-function* atTurnEnd(ctx: Context, s: GameState, node: Node): Generator<void, Node | null> {
+function* atTurnEnd(ctx: Context, s: GamePosition, node: Node): Generator<void, Node | null> {
   if (node.sampled) return null;
   const outcomes: Outcome[] = [];
   for (const out of node.outcomes) {
@@ -517,7 +516,7 @@ function* atTurnEnd(ctx: Context, s: GameState, node: Node): Generator<void, Nod
 /** 结束前复查已探索的战术机会，不强迫移动。独立比较同一回合边界，不把分数混入对手回应表；只用有界精确分支，并共用原预算。 */
 function* reconsiderEnd(
   ctx: Context,
-  s: GameState,
+  s: GamePosition,
   nodes: Node[],
 ): Generator<void, { choices: Node[]; checks: number }> {
   const end = nodes.find((n) => n.path.length === 1 && n.path[0].command.type === 'end');
@@ -568,7 +567,7 @@ export function* search(
     cfg = DIFFICULTIES[difficulty],
     mode = limits.mode ?? (extreme ? 'timed' : 'work'),
     ms = Math.max(10, limits.milliseconds ?? cfg.decisionMs),
-    s = importRuntimePosition(imagined(observation)),
+    s = imagined(observation),
     replyRoots = extreme && s.units.length >= 18 ? 2 : cfg.replyRoots,
     replies = replyRoots > 0,
     max = Math.max(40, limits.simulations ?? cfg.nodes);
@@ -867,7 +866,7 @@ export function decide(
 /** 搜索内部的已结算快照复用原字符串键，外部模拟仍默认使用原始查询。 */
 function distribution(
   ctx: Context,
-  s: GameState,
+  s: GamePosition,
   c: Command,
   limit = 12,
   samples = 3,
@@ -882,6 +881,6 @@ function distribution(
     salt,
     sampleKey,
     ctx.keys.positionKey,
-    applyRuntimeCommand,
+    applySimulationCommand,
   );
 }

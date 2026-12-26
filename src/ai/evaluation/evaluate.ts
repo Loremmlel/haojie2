@@ -21,7 +21,7 @@ import {
   deploymentRows,
 } from '../../engine/core/geometry';
 import { allegiance, asTarget, passive, template } from '../../engine/core/state';
-import type { Card, GameState, Player, Point, Unit } from '../../engine/types';
+import type { Card, GamePosition, Player, Point, Unit } from '../../engine/types';
 import { actionWindow, hitDistance, occupantsAt, statsFor } from './spatial';
 import { offense, strategicPosition } from './exchange';
 import { baseThreat, incoming, markFollowUp, payloadOpportunity, readyAttack } from './threats';
@@ -65,7 +65,7 @@ const passives: Partial<Record<Unit['kind'], number>> = {
   archmage: 55,
 };
 /** 棋子的战略资产价值，与当前能否行动及战术可达性分别计算。 */
-export function materialValue(s: GameState, u: Unit): number {
+export function materialValue(s: GamePosition, u: Unit): number {
   const st = statsFor(s, u),
     ratio = Math.min(1, u.hp / u.maxHp);
   // 已储存的爆发伤害是一次性资源，不能当作永久输出重复计价；
@@ -140,7 +140,7 @@ export function materialValue(s: GameState, u: Unit): number {
   return Math.max(1, value);
 }
 export function unitValue(
-  s: GameState,
+  s: GamePosition,
   u: Unit,
   valueOf: (v: Unit) => number = (v) => materialValue(s, v),
 ): number {
@@ -151,7 +151,7 @@ export function unitValue(
     if (e.type === 'mark') value -= 5 * 0.9 * markFollowUp(s, asTarget(u), e.owner, e.until);
   return value;
 }
-function cardValue(s: GameState, c: Card, owner: Player): number {
+function cardValue(s: GamePosition, c: Card, owner: Player): number {
   const d = definition(c.kind);
   if (d.aura) return (auraValue[c.kind] ?? 50) * 0.75;
   if (d.tier === 'shrine' && d.weapon !== undefined) return shrinePrior(c.kind) * 0.6;
@@ -186,7 +186,7 @@ function headValue(heads: number): number {
 }
 /** 估算最早有效接敌、掩护和回应窗口中的暴露风险；未蓄力定炮不能直接计为100点威胁。 */
 export function placementValue(
-  s: GameState,
+  s: GamePosition,
   u: Unit,
   p: Point,
   nextFullTurn = false,
@@ -259,7 +259,7 @@ export function placementValue(
       : s.units.filter((v) => v.owner === u.owner && distance(v, p) <= 4).length * 4;
   return score;
 }
-function formation(s: GameState, side: Player): number {
+function formation(s: GamePosition, side: Player): number {
   const view = actionWindow(s, side, true),
     home = basePoint(side),
     foe = basePoint(other(side));
@@ -312,7 +312,11 @@ export interface EvaluationBreakdown {
   effects: number;
   total: number;
 }
-export function explainEvaluation(s: GameState, side: Player, first?: Player): EvaluationBreakdown {
+export function explainEvaluation(
+  s: GamePosition,
+  side: Player,
+  first?: Player,
+): EvaluationBreakdown {
   const result: EvaluationBreakdown = {
     bases: 0,
     resources: 0,
@@ -440,6 +444,6 @@ export function explainEvaluation(s: GameState, side: Player, first?: Player): E
     result.effects;
   return result;
 }
-export function evaluate(s: GameState, side: Player, first?: Player): number {
+export function evaluate(s: GamePosition, side: Player, first?: Player): number {
   return explainEvaluation(s, side, first).total;
 }

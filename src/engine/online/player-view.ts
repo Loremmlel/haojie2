@@ -195,7 +195,10 @@ export function visibleShrineDraft(d: ShrineDraft, viewer: Player): ShrineDraft 
 }
 
 /** AI 与联机共用完整的逐层白名单。只有展示层可再附加公开战报和事件。 */
-export function publicPosition(s: GameState, viewer: Player): Omit<GamePosition, 'log' | 'events'> {
+export function publicPosition(
+  s: Readonly<GamePosition>,
+  viewer: Player,
+): Omit<GamePosition, 'log' | 'events'> {
   ensure(viewer === 1 || viewer === 2, '玩家视图需要有效席位。');
   return {
     version: scalar(s.version),

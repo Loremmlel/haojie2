@@ -9,12 +9,12 @@ import {
 import { availableGuardians } from '../../engine/core/protection';
 import { allegiance, asTarget } from '../../engine/core/state';
 import { allPieces, hasTrait } from '../../engine/core/traits';
-import type { GameState, Player, Point, Target, Unit } from '../../engine/types';
+import type { GamePosition, Player, Point, Target, Unit } from '../../engine/types';
 import { actionWindow, statsFor } from './spatial';
 import { attackPressure, hitPackets, incoming, readyAttack } from './threats';
 
 /** 能留在基地旁持续开火的威胁更大。移动占用本次行动，只给下一轮的站位收益。 */
-export function siege(s: GameState, u: Unit, base: Target, direct: number) {
+export function siege(s: GamePosition, u: Unit, base: Target, direct: number) {
   const pressure = (at: Unit, damage: number) =>
     Math.min(50, damage) * (0.25 + Math.max(0, 1 - incoming(s, at) / at.hp));
   if (direct > 0) return { score: pressure(u, direct), at: u };
@@ -51,7 +51,7 @@ export function siege(s: GameState, u: Unit, base: Target, direct: number) {
 }
 
 /** 极难档更重视可以持续产生兵力、改判或滚动成长的随从，以及未消耗的保护。 */
-export function strategicPosition(s: GameState, u: Unit, asset: number): number {
+export function strategicPosition(s: GamePosition, u: Unit, asset: number): number {
   if (u.kind === 'wall') return -asset;
   const st = statsFor(s, u);
   const gap = Math.max(0, distance(u, basePoint(other(u.owner))) - st.range);
@@ -107,10 +107,10 @@ export function strategicPosition(s: GameState, u: Unit, asset: number): number 
 
 /** 在下一次行动窗口内按单位火力收益分配集火；每名攻击者只用一次，避免同一份火力重复吃子。 */
 export function offense(
-  s: GameState,
+  s: GamePosition,
   owner: Player,
   first: Player,
-  material: (s: GameState, u: Unit) => number,
+  material: (s: GamePosition, u: Unit) => number,
   exposed: Set<string>,
 ) {
   const view = actionWindow(s, owner, owner !== first),

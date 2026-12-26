@@ -2,7 +2,12 @@ import type { PayloadAnalysis } from './evaluation/threats';
 import type { Command, GamePosition, Player } from '../engine/types';
 export type Difficulty = 'easy' | 'medium' | 'hard' | 'extreme';
 /** 规划边界不接收真实种子、PRNG 状态、历史事件或日志。 */
-export type Observation = Omit<GamePosition, 'events' | 'log'>;
+export type Observation = Omit<GamePosition, 'events' | 'log'> & {
+  seed?: never;
+  rng?: never;
+  events?: never;
+  log?: never;
+};
 export interface SearchLimits {
   simulations: number;
   milliseconds: number;

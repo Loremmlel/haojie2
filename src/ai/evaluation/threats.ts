@@ -30,10 +30,10 @@ import {
   allegiance,
 } from '../../engine/core/state';
 import { availableGuardians, wardCovers } from '../../engine/core/protection';
-import type { AttackDirection, GameState, Player, Target, Unit } from '../../engine/types';
+import type { AttackDirection, GamePosition, Player, Target, Unit } from '../../engine/types';
 import { actionWindow, hitDistance, isFrontHit, statsFor } from './spatial';
 /** 伤害与效用估计，不能替代搜索节点中的精确 distribution() 概率分布。 */
-export function readyAttack(s: GameState, u: Unit): boolean {
+export function readyAttack(s: GamePosition, u: Unit): boolean {
   const st = statsFor(s, u);
   return (
     st.remaining > 0 &&
@@ -47,7 +47,7 @@ export function readyAttack(s: GameState, u: Unit): boolean {
   );
 }
 export function hitPackets(
-  s: GameState,
+  s: GamePosition,
   u: Unit,
   t: Target,
   direction?: AttackDirection,
@@ -74,7 +74,7 @@ export function hitPackets(
   return defendedPackets(s, u, t, packets, direction);
 }
 function defendedPackets(
-  s: GameState,
+  s: GamePosition,
   u: Unit,
   t: Target,
   packets: { damage: number; probability: number }[],
@@ -116,7 +116,7 @@ function defendedPackets(
     );
   return packets;
 }
-export function attackPressure(s: GameState, u: Unit, t: Target, ignoreId = ''): number {
+export function attackPressure(s: GamePosition, u: Unit, t: Target, ignoreId = ''): number {
   if (hasTrait(u, 'firelord')) {
     if (t.unit && has(s, t.unit, 'immune')) return 0;
     const view = t.unit ? { ...s, units: [...s.units.filter((v) => v.id !== t.id), t.unit] } : s;
@@ -177,7 +177,7 @@ export function attackPressure(s: GameState, u: Unit, t: Target, ignoreId = ''):
   }
   return amount;
 }
-export function incoming(s: GameState, target: Unit, nextFullTurn = false): number {
+export function incoming(s: GamePosition, target: Unit, nextFullTurn = false): number {
   const view = actionWindow(s, other(target.owner), nextFullTurn),
     t = asTarget(target);
   const original = s.units.find((u) => u.id === target.id);
@@ -187,7 +187,7 @@ export function incoming(s: GameState, target: Unit, nextFullTurn = false): numb
     if (v.owner !== target.owner && v.id !== target.id) total += attackPressure(view, v, t, ignore);
   return total;
 }
-export function baseThreat(s: GameState, defender: Player): number {
+export function baseThreat(s: GamePosition, defender: Player): number {
   const view = actionWindow(s, other(defender));
   const target = { id: `base-${defender}`, owner: defender, ...basePoint(defender) };
   return allPieces(view)
@@ -195,7 +195,12 @@ export function baseThreat(s: GameState, defender: Player): number {
     .reduce((v, u) => v + attackPressure(view, u, target), 0);
 }
 /** 标记必须在全局到期前，由另一名非投石机友方命中才能兑现。 */
-export function markFollowUp(s: GameState, target: Target, owner: Player, until: number): number {
+export function markFollowUp(
+  s: GamePosition,
+  target: Target,
+  owner: Player,
+  until: number,
+): number {
   const view = actionWindow(s, owner);
   if (view.ply >= until) return 0;
   let best = 0;
@@ -240,7 +245,7 @@ export interface PayloadAnalysis {
 }
 /** 向可选 CLI 跟踪公开同一机会计算，不读取未来随机结果。 */
 export function analyzePayload(
-  s: GameState,
+  s: GamePosition,
   u: Unit,
   type: 'execute' | 'convert',
   valueOf: (u: Unit) => number,
@@ -304,7 +309,7 @@ export function analyzePayload(
   return result;
 }
 export function payloadOpportunity(
-  s: GameState,
+  s: GamePosition,
   u: Unit,
   type: 'execute' | 'convert',
   valueOf: (u: Unit) => number,
@@ -313,11 +318,11 @@ export function payloadOpportunity(
 }
 
 const coverCache = new WeakMap<
-  GameState,
-  Map<Player, { view: GameState; target: Target; pressure: number; route: Set<string> }>
+  GamePosition,
+  Map<Player, { view: GamePosition; target: Target; pressure: number; route: Set<string> }>
 >();
 /** 保留牺牲式基地掩护候选。占格不仅为存活，阻断致命攻击可能值得让防守者下回合阵亡。先与真实攻击路径相交，再用新占位重算合法可达性。 */
-export function baseCoverValue(s: GameState, defender: Unit): number {
+export function baseCoverValue(s: GamePosition, defender: Unit): number {
   let sides = coverCache.get(s);
   if (!sides) {
     sides = new Map();
@@ -359,7 +364,7 @@ export function baseCoverValue(s: GameState, defender: Unit): number {
 }
 
 const payloadCoverCache = new WeakMap<
-  GameState,
+  GamePosition,
   Map<
     Player,
     { route: Set<string>; carriers: { id: string; type: 'execute' | 'convert'; value: number }[] }
@@ -367,7 +372,7 @@ const payloadCoverCache = new WeakMap<
 >();
 /** 保留保护高价值单位的拦截候选，不仅保护基地。 */
 export function payloadCoverValue(
-  s: GameState,
+  s: GamePosition,
   defender: Unit,
   valueOf: (u: Unit) => number,
 ): number {

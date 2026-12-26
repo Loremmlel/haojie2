@@ -1,45 +1,63 @@
-import { applyCommand } from '../../engine/commands/game';
+import { applyCommand, applySimulationCommand, hasRandomState } from '../../engine/commands/game';
+import type { RandomSource } from '../../engine/core/random';
 import { RuleError } from '../../engine/core/state';
-import type { Command, GameState } from '../../engine/types';
+import type { Command, GamePosition } from '../../engine/types';
 import { structuredKey, structuredSeed } from './structured-key';
 import { positionKey } from '../observation';
-export interface Outcome {
-  state: GameState;
+export interface Outcome<S extends GamePosition = GamePosition> {
+  state: S;
   weight: number;
 }
-export interface Distribution {
-  outcomes: Outcome[];
+export interface Distribution<S extends GamePosition = GamePosition> {
+  outcomes: Outcome<S>[];
   sampled: boolean;
   attempts: number;
 }
+type Apply<S extends GamePosition> = (s: S, c: Command, roll: RandomSource) => S;
 class Chance extends Error {
   constructor(readonly cuts: readonly number[]) {
     super('chance');
   }
 }
 /** 小概率树精确枚举，树过大时使用分层独立样本。搜索路径停在概率边界，不选择最幸运的子分支继续。 */
+export function distribution<S extends GamePosition>(
+  s: S,
+  c: Command,
+  limit?: number,
+  samples?: number,
+  salt?: number,
+  sampleKey?: string,
+  keyOf?: typeof positionKey,
+  apply?: Apply<S>,
+): Distribution<S>;
 export function distribution(
-  s: GameState,
+  s: GamePosition,
   c: Command,
   limit = 12,
   samples = 3,
   salt = 0,
   sampleKey?: string,
   keyOf: typeof positionKey = positionKey,
-  apply: typeof applyCommand = applyCommand,
+  apply?: Apply<GamePosition>,
 ): Distribution {
   let attempts = 0;
   const run = (tape: readonly number[], fallback?: (cuts: readonly number[]) => number) => {
     let i = 0;
     attempts++;
-    const result = apply(s, c, (cuts) => {
+    const roll: RandomSource = (cuts) => {
       // 概率带只存实际分叉。必定暴击仍会掷骰，但不能取走下一处免疫的分支值。
       if (i < tape.length && cuts.some((cut) => cut > 0 && cut < 1)) return tape[i++];
       if (fallback) return fallback(cuts);
       const unique = [...new Set(cuts)].sort((a, b) => a - b);
       if (unique.length === 2) return (unique[0] + unique[1]) / 2;
       throw new Chance(unique);
-    });
+    };
+    // 外部完整快照沿用独立输出，搜索和解码只从公开局面分支。两条路径都必须传入概率带。
+    const result = apply
+      ? apply(s, c, roll)
+      : hasRandomState(s)
+        ? applyCommand(s, c, roll)
+        : applySimulationCommand(s, c, roll);
     result.log = [];
     result.events = [];
     return result;

@@ -10,7 +10,7 @@ import {
   neighbors,
 } from '../../engine/core/geometry';
 import { allegiance, getStats, resetUnit, piercing, hasWeapon } from '../../engine/core/state';
-import type { GameState, Player, Point, Stats, Target, Unit } from '../../engine/types';
+import type { GamePosition, Player, Point, Stats, Target, Unit } from '../../engine/types';
 const index = (p: Point) => (p.y - 1) * 9 + p.x - 1;
 // 固定棋盘的邻接顺序来自引擎；只保存格号，不缓存会随局面变化的阻挡或阵营。
 const adjacentCells = ALL_CELLS.map((p) => neighbors(p).map(index));
@@ -18,11 +18,11 @@ interface Spatial {
   occupants: Unit[][];
   stats: Map<string, Stats>;
   reaches: Map<string, Int16Array>;
-  windows: Map<string, GameState>;
+  windows: Map<string, GamePosition>;
   members: Set<Unit>;
 }
-const cache = new WeakMap<GameState, Spatial>();
-function spatial(s: GameState): Spatial {
+const cache = new WeakMap<GamePosition, Spatial>();
+function spatial(s: GamePosition): Spatial {
   let result = cache.get(s);
   if (!result) {
     const occupants = Array.from({ length: 117 }, () => [] as Unit[]);
@@ -39,9 +39,9 @@ function spatial(s: GameState): Spatial {
   }
   return result;
 }
-export const occupantsAt = (s: GameState, p: Point) =>
+export const occupantsAt = (s: GamePosition, p: Point) =>
   inside(p) ? spatial(s).occupants[index(p)] : [];
-export function statsFor(s: GameState, u: Unit): Stats {
+export function statsFor(s: GamePosition, u: Unit): Stats {
   const data = spatial(s);
   // 预览棋子可能同 ID 但坐标或蓄力不同；只缓存局面中实际持有的对象。
   if (!data.members.has(u)) return getStats(s, u);
@@ -53,14 +53,14 @@ export function statsFor(s: GameState, u: Unit): Stats {
   return result;
 }
 /** 只投影行动可用性，不模拟完整回合，不虚构抽牌或额外蓄力。response 表示本回合剩余行动或对方下回合，next 表示下个完整己方回合。保留原对象，不消费随机数、推进全局时钟或凭空组合移动与攻击。 */
-export function actionWindow(s: GameState, side: Player, next = false): GameState {
+export function actionWindow(s: GamePosition, side: Player, next = false): GamePosition {
   const delta = s.active !== side ? 1 : next ? 2 : 0;
   if (!delta && s.phase === 'play') return s;
   const key = `${side}:${delta}`;
   const data = spatial(s);
   const old = data.windows.get(key);
   if (old) return old;
-  const view: GameState = {
+  const view: GamePosition = {
     ...s,
     ply: s.ply + delta,
     active: side,
@@ -83,7 +83,7 @@ export function actionWindow(s: GameState, side: Player, next = false): GameStat
   return view;
 }
 /** 敌方占格是路径终点：可命中但不能穿过。对当前占位的可达性等价于 attackPath，但不分配路径数组。评估候选落点时，ignoreId 排除防守者的旧占位。 */
-export function attackField(s: GameState, u: Unit, range: number, ignoreId = ''): Int16Array {
+export function attackField(s: GamePosition, u: Unit, range: number, ignoreId = ''): Int16Array {
   const data = spatial(s),
     pierce = hasWeapon(u, 'u28'),
     k = `${u.id}:${u.x},${u.y}:${u.size}:${range}:${ignoreId}:${pierce}`;
@@ -117,7 +117,7 @@ export function attackField(s: GameState, u: Unit, range: number, ignoreId = '')
   data.reaches.set(k, distances);
   return distances;
 }
-export function hitDistance(s: GameState, u: Unit, t: Target, ignoreId = ''): number {
+export function hitDistance(s: GamePosition, u: Unit, t: Target, ignoreId = ''): number {
   const st = statsFor(s, u),
     ends = t.unit ? cells(t.unit) : [t];
   if (piercing(u) && !hasWeapon(u, 'u28')) {
@@ -137,7 +137,7 @@ export function hitDistance(s: GameState, u: Unit, t: Target, ignoreId = ''): nu
   }
   return shortest;
 }
-export function isFrontHit(s: GameState, u: Unit, t: Target, ignoreId = ''): boolean {
+export function isFrontHit(s: GamePosition, u: Unit, t: Target, ignoreId = ''): boolean {
   if (!piercing(u) || hasWeapon(u, 'u28')) {
     const view = ignoreId ? { ...s, units: s.units.filter((v) => v.id !== ignoreId) } : s;
     const routes = attackRoutes(view, u, t, statsFor(s, u).range, hasWeapon(u, 'u28'));

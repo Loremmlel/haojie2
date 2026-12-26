@@ -22,6 +22,8 @@ Rust 的 `core/command.rs::Draft` 独占单条命令的工作局面。预检可�
 
 公开观察只包含白名单，禁止泄露 seed/rng、整份 Session 或未揭示选择。查询缓存只在当前只读局面内使用；新局面重新建立缓存。手工 AI 继续共用当前规则与独立概率模拟。
 
+TS `observationPosition` 只读借用公开字段，`imagined` 为需要试走的搜索导入独立 `GamePosition`。从观察到评价与模拟不创建占位的种子和 RNG。`applySimulationCommand` 要求显式概率带，禁止包含正式随机字段。`applyRuntimeCommand` 保留给持有完整 `GameState` 的内部裁判。旧录像夹具以独立测试局承接后续正式命令，录像原始观察和指纹不变。
+
 TS `publicPosition` 与 Rust `runtime::public_view` 逐层投影双方数据、装备编号、反应来源、伤害、时钟帧、手牌和阵亡记录。存档保留的附加字段只随权威局面往返。原生开发协议、教师计划键和训练观察均在公开侧生成。新增规则字段时同步检查[原生投影](../../native/engine/src/setup/runtime/projection.rs)和[驻留协议差分](../../scripts/native/engine/validation/resident.ts)。
 
 训练每局由 Rust `Host` 持有唯一权威状态，0 号节点也只含公开视图。模拟命令只在临时分支绑定自己的随机流，交回后继时移除它。正式提交从权威根执行，公开键及完整内容相同时直接把确定性子节点移为新根，整组移交绑定在该视图上的查询、编码和统计。随机揭示仍重新结算。恢复或换公开起点先构造有效新根，再清空旧分支及教师计划。保存点携带的教师计划由所属对局另行恢复。

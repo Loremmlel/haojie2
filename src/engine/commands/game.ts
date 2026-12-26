@@ -500,7 +500,7 @@ function transition<S extends GamePosition>(
       : exportOwnedPosition(next)
     : next;
 }
-function hasRandomState(s: GamePosition): s is GameState {
+export function hasRandomState(s: GamePosition): s is GameState {
   return 'seed' in s && typeof s.seed === 'number' && 'rng' in s && typeof s.rng === 'number';
 }
 /**
@@ -515,13 +515,23 @@ export function applyCommand(
   ensure(hasRandomState(previous), '权威结算需要完整随机状态；玩家视图不能代替GameState。');
   return transition(previous, c, randomSource);
 }
-/** 内部环境与搜索拥有局面；随机源仅供模拟，共享结果不可作为外部可修改快照暴露。 */
+/** 内部裁判拥有完整局面；共享结果不可作为外部可修改快照暴露。 */
 export function applyRuntimeCommand(
   previous: GameState,
   c: Command,
   randomSource?: RandomSource,
 ): GameState {
   ensure(hasRandomState(previous), '权威结算需要完整随机状态；玩家视图不能代替GameState。');
+  return transition(previous, c, randomSource, false, undefined, false);
+}
+/** 搜索分支不带裁判随机状态。每次结算必须显式提供概率带，返回值只供内部继续分支。 */
+export function applySimulationCommand(
+  previous: GamePosition,
+  c: Command,
+  randomSource: RandomSource,
+): GamePosition {
+  ensure(!('seed' in previous || 'rng' in previous), '模拟局面禁止携带裁判随机状态。');
+  ensure(typeof randomSource === 'function', '模拟结算需要显式随机源。');
   return transition(previous, c, randomSource, false, undefined, false);
 }
 const unresolvedRandom = Symbol('preview requires private randomness');
