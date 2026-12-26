@@ -5,6 +5,51 @@ use crate::{
     model::{Catalog, Point, State, Winner},
 };
 use rustc_hash::FxHashSet as HashSet;
+use std::{collections::BTreeMap, sync::OnceLock};
+
+pub(crate) const GEOMETRY: usize = 8;
+pub(crate) const LINKS: usize = RELATION_WIDTH - GEOMETRY;
+type Directed = BTreeMap<usize, [f32; LINKS]>;
+
+/// 直接按几何与稀疏引用构建。仅存档样本、开发差分与环境导出需要连续的原始 FP32。
+#[derive(Default)]
+pub struct Relations {
+    geometry: Vec<[f32; GEOMETRY]>,
+    links: Directed,
+    dense: OnceLock<Vec<f32>>,
+}
+
+impl Relations {
+    pub(crate) fn new(geometry: Vec<[f32; GEOMETRY]>, links: Directed) -> Self {
+        Self {
+            geometry,
+            links,
+            dense: OnceLock::new(),
+        }
+    }
+
+    pub(crate) fn geometry(&self) -> &[[f32; GEOMETRY]] {
+        &self.geometry
+    }
+
+    pub(crate) fn links(&self) -> &Directed {
+        &self.links
+    }
+
+    /// 视图生命周期与原生样本共用。同一批多次获取 C 指针不会重新分配。
+    pub fn dense(&self) -> &[f32] {
+        self.dense.get_or_init(|| {
+            let mut pairs = vec![[0.; RELATION_WIDTH]; self.geometry.len()];
+            for (pair, geo) in pairs.iter_mut().zip(&self.geometry) {
+                pair[..GEOMETRY].copy_from_slice(geo);
+            }
+            for (&index, channels) in &self.links {
+                pairs[index][GEOMETRY..].copy_from_slice(channels);
+            }
+            pairs.into_flattened()
+        })
+    }
+}
 
 // 棋盘锚点与 1×1、2×2 足迹共 234 类。只缓存静态距离，射线、遮挡、攻击合法性仍查当前状态。
 const CELLS: usize = 117;
@@ -67,6 +112,41 @@ impl<'a> TargetRef<'a> {
                 unit: None,
             }
         }
+    }
+}
+
+#[test]
+fn sparse_links_accumulate_and_only_exports_materialize_all_channels() {
+    let (_, s) = crate::runtime::play_state(87);
+    let mut rows = Rows::new(&s);
+    rows.push([0.; super::STATE_WIDTH]);
+    for id in 1..=2 {
+        let mut unit = [0.; super::STATE_WIDTH];
+        unit[0] = 2.;
+        unit[3] = id as f32;
+        rows.push(unit);
+    }
+    let mut link = [0.; super::STATE_WIDTH];
+    link[0] = 11.;
+    link[5] = 2.;
+    link[9] = 1.;
+    link[10] = 2.;
+    rows.push(link);
+    rows.push(link);
+    let mut channels = Directed::new();
+    write_links(&rows, &[None, Some(1), Some(2)], &mut channels);
+    assert_eq!(channels.keys().copied().collect::<Vec<_>>(), [5, 7, 8]);
+    let relations = Relations::new(vec![[0.25; GEOMETRY]; 9], channels);
+    assert!(relations.dense.get().is_none());
+    let dense = relations.dense();
+    assert_eq!(dense.as_ptr(), relations.dense().as_ptr());
+    for (i, pair) in dense.as_chunks::<RELATION_WIDTH>().0.iter().enumerate() {
+        assert_eq!(&pair[..GEOMETRY], &[0.25; GEOMETRY]);
+        let mut tail = [0.; LINKS];
+        if let Some(field) = [5, 7, 8].iter().position(|&idx| idx == i) {
+            tail[field] = 2.;
+        }
+        assert_eq!(&pair[GEOMETRY..], &tail);
     }
 }
 
@@ -167,13 +247,13 @@ fn columns<'a>(
     columns
 }
 
-fn write_links(rows: &Rows, identities: &[Option<usize>], relations: &mut [[f32; RELATION_WIDTH]]) {
+fn write_links(rows: &Rows, identities: &[Option<usize>], links: &mut Directed) {
     let n = rows.states.len();
     // 把记录中的引用解析为真实实体下标。缺失的外部来源不指向全局槽。
     let resolve = |id: f32| identities.get(id as usize).copied().flatten();
     let mut link = |a: Option<usize>, b: Option<usize>, channel: usize, amount: f32| {
         if let (Some(i), Some(j)) = (a, b) {
-            relations[i * n + j][channel] += amount;
+            links.entry(i * n + j).or_default()[channel - GEOMETRY] += amount;
         }
     };
     let mut previous = None;
@@ -207,7 +287,7 @@ pub(super) fn encode(
     state: &crate::runtime::PublicPosition,
     catalog: &Catalog,
     queries: &mut crate::inspection::Queries,
-) -> (Vec<f32>, Vec<f64>) {
+) -> (Relations, Vec<f64>) {
     let public = state.position();
     let entities = &rows.states;
     let max_ident = entities.iter().map(|r| r[3] as usize).max().unwrap_or(0);
@@ -222,8 +302,9 @@ pub(super) fn encode(
     }
     let _scope = timing::scope(Phase::Geometry);
     let n = entities.len();
-    let mut relations = vec![[0.; RELATION_WIDTH]; n * n];
-    write_links(rows, &identities, &mut relations);
+    let mut geometry = vec![[0.; GEOMETRY]; n * n];
+    let mut links = Directed::new();
+    write_links(rows, &identities, &mut links);
     let mut known = HashSet::default();
     let duplicate = public
         .units
@@ -241,11 +322,7 @@ pub(super) fn encode(
     let blocked_by_owner = crate::geometry::PointAttackQuery::blocked_by_owner(public);
     let distances = &*DISTANCE;
     let mut attacks = Vec::with_capacity(n);
-    for (i, (source, line)) in columns
-        .iter()
-        .zip(relations.chunks_exact_mut(n))
-        .enumerate()
-    {
+    for (i, (source, line)) in columns.iter().zip(geometry.chunks_exact_mut(n)).enumerate() {
         let unit_i = source.target.and_then(|t| t.unit);
         let attributes = unit_i.map(|u| queries.attributes(public, u, catalog));
         attacks.push(attributes.as_ref().map_or(0., |a| a.attack));
@@ -271,7 +348,9 @@ pub(super) fn encode(
         let empty = std::cell::OnceCell::new();
         for (j, (dest, row)) in columns.iter().zip(line).enumerate() {
             row[6] = f32::from(source.side != 0. && source.side == dest.side);
-            row[14] = f32::from(i != j && source.group > 0. && source.group == dest.group);
+            if i != j && source.group > 0. && source.group == dest.group {
+                links.entry(i * n + j).or_default()[14 - GEOMETRY] = 1.;
+            }
             let (Some(from), Some(to)) = (source.target, dest.target) else {
                 continue;
             };
@@ -375,5 +454,5 @@ pub(super) fn encode(
             }
         }
     }
-    (relations.into_flattened(), attacks)
+    (Relations::new(geometry, links), attacks)
 }

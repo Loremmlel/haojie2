@@ -52,7 +52,7 @@ impl CArray {
             Array::Relations(b) => {
                 let [columns, channels] = b.relation_shape;
                 floats(
-                    &b.relations,
+                    b.relations.dense(),
                     &[b.states.len() / STATE_WIDTH, columns, channels],
                 )
             }
@@ -387,7 +387,10 @@ mod tests {
             owners: vec![],
             state_ids: vec![0; 3],
             record_ids: vec![],
-            relations: vec![2.; RELATION_WIDTH],
+            relations: crate::learning::encoding::Relations::new(
+                vec![[2.; 8]],
+                [(0, [2.; 8])].into(),
+            ),
             relation_shape: [1, RELATION_WIDTH],
         });
         let labels = [Supervision {
@@ -420,7 +423,7 @@ mod tests {
         let states = Arc::downgrade(&bundle);
         let options = Arc::downgrade(&labels[0].options);
         let target = Arc::downgrade(&labels[0].target);
-        let relation_ptr = bundle.relations.as_ptr();
+        let relation_ptr = bundle.relations.dense().as_ptr();
         let id_ptr = labels[0].options.ids.as_ptr();
         let target_ptr = labels[0].target.as_ptr();
         drop((bundle, labels));

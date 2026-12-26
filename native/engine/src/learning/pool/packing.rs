@@ -3,7 +3,7 @@ use super::{
     Pool, RequestEnvelope,
     ffi::{checked, output, pool_ref, span},
 };
-use crate::learning::encoding::RELATION_WIDTH;
+use crate::learning::encoding::{GEOMETRY, LINKS, RELATION_WIDTH};
 use std::ffi::c_void;
 
 #[repr(C)]
@@ -42,34 +42,25 @@ fn ids(src: &[i32], dst: &mut [i64]) {
         *to = i64::from(from);
     }
 }
-const GEOMETRY: usize = 8;
-const LINKS: usize = RELATION_WIDTH - GEOMETRY;
-pub(super) struct Relations {
+pub(super) struct PackedRelations {
     geometry: Vec<u16>,
     links: Vec<(u32, u32, [u16; LINKS])>,
 }
-// 几何稠密，但指向关系通常只占实体对的百分之一。每个非空对只发送一次，保留叠层值。
-pub(super) fn relations(b: &super::Bundle) -> Relations {
+/// 工作线程已知非空实体对，只为这些位置打包指向关系。几何与指向值都从 FP32 舍入一次。
+pub(super) fn relations(b: &super::Bundle) -> PackedRelations {
     let _scope = super::timing::scope(super::Phase::PackRelations);
     let n = b.relation_shape[0];
-    let pairs = b.relations.as_chunks::<RELATION_WIDTH>().0;
-    let mut geometry = Vec::with_capacity(pairs.len() * GEOMETRY);
-    let mut links = Vec::with_capacity(n * 2);
-    for (i, src) in pairs.iter().enumerate() {
-        let geom: &[f32; GEOMETRY] = src[..GEOMETRY].try_into().unwrap();
-        geometry.extend_from_slice(&geom.map(bf16_bits));
-        let tail: &[f32; LINKS] = src[GEOMETRY..].try_into().unwrap();
-        // 掩去符号位再按位 OR：+0.0 / -0.0 均为 0，任意非零值/NaN 均非零，与 x != 0.0 完全等价。
-        let nonzero = tail
-            .iter()
-            .fold(0u32, |acc, &x| acc | (x.to_bits() & 0x7fff_ffff));
-        if nonzero != 0 {
-            let row = (i / n) as u32;
-            let col = (i - row as usize * n) as u32;
-            links.push((row, col, tail.map(bf16_bits)));
-        }
+    let mut geometry = Vec::with_capacity(b.relations.geometry().len() * GEOMETRY);
+    for row in b.relations.geometry() {
+        geometry.extend_from_slice(&row.map(bf16_bits));
     }
-    Relations { geometry, links }
+    let links = b
+        .relations
+        .links()
+        .iter()
+        .map(|(&i, channels)| ((i / n) as u32, (i % n) as u32, channels.map(bf16_bits)))
+        .collect();
+    PackedRelations { geometry, links }
 }
 fn mask(dst: &mut [u8], rows: usize) {
     let (valid, padding) = dst.split_at_mut(rows);
@@ -110,7 +101,7 @@ impl Batch {
                 || b.state_ids.len() != n * 3
                 || b.record_ids.len() != m * 3
                 || b.relation_shape != [n, RELATION_WIDTH]
-                || b.relations.len() != n * n * RELATION_WIDTH
+                || b.relations.geometry().len() != n * n
                 || item.relations.geometry.len() != n * n * GEOMETRY
                 || item.model != batch.version
             {

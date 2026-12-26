@@ -135,7 +135,7 @@ struct RequestEnvelope {
     step: u64,
     model: i64,
     request: Request,
-    relations: packing::Relations,
+    relations: packing::PackedRelations,
     at: Instant,
 }
 #[derive(Clone, Copy, PartialEq)]

@@ -9,6 +9,8 @@ use serde_json::Value;
 use std::sync::Arc;
 
 mod relations;
+pub use relations::Relations;
+pub(crate) use relations::{GEOMETRY, LINKS};
 
 pub const STATE_WIDTH: usize = 128;
 pub const ACTION_FEATURES: usize = 32;
@@ -193,7 +195,7 @@ impl Rows {
         })
     }
 
-    fn finish(mut self, relations: Vec<f32>) -> Bundle {
+    fn finish(mut self, relations: Relations) -> Bundle {
         // 几何与跨行引用使用未缩放的身份编号，只在交给网络前缩放一次。
         for row in self.states.iter_mut().chain(&mut self.records) {
             for v in &mut row[3..11] {
@@ -655,7 +657,7 @@ mod tests {
         }
         assert!(rows.in_order().eq(&source));
         assert_eq!(rows.mapping, [0, 1, -1, -2, 2, -3]);
-        let bundle = rows.finish(vec![0.; 9 * RELATION_WIDTH]);
+        let bundle = rows.finish(Relations::new(vec![[0.; GEOMETRY]; 9], Default::default()));
         assert_eq!(bundle.owners, [1, 0, 2]);
         assert_eq!(bundle.state_ids, [0, 0, 0, 1, 0, 1, 2, 0, 4]);
         assert_eq!(bundle.record_ids, [5, 0, 2, 13, 0, 3, 8, 0, 5]);
@@ -750,7 +752,7 @@ mod tests {
             assert_eq!((rows[i][2], rows[i][11]), (side, owner));
             for (j, &(other, _)) in sides.iter().enumerate() {
                 assert_eq!(
-                    bundle.relations[(i * rows.len() + j) * RELATION_WIDTH + 6],
+                    bundle.relations.dense()[(i * rows.len() + j) * RELATION_WIDTH + 6],
                     f32::from(side != 0. && side == other)
                 );
             }
@@ -780,7 +782,7 @@ pub struct Bundle {
     pub owners: Vec<i32>,
     pub state_ids: Vec<i32>,
     pub record_ids: Vec<i32>,
-    pub relations: Vec<f32>,
+    pub relations: Relations,
     pub relation_shape: [usize; 2],
 }
 

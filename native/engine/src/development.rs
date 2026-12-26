@@ -210,7 +210,7 @@ fn handle(
             let (rows, _) = bundle.states.as_chunks::<STATE_WIDTH>();
             let affiliations: Vec<_> = rows.iter().map(|row| [row[2], row[11]]).collect();
             Ok(json!({"entities":rows.len(),
-                      "records":bundle.owners.len(),"affiliations":affiliations,"relations":bundle.relations}))
+                      "records":bundle.owners.len(),"affiliations":affiliations,"relations":bundle.relations.dense()}))
         }
         "classic-decode" => {
             let catalog = catalog.as_ref().ok_or("initialize first")?;

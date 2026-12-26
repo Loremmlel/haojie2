@@ -26,7 +26,7 @@ impl Environment for Line {
             states: Vec::new(),
             records: Vec::new(),
             owners: Vec::new(),
-            relations: Vec::new(),
+            relations: Default::default(),
             state_ids: Vec::new(),
             record_ids: Vec::new(),
             relation_shape: [0, crate::learning::encoding::RELATION_WIDTH],

@@ -667,7 +667,7 @@ impl Host {
                 self.tensor.extend_from_slice(&bundle.records);
                 self.tensor
                     .extend(bundle.owners.iter().map(|&v| f32::from_bits(v as u32)));
-                self.tensor.extend_from_slice(&bundle.relations);
+                self.tensor.extend_from_slice(bundle.relations.dense());
                 for ids in [&bundle.state_ids, &bundle.record_ids] {
                     self.tensor
                         .extend(ids.iter().map(|&v| f32::from_bits(v as u32)));
