@@ -215,7 +215,8 @@ class Feedback:
                     key = case, step, row.context
                     desc = row.entities, row.records, row.context
                     if check_version:
-                        desc += (batch.desc.version,)
+                        versions = getattr(batch, "versions", None)
+                        desc += (batch.desc.version if versions is None else versions[row.index],)
                     out = outputs[row.index]
                     ent = out[: 4 + row.entities * ENTITY_WIDTH]
                     offset = 4 + batch.desc.n * ENTITY_WIDTH

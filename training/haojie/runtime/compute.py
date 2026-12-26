@@ -179,11 +179,12 @@ class Inference:
     def init_graphs(self, *, training=False):
         self.graphs_enabled = StateGraphs.enabled(self.device)
         self.state_graphs = self.frozen_graphs = None
+        self.row_graphs = None
         self.frozen_stats = GraphStats()
         self.frozen_version = None
         self.frozen_switches = 0
         self.frozen_oom = False
-        # 发布版和冻结版各用一套固定参数地址。独立评测始终按实际形状执行。
+        # 独立评测始终按实际形状执行，只用单版本冻结槽。
         self.bucket_version = None
         self.bucket_switches = 0
         # 统计每个进程实际提交的小批与请求数，避免把换权次数误作缓存未命中。
@@ -216,17 +217,36 @@ class Inference:
             self.frozen_switches += 1
         return self.frozen_graphs
 
+    def frozen_model(self, version):
+        model = self.models[version]
+        head = getattr(model, "_frozen_head", None)
+        if head is None or head.version != version:
+            head = model._frozen_head = FrozenHead(version, model.policy_weights())
+        return model, head
+
+    def bind_rows(self, versions):
+        graphs = self.row_graphs
+        stream = torch.cuda.current_stream(self.device)
+        stream.wait_event(graphs.consumed)
+        heads = []
+        for row, version in enumerate(versions):
+            # 驻留槽可能少于版本数，必须在下一次查找前把权重复制到行槽并持有策略头。
+            model, head = self.frozen_model(version)
+            graphs.bind(row, version, model)
+            heads.append(head)
+        graphs.weights_ready.record(stream)
+        return heads
+
     @torch.inference_mode()
     def infer(self, batch, *, asynchronous=False):
         start = time.perf_counter()
         d, b = batch.desc, batch.count
         with self.profile.stage("inference.model_lookup"):
-            model = self.models[d.version]
-            head = getattr(model, "_frozen_head", None)
-            if head is None or head.version != d.version:
-                head = model._frozen_head = FrozenHead(
-                    d.version, model.policy_weights()
-                )
+            multiple = getattr(batch, "versions", None) is not None
+            if multiple:
+                head = self.bind_rows(batch.versions)
+            else:
+                model, head = self.frozen_model(d.version)
         if not hasattr(self, "packed_inputs"):
             self.packed_inputs = PackedInputs(self.device, self.config.inference_batch)
             self.outputs = [None, None]
@@ -257,9 +277,12 @@ class Inference:
             batch_group=group,
         ):
             if self.graphs_enabled and not d.graph_b:
-                (self.state_graphs.stats if use_main else self.frozen_stats).miss("shape")
+                stats = self.state_graphs.stats if use_main else self.frozen_stats
+                (self.row_graphs.stats if multiple else stats).miss("shape")
             elif self.graphs_enabled:
-                if use_main:
+                if multiple:
+                    graphs = self.row_graphs
+                elif use_main:
                     graphs = self.state_graphs
                     if self.bucket_version != d.version:
                         graphs.publish(model)
@@ -274,7 +297,7 @@ class Inference:
                         result = graphs.evaluate(tensors, key, clone_context=False)
                     except torch.cuda.OutOfMemoryError:
                         # 冻结槽显存不足时回退 Eager，主槽异常仍上抛。
-                        if use_main:
+                        if use_main or multiple:
                             raise
                         self.frozen_graphs = graphs = None
                         self.frozen_oom = True
@@ -284,6 +307,8 @@ class Inference:
                 graphs.stats.add_shape(
                     real_entities=d.entities, real_records=d.records, real_pairs=d.pairs
                 )
+            elif multiple:
+                result = self.row_graphs.forward(*PackedInputs.expand(tensors))
             else:
                 result = model.evaluate(*PackedInputs.expand(tensors), values_only=values_only)
         context, values, wdl = result

@@ -18,7 +18,7 @@ Rust 工具链由 [rust-toolchain.toml](../../rust-toolchain.toml) 固定。直�
 
 Rust 工作线程数和每线程管理的局数由训练入口传入，新建与续训的取值见[训练运行说明](../../training/README.md#运行与恢复)。规则、搜索与条件解码留在所属线程，等待神经回复时让出线程推进其他对局。Python 主线程持有 GPU 和模型，协调/I/O 线程处理回放、归档和保存。训练与评测共用 v9.4 接口，建池时核对原生 `status.search_version`。同格冲锋、停止决策与战术准入详见[策略说明](../../docs/ai/TRAINING.md#单次编码与本地策略)。正式训练按成熟度、推理工作量与局面抽快搜、局部或深搜，评测使用完整预算。v9.4 模型采用 BF16 主干和 FP32 主权重。`kind-table` 提供 66 种经典可达对象的静态属性，条件候选使用 32 个数值和 22 个整数。v9.7 搜索把空路径攻击入口编码为模式 15，保留原始命令和非空路径。
 
-同一批只有一个冻结版本。`hc_pool_describe` 返回状态批描述，`hc_pool_pack` 校验并写入锁页缓冲。状态中的 `graph_indices` 表示可选第十一段图桶关系下标，`compact_values` 表示 `hc_pool_reply_states` 对全边界批接受仅含价值和 WDL 的四列矩阵。混合批和非边界批还须回传 66 列实体表示与 32 列记录投影。见[批量接口与数组生命周期](../../docs/ai/TRAINING-RUNTIME.md#批量-ffi-与数组生命周期)。
+`hc_pool_describe` 返回状态批描述，`hc_pool_pack` 校验并写入锁页缓冲。默认按版本合批，使用 `hc_pool_reply_states` 回填。仅开启 `training_batches` 和 `frozen_groups` 的训练池可以合并不同版本的冻结小组。描述版本为 `-2` 时用 `hc_pool_frozen_versions` 读取每行版本，按矩阵行序把各自的策略头句柄传给 `hc_pool_reply_versions`。状态中的 `graph_indices` 表示可选第十一段图桶关系下标，`compact_values` 表示 全边界批接受仅含价值和 WDL 的四列矩阵。包含非边界请求的批次还须回传 66 列实体表示与 32 列记录投影。见[批量接口与数组生命周期](../../docs/ai/TRAINING-RUNTIME.md#批量-ffi-与数组生命周期)。
 
 工作线程使用同版本 `hc_head_new` 导入的只读策略头在本地评分，同源坐标候选复用查询与空间键值点积。回复完成后释放该槽，正式命令记录由 Python 复制后确认。低频分配、暂停和快照使用控制 JSON，原 `hc_call` 保留为可信开发与恢复接口。暂停时排空响应和记录，通过屏障后保存命令起点环境、RNG、模型绑定与可继承子树。
 

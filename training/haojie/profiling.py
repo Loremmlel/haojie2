@@ -50,19 +50,17 @@ class GraphStats:
         for name, value in sizes.items():
             self.shape[name] = self.shape.get(name, 0) + value
 
-    def report(self, other=None):
-        # 两个槽独立预热和淘汰，只在报表中合计同名计数。
+    def report(self, *others):
+        # 各槽独立预热和淘汰，只在报表中合计同名计数。
         def merged(name):
             result = getattr(self, name).copy()
-            if other is not None:
+            for other in others:
                 for key, value in getattr(other, name).items():
                     result[key] = result.get(key, 0) + value
             return result
 
         counts, fallback = merged("counts"), merged("fallback")
-        counts["max_capture_wall_seconds"] = max(
-            self.max_capture_wall_seconds, other.max_capture_wall_seconds if other else 0.
-        )
+        counts["max_capture_wall_seconds"] = max(x.max_capture_wall_seconds for x in (self, *others))
         total = sum(counts[k] for k in ("reuse", "first", "recapture")) + sum(fallback.values())
         return dict(counts, batches=total, reuse_rate=counts["reuse"]/max(1, total),
                     fallback=fallback, shape=merged("shape"))

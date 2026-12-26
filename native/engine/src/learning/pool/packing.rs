@@ -84,6 +84,9 @@ pub(super) struct Batch {
     pub links: usize,
 }
 
+// -1 仅表示排队时尚未绑定的新根，-2 表示每行已经绑定的多版本批。
+pub(super) const MIXED_FROZEN: i64 = -2;
+
 impl Batch {
     fn describe(items: &[RequestEnvelope]) -> Result<Self, String> {
         let mut batch = Self {
@@ -103,9 +106,12 @@ impl Batch {
                 || b.relation_shape != [n, RELATION_WIDTH]
                 || b.relations.geometry().len() != n * n
                 || item.relations.geometry.len() != n * n * GEOMETRY
-                || item.model != batch.version
+                || item.model < 0
             {
                 return Err("状态布局或批次版本错误".into());
+            }
+            if item.model != batch.version {
+                batch.version = MIXED_FROZEN;
             }
             batch.roots += usize::from(r.context == 0);
             batch.boundaries += usize::from(r.boundary);
@@ -209,6 +215,29 @@ pub(super) struct BatchRow {
     entities: u64,
     records: u64,
     index: u64,
+}
+
+/// # Safety
+/// versions 指向 count 个可写 i64。返回顺序与矩阵行一致，独立于根在描述表中的排列。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hc_pool_frozen_versions(
+    pool: *const Pool,
+    slot: usize,
+    versions: *mut i64,
+    count: usize,
+) -> i32 {
+    checked(unsafe { pool_ref(pool) }, 0, |pool| {
+        let slot = pool.request_batch(slot)?.lock().unwrap();
+        let (desc, items) = slot.view()?;
+        if items.len() != count || desc.version != MIXED_FROZEN {
+            return Err("冻结批版本行数不符".into());
+        }
+        let dst = unsafe { output(versions, count)? };
+        for (v, item) in dst.iter_mut().zip(items) {
+            *v = item.model;
+        }
+        Ok(1)
+    })
 }
 
 /// # Safety

@@ -661,6 +661,31 @@ class ModelTests(unittest.TestCase):
             full._flat.zero_()
         self.assertTrue(torch.equal(other.state.weight, source.state.weight))
 
+    @unittest.skipUnless(torch.cuda.is_available(), "需要 CUDA 验证多版本冻结图")
+    @torch.inference_mode()
+    def test_frozen_rows_keep_separate_parameters_across_replays(self):
+        from training.haojie.runtime.state_graph import FrozenRows, frozen_slot
+
+        models = [frozen_slot(Network(tiny_config(32)).cuda(), initialized=True) for _ in range(3)]
+        for i, model in enumerate(models):
+            model.value[-1].bias[i] += 4
+        graphs = FrozenRows(models[0])
+        gen = torch.Generator(device="cuda").manual_seed(633)
+        for order in ((0, 1, 0, 2), (2, 2, 1), (1, 0, 2, 1)):
+            tensors = graph_inputs(gen, len(order), 16, 8, mark_records=True)
+            for i, version in enumerate(order):
+                graphs.bind(i, version, models[version])
+            graphs.weights_ready.record()
+            key = (4, 16, 16)
+            if not graphs.buckets:
+                self.assertIsNone(graphs.evaluate(tensors, key))
+            (entities, records), values, wdl = graphs.evaluate(tensors, key)
+            for i, version in enumerate(order):
+                (e, r), v, p = models[version].evaluate(*(x[i:i+1] for x in tensors))
+                for actual, expected in ((values, v), (wdl, p), (entities, e), (records, r)):
+                    torch.testing.assert_close(actual[i], expected[0], atol=.01, rtol=.01)
+        self.assertEqual(graphs.stats.counts["reuse"], 2)
+
     def test_state_graphs_match_eager_across_padded_buckets_and_publish(self):
         if not torch.cuda.is_available():
             self.skipTest("需要 CUDA 环境验证 CUDA Graph 分桶与发布")

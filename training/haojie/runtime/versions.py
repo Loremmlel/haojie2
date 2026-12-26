@@ -39,9 +39,10 @@ class FrozenVersions:
     def bind(self, batch):
         # Rust 只在根请求真正出队时绑定。内节点沿用根版本，不创建逐行 Python 对象。
         if batch.desc.roots:
+            versions = getattr(batch, "versions", None)
             for i in range(batch.desc.roots):
                 row = batch.rows[i]
-                self.bindings[row.lane] = batch.desc.version
+                self.bindings[row.lane] = batch.desc.version if versions is None else versions[row.index]
                 self.pending.pop(row.game, None)
             self._prune()
 

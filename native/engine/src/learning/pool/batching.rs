@@ -1,4 +1,4 @@
-//! 只在同一实际版本内拼批。未绑定的新根直到真正出队才取得发布号。
+//! 优先在同版本内拼批。已绑定的冻结小批可按行并行执行，未绑定的新根只在出队时取得发布号。
 use super::{Queues, RequestEnvelope, Take};
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
@@ -38,6 +38,9 @@ pub(super) struct Report {
     oldest_age_max_ns: u64,
     sizes: [u64; 32],
     groups: BTreeMap<&'static str, BatchGroup>,
+    mixed_batches: u64,
+    mixed_requests: u64,
+    mixed_groups: u64,
 }
 
 impl Report {
@@ -76,6 +79,15 @@ impl Report {
             let group = self.groups.entry(name).or_default();
             group.wait_ns += wait;
             *group.sizes.entry(count).or_default() += 1;
+            let switches = held
+                .windows(2)
+                .filter(|pair| pair[0].model != pair[1].model)
+                .count();
+            if switches > 0 {
+                self.mixed_batches += 1;
+                self.mixed_requests += count as u64;
+                self.mixed_groups += switches as u64 + 1;
+            }
         } else {
             self.empty += 1;
         }
@@ -245,5 +257,42 @@ impl Queues {
         for request in held {
             request.model = version;
         }
+    }
+
+    // 冻结队首已经按原有期限出队。只用已就绪的其他冻结小组填充 4/8 行图，
+    // 不额外等待、不拆同版本队列，不给新根提前绑权重。权重与动作头按行交接。
+    pub(super) fn combine_frozen(
+        &mut self,
+        plan: &Plan,
+        maximum: usize,
+        held: &mut Vec<RequestEnvelope>,
+    ) {
+        let first = held[0].model;
+        if !plan.training || first == plan.published || held.len() > 2 || maximum < 4 {
+            return;
+        }
+        let mut ready = Vec::new();
+        let mut total = held.len();
+        for (&version, q) in &self.requests {
+            if version >= 0 && version != plan.published && version != first && q.len() <= 2 {
+                ready.push((q[0].at, version, q.len()));
+                total += q.len();
+            }
+        }
+        if total < 4 {
+            return;
+        }
+        let limit = if total >= 7 && maximum >= 8 { 8 } else { 4 };
+        ready.sort_unstable();
+        for (_, version, count) in ready {
+            if held.len() + count > limit {
+                continue;
+            }
+            held.extend(self.requests.swap_remove(&version).unwrap());
+            if held.len() == limit {
+                break;
+            }
+        }
+        self.frozen_reuse = None;
     }
 }

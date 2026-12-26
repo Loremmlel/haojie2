@@ -35,7 +35,7 @@ training/.venv/Scripts/python.exe -B -m training.haojie web --port 8765
 
 `--resume` 保留原有有效 FP32 主权重、AdamW 步数和动量、冻结版本、在途局面、随机流与预算签。跨搜索版本或修改叶估值温度时重新累计树统计、回传和价值监控，原始诊断日志保留。从 v9.11 续训会跨搜索版本，路径入口在原预留位置复制旧伤害模式的参数，详见[恢复协议](../docs/ai/TRAINING-RUNTIME.md#暂停恢复与异常)。回放从空池积累，建局与回放使用独立随机流。首次正常保存写入 `training_version=v9.12` 和 `search_version=v9.7`。已开始的根保留原深度，新根采用调整后的深度。`--init-weights` 用于只继承网络参数的新训练。
 
-训练自动按版本和实体数合批，在同轮筛选时预取已确定的下一席。历史对手和旧根共用独立的冻结图槽，当前发布版保留自己的权重。原有 8 线程 × 8 局配置可直接继续。在训练台“推理与评测”查看最近窗口的平均批量、冻结小批占比和同轮预取次数。调整并发时比较样本和策略位置吞吐，同时留意进程私有内存。见[本地推理与打包](../docs/ai/history/INFERENCE.md#v911-本地推理与打包)。
+训练自动按版本和实体数合批，在同轮筛选时预取已确定的下一席。当前发布版保留自己的权重。CUDA 图开启时，历史对手和旧根的同版本组优先合批。零散的冻结请求可在独立 CUDA 流上同时执行，每行使用自己的权重与策略头。原有 8 线程 × 8 局配置可直接继续。在训练台“推理与评测”查看最近窗口的平均批量、冻结小批占比和同轮预取次数。调整并发时比较样本和策略位置吞吐，同时留意进程私有内存。见[本机吞吐对照](../docs/ai/history/INFERENCE.md#单引擎迁移后的本机训练吞吐)。
 
 展开训练台的[运行时剖析](../docs/ai/TRAINING-WEB.md#运行时剖析)，可以按当前版、冻结小批、冻结大批比较请求排队、前向和回包耗时。训练台默认抽样。要关闭采集，在启动服务前设置 `$env:HAOJIE_PROFILE = '0'`。命令行直接执行 `run` 默认关闭，设为 `sample` 可启用相同采样。运行目录的 `profile.jsonl` 和 `profile-resources.jsonl` 会随 `export-run` 一起导出。
 
@@ -163,4 +163,4 @@ foreach ($budget in 16,4) {
 
 用 `--pace-learning` 让固定学习批随对局完成穿插执行，保留相同的学习总量。任务数至少为并发局数的三倍时，`steady_selfplay` 单列去掉首尾各一轮并发量后的吞吐。Windows 上可从 `utilization.json` 查看基准进程的专用和共享显存。计数器不可用时留空。
 
-学习步使用 Eager，发布版推理默认自动分桶。冻结槽保留 1～3 行的精确形状，4 行及以上按桶捕获。总计见 `cuda_graphs.state`，冻结槽明细见 `cuda_graphs.frozen`。升级时重建原生库以启用图桶下标与纯价值回复。详见[状态图](../docs/ai/TRAINING-RUNTIME.md#状态图)与[冻结推理与评测实测](../docs/ai/history/INFERENCE.md)。
+学习步使用 Eager，发布版推理默认自动分桶。冻结槽保留 1～3 行的精确形状，4 行及以上按桶捕获。总计见 `cuda_graphs.state`，冻结槽明细见 `cuda_graphs.frozen`。其中多版本图见 `cuda_graphs.mixed`。升级时重建原生库以启用逐行版本回填。详见[状态图](../docs/ai/TRAINING-RUNTIME.md#状态图)与[冻结推理与评测实测](../docs/ai/history/INFERENCE.md)。

@@ -47,7 +47,8 @@ def _counters(stats):
             counters["rust", name, "count"] += row["calls"]
             counters["rust", name, "ms"] += row["exclusive_ns"] / 1e6
     batching = native.get("batching") or {}
-    for key in ("lock_ns", "wait_ns", "calls", "empty", "age_deadline", "full", "prefetch"):
+    for key in ("lock_ns", "wait_ns", "calls", "empty", "age_deadline", "full", "prefetch",
+                "mixed_batches", "mixed_requests", "mixed_groups"):
         counters["queue", key] = batching.get(key, 0)
     for group, row in batching.get("groups", {}).items():
         counters["batch", group, "queue_ms"] = row["wait_ns"] / 1e6

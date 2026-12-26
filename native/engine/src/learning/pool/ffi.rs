@@ -188,8 +188,22 @@ pub unsafe extern "C" fn hc_pool_reply_states(
     len: usize,
     graphed: bool,
 ) -> i32 {
+    unsafe { hc_pool_reply_versions(pool, slot, &head, 1, data, len, graphed) }
+}
+
+/// # Safety
+/// data 同 hc_pool_reply_states。heads 指向 count 个存活的只读句柄，单版本只传一份。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hc_pool_reply_versions(
+    pool: *const Pool,
+    slot: usize,
+    heads: *const *const Arc<Head>,
+    count: usize,
+    data: *const f32,
+    len: usize,
+    graphed: bool,
+) -> i32 {
     checked(unsafe { pool_ref(pool) }, 0, |pool| {
-        let head = &unsafe { input(head, 1)? }[0];
         let mut slot = pool.request_batch(slot)?.lock().unwrap();
         let work = slot.reply(|desc, held| {
             // 只信任槽内请求的边界标记，混合批仍要求完整策略上下文。
@@ -198,13 +212,15 @@ pub unsafe extern "C" fn hc_pool_reply_states(
             } else {
                 4 + desc.n * ENTITY_WIDTH + desc.m * WIDTH
             };
-            if desc.version != head.version
+            let mixed = desc.version == super::packing::MIXED_FROZEN;
+            if count != (if mixed { held.len() } else { 1 })
                 || len != stride * held.len()
                 || (graphed && desc.graph_b == 0)
             {
                 return Err("冻结头版本或推理矩阵尺寸错误".into());
             }
             let data = unsafe { input(data, len)? };
+            let heads = unsafe { input(heads, count)? };
             let mut work: Vec<Vec<(usize, u64, Reply)>> =
                 (0..pool.senders.len()).map(|_| Vec::new()).collect();
             // 以等效实体数记录实际执行形状；前馈与投影为主，另计二次注意力和局部记录 MLP。
@@ -215,7 +231,11 @@ pub unsafe extern "C" fn hc_pool_reply_states(
             };
             let cost =
                 (n as f64 + (n * n) as f64 / 1536. + m as f64 / 24.) * b as f64 / held.len() as f64;
-            for (item, raw) in held.iter().zip(data.chunks_exact(stride)) {
+            for (i, (item, raw)) in held.iter().zip(data.chunks_exact(stride)).enumerate() {
+                let head = &unsafe { input(heads[if mixed { i } else { 0 }], 1)? }[0];
+                if item.model != head.version {
+                    return Err("冻结头版本或推理矩阵尺寸错误".into());
+                }
                 let context = if item.request.boundary {
                     Context::new(head.clone(), &[], &[])?
                 } else {

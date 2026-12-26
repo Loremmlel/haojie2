@@ -1326,6 +1326,7 @@ class PipelineTests(unittest.TestCase):
             ex.outputs = [None, None]
             # 两个异步回复在版本切换后消费。发布前的根仍要用旧权重完成。
             ex.models.bindings[0] = 3
+            singles = {}
             for versions in ((1, 2), (2, 1), (3, 3), (3, 4)):
                 replies = []
                 for slot, version in enumerate(versions):
@@ -1335,6 +1336,7 @@ class PipelineTests(unittest.TestCase):
                     with torch.inference_mode():
                         (z, h), v, wdl = model.evaluate(*tensors)
                         ref = torch.cat((v[:, None], wdl, z.flatten(1), h.flatten(1)), 1)
+                        singles[version] = ref
                     desc = SimpleNamespace(
                         version=version, n=8, m=0, graph_b=4, graph_n=8, graph_m=0,
                         entities=8, records=0, pairs=64, boundaries=0,
@@ -1409,6 +1411,27 @@ class PipelineTests(unittest.TestCase):
             self.assertIs(ex.bind_frozen_graphs(1, ex.models[1]), first)
             self.assertEqual(ex.frozen_switches, 8)
             self.assertEqual(ex.report()["cuda_graphs"]["frozen"]["batches"], 9)
+
+            # 混合批的根表先写新根，版本与输出始终用矩阵行号。单驻留槽迫使同批内换权。
+            replies = []
+            for slot, order in enumerate(((1, 1, 2, 2), (2, 2, 1, 1))):
+                desc = SimpleNamespace(version=-2, roots=2, n=8, m=0, graph_b=4, graph_n=8,
+                                       graph_m=0, entities=32, records=0, pairs=256, boundaries=0)
+                rows = [SimpleNamespace(index=i, lane=i, game=i) for i in (1, 3, 0, 2)]
+                batch = SimpleNamespace(count=4, slot=slot, desc=desc, versions=order, rows=rows, reply=Mock())
+                ex.bind(batch)
+                self.assertEqual([ex.models.bindings[i] for i in (1, 3)], [order[1], order[3]])
+                event, finish = ex.infer(batch, asynchronous=True)
+                replies.append((event, finish, batch))
+            for event, finish, batch in reversed(replies):
+                event.synchronize()
+                finish()
+                values, heads, padded = batch.reply.call_args.args
+                self.assertEqual(tuple(h.version for h in heads), batch.versions)
+                self.assertEqual(padded, batch.slot == 1)
+                ref = torch.cat([singles[v] for v in batch.versions])
+                np.testing.assert_array_equal(values, ref.cpu().numpy())
+            self.assertEqual(ex.report()["cuda_graphs"]["mixed"]["batches"], 2)
 
     def test_first_failure_survives_cancellation_and_wakes_device_waiters(self):
         from concurrent.futures import Future

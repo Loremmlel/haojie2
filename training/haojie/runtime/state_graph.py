@@ -81,6 +81,9 @@ class StateGraphs:
     def mark_consumed(self, stream=None):
         self.consumed.record(stream or torch.cuda.current_stream(self.device))
 
+    def forward(self, *inputs):
+        return self.model.evaluate(*inputs)
+
     @torch.inference_mode()
     def _capture(self, key):
         bb, bn, bm = key
@@ -111,7 +114,7 @@ class StateGraphs:
                 )
                 inputs[1][:, 0].fill_(True)
                 for _ in range(2):
-                    self.model.evaluate(*inputs)
+                    self.forward(*inputs)
                 self.capture_stream.synchronize()
                 graph = torch.cuda.CUDAGraph()
                 with torch.cuda.graph(
@@ -120,7 +123,7 @@ class StateGraphs:
                     stream=self.capture_stream,
                     capture_error_mode="thread_local",
                 ):
-                    outputs = self.model.evaluate(*inputs)
+                    outputs = self.forward(*inputs)
                 self.capture_stream.synchronize()
             self.buckets[key] = (inputs, graph, outputs)
             self.captures += 1
@@ -206,3 +209,39 @@ class StateGraphs:
             self.mark_consumed()
         self.stats.executed(key, reused)
         return result
+
+
+class FrozenRows(StateGraphs):
+    """每行权重、棋盘和输出一一对应，只在冻结小批并行时使用。"""
+
+    @torch.inference_mode()
+    def __init__(self, model):
+        super().__init__(model, max_graphs=48)
+        # 每行保留原网络的 BF16 算子和舍入顺序。填充行也必须有完整、有限的权重。
+        self.models = [self.model] + [frozen_slot(self.model, initialized=True) for _ in range(7)]
+        self.streams = [torch.cuda.Stream(device=self.device) for _ in self.models]
+        self.versions = [None] * len(self.models)
+        self.switches = 0
+
+    def bind(self, row, version, model):
+        if self.versions[row] != version:
+            self.models[row]._flat.copy_(model._flat, non_blocking=True)
+            self.versions[row] = version
+            self.switches += 1
+
+    def forward(self, *inputs):
+        # 用事件把分叉和汇合一并捕获进同一张图，不让子流越过上载或读回边界。
+        current = torch.cuda.current_stream(self.device)
+        streams = self.streams[:inputs[0].shape[0]]
+        outputs = []
+        try:
+            for i, stream in enumerate(streams):
+                stream.wait_stream(current)
+                with torch.cuda.stream(stream):
+                    outputs.append(self.models[i].evaluate(*(x[i:i+1] for x in inputs)))
+        finally:
+            for stream in streams:
+                current.wait_stream(stream)
+        entities = torch.cat([r[0][0] for r in outputs])
+        records = torch.cat([r[0][1] for r in outputs])
+        return (entities, records), torch.cat([r[1] for r in outputs]), torch.cat([r[2] for r in outputs])

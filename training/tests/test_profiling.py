@@ -307,10 +307,11 @@ class ProfilingTests(unittest.TestCase):
             def infer(self, batch, *, asynchronous):
                 batch.reply(np.full((1, 4), batch.value, dtype=np.float32), None)
 
-        def player(feedback, game, version, value):
+        def player(feedback, game, version, value, *, mixed=False):
             row = SimpleNamespace(index=0, game=game, step=1, context=3, entities=1, records=0)
             batch = SimpleNamespace(rows=[row], count=1, value=value, reply=Mock(),
-                                    desc=SimpleNamespace(n=1, version=version))
+                                    versions=[version] if mixed else None,
+                                    desc=SimpleNamespace(n=1, version=-2 if mixed else version))
             send = batch.reply
             feedback.infer(Stub(), batch, asynchronous=False)
             return send.call_args.args[0][0, 0]
@@ -324,7 +325,7 @@ class ProfilingTests(unittest.TestCase):
                 player(record, i, i + 5, i)
             record.finish(17)
             frozen = Feedback(Stub, False, **options)
-            self.assertEqual(player(frozen, 16, 21, -1), 16)
+            self.assertEqual(player(frozen, 16, 21, -1, mixed=True), 16)
             self.assertEqual(player(frozen, 17, 5, -1), 0)
             with self.assertRaisesRegex(AssertionError, "冻结请求分岔"):
                 player(frozen, 0, 21, -1)

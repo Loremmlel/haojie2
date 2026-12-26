@@ -61,6 +61,7 @@ impl Schedule {
 
 struct Config {
     training_batches: bool,
+    frozen_groups: bool,
     record_window: usize,
     workers: usize,
     games_per_worker: usize,
@@ -81,6 +82,7 @@ impl Config {
     fn read(v: &Value) -> Result<Self, String> {
         let result = Self {
             training_batches: v["training_batches"] == true,
+            frozen_groups: v["frozen_groups"] == true,
             record_window: v["record_window"].as_u64().unwrap_or(1).clamp(1, 2) as usize,
             workers: v["workers"].as_u64().unwrap_or(4) as usize,
             games_per_worker: v["games_per_worker"].as_u64().unwrap_or(16) as usize,
@@ -148,7 +150,7 @@ enum Take {
 #[derive(Default)]
 struct Queues {
     requests: indexmap::IndexMap<i64, VecDeque<RequestEnvelope>>,
-    // 只提示调度，不参与根版本绑定，也不把不同版本拼到同一波。
+    // 只提示单版本图槽的复用机会，不参与根版本绑定。
     frozen_reuse: Option<i64>,
     wake_requests: bool,
     batching: batching::Report,
@@ -726,6 +728,9 @@ impl Pool {
             if flush || selected.is_some() || queues.wake_requests || now >= deadline {
                 if let Some((version, n)) = selected {
                     queues.take_group(&plan, version, maximum.min(n), held);
+                    if self.config.frozen_groups {
+                        queues.combine_frozen(&plan, maximum, held);
+                    }
                 }
                 let count = held.len();
                 let wait_ns = if self.config.profile_every > 0 {
@@ -1045,6 +1050,64 @@ mod wave_tests {
         held.clear();
         q.take_group(&drain, 1, 1, &mut held);
         assert_eq!(q.frozen_reuse, None);
+    }
+
+    #[test]
+    fn frozen_groups_keep_fifo_versions_and_leave_new_roots_unbound() {
+        use crate::learning::policy::{ENTITY_WIDTH, Head, WEIGHTS, WIDTH};
+
+        let pool =
+            Pool::new(json!({"workers":1,"training_batches":true,"frozen_groups":true})).unwrap();
+        let now = Instant::now();
+        {
+            let mut queues = pool.shared.queues.lock().unwrap();
+            for (i, v) in [5, -1, 7, 6, 7, 8, 9, 2, 2, 2].into_iter().enumerate() {
+                let mut row = queued(i as u64, v, now - Duration::from_millis(180 - i as u64));
+                row.request.context = u64::from(i == 0);
+                queues.requests.entry(v).or_default().push_back(row);
+            }
+        }
+        assert_eq!(
+            pool.take_requests(0, 4, 0, Some(9), Take::Prefetch)
+                .unwrap(),
+            4
+        );
+        let mut versions = [0; 4];
+        assert_eq!(
+            unsafe { packing::hc_pool_frozen_versions(&pool, 0, versions.as_mut_ptr(), 4) },
+            1
+        );
+        assert_eq!(versions, [5, 7, 7, 6]);
+        let slot = pool.requests[0].lock().unwrap();
+        let (desc, rows) = slot.view().unwrap();
+        assert_eq!((desc.version, desc.roots), (packing::MIXED_FROZEN, 3));
+        assert_eq!(rows.iter().map(|r| r.id).collect::<Vec<_>>(), [0, 2, 4, 3]);
+        let q = pool.shared.queues.lock().unwrap();
+        assert_eq!(q.requests[&-1][0].model, -1);
+        assert_eq!(q.requests[&9][0].model, 9);
+        assert_eq!(q.requests[&2].len(), 3);
+        assert_eq!(q.requests[&8].len(), 1);
+        drop(q);
+        let head = Head::new(5, &vec![0.; WEIGHTS]).unwrap();
+        let values = vec![0.; rows.len() * (4 + desc.n * ENTITY_WIDTH + desc.m * WIDTH)];
+        drop(slot);
+        // 即使第一行正确，错配后续版本也不能提交任何一行。
+        let heads = [std::ptr::from_ref(&head); 4];
+        assert_eq!(
+            unsafe {
+                ffi::hc_pool_reply_versions(
+                    &pool,
+                    0,
+                    heads.as_ptr(),
+                    4,
+                    values.as_ptr(),
+                    values.len(),
+                    false,
+                )
+            },
+            0
+        );
+        assert!(pool.requests[0].lock().unwrap().release().is_err());
     }
 
     #[test]

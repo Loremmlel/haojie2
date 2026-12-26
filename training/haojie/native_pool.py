@@ -210,6 +210,11 @@ class StateBatch:
             )
         )
         self.values_only = pool.compact_values and self.desc.boundaries == count
+        self.versions = None
+        if self.desc.version == -2:
+            # 根描述集中在 rows 前部，冻结权重和回包则始终按原矩阵行号。
+            self.versions = (C.c_int64 * count)()
+            pool.check(pool.lib.hc_pool_frozen_versions(pool.handle, slot, self.versions, count))
 
     def owner(self):
         if self.pool is None:
@@ -222,7 +227,7 @@ class StateBatch:
 
     def reply(self, values, head, graphed=False):
         pool = self.owner()
-        if head.version != self.desc.version:
+        if self.versions is None and head.version != self.desc.version:
             raise ValueError("策略版本与请求不符")
         if (
             values.dtype != np.float32
@@ -232,6 +237,14 @@ class StateBatch:
             ))
         ):
             raise ValueError("推理回复须为连续 FP32 矩阵")
+        if self.versions is not None:
+            if len(head) != self.count or any(h.version != v for h, v in zip(head, self.versions)):
+                raise ValueError("冻结策略版本与请求行不符")
+            handles = (C.c_void_p * self.count)(*(h.handle for h in head))
+            pool.check(pool.lib.hc_pool_reply_versions(
+                pool.handle, self.slot, handles, self.count, values.ctypes.data, values.size, graphed
+            ))
+            return
         pool.check(
             pool.lib.hc_pool_reply_states(
                 pool.handle,
@@ -294,6 +307,14 @@ class NativePool:
             "wake": ([C.c_void_p], None),
             "close": ([C.c_void_p], None),
         }
+        if hasattr(self.lib, "hc_pool_frozen_versions"):
+            signatures["frozen_versions"] = (
+                [C.c_void_p, C.c_size_t, C.POINTER(C.c_int64), C.c_size_t], C.c_int32
+            )
+            signatures["reply_versions"] = (
+                [C.c_void_p, C.c_size_t, C.POINTER(C.c_void_p), C.c_size_t,
+                 C.c_void_p, C.c_size_t, C.c_bool], C.c_int32
+            )
         for name, (args, result) in signatures.items():
             function = getattr(self.lib, "hc_pool_" + name)
             function.argtypes, function.restype = args, result

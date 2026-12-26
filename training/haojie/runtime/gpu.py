@@ -10,7 +10,7 @@ import torch
 from ..model import Network
 from .compute import Compute, validate_weights
 from .memory_guard import Progress, cuda_fault
-from .state_graph import StateGraphs
+from .state_graph import FrozenRows, StateGraphs
 from .storage import Weights
 from .versions import FrozenVersions
 
@@ -68,6 +68,12 @@ class Executor(Compute):
         self.state_graphs = StateGraphs.create(self.models[self.models.published], self.device)
         if self.state_graphs is not None:
             self.bucket_version = self.models.published
+            if config.inference_batch >= 4:
+                try:
+                    self.row_graphs = FrozenRows(self.state_graphs.model)
+                except torch.cuda.OutOfMemoryError:
+                    # 建池前确定可用的合批方式。显存不足时保持原来的单版本调度。
+                    self.row_graphs = None
         self.queued_requests = initial["stats"].get("inference_queue_requests", 0)
 
     def bind(self, batch):
@@ -109,11 +115,17 @@ class Executor(Compute):
             result["learning"] = self.learning_metrics.report(advance=advance_interval)
         if self.state_graphs is not None:
             frozen = self.frozen_stats
+            rows = (self.row_graphs.stats,) if self.row_graphs is not None else ()
             result["cuda_graphs"] = dict(
-                state=self.state_graphs.stats.report(frozen),
+                state=self.state_graphs.stats.report(frozen, *rows),
                 bucket_switches=self.bucket_switches,
             )
-            result["cuda_graphs"]["frozen"] = dict(**frozen.report(), switches=self.frozen_switches)
+            switches = self.row_graphs.switches if self.row_graphs is not None else 0
+            result["cuda_graphs"]["frozen"] = dict(
+                **frozen.report(*rows), switches=self.frozen_switches + switches
+            )
+            if rows:
+                result["cuda_graphs"]["mixed"] = dict(**rows[0].report(), switches=switches)
         if self.profile.enabled and (include_learning or advance_interval):
             result["backend"] = self.device.type
             result["graph_mode"] = "cuda-graph" if self.state_graphs is not None else "eager"
@@ -158,7 +170,7 @@ class InferenceWaves:
         return [
             dict(
                 slot=b.slot,
-                version=b.desc.version,
+                version=list(b.versions) if getattr(b, "versions", None) is not None else b.desc.version,
                 count=b.count,
                 n=b.desc.n,
                 m=b.desc.m,

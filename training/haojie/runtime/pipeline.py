@@ -641,6 +641,7 @@ def run(trainer):
             **asdict(trainer.config),
             **trainer.schedule(),
             "training_batches": True,
+            "frozen_groups": executor.row_graphs is not None,
             "simulations": trainer.simulations,
             "step_limit": trainer.step_limit,
         },
