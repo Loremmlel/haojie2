@@ -15,7 +15,7 @@ from .native_pool import NativePool
 from .profiling import Profile
 from .runtime.compute import Inference
 from .runtime.config import CHECKPOINT_FORMAT, SEARCH_VERSION, Config
-from .runtime.evaluation import SCHEDULED_OPPONENTS, read_evaluation, round_status
+from .runtime.evaluation import SCHEDULED_OPPONENTS, publish_round, round_status
 from .runtime.memory_guard import writer_lock
 from .runtime.storage import atomic_json, replace_saved_file
 
@@ -115,6 +115,17 @@ def paired_games(seed, games=4, difficulties=SCHEDULED_OPPONENTS):
                 )
 
 
+def _decided(row):
+    winner = row.get("winner")
+    return (not row.get("error") and row.get("truncation") is None
+            and (winner == "draw" or type(winner) is int and winner in (1, 2)))
+
+
+def _check_outcome(row):
+    if "winner" not in row or (row["winner"] is not None and not _decided(row)):
+        raise ValueError("评测账本胜负无效或与截断、错误标记冲突")
+
+
 class PairScores:
     """每收到一局只更新所在镜像对。第三条重复记录使原来的完整对失效。"""
 
@@ -132,7 +143,7 @@ class PairScores:
         counts = self.counts[difficulty]
         if row.get("error"):
             counts["errors"] += 1
-        elif row.get("winner") is None:
+        elif not _decided(row):
             counts["unknown"] += 1
         pair = self.mirrors.setdefault((difficulty, row["pair"]), [])
         pair.append(row)
@@ -141,7 +152,7 @@ class PairScores:
         left, right = pair[:2]
         if ({left["learner"], right["learner"]} != {1, 2}
                 or left["seed"] != right["seed"]
-                or any(r.get("winner") is None or r.get("error") for r in (left, right))):
+                or not _decided(left) or not _decided(right)):
             return
         delta = 1 if len(pair) == 2 else -1
         counts["pairs"] += delta
@@ -457,6 +468,7 @@ def _evaluate_round(directory, shared, publish):
     seeds = {game_key(row): row["seed"] for row in fixtures}
     finished = set()
     for result in status["results"]:
+        _check_outcome(result)
         key = game_key(result)
         if (key in finished or key not in seeds or result["seed"] != seeds[key]
                 or result["version"] != manifest["version"]
@@ -466,10 +478,6 @@ def _evaluate_round(directory, shared, publish):
             raise ValueError("评测账本与本轮清单不一致，不能补写对局")
         finished.add(key)
     scores = PairScores(map(str, opponents), status["results"])
-    latest = None if shared else read_evaluation(directory.parent.parent, directory.parent.name)
-    # 手工补赛只更新指定轮次，保留后续轮次的对外状态。
-    update_root = (not latest or latest.get("round") == directory.name
-                   or latest.get("started_at", 0) <= manifest["started_at"])
     logs = {}
 
     def log_move(row, record):
@@ -494,10 +502,11 @@ def _evaluate_round(directory, shared, publish):
         atomic_json(directory / "status.json", snapshot)
         if publish is not None:
             publish(snapshot)
-        elif update_root:
-            atomic_json(directory.parent / "status.json", snapshot)
+        else:
+            publish_round(directory.parent, snapshot)
 
     def write_result(output, row, result):
+        _check_outcome(result)
         record = {k: v for k, v in row.items() if k not in ("left", "right")}
         record.update(
             result, version=manifest["version"], simulations=manifest["simulations"],
@@ -515,7 +524,13 @@ def _evaluate_round(directory, shared, publish):
             else:
                 replace_saved_file(temp, path)
                 record["replay"] = path.name
-        output.write(json.dumps(record) + "\n")
+        line = (json.dumps(record, allow_nan=False) + "\n").encode("utf-8")
+        # 旧账本末行可缺少换行，只有实际追加第一条时才补。残缺 JSON 已在读账时拒绝。
+        if status["completed"] == len(finished) and output.tell():
+            output.seek(-1, 2)
+            if output.read(1) not in (b"\r", b"\n"):
+                line = b"\n" + line
+        output.write(line)
         output.flush()
         status["results"].append(record)
         scores.add(record)
@@ -558,7 +573,7 @@ def _evaluate_round(directory, shared, publish):
                 if progress["finished"] == status["completed"]:
                     report()
 
-            with ledger.open("a", encoding="utf-8") as output:
+            with ledger.open("a+b") as output:
                 for row, result in play_frozen_pairs(
                     models, rows, device, manifest["simulations"], depth,
                     manifest["max_commands"], float("inf"), progress=progress_batch, shared=shared,

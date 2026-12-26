@@ -17,21 +17,26 @@ LOADING, TRAINING, SAVING, FINISHING = range(1, 5)
 
 
 @contextmanager
-def writer_lock(path):
+def writer_lock(path, *, timeout=0):
     """进程退出时操作系统释放锁。保留锁文件，避免两个写者锁住不同的文件。"""
     with path.open("a+b") as lock:
-        try:
-            if sys.platform == "win32":
-                import msvcrt
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                if sys.platform == "win32":
+                    import msvcrt
 
-                lock.seek(0)
-                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
-            else:
-                import fcntl
+                    lock.seek(0)
+                    msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
 
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except (PermissionError, BlockingIOError) as error:
-            raise RuntimeError(f"目录已被其他写者占用：{path.parent}") from error
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except (PermissionError, BlockingIOError) as error:
+                if timeout <= 0 or time.monotonic() >= deadline:
+                    raise RuntimeError(f"目录已被其他写者占用：{path.parent}") from error
+                time.sleep(.01)
         yield
 
 

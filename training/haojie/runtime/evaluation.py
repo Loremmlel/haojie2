@@ -88,6 +88,31 @@ def read_evaluation(directory, folder="evaluations"):
         return dict(state="failed", started_at=time.time(), error=f"读取评测状态失败，{error}")
 
 
+def publish_round(root, status):
+    """补赛与训练可并行计算不同轮次，只串行化共用状态的比较与替换。"""
+    from .memory_guard import writer_lock
+    from .storage import atomic_json
+
+    path = root / "status.json"
+    with writer_lock(root / ".publication.lock", timeout=5):
+        try:
+            # 只读状态文件，不在发布锁内回读整轮账本。
+            previous = _read_object(path)
+        except (FileNotFoundError, ValueError):
+            previous = {}
+        if previous.get("round") != status.get("round"):
+            started = previous.get("started_at")
+            if type(started) in (int, float) and started > status["started_at"]:
+                return
+            if started == status.get("started_at"):
+                # 两轮起始时间相同时按纳秒目录号决定先后。
+                old = str(previous.get("round", "")).removeprefix("round-")
+                new = str(status.get("round", "")).removeprefix("round-")
+                if old.isdecimal() and new.isdecimal() and int(old) > int(new):
+                    return
+        atomic_json(path, status)
+
+
 def new_round_directory(root):
     root.mkdir(parents=True, exist_ok=True)
     stamp = time.time_ns()
@@ -103,7 +128,7 @@ def new_round_directory(root):
 def round_results(directory):
     path = directory / "results.jsonl"
     return (
-        [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+        [json.loads(line, parse_constant=_nonfinite) for line in path.read_text(encoding="utf-8").splitlines()]
         if path.exists()
         else []
     )
@@ -219,14 +244,12 @@ class EvaluationSchedule:
             self.next_at = now + interval
             self.snapshot = local.submit("evaluation")
         except Exception as error:
-            from .storage import atomic_json
-
             self.snapshot = self.launch = None
             self.next_at = time.monotonic() + interval
             path = self.directory / "evaluations"
             path.mkdir(exist_ok=True)
-            atomic_json(
-                path / "status.json",
+            publish_round(
+                path,
                 {
                     "state": "failed",
                     "round_index": self.round_index,
@@ -261,7 +284,7 @@ class EvaluationSchedule:
         atomic_json(directory / "round.json", manifest)
         status = round_status(directory, manifest, "queued")
         atomic_json(directory / "status.json", status)
-        atomic_json(directory.parent / "status.json", status)
+        publish_round(directory.parent, status)
         return self.shared.launch(directory)
 
     def close(self):
@@ -285,8 +308,6 @@ class HistoryEvaluationSchedule:
         self.lock = threading.Lock()
 
     def publish(self, status):
-        from .storage import atomic_json
-
         # 归档写线程和评测线程共用一个对外状态。新排队任务不能覆盖正在进行的轮次。
         with self.lock:
             if status["state"] == "queued":
@@ -296,7 +317,7 @@ class HistoryEvaluationSchedule:
             else:
                 self.waiting.discard(status.get("round"))
             self.current = dict(status, pending=len(self.waiting))
-            atomic_json(self.root / "status.json", self.current)
+            publish_round(self.root, self.current)
 
     def enqueue(self, entries):
         trained = [e["version"] for e in entries if e["version"] > 0]

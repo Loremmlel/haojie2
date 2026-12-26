@@ -298,6 +298,68 @@ class EvaluationTests(unittest.TestCase):
                 self.assertFalse(evaluate_round(job, shared))
             self.assertFalse(evaluate_round(job, shared))
 
+    def test_finishing_an_older_round_preserves_newer_public_status(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "history-evaluations"
+            older, newer = root / "round-1", root / "round-2"
+            for index, job in enumerate((older, newer), 1):
+                job.mkdir(parents=True)
+                atomic_json(job / "round.json", dict(
+                    kind="history", opponents=[1], version=10 * index, started_at=index,
+                    seed=71, games=2, simulations=2, depth=2, max_commands=5, device="cpu",
+                ))
+
+            def play(models, rows, *args, **kwargs):
+                for row in rows:
+                    yield row, dict(winner=row["learner"], steps=2, seconds=1, truncation=None)
+
+            def interleaved(models, rows, *args, **kwargs):
+                # 旧轮取得写锁后才开始新轮。新轮先结束时，旧轮只应发布自己的分轮状态。
+                with patch("training.haojie.evaluation.play_frozen_pairs", side_effect=play):
+                    self.assertTrue(evaluate_round(newer))
+                yield from play(models, rows)
+
+            with patch("training.haojie.evaluation.load"), patch(
+                "training.haojie.evaluation.play_frozen_pairs", side_effect=interleaved,
+            ):
+                self.assertTrue(evaluate_round(older))
+            self.assertEqual(read_evaluation(directory, root.name)["round"], newer.name)
+            for job in (older, newer):
+                self.assertEqual(json.loads((job / "status.json").read_text(encoding="utf-8"))["completed"], 2)
+
+    def test_supplement_distinguishes_valid_last_line_from_invalid_outcome(self):
+        with tempfile.TemporaryDirectory() as directory:
+            job = Path(directory) / "history-evaluations" / "round-1"
+            job.mkdir(parents=True)
+            manifest = dict(kind="history", opponents=[1], version=10, started_at=1,
+                            seed=71, games=2, simulations=2, depth=2, max_commands=5, device="cpu")
+            atomic_json(job / "round.json", manifest)
+            a, b = paired_games(71, 2, ("1",))
+            first = dict(a, version=10, simulations=2, winner=1, search_version=SEARCH_VERSION,
+                         value_temperature=Config.value_temperature)
+            ledger = job / "results.jsonl"
+            with patch("training.haojie.evaluation.load"), patch(
+                "training.haojie.evaluation.play_frozen_pairs", return_value=[(b, dict(winner=2))],
+            ) as play:
+                for fields in (dict(winner="unknown"), dict(winner=0), dict(winner=True),
+                               dict(truncation="command_limit"), dict(error="failed")):
+                    damaged = {**first, **fields}
+                    raw = json.dumps(damaged).encode()
+                    ledger.write_bytes(raw)
+                    with self.assertRaisesRegex(ValueError, "胜负"):
+                        evaluate_round(job)
+                    self.assertEqual(ledger.read_bytes(), raw)
+                    self.assertEqual(paired_summary([damaged, dict(b, winner=2)], ("1",))["1"]["pairs"], 0)
+                play.assert_not_called()
+                # 完整的末行可以没有换行，追加时仅补分隔符。
+                raw = json.dumps(first).encode()
+                ledger.write_bytes(raw)
+                self.assertTrue(evaluate_round(job))
+                self.assertTrue(ledger.read_bytes().startswith(raw))
+                self.assertEqual([json.loads(line)["winner"] for line in ledger.read_bytes().splitlines()], [1, 2])
+                self.assertTrue(evaluate_round(job))
+                play.assert_called_once()
+
     def test_partial_v9_round_keeps_its_results_and_does_not_block_the_queue(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory) / "history-evaluations"
