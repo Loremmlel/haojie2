@@ -225,7 +225,8 @@ class TraceWindow:
         if self.path is None or self.finished:
             return
         self.calls += 1
-        self.last_stats = copy.deepcopy(stats)
+        # 学习线程可以同时提交新一轮损失。先取得一份固定的键表再复制嵌套数据。
+        self.last_stats = copy.deepcopy(stats.copy())
         now = time.perf_counter()
         if self.first_step is None:
             self.first_step = now
@@ -258,13 +259,13 @@ class TraceWindow:
         if self.profiler is not None:
             self.completed_loops += 1
             self.last_completed_iteration = self.calls
-            self.last_stats = copy.deepcopy(stats)
+            self.last_stats = copy.deepcopy(stats.copy())
 
     def close(self, stats=None):
         if self.profiler is None:
             return
         if stats is not None:
-            self.last_stats = copy.deepcopy(stats)
+            self.last_stats = copy.deepcopy(stats.copy())
         ended_at = time.time()
         self.profile.annotate = False
         self.profiler.stop()

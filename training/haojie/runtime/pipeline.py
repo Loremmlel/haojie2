@@ -1,4 +1,4 @@
-"""单进程运行时：GPU 主线程、一个协调/I/O 线程、固定归属的 Rust 线程池。"""
+"""单进程运行时，推理、CUDA 学习、协调与原生对局分线程推进。"""
 
 import copy
 import json
@@ -361,6 +361,7 @@ class Coordinator:
             raise RuntimeError(status["error"])
         self.trainer.stats["runtime_threads"] = {
             "gpu": self.gpu_thread_id,
+            "learner": self.local.learn_thread_id,
             "coordinator": self.thread_id,
             "workers": status.get("threads", []),
         }
@@ -666,12 +667,12 @@ def run(trainer):
                     coordinator.local.execute_one(executor, waves)
             trace.complete(executor.stats)
         if coordinator.error is None and executor.profile.enabled:
-            trainer.stats["profile_gpu"] = executor.profile.report()
+            trainer.stats["profile_gpu"] = executor.profile_report()
     except BaseException as error:
         first = coordinator.remember_error(error)
         if error is first:
             coordinator.gpu_failure = dict(
-                learning=coordinator.local.updating is not None,
+                learning=bool(coordinator.progress.learning),
                 graphs=executor.state_graphs is not None,
                 batches=waves.diagnostic(),
             )
@@ -682,6 +683,7 @@ def run(trainer):
             coordinator.finish_step(pool.wake_records)
             coordinator.finish_step(pool.wake)
         thread.join()
+        coordinator.finish_step(coordinator.local.close)
         coordinator.finish_step(pool.close)
         coordinator.finish_step(trace.close, executor.stats)
         del trainer.remote

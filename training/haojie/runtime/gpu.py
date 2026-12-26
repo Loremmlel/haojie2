@@ -1,13 +1,15 @@
 """单进程 GPU 所有者与本地控制队列；原生线程池直接供给神经请求。"""
 
 import time
-from concurrent.futures import Future
+from concurrent.futures import Future, ThreadPoolExecutor
 from queue import Queue, Empty
 from pathlib import Path
+from threading import get_native_id
 
 import torch
 
 from ..model import Network
+from ..profiling import Profile
 from .compute import Compute, validate_weights
 from .memory_guard import Progress, cuda_fault
 from .state_graph import FrozenRows, StateGraphs
@@ -50,6 +52,8 @@ class Executor(Compute):
             for weights in initial["weights"].values():
                 validate_weights(weights)
         self.initialize_network(config.device, initial["model"])
+        if self.device.type == "cuda":
+            self.learn_profile = Profile()
         if initial["optimizer"] is not None:
             self.restore_optimizer(initial["optimizer"], legacy=Network.legacy_key(initial["model"]))
         if initial["torch_rng"] is not None:
@@ -81,7 +85,7 @@ class Executor(Compute):
         self.queued_requests += batch.count
 
     def publish(self, expected):
-        # 设备是学习步数的唯一写者。协调器只确认已收到该步回执，不能替设备指定版本。
+        # 完成学习回执后才可发布，协调器不能替学习器指定版本。
         version = self.stats["updates"]
         if expected != version:
             raise RuntimeError(f"发布回执为第 {expected} 步，设备已完成第 {version} 步")
@@ -129,8 +133,18 @@ class Executor(Compute):
         if self.profile.enabled and (include_learning or advance_interval):
             result["backend"] = self.device.type
             result["graph_mode"] = "cuda-graph" if self.state_graphs is not None else "eager"
-            result["profile_gpu"] = self.profile.report()
+            result["profile_gpu"] = self.profile_report()
         return result
+
+    def profile_report(self):
+        # 仅在学习线程完成后合并。两条线程的阶段名、采样序列和事件栈相互独立。
+        report = self.profile.report()
+        if self.learn_profile is not self.profile:
+            learn = self.learn_profile.report()
+            for field in ("host_stages", "stream_stages", "sampling", "observations"):
+                report[field].update(learn[field])
+            report["pending_events"] += learn["pending_events"]
+        return report
 
     def snapshot(self):
         def cpu(value):
@@ -226,7 +240,7 @@ class InferenceWaves:
 
 
 class Local:
-    """协调线程只提交直接数组引用，GPU 主线程在批次边界执行。"""
+    """CUDA 学习独占一个线程与流。一次只允许一个更新在途，期间主线程只推进冻结推理。"""
 
     def __init__(self, pool, progress=None):
         self.pool = pool
@@ -235,6 +249,8 @@ class Local:
         self.pending = None
         self.error = None
         self.updating = None
+        self.learner = None
+        self.learn_thread_id = None
         self.learn_stream = None
         self.eval_stream = None
 
@@ -269,8 +285,8 @@ class Local:
     def fail(self, error):
         self.error = error
         if self.updating is not None:
-            # 挂起生成器持有锁页张量。先唤醒协调器提交错误记录，避免清理时再次触碰失效的 CUDA。
-            _, _, future, _ = self.updating
+            # 先唤醒协调器，故障收尾时再等学习线程退出。
+            _, future, _ = self.updating
             future.set_exception(error)
         while True:
             try:
@@ -279,26 +295,33 @@ class Local:
                 break
             future.set_exception(error)
 
+    def close(self):
+        if self.learner is not None:
+            self.learner.shutdown()
+            if self.updating is not None:
+                self.updating[0].result()
+
+    def _update(self, executor, batch):
+        self.learn_thread_id = get_native_id()
+        with torch.cuda.stream(self.learn_stream), executor.capture_guard:
+            executor.update(batch)
+
     def execute_one(self, executor, waves=None):
         if self.updating is not None:
-            steps, ready, future, size = self.updating
-            if not ready.query():
+            work, future, size = self.updating
+            if not work.done():
                 return
+            self.updating = None
             try:
-                with torch.cuda.stream(self.learn_stream):
-                    ready = next(steps, None)
-                if ready is None:
-                    self.updating = None
-                    self.progress.updates += 1
-                    self.progress.learning = 0
-                    future.set_result({"stats": executor.report(), "samples": size})
-                    self.pool.wake_records()
-                else:
-                    self.updating = steps, ready, future, size
+                work.result()
+                result = {"stats": executor.report(), "samples": size}
             except BaseException as error:
-                self.updating = None
                 future.set_exception(error)
                 raise
+            self.progress.updates += 1
+            self.progress.learning = 0
+            future.set_result(result)
+            self.pool.wake_records()
             return
         try:
             op, payload, future = self.commands.get_nowait()
@@ -326,17 +349,16 @@ class Local:
                 if executor.device.type == "cuda":
                     if self.learn_stream is None:
                         self.learn_stream = torch.cuda.Stream(device=executor.device)
+                        self.learner = ThreadPoolExecutor(max_workers=1, thread_name_prefix="haojie-learn")
+                    # 上次发布可能还在从学习器复制权重。覆盖学习参数前等它读完。
                     self.learn_stream.wait_stream(
                         torch.cuda.current_stream(executor.device)
                     )
-                    steps = executor.update_steps(payload["batch"])
-                    with torch.cuda.stream(self.learn_stream):
-                        ready = next(steps, None)
-                    if ready is not None:
-                        self.updating = steps, ready, future, len(payload["batch"])
-                        return
-                else:
-                    executor.update(payload["batch"])
+                    executor.learn_profile.annotate = executor.profile.annotate
+                    work = self.learner.submit(self._update, executor, payload["batch"])
+                    self.updating = work, future, len(payload["batch"])
+                    return
+                executor.update(payload["batch"])
                 result = {"stats": executor.report(), "samples": len(payload["batch"])}
             elif op == "inference_model_limit":
                 executor.models.resize(payload["value"])

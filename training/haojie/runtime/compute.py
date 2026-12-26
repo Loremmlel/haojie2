@@ -1,5 +1,7 @@
 """GPU 计算所有者；共用推理与学习数学，协调端仅持有 CPU 恢复状态。"""
 
+from contextlib import nullcontext
+from threading import Lock
 import time
 import math
 from itertools import chain
@@ -178,6 +180,7 @@ class Inference:
 
     def init_graphs(self, *, training=False):
         self.graphs_enabled = StateGraphs.enabled(self.device)
+        self.capture_guard = Lock() if training and self.graphs_enabled else nullcontext()
         self.state_graphs = self.frozen_graphs = None
         self.row_graphs = None
         self.frozen_stats = GraphStats()
@@ -294,7 +297,7 @@ class Inference:
                 key = (d.graph_b, d.graph_n, d.graph_m) if use_bucket else (b, d.n, d.m)
                 if graphs is not None:
                     try:
-                        result = graphs.evaluate(tensors, key, clone_context=False)
+                        result = graphs.evaluate(tensors, key, clone_context=False, capture_guard=self.capture_guard)
                     except torch.cuda.OutOfMemoryError:
                         # 冻结槽显存不足时回退 Eager，主槽异常仍上抛。
                         if use_main or multiple:
@@ -361,6 +364,7 @@ class Compute(Inference):
 
     def initialize_network(self, device, weights=None):
         self.profile = Profile()
+        self.learn_profile = self.profile
         self.learning_metrics = LearningMetrics()
         torch.set_num_threads(1)
         torch.manual_seed(self.config.seed)
@@ -475,18 +479,14 @@ class Compute(Inference):
         if targets:
             torch._foreach_copy_(targets, sources)
 
-    def update(self, batch):
-        for ready in self.update_steps(batch):
-            ready.synchronize()
-
     def batch_losses(self, batch, *, cuda=False):
         """正式更新和离线梯度诊断共享同一次前向的各分项。"""
-        with self.profile.stage("training.prepare"):
+        with self.learn_profile.stage("training.prepare"):
             tensors = collate_states(
                 [b.state for b in batch],
                 self.device,
                 pinned=self.device.type == "cuda",
-                profile=self.profile,
+                profile=self.learn_profile,
                 scope="training.prepare.states",
             )
             pinned = self.device.type == "cuda"
@@ -517,7 +517,7 @@ class Compute(Inference):
                 labels[:, 8].bool(),
             )
             self.model.train()
-        with self.profile.stage("training.forward_loss", cuda=cuda):
+        with self.learn_profile.stage("training.forward_loss", cuda=cuda):
             context, values, predicted_aux = self.model.encode(*tensors)
             groups = {}
             points = set()
@@ -618,20 +618,21 @@ class Compute(Inference):
             policy_entropy=policy_entropy,
         ), stages
 
-    def update_steps(self, batch):
+    def update(self, batch):
         started = time.perf_counter()
-        sampled = self.profile.select("training", 8, len(batch))
+        profile = self.learn_profile
+        sampled = profile.select("training", 8, len(batch))
         cuda = sampled and self.device.type == "cuda"
         self.optimizer.zero_grad(set_to_none=True)
         self.model.zero_grad(set_to_none=True)
         loss, terms, stages = self.batch_losses(batch, cuda=cuda)
         if not loss.requires_grad:
             return
-        self.profile.collect()
-        with self.profile.stage("training.backward", cuda=cuda):
+        profile.collect()
+        with profile.stage("training.backward", cuda=cuda):
             loss.backward()
             self.copy_gradients()
-        with self.profile.stage("training.clip_grad", cuda=cuda):
+        with profile.stage("training.clip_grad", cuda=cuda):
             norm = torch.nn.utils.clip_grad_norm_(
                 self.master.values(), GRADIENT_LIMIT, error_if_nonfinite=False
             )
@@ -639,7 +640,7 @@ class Compute(Inference):
         if self.device.type == "cuda":
             host = torch.empty_like(scalars, device="cpu", pin_memory=True)
             host.copy_(scalars, non_blocking=True)
-            yield torch.cuda.current_stream(self.device).record_event()
+            torch.cuda.current_stream(self.device).synchronize()
         else:
             host = scalars
         total, gradient, *values = host.tolist()
@@ -652,15 +653,15 @@ class Compute(Inference):
             squared = torch.stack(torch._foreach_norm(list(active.values()))).square()
             shares = torch.empty_like(squared, device="cpu", pin_memory=self.device.type == "cuda")
             shares.copy_(squared, non_blocking=True)
-        with self.profile.stage("training.optimizer", cuda=cuda):
+        with profile.stage("training.optimizer", cuda=cuda):
             lr = self.scheduled_lr()
             for group in self.optimizer.param_groups:
                 group["lr"] = lr
             self.optimizer.step()
             self.sync_compute_weights()
         if self.device.type == "cuda":
-            yield torch.cuda.current_stream(self.device).record_event()
-        with self.profile.stage("training.report_sync"):
+            torch.cuda.current_stream(self.device).synchronize()
+        with profile.stage("training.report_sync"):
             self.stats["updates"] += 1
             self.stats["trained_samples"] += len(batch)
             self.stats["supervised_samples"] = self.stats.get("supervised_samples", 0) + sum(
@@ -693,5 +694,5 @@ class Compute(Inference):
                 spike = dict(updates=self.stats["updates"], total=total,
                              top_parameters={k: v / mass for k, v in ranked[:5]})
             self.learning_metrics.add(batch, metrics, spike=spike)
-        self.profile.collect()
+        profile.collect()
         self.stats["learning_seconds"] += time.perf_counter() - started

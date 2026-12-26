@@ -1,6 +1,7 @@
 """状态编码图按执行形状缓存，每个权重槽有独立的捕获流和显存池。"""
 
 from collections import OrderedDict
+from contextlib import nullcontext
 import copy
 import os
 import time
@@ -138,7 +139,7 @@ class StateGraphs:
             return None
 
     @torch.inference_mode()
-    def evaluate(self, tensors, key, *, clone_context=True):
+    def evaluate(self, tensors, key, *, clone_context=True, capture_guard=nullcontext()):
         b, n = tensors[0].shape[:2]
         m = tensors[2].shape[1]
         if key is not None and any(x > y for x, y in zip((b, n, m), key, strict=True)):
@@ -154,7 +155,9 @@ class StateGraphs:
             # 计入预热、淘汰和显存不足回退的设备线程停顿，不为统计增加同步。
             start = time.perf_counter()
             try:
-                bucket = self._capture(key)
+                # 只有新图捕获需要与学习互斥。已捕获图的重放可与独立学习流并行。
+                with capture_guard:
+                    bucket = self._capture(key)
             finally:
                 self.stats.capture(time.perf_counter() - start)
             if bucket is None:

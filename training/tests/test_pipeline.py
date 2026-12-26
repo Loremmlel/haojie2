@@ -1433,6 +1433,57 @@ class PipelineTests(unittest.TestCase):
                 np.testing.assert_array_equal(values, ref.cpu().numpy())
             self.assertEqual(ex.report()["cuda_graphs"]["mixed"]["batches"], 2)
 
+    @unittest.skipUnless(torch.cuda.is_available(), "需要 CUDA 验证学习流交接")
+    def test_learning_overlaps_frozen_inference_but_holds_publish_and_snapshot(self):
+        local, waves = Local(Mock()), Mock()
+        self.addCleanup(local.close)
+        entered, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        owner = threading.get_ident()
+        executor = Mock(device=torch.device("cuda"), capture_guard=threading.Lock())
+
+        def update(batch):
+            self.assertNotEqual(threading.get_ident(), owner)
+            self.assertEqual(torch.cuda.current_stream(), local.learn_stream)
+            self.assertTrue(executor.capture_guard.locked())
+            self.assertEqual(batch, [42])
+            entered.set()
+            self.assertTrue(release.wait(5))
+
+        executor.update.side_effect = update
+        local.learn([42])
+        local.execute_one(executor, waves)
+        self.assertTrue(entered.wait(5))
+        publish = local.submit("publish", version=7)
+        save = local.submit("snapshot")
+        local.execute_one(executor, waves)
+        self.assertFalse(local.pending.done() or publish.done() or save.done())
+        waves.drain.assert_not_called()
+        release.set()
+        local.updating[0].result(timeout=5)
+        local.execute_one(executor, waves)
+        self.assertEqual(local.collect()["samples"], 1)
+        self.assertEqual(local.progress.updates, 1)
+        local.execute_one(executor, waves)
+        self.assertTrue(publish.done())
+        executor.publish.assert_called_once_with(7)
+        self.assertFalse(save.done())
+        local.execute_one(executor, waves)
+        self.assertTrue(save.done())
+        waves.drain.assert_called_once()
+        self.assertIs(save.result(), executor.snapshot.return_value)
+
+        failure = FloatingPointError("学习失败")
+        executor.update.side_effect = failure
+        local.learn([42])
+        local.execute_one(executor, waves)
+        self.assertIs(local.updating[0].exception(timeout=5), failure)
+        with self.assertRaises(FloatingPointError) as raised:
+            local.execute_one(executor, waves)
+        self.assertIs(raised.exception, failure)
+        self.assertIs(local.pending.exception(timeout=1), failure)
+        self.assertEqual(local.progress.updates, 1)
+
     def test_first_failure_survives_cancellation_and_wakes_device_waiters(self):
         from concurrent.futures import Future
         from training.haojie.runtime import pipeline
@@ -1459,7 +1510,7 @@ class PipelineTests(unittest.TestCase):
                 def fill(coordinator, lane):
                     # 一个学习批正在设备上执行，另一个请求仍在队列。
                     coordinator.progress.cuda = 1
-                    coordinator.local.updating = (None, None, pending, 1)
+                    coordinator.local.updating = (None, pending, 1)
                     queued.append(coordinator.local.submit("stats"))
                     if case == "device":
                         entered.set()

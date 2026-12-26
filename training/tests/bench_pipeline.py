@@ -363,6 +363,9 @@ def execute(args):
 
         def tracked_status(self):
             result = status(self)
+            learner = getattr(getattr(trainer, "remote", None), "learn_thread_id", None)
+            if learner:
+                role("learner", learner)
             for index, tid in enumerate(result.get("threads", [])):
                 if tid:
                     role(f"rust-{index}", tid)
