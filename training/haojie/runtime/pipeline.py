@@ -152,16 +152,23 @@ class Coordinator:
         if trainer.stats.get("live_temp_versions", 0) < temp_limit:
             trainer.publish()
 
-    def complete_learning(self, block=False):
-        self.local.collect(block)
+    def complete_learning(self, block=False, *, report=None):
+        # 同时至多一个学习批。版本、学习信用和课程资格一起由该批回执推进。
+        result = self.local.collect(block)
         trainer = self.trainer
-        while self.local.completed:
-            result = self.local.completed.popleft()
+        if result is not None:
             trainer.stats.update(result["stats"])
             trainer.stats["learned_terminal_positions"] = trainer.replay.contributions["terminal"]["positions"]
             trainer.credit = max(0, trainer.credit - result["samples"])
+        if report is not None:
+            # 状态请求在同一设备队列排在学习之后，只补充观测数据。
+            if report["updates"] != trainer.stats["updates"]:
+                raise RuntimeError("设备状态与已确认的学习步数不一致")
+            trainer.stats.update(report)
+        if result is not None or report is not None:
             self.maybe_publish()
-        self.advance_curriculum()
+        if not self.local.learning:
+            self.advance_curriculum()
 
     def advance_curriculum(self):
         trainer = self.trainer
@@ -298,7 +305,9 @@ class Coordinator:
         if ended:
             with self.profile.stage("coordinator.gpu_control_wait"):
                 self.local.call("release", lanes=ended)
-            self.advance_curriculum()
+            if trainer.warmup_active:
+                # release 已排在先前学习之后。最后一局可能恰好触发立即发布，先领取回执。
+                self.complete_learning()
 
     def read_controls(self):
         # 输入线程可能阻塞在 stdin 直到池销毁后，只投递消息，不触碰原生句柄。
@@ -550,8 +559,7 @@ class Coordinator:
                     with self.profile.stage("coordinator.record_io"):
                         self.consume(records)
                 if now - last_status >= 5:
-                    trainer.stats.update(self.local.call("stats"))
-                    self.maybe_publish()
+                    self.complete_learning(report=self.local.call("stats"))
                     self.native_stats()
                     trainer.status("running", self.started, self.initial)
                     last_status = now

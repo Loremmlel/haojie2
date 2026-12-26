@@ -99,6 +99,7 @@ class TrainingTests(unittest.TestCase):
                 stats={}, published=3, history=[], pending_versions={10: 1, 11: 2},
             ))
             self.assertEqual(ex.report()["live_temp_versions"], 1)
+            ex.stats["updates"] = 4
             ex.publish(4)
             self.assertEqual(set(ex.snapshot()["weights"]), {1, 2, 4})
             ex.bind(SimpleNamespace(
@@ -496,6 +497,7 @@ class TrainingTests(unittest.TestCase):
             with torch.no_grad():
                 ex.model.state.weight.add_(1)
             first_weights = ex.model.state.weight.detach().clone()
+            ex.stats["updates"] = 1
             ex.publish(1)
             self.assertEqual(ex.models.bindings[0], 0)
             bind(0,1,1,1)
@@ -503,6 +505,7 @@ class TrainingTests(unittest.TestCase):
             self.assertFalse(ex.models[0].training)
             with torch.no_grad():
                 ex.model.state.weight.zero_()
+            ex.stats["updates"] = 2
             ex.publish(2)
             self.assertEqual(list(ex.models.resident), [0, 2])
             torch.testing.assert_close(

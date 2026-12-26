@@ -1,7 +1,6 @@
 """单进程 GPU 所有者与本地控制队列；原生线程池直接供给神经请求。"""
 
 import time
-from collections import deque
 from concurrent.futures import Future
 from queue import Queue, Empty
 from pathlib import Path
@@ -64,7 +63,7 @@ class Executor(Compute):
         )
         self.init_graphs(training=True)
         if initial["optimizer"] is None:
-            self.publish(self.models.published)
+            self.models.publish(self.models.published, self.model)
         # 续训时发布版可能落后于学习器，图槽从实际发布权重初始化。
         self.state_graphs = StateGraphs.create(self.models[self.models.published], self.device)
         if self.state_graphs is not None:
@@ -75,7 +74,11 @@ class Executor(Compute):
         self.models.bind(batch)
         self.queued_requests += batch.count
 
-    def publish(self, version):
+    def publish(self, expected):
+        # 设备是学习步数的唯一写者。协调器只确认已收到该步回执，不能替设备指定版本。
+        version = self.stats["updates"]
+        if expected != version:
+            raise RuntimeError(f"发布回执为第 {expected} 步，设备已完成第 {version} 步")
         self.models.publish(version, self.model)
         # 下一批再按根版本切换，发布时可能仍有旧根排队。
         if self.bucket_version == version:
@@ -218,7 +221,6 @@ class Local:
         self.progress = progress if progress is not None else Progress()
         self.commands = Queue(maxsize=4)
         self.pending = None
-        self.completed = deque()
         self.error = None
         self.updating = None
         self.learn_stream = None
@@ -248,8 +250,9 @@ class Local:
 
     def collect(self, block=False):
         if self.pending is not None and (block or self.pending.done()):
-            self.completed.append(self.pending.result())
+            result = self.pending.result()
             self.pending = None
+            return result
 
     def fail(self, error):
         self.error = error

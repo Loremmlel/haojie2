@@ -776,8 +776,52 @@ class PipelineTests(unittest.TestCase):
                 if not fail:
                     equal_tree(torch.load(target, weights_only=True), executor.models[3].state_dict(), exact=True)
 
+    def test_warmup_exit_publishes_the_completed_step_even_when_game_finishes_first(self):
+        from training.haojie.runtime.gpu import Executor
+        from training.haojie.runtime.pipeline import Coordinator
+        from training.haojie.runtime.storage import TrainingSample
+        from training.tests.helpers import empty_bundle
+
+        with tempfile.TemporaryDirectory() as directory:
+            cfg = tiny_trainer_config(warmup_games=1, warmup_positions=1, publish_updates=4)
+            trainer = Trainer(directory, cfg)
+            trainer.stats["updates"] = trainer.published = 4
+            trainer.replay.contributions["terminal"]["positions"] = 1
+            control = Mock()
+            coord = Coordinator(trainer, control, time.monotonic())
+            self.addCleanup(coord.checkpoint_writer.shutdown)
+            self.addCleanup(coord.rounds.close)
+            self.addCleanup(coord.evaluation.close)
+            self.addCleanup(coord.history_evaluation.close)
+            trainer.remote = local = coord.local
+            ex = Executor(directory, cfg, dict(trainer.initial, stats=trainer.stats, published=4, history=[]))
+            # 用同一个设备队列确定性地完成每次提交，回执须由协调器主动领取。
+            control.wake.side_effect = lambda: local.execute_one(ex)
+            game = trainer.game()
+            coord.assign(0, game)
+            row = TrainingSample(empty_bundle(), [], np.array([1., 0., 0.], np.float32), 1.,
+                                 np.zeros(4, np.float32), False, True, False, terminal_game=10)
+            local.learn([row])
+            coord.complete_learning(report=local.call("stats"))
+            local.learn([row])
+            self.assertEqual((trainer.stats["updates"], ex.stats["updates"]), (5, 6))
+            coord.consume([dict(lane=0, game=game, steps=1, done=True, encodes=1,
+                                info=dict(ply=1, winner=1, metrics=[0.] * 4))])
+            self.assertFalse(trainer.warmup_active)
+            self.assertEqual((trainer.published, ex.models.published), (6, 6))
+            self.assertFalse(local.learning)
+            self.assertEqual([v["version"] for v in trainer.pool.entries], [6])
+            equal_tree(torch.load(trainer.models / "model-00000006.pt", weights_only=True),
+                       ex.model.state_dict(), exact=True)
+            self.assertFalse((trainer.models / "model-00000005.pt").exists())
+            coord.complete_learning()
+            self.assertEqual((trainer.stats["updates"], trainer.credit), (6, 0.))
+            with self.assertRaisesRegex(RuntimeError, "发布回执"):
+                ex.publish(5)
+            self.assertEqual(ex.models.published, 6)
+
     def test_warmup_upgrades_simulations_archives_on_exit_and_survives_save(self):
-        from collections import deque
+        from concurrent.futures import Future
         from training.haojie.runtime.pipeline import Coordinator
 
         with tempfile.TemporaryDirectory() as directory:
@@ -800,14 +844,10 @@ class PipelineTests(unittest.TestCase):
             trainer.credit = 5000.0
             for update, labeled in [(3, 1), (4, 1), (5, config.warmup_positions)]:
                 trainer.replay.contributions["terminal"]["positions"] = labeled
-                coordinator.local.completed = deque(
-                    [
-                        dict(
-                            stats=dict(updates=update, weighted_value_samples=labeled),
-                            samples=1,
-                        )
-                    ]
-                )
+                coordinator.local.pending = Future()
+                coordinator.local.pending.set_result(dict(
+                    stats=dict(updates=update, weighted_value_samples=labeled), samples=1,
+                ))
                 coordinator.complete_learning()
                 if update < 5:
                     self.assertTrue(trainer.warmup_active)
@@ -854,16 +894,10 @@ class PipelineTests(unittest.TestCase):
             aligned.remote.call.return_value = dict(version=4, model={})
             aligned.stats["completed"] = config.warmup_games
             aligned.replay.contributions["terminal"]["positions"] = config.warmup_positions
-            aligned_coord.local.completed = deque(
-                [
-                    dict(
-                        stats=dict(
-                            updates=4, weighted_value_samples=config.warmup_positions
-                        ),
-                        samples=1,
-                    )
-                ]
-            )
+            aligned_coord.local.pending = Future()
+            aligned_coord.local.pending.set_result(dict(
+                stats=dict(updates=4, weighted_value_samples=config.warmup_positions), samples=1,
+            ))
             aligned_coord.complete_learning()
             aligned.remote.call.assert_any_call("publish", version=4)
             self.assertEqual(aligned.remote.call.call_count, 3)
@@ -1251,6 +1285,7 @@ class PipelineTests(unittest.TestCase):
                     if version == 1:
                         with torch.no_grad():
                             ex.model.projection.bias.fill_(4)
+                        ex.stats["updates"] = 4
                         ex.publish(4)
                     desc = SimpleNamespace(version=version, n=8, m=0, graph_b=4, graph_n=8, graph_m=0,
                                            entities=8, records=0, pairs=64, boundaries=0)
@@ -1310,6 +1345,7 @@ class PipelineTests(unittest.TestCase):
                 if versions == (3, 3):
                     with torch.no_grad():
                         ex.model.projection.bias.add_(1)
+                    ex.stats["updates"] = 4
                     ex.publish(4)
                 for event, finish, batch, ref, original in replies:
                     event.synchronize()
