@@ -35,6 +35,9 @@ jobs:
         with:
           node-version: '22'
       - run: npm ci --no-audit --no-fund
+      # 单独修改原生差分驱动时，tsx 只转译，仍需覆盖脚本的静态类型。
+      - if: runner.os == 'Linux'
+        run: npm run check
       - run: cargo fmt --manifest-path native/engine/Cargo.toml --check
       - run: npm run native:rules:check
       - run: npm run native:test

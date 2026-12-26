@@ -49,7 +49,7 @@ TS 单文件示例为 `node --import tsx --test tests/session/persistence.test.t
 ## CI 边界
 
 - `ci.yml`：游戏源码/测试/构建及共享规则夹具发生变化时运行游戏检查、结构检查（禁空目录与孤儿 `__pycache__`）和统一浏览器验收；不匹配 Python 训练或训练台文件。当前 79 命令回放、CLI 入口与神龛冒烟分别由 `arena-cli` 与 `shrine/integration` 单测覆盖，CI 不再重复单跑脚本。
-- `native.yml`：原生、TS 规则/AI、差分夹具及其依赖变化时，执行 Windows/Linux 原生单测与统一跨端验证 `npm run native:validate`（含 `--rules`、`--classic`、`--teacher`）；不笼统匹配 training、UI 或全部 tests。
+- `native.yml` 在原生、TS 规则或 AI、差分驱动及其依赖变化时，执行 Windows 和 Linux 原生单测与统一跨端验证 `npm run native:validate`（含 `--rules`、`--classic`、`--teacher`）。Linux 还运行 `npm run check`，覆盖只改差分驱动时的脚本类型检查。
 - `training.yml` 在训练后端、独立设备探测（`web/recovery.py`）或原生依赖变化时，双平台构建运行库并自动发现运行 `training/tests/` 下全部测试模块。
 - `training-web.yml` 在训练台、控制服务、配置和样式依赖变化时执行轻量控制、恢复调度、图表与视图检查，只安装 psutil 和前端依赖。共用的 `scripts/bundle-page.mjs` 会触发游戏与训练台两条工作流。
 - `history.yml`：只有手动触发时按记录原版本验证历史回放。
