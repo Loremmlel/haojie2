@@ -820,6 +820,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn sampled_transition_forks_once_and_only_commit_advances_the_referee() {
+        use crate::model::count_forks;
+        let mut host = Host::new(731).unwrap();
+        let before = host.snapshot();
+        let draw = Command::new("summon");
+        let (sample, forks) = count_forks(|| host.sample(0, &draw, 711).unwrap());
+        assert_eq!(forks, [0, 1]);
+        assert_eq!(before, host.snapshot());
+        let public = host.positions[&sample.id].public.position();
+        assert!(public.seed.missing() && public.rng.missing());
+        assert!(public.events.is_empty() && public.log.is_empty());
+        let mut independent = Host::new(711).unwrap();
+        independent.apply(&draw).unwrap();
+        assert_eq!(
+            host.public_observation(sample.id).unwrap(),
+            independent.public_observation(0).unwrap()
+        );
+        let (_, forks) = count_forks(|| host.apply(&draw).unwrap());
+        assert_eq!(forks, [0, 1]);
+        assert_ne!(host.snapshot()["state"]["rng"], before["state"]["rng"]);
+    }
+
+    #[test]
     fn extreme_teacher_uses_public_view_and_real_commands() {
         let mut host = Host::new(731).unwrap();
         let mut twin = Host::new(719).unwrap();

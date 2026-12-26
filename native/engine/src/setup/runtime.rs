@@ -20,30 +20,21 @@ impl PublicPosition {
         observation(&self.position)
     }
 
-    /// 只允许从已经投影的普通局派生。模拟种子只在本次命令的临时裁判内有效。
+    /// 只能从公开位置派生。命令草稿不提供读取随机流或取得未结算局面的入口。
     pub(crate) fn simulation(&self, seed: u32) -> Simulation {
-        let mut state = self.position.fork();
-        state.seed = Some(seed).into();
-        state.rng = Some(seed).into();
-        Simulation(state)
+        Simulation(crate::command::Draft::simulation(self, seed))
     }
 }
 
-pub(crate) struct Simulation(State);
+pub(crate) struct Simulation(crate::command::Draft);
 impl Simulation {
     pub(crate) fn apply(
         self,
         command: &crate::model::Command,
         catalog: &Catalog,
     ) -> Result<PublicPosition, crate::model::Failure> {
-        if self.0.mode.is_some() {
-            return Err(crate::model::Failure::Unsupported(
-                "classic-simulation-only",
-            ));
-        }
-        let mut next = crate::command::apply_runtime(&self.0, command, catalog)?;
-        next.seed = Default::default();
-        next.rng = Default::default();
+        let mut next = self.0.apply_simulation(command, catalog)?;
+        debug_assert!(next.seed.missing() && next.rng.missing());
         next.events.clear();
         next.log = Default::default();
         next.deploy_rows = Default::default();

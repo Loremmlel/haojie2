@@ -495,6 +495,18 @@ impl<'de> Deserialize<'de> for State {
         Self::deserialize(d)
     }
 }
+// 只在单测记录实际建出的两类局面副本，避免把包装函数调用次数当作复制次数。
+#[cfg(test)]
+thread_local! {
+    static FORKS: std::cell::Cell<[usize; 2]> = const { std::cell::Cell::new([0, 0]) };
+}
+#[cfg(test)]
+pub(crate) fn count_forks<T>(run: impl FnOnce() -> T) -> (T, [usize; 2]) {
+    let before = FORKS.get();
+    let output = run();
+    let after = FORKS.get();
+    (output, [after[0] - before[0], after[1] - before[1]])
+}
 impl State {
     pub fn live_rows(&self) -> crate::shared::SharedValue {
         json!({"1":crate::geometry::deployment_rows(self,1),"2":crate::geometry::deployment_rows(self,2)}).into()
@@ -516,6 +528,12 @@ impl State {
         self.fork_with_events(false)
     }
     fn fork_with_events(&self, copy_events: bool) -> Self {
+        #[cfg(test)]
+        {
+            let mut counts = FORKS.get();
+            counts[usize::from(!copy_events)] += 1;
+            FORKS.set(counts);
+        }
         Self {
             entities: self.entities.clone(),
             version: self.version,

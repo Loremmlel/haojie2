@@ -5,8 +5,8 @@ use crate::geometry::{
     neighbors, targets,
 };
 use crate::model::{Catalog, Command, Failure, Point, State, Unit, ensure};
-use crate::movement::{can_enter, consume, finish, sync};
-use crate::resolution::{Resolution, add_unit, normalize_guards, template, terminal};
+use crate::movement::{Prepared, can_enter, consume, finish};
+use crate::resolution::{Resolution, add_unit, normalize_guards, template};
 use crate::shrines::point;
 use crate::stats::stats;
 use serde_json::json;
@@ -62,12 +62,11 @@ fn finish_rush(s: &mut State, id: &str, catalog: &Catalog) {
 /// 冲撞逐格执行，占位必须保证剩余步数内可离开；碰撞与弹出反应保留相同预算。
 /// 路径准备只读，实际伤害和随机只写副本；任何失败都保留调用方旧局面。
 pub fn move_runner(
-    previous: &State,
-    c: &Command,
+    s: &mut State,
+    prepared: Prepared,
     catalog: &Catalog,
-    preview: bool,
-) -> Result<State, Failure> {
-    let prepared = crate::movement::prepare_move(previous, c, catalog)?;
+    ctx: &mut Resolution,
+) -> Result<(), Failure> {
     let to = prepared.to;
     let starting = prepared.source.starting;
     let charged = prepared.source.charge;
@@ -77,55 +76,38 @@ pub fn move_runner(
         u.shots = 0.0;
     }
     u.moves = prepared.source.moves;
-    let mut s = previous.fork_command();
-    normalize_guards(&mut s);
-    let mut ctx = Resolution {
-        preview,
-        ..Default::default()
-    };
+    normalize_guards(s);
     ctx.facts = ctx
         .presentation_enabled()
         .then(|| json!({"actor":u.actor_event(),"action":"rush"}));
     if starting {
         consume(&mut u, charged.as_ref().unwrap(), catalog);
     }
-    let target = collision(&s, &u, to);
-    ctx.emit(&mut s,json!({"type":"move","from":u.actor_event(),"to":to,"unitId":u.id,"owner":u.owner,"text":"冲撞"}),None);
+    let target = collision(s, &u, to);
+    ctx.emit(s,json!({"type":"move","from":u.actor_event(),"to":to,"unitId":u.id,"owner":u.owner,"text":"冲撞"}),None);
     u.x = to.x;
     u.y = to.y;
     u.moves -= 1.0;
     *s.unit_mut(&u.id).unwrap() = u.clone();
     if let Some(t) = &target {
-        damage(
-            &mut s,
-            t,
-            30.0,
-            &Source::new(&u, "collision"),
-            catalog,
-            &mut ctx,
-        )?;
+        damage(s, t, 30.0, &Source::new(&u, "collision"), catalog, ctx)?;
     }
-    if alive(&s, &u.id) {
+    if alive(s, &u.id) {
         let u = s.unit(&u.id).unwrap().clone();
         if u.has("u12") && target.is_some() {
             s.pending
                 .insert(0, crate::model::Reaction::new("bounce", &u, 30.0));
         } else {
             ensure(
-                empty_for(&s, &u, catalog)
-                    || (u.moves > 0.0 && reachable_exit(&s, &u, u.moves, catalog)),
+                empty_for(s, &u, catalog)
+                    || (u.moves > 0.0 && reachable_exit(s, &u, u.moves, catalog)),
                 "剩余移动次数无法返回空地，不能进行这次冲撞。",
             )?;
         }
-        finish_rush(&mut s, &u.id, catalog);
+        finish_rush(s, &u.id, catalog);
     }
     ctx.facts = None;
-    // 冲撞所有可拒绝后果已处理；预检丢弃局面，正式提交才同步派生状态。
-    if !preview {
-        sync(&mut s, catalog);
-        terminal(&mut s, &mut ctx);
-    }
-    Ok(s)
+    Ok(())
 }
 
 /// 与 TS hutSpawnPoints 共用规则顺序；同一公开局面的参数树可复用落点结果。

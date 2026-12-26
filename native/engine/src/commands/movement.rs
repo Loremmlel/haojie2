@@ -505,16 +505,15 @@ pub fn sync_banners(s: &mut State, catalog: &Catalog) {
     }
 }
 
-/// 完整的切片命令：先只读准备，再复制并结算；任何失败不改输入，也不执行 TS 回退。
-pub fn apply(previous: &State, c: &Command, catalog: &Catalog) -> Result<State, Failure> {
-    let prepared = if c.kind == "finish-mode" {
-        prepare_finish(previous, c, catalog)?;
-        None
-    } else {
-        Some(prepare_move(previous, c, catalog)?)
-    };
-    let mut s = previous.fork_command();
+/// 共用移动准备，确认冲撞后只接管已验证的单步，之后的连锁仍写入同一命令草稿。
+pub fn apply(
+    s: &mut State,
+    c: &Command,
+    catalog: &Catalog,
+    ctx: &mut crate::resolution::Resolution,
+) -> Result<(), Failure> {
     if c.kind == "finish-mode" {
+        prepare_finish(s, c, catalog)?;
         let u = s.unit_mut(c.unit_id.as_deref().unwrap()).unwrap();
         let was_move = u.mode == "move";
         finish(u);
@@ -522,7 +521,10 @@ pub fn apply(previous: &State, c: &Command, catalog: &Catalog) -> Result<State, 
             u.bonus_attacks += 1.0;
         }
     } else {
-        let p = prepared.unwrap();
+        let p = prepare_move(s, c, catalog)?;
+        if p.source.runner {
+            return crate::reactions::move_runner(s, p, catalog, ctx);
+        }
         let u = s
             .units
             .iter_mut()
@@ -555,9 +557,7 @@ pub fn apply(previous: &State, c: &Command, catalog: &Catalog) -> Result<State, 
             }
         }
     }
-    sync(&mut s, catalog);
-    crate::resolution::terminal(&mut s, &mut crate::resolution::Resolution::default());
-    Ok(s)
+    Ok(())
 }
 
 #[cfg(test)]

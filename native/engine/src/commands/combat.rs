@@ -1,8 +1,8 @@
 use crate::damage::{Source, alive, damage, heal, protected, set_effects};
 use crate::geometry::{Target, attack_path, find_target, top_target};
 use crate::model::{Catalog, Command, Failure, Kind, State, Unit, ensure, extra_number};
-use crate::movement::{actor, consume, finish, reserve, sync};
-use crate::resolution::{Resolution, active_target, add_effect, normalize_guards, terminal};
+use crate::movement::{actor, consume, finish, reserve};
+use crate::resolution::{Resolution, active_target, add_effect};
 use crate::stats::{Stats, attack_charge, stats};
 use serde_json::json;
 use std::borrow::Cow;
@@ -966,38 +966,23 @@ pub fn prepare_inspection(
     prepared.source_stats = Some(Rc::clone(attributes));
     Ok(Some(prepared))
 }
-/// 只接受经 TS 重建的规范局面；阶段校验后复制，反应/攻击失败均不提交副本。
-/// 成功后统一刷新保护、光环、虹吸与部署行，再检查终局，不驱动 UI 或选招。
+/// 反应与普通攻击在同一命令草稿内结算，预检可复用已准备的路径与来源属性。
 pub fn apply(
-    previous: &State,
+    s: &mut State,
     c: &Command,
     catalog: &Catalog,
-    preview: bool,
-) -> Result<State, Failure> {
-    apply_prepared(previous, c, catalog, preview, None)
-}
-pub fn apply_prepared(
-    previous: &State,
-    c: &Command,
-    catalog: &Catalog,
-    preview: bool,
+    ctx: &mut Resolution,
     prepared: Option<Prepared>,
-) -> Result<State, Failure> {
-    let mut s = previous.fork_command();
-    normalize_guards(&mut s);
-    let mut ctx = Resolution {
-        preview,
-        ..Default::default()
-    };
+) -> Result<(), Failure> {
     if c.kind == "react" {
-        crate::reactions::react(&mut s, c, catalog, &mut ctx)?;
+        crate::reactions::react(s, c, catalog, ctx)?;
     } else {
-        let source_stats = if preview {
+        let source_stats = if ctx.preview {
             prepared.as_ref().and_then(|p| p.source_stats.as_deref())
         } else {
             None
         };
-        let (u, t) = command_attack(&s, c, catalog, source_stats)?;
+        let (u, t) = command_attack(s, c, catalog, source_stats)?;
         *s.unit_mut(&u.id).unwrap() = u.clone();
         let options = Options {
             mode: c.mode.clone(),
@@ -1007,39 +992,34 @@ pub fn apply_prepared(
         };
         let p = match prepared {
             Some(p) => p,
-            None => prepare(&s, &u, &t, &options, catalog, None, None)?,
+            None => prepare(s, &u, &t, &options, catalog, None, None)?,
         };
         let mut hit_ids = vec![];
-        if !preview {
+        if !ctx.preview {
             hit_ids.push(t.id.clone());
             if p.can_pierce && p.path.len() > 1 {
-                for (v, _) in crate::geometry::piercing_targets(&s, &u, &p.path, catalog) {
+                for (v, _) in crate::geometry::piercing_targets(s, &u, &p.path, catalog) {
                     if !hit_ids.contains(&v.id) {
                         hit_ids.push(v.id);
                     }
                 }
             }
         }
-        perform_prepared(&mut s, &u, &t, &options, catalog, &mut ctx, p)?;
+        perform_prepared(s, &u, &t, &options, catalog, ctx, p)?;
         // 预检在完整攻击链返回后只读取合法性，尾部操作记账不会再触发规则拒绝或随机。
-        if !preview {
+        if !ctx.preview {
             if let Some(current) = s.unit_mut(&u.id) {
                 current.attacked.extend(hit_ids);
                 current.shots += 1.0;
             }
             if let Some(current) = s.unit(&u.id).cloned()
-                && current.shots >= stats(&s, &current, catalog).actions
+                && current.shots >= stats(s, &current, catalog).actions
             {
                 finish(s.unit_mut(&u.id).unwrap());
             }
         }
     }
-    // 预检调用者只读取合法性与随机边界，不消费派生后的局面。
-    if !preview {
-        sync(&mut s, catalog);
-        terminal(&mut s, &mut ctx);
-    }
-    Ok(s)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1062,7 +1042,7 @@ mod tests {
         let mut attack = Command::new("attack");
         attack.unit_id = Some("slayer".into());
         attack.target_id = Some("front".into());
-        let preview = apply(&s, &attack, &catalog, true).unwrap();
+        let preview = crate::command::preview(&s, &attack, &catalog, None).unwrap();
         assert!(preview.unit("slayer").unwrap().attacked.is_empty());
         assert_eq!(preview.rng, s.rng);
 

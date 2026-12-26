@@ -4,8 +4,8 @@ use crate::geometry::can_deploy;
 use crate::model::{
     Card, Catalog, Command, Failure, Kind, Point, State, ensure, extra_number, number,
 };
-use crate::movement::{actor, finish, movement_stats, reserve, sync};
-use crate::resolution::{Resolution, deploy_unit, normalize_guards, template, terminal};
+use crate::movement::{actor, finish, movement_stats, reserve};
+use crate::resolution::{Resolution, deploy_unit, template};
 use serde_json::{Value, json};
 use std::rc::Rc;
 
@@ -603,33 +603,27 @@ pub fn prepare_extra(s: &State, c: &Command) -> Result<(bool, f64, &'static str)
     Ok((ultimate, cost, message))
 }
 pub fn apply(
-    previous: &State,
+    s: &mut State,
     c: &Command,
     catalog: &Catalog,
-    preview: bool,
-) -> Result<State, Failure> {
-    let mut s = previous.fork_command();
-    normalize_guards(&mut s);
-    let mut ctx = Resolution {
-        preview,
-        ..Default::default()
-    };
+    ctx: &mut Resolution,
+) -> Result<(), Failure> {
     match c.kind.as_str() {
-        "skill" => crate::abilities::skill(&mut s, c, catalog, &mut ctx)?,
-        "cast" => crate::spells::cast(&mut s, c, catalog, &mut ctx)?,
-        "clock" => crate::shrines::clock(&mut s, c, catalog, &mut ctx)?,
-        "shatter" => crate::shrines::shatter(&mut s, c, catalog, &mut ctx)?,
-        "end" => crate::lifecycle::end(&mut s, catalog, &mut ctx)?,
-        "synthesize" => crate::synthesis::synthesize(&mut s, c, catalog, &mut ctx)?,
+        "skill" => crate::abilities::skill(s, c, catalog, ctx)?,
+        "cast" => crate::spells::cast(s, c, catalog, ctx)?,
+        "clock" => crate::shrines::clock(s, c, catalog, ctx)?,
+        "shatter" => crate::shrines::shatter(s, c, catalog, ctx)?,
+        "end" => crate::lifecycle::end(s, catalog, ctx)?,
+        "synthesize" => crate::synthesis::synthesize(s, c, catalog, ctx)?,
         "craft" => {
             let mut command = c.clone();
             command.recipe_id = Some("firelord".into());
             command.material_ids = c.card_ids.clone();
-            crate::synthesis::synthesize(&mut s, &command, catalog, &mut ctx)?;
+            crate::synthesis::synthesize(s, &command, catalog, ctx)?;
         }
-        "choose-shrine" => crate::shrines::choose(&mut s, c, catalog, &mut ctx)?,
+        "choose-shrine" => crate::shrines::choose(s, c, catalog, ctx)?,
         "finish-shrine-setup" => {
-            prepare_phase(&s, &c.kind)?;
+            prepare_phase(s, &c.kind)?;
             s.shrine_setup_done
                 .get_or_insert_with(Vec::new)
                 .push(s.active);
@@ -638,47 +632,42 @@ pub fn apply(
             } else {
                 s.active = 1;
                 s.ply = 1.0;
-                crate::lifecycle::begin(&mut s, catalog, &mut ctx)?;
+                crate::lifecycle::begin(s, catalog, ctx)?;
             }
         }
-        "summon" => summon(&mut s, c, catalog, &mut ctx)?,
-        "choose-summons" => choose_summons(&mut s, c, &mut ctx)?,
+        "summon" => summon(s, c, catalog, ctx)?,
+        "choose-summons" => choose_summons(s, c, ctx)?,
         "extra-summon" => {
-            let (ultimate, cost, message) = prepare_extra(&s, c)?;
-            pay(&mut s, cost, message)?;
-            draw(&mut s, ultimate, c.chosen_kind.as_ref(), catalog, &mut ctx)?;
+            let (ultimate, cost, message) = prepare_extra(s, c)?;
+            pay(s, cost, message)?;
+            draw(s, ultimate, c.chosen_kind.as_ref(), catalog, ctx)?;
         }
-        "deploy" => deploy(&mut s, c, catalog, &mut ctx)?,
-        "charge" => charge(&mut s, c, catalog, &mut ctx)?,
-        "equip" => equip(&mut s, c, catalog, &mut ctx)?,
-        "activate-aura" => aura(&mut s, c, catalog, &mut ctx)?,
-        "reroll" => reroll(&mut s, c, catalog, &mut ctx)?,
+        "deploy" => deploy(s, c, catalog, ctx)?,
+        "charge" => charge(s, c, catalog, ctx)?,
+        "equip" => equip(s, c, catalog, ctx)?,
+        "activate-aura" => aura(s, c, catalog, ctx)?,
+        "reroll" => reroll(s, c, catalog, ctx)?,
         "begin" => {
-            prepare_phase(&s, &c.kind)?;
+            prepare_phase(s, &c.kind)?;
             s.phase = "play".into();
             ctx.emit(
-                &mut s,
-                json!({"type":"turn","owner":previous.active,"text":"行动阶段"}),
+                s,
+                json!({"type":"turn","owner":s.active,"text":"行动阶段"}),
                 None,
             );
         }
         "skip-synthesis" => {
-            prepare_phase(&s, &c.kind)?;
+            prepare_phase(s, &c.kind)?;
             s.phase = "summon".into();
             ctx.emit(
-                &mut s,
-                json!({"type":"turn","owner":previous.active,"text":"进入召唤阶段"}),
+                s,
+                json!({"type":"turn","owner":s.active,"text":"进入召唤阶段"}),
                 None,
             );
         }
         _ => return Err(Failure::Unsupported("command-kind")),
     }
-    // 对应 TS transition：预检只消费合法性，丢弃局面前无需同步派生状态。
-    if !preview {
-        sync(&mut s, catalog);
-        terminal(&mut s, &mut ctx);
-    }
-    Ok(s)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -739,7 +728,7 @@ mod reroll_tests {
                         .unwrap();
                         let actual =
                             crate::inspection::Queries::default().inspect(&s, &c, &catalog);
-                        let expected = crate::command::execute(&s, &c, &catalog, true).map(|_| ());
+                        let expected = crate::command::preview(&s, &c, &catalog, None).map(|_| ());
                         assert_eq!(
                             format!("{actual:?}"),
                             format!("{expected:?}"),

@@ -1,6 +1,7 @@
 //! 运行命令种类是编号枚举；字符串仅保留在协议边界和未知命令的错误兼容入口。
-use crate::model::{Catalog, Command, Failure, State, Unit};
-use crate::{combat, movement, preparation, reactions};
+use crate::model::{Catalog, Command, Failure, State};
+use crate::resolution::{Resolution, normalize_guards, terminal};
+use crate::{combat, movement, preparation, runtime};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::ops::Deref;
 
@@ -59,24 +60,147 @@ impl<'de> Deserialize<'de> for CommandKind {
     }
 }
 
-/// 已完成公共阶段检查；预检与正式连续运行共用同一个规则内核。
-pub fn execute(s: &State, c: &Command, catalog: &Catalog, preview: bool) -> Result<State, Failure> {
-    let mut next = match c.kind.as_str() {
-        "attack" | "react" => combat::apply(s, c, catalog, preview),
-        "move"
-            if s.unit(c.unit_id.as_deref().unwrap_or(""))
-                .is_some_and(Unit::runner) =>
-        {
-            reactions::move_runner(s, c, catalog, preview)
+/// 一条命令独占一份工作局面。处理器只能借用它，失败时连同随机消耗和事件一起丢弃。
+pub(crate) struct Draft(State);
+impl Draft {
+    fn new(root: &State) -> Self {
+        Self(root.fork_command())
+    }
+
+    fn resolve(
+        self,
+        c: &Command,
+        catalog: &Catalog,
+        preview: bool,
+        attack: Option<combat::Prepared>,
+    ) -> Result<State, Failure> {
+        let Self(mut s) = self;
+        let mut ctx = Resolution {
+            preview,
+            ..Default::default()
+        };
+        match c.kind {
+            CommandKind::Move | CommandKind::FinishMode => {
+                movement::apply(&mut s, c, catalog, &mut ctx)?;
+            }
+            CommandKind::Attack | CommandKind::React => {
+                normalize_guards(&mut s);
+                combat::apply(&mut s, c, catalog, &mut ctx, attack)?;
+            }
+            CommandKind::Unknown => return Err(Failure::Unsupported("command-kind")),
+            _ => {
+                normalize_guards(&mut s);
+                preparation::apply(&mut s, c, catalog, &mut ctx)?;
+            }
         }
-        "move" | "finish-mode" => movement::apply(s, c, catalog),
-        _ if COMMANDS.contains(&c.kind.as_str()) => preparation::apply(s, c, catalog, preview),
-        _ => Err(Failure::Unsupported("command-kind")),
-    }?;
-    movement::refresh_transit(&mut next, c, catalog);
-    Ok(next)
+        if !preview {
+            movement::sync(&mut s, catalog);
+            terminal(&mut s, &mut ctx);
+        }
+        movement::refresh_transit(&mut s, c, catalog);
+        Ok(s)
+    }
 }
+
+/// 调用方已通过同一局面的阶段预检。保留已准备的攻击路径，不在预检中消费随机值。
+pub(crate) fn preview(
+    root: &State,
+    c: &Command,
+    catalog: &Catalog,
+    attack: Option<combat::Prepared>,
+) -> Result<State, Failure> {
+    Draft::new(root).resolve(c, catalog, true, attack)
+}
+
+/// 正式结算沿用根的随机流。手工 AI 的概率带由 random_with 优先消费。
 pub fn apply_runtime(s: &State, c: &Command, catalog: &Catalog) -> Result<State, Failure> {
     movement::stage(s, c, catalog)?;
-    execute(s, c, catalog, false)
+    Draft::new(s).resolve(c, catalog, false, None)
+}
+
+/// 策略只从公开根派生一次性模拟。模拟随机流在交还结果前移除。
+impl Draft {
+    pub(crate) fn simulation(view: &runtime::PublicPosition, seed: u32) -> Self {
+        let mut draft = Draft::new(view.position());
+        draft.0.rng = Some(seed).into();
+        draft
+    }
+
+    pub(crate) fn apply_simulation(self, c: &Command, catalog: &Catalog) -> Result<State, Failure> {
+        if self.0.mode.is_some() {
+            return Err(Failure::Unsupported("classic-simulation-only"));
+        }
+        movement::stage(&self.0, c, catalog)?;
+        let mut next = self.resolve(c, catalog, false, None)?;
+        next.rng = Default::default();
+        Ok(next)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Kind, Reaction, Winner, count_forks};
+    use serde_json::json;
+
+    #[test]
+    fn draws_use_the_requested_source_and_discard_failed_payment() {
+        let catalog = crate::catalog::embedded().unwrap();
+        let mut s = runtime::create(19, false, &catalog).unwrap();
+        s.heads[1] = 2.;
+        s.events = vec![json!({"id":"old"})];
+        let before = json!(s);
+        let draw = Command::new("summon");
+        let (result, drew) = crate::chance::track_draws(|| preview(&s, &draw, &catalog, None));
+        assert!(matches!(result, Err(Failure::Uncertain)) && !drew);
+        let (taped, cuts) =
+            crate::chance::using(&[0.], None, || apply_runtime(&s, &draw, &catalog));
+        let taped = taped.unwrap();
+        assert!(cuts.is_none());
+        assert_eq!(taped.rng, s.rng);
+        assert_eq!(taped.hands[1][0].kind, catalog.pools["normal"][0]);
+        assert_eq!(taped.events.len(), 1);
+        assert_eq!(taped.events[0]["type"], "summon");
+
+        let mut choose = draw.clone();
+        choose.ultimate = Some(true);
+        choose.chosen_kind = Some(Kind::Text("u12".into()));
+        assert!(apply_runtime(&s, &choose, &catalog).is_err());
+        assert_eq!(json!(s), before);
+        s.auras_mut(1)
+            .push(serde_json::from_value(json!({"kind":"laoqian"})).unwrap());
+        let (chosen, drew) = crate::chance::track_draws(|| apply_runtime(&s, &choose, &catalog));
+        let chosen = chosen.unwrap();
+        assert!(!drew);
+        assert!(chosen.hands[1][0].kind.is("u12"));
+        assert_eq!(chosen.rng, s.rng);
+        assert_eq!(chosen.heads[1], 0.);
+        assert_eq!(s.heads[1], 2.);
+    }
+
+    #[test]
+    fn one_reaction_draft_rejects_other_commands_and_ends_before_switch() {
+        let (catalog, mut s) = runtime::play_state(19);
+        let from = runtime::place_unit(&mut s, "2", 1, 5., 12., "source", &catalog).clone();
+        s.units.clear();
+        s.pending.push(Reaction::new("death-shot", &from, 20.));
+        s.summon_slots = -1.;
+        s.bases[2] = 5.;
+        let before = json!(s);
+        let (invalid, forks) = count_forks(|| apply_runtime(&s, &Command::new("move"), &catalog));
+        assert!(matches!(
+            invalid,
+            Err(Failure::Invalid("请先处理当前待结算效果。"))
+        ));
+        assert_eq!(forks, [0, 0]);
+        let mut shot = Command::new("react");
+        shot.target_id = Some("base-2".into());
+        let (next, forks) = count_forks(|| apply_runtime(&s, &shot, &catalog).unwrap());
+        assert_eq!(forks, [0, 1]);
+        assert_eq!(next.winner, Some(Winner::Side(1)));
+        assert_eq!(next.ply, s.ply);
+        assert!(next.pending.is_empty());
+        assert_eq!(next.events.last().unwrap()["text"], "对局结束");
+        assert_eq!(json!(s), before);
+    }
 }

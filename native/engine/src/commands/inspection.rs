@@ -141,7 +141,7 @@ impl Queries {
             Err(Failure::Uncertain) if simple => Ok(()),
             Err(error) => Err(error),
             Ok(Some(prepared)) => {
-                combat::apply_prepared(s, c, catalog, true, Some(prepared)).map(|_| ())
+                crate::command::preview(s, c, catalog, Some(prepared)).map(|_| ())
             }
         }
     }
@@ -291,7 +291,7 @@ impl Queries {
             _ => {}
         }
         // 攻击、技能、反应、冲撞和随机边界仍由相同完整规则结算，不能拿公共资格代替后果。
-        crate::command::execute(s, c, catalog, true).map(|_| ())
+        crate::command::preview(s, c, catalog, None).map(|_| ())
     }
 }
 
@@ -410,7 +410,7 @@ mod tests {
         let mut invalid = probe.clone();
         invalid.mode = Some("invalid".into());
         for command in [&probe, &kill, &invalid, &probe] {
-            let expected = crate::command::execute(&state, command, &catalog, true).map(|_| ());
+            let expected = crate::command::preview(&state, command, &catalog, None).map(|_| ());
             assert_eq!(
                 format!("{:?}", queries.inspect(&state, command, &catalog)),
                 format!("{expected:?}"),
