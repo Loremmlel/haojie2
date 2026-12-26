@@ -47,7 +47,7 @@ class Executor(Compute):
         # 恢复参数组时就需要已完成步数。用户可能在第一次更新之前立即保存。
         self.stats = {k: initial["stats"].get(k, 0) for k in GPU_KEYS if k != "loss"}
         if initial["optimizer"] is not None:
-            validate_weights(initial["model"])
+            validate_weights(initial["model"], master=initial["optimizer"]["master"])
             for weights in initial["weights"].values():
                 validate_weights(weights)
         self.initialize_network(config.device, initial["model"])

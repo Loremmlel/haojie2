@@ -35,10 +35,12 @@ def _check_device(path, config, result):
         if error:
             raise RuntimeError(error)
         import torch
+        from ..runtime.compute import validate_weights
         from ..runtime.config import Config
         from ..runtime.trainer import Trainer
 
         trainer = Trainer(path, Config(**config), resume=True)
+        validate_weights(trainer.initial["model"], master=trainer.initial["optimizer"]["master"])
         if not torch.cuda.is_available():
             raise RuntimeError("CUDA 设备不可用")
         x = torch.ones((32, 32), device="cuda", dtype=torch.bfloat16)

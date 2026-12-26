@@ -13,7 +13,7 @@ import torch
 from .model import Network, device_for_bf16
 from .native_pool import NativePool
 from .profiling import Profile
-from .runtime.compute import Inference
+from .runtime.compute import Inference, validate_weights
 from .runtime.config import CHECKPOINT_FORMAT, SEARCH_VERSION, Config
 from .runtime.evaluation import SCHEDULED_OPPONENTS, publish_round, round_status
 from .runtime.memory_guard import writer_lock
@@ -24,6 +24,8 @@ def checkpoint_weights(saved, *, frozen=False):
     fmt = saved.get("format")
     if fmt != CHECKPOINT_FORMAT:
         raise ValueError(f"仅支持 v9 评测检查点格式: {fmt}")
+    if saved.get("optimizer") is not None:
+        validate_weights(saved["model"], master=saved["optimizer"]["master"])
     weights = Network.upgrade_weights(saved["model"], frozen=frozen)
     if Network.architecture_key not in weights:
         raise ValueError(f"检查点格式与权重架构不符 {fmt}")

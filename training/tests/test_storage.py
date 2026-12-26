@@ -567,6 +567,28 @@ class StorageTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "AdamW"):
                 Trainer(tmp, {}, resume=True)
 
+    def test_evaluation_and_restore_require_the_same_learner_weights(self):
+        from training.haojie.evaluation import checkpoint_weights
+        from training.haojie.runtime.gpu import Executor
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = tiny_trainer_config()
+            trainer = Trainer(tmp, cfg)
+            saved = trainer.checkpoint_snapshot({}, tiny_snapshot())
+            # 发布版可落后于学习器。
+            saved["weights"][0] = copy.deepcopy(saved["model"])
+            saved["weights"][0]["norm.weight"][0] += 1
+            trainer.write_checkpoint(saved)
+            before = (Path(tmp) / "checkpoint.pt").read_bytes()
+            checkpoint_weights(saved)
+            Executor(tmp, cfg, dict(saved, history=[]))
+            saved["model"]["norm.weight"][0] += 2
+            for action in (lambda: trainer.write_checkpoint(saved), lambda: checkpoint_weights(saved),
+                           lambda: Executor(tmp, cfg, dict(saved, history=[]))):
+                with self.assertRaisesRegex(ValueError, "BF16 模型与 FP32 主权重不一致 norm.weight"):
+                    action()
+            self.assertEqual((Path(tmp) / "checkpoint.pt").read_bytes(), before)
+
     def test_save_flushes_each_lane_before_replay_can_evict_its_tail(self):
         from training.haojie.runtime.pipeline import Coordinator
 

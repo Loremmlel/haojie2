@@ -139,14 +139,24 @@ def _validate_optimizer(state, expected_groups=None):
         raise ValueError("AdamW 参数编号无效")
 
 
-def validate_weights(weights):
+def validate_weights(weights, *, master=None):
     marker = Network.legacy_key(weights) or Network.architecture_key
     if marker not in weights:
         raise ValueError("缺少 v9 网络标记")
+    if master is not None and weights.keys() != master.keys() | {marker}:
+        raise ValueError("主权重与模型结构不符")
     for name, value in weights.items():
-        if name != marker and (not isinstance(value, torch.Tensor) or value.dtype != torch.bfloat16
-                               or not torch.isfinite(value).all()):
+        if name == marker:
+            continue
+        if (not isinstance(value, torch.Tensor) or value.dtype != torch.bfloat16
+                or not torch.isfinite(value).all()):
             raise ValueError(f"BF16 权重精度或数值无效 {name}")
+        if master is not None:
+            # 评测从 BF16 读，续训会从 FP32 重建。只比较同一时刻的学习器，不比较滞后的发布版。
+            p = master[name]
+            if (not isinstance(p, torch.Tensor) or p.dtype != torch.float32
+                    or not torch.equal(value, p.bfloat16())):
+                raise ValueError(f"BF16 模型与 FP32 主权重不一致 {name}")
 
 
 def validate_checkpoint_state(payload):
@@ -155,11 +165,10 @@ def validate_checkpoint_state(payload):
     if optimizer is None:
         raise ValueError("检查点缺少 AdamW 学习状态")
     _validate_optimizer(optimizer)
-    master = optimizer["master"]
-    if (set(model) != master.keys() | {Network.architecture_key}
-            or any(model[k].shape != p.shape for k, p in master.items())):
-        raise ValueError("主权重与模型结构不符")
-    for weights in (model, *payload["weights"].values()):
+    if Network.architecture_key not in model:
+        raise ValueError("写盘前需要迁移到当前网络布局")
+    validate_weights(model, master=optimizer["master"])
+    for weights in payload["weights"].values():
         validate_weights(weights)
 
 
