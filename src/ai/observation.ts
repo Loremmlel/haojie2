@@ -71,9 +71,30 @@ function hash(text: string): number {
   for (let i = 0; i < text.length; i++) result = Math.imul(result ^ text.charCodeAt(i), 16777619);
   return result >>> 0;
 }
+// v1 录像的 JSON 顺序属于存储协议。Rust 的对象键顺序不参与新局面的规则和搜索。
+const wireOrders=[
+  'id kind owner x y hp maxHp size born offset deployedAt chargedOnDeploy mode operations shots moves attacked bonusAttacks bonusSequence weaponFirstUsed charge readyCharge chargeType lastCharge upgrades kills attackBonus rangeBonus guardUsed effects equipment silenced freeUsed onceUsed group bannerHp equipmentIds bladeQualified receivedDamage overMaxFromBanner dormantSince rebuildTicks',
+  'id kind drawnAt summonedPly summonPool expiresAt group rerolled parity',
+  'id kind owner ply revived group',
+  'type owner from until amount sourceId global',
+  'id owner sourceId axis line due',
+  'offers committed revealed choices',
+  'owner groups count',
+  'ply amount',
+  'kind parity usedPly',
+].map(keys=>keys.split(' '));
+function legacyOrder(_key:string,v:unknown){
+  if(!v||typeof v!=='object'||Array.isArray(v))return v;
+  const order= 'deployedAt' in v?0:'drawnAt' in v?1:'revived' in v?2:'until' in v?3:
+    'axis' in v?4:'committed' in v?5:'groups' in v?6:'amount' in v && 'ply' in v?7:'kind' in v?8:-1;
+  if(order<0)return v;
+  const fields=wireOrders[order];
+  return Object.fromEntries(Object.entries(v).sort(([a],[b])=>
+    (fields.includes(a)?fields.indexOf(a):999)-(fields.includes(b)?fields.indexOf(b):999)));
+}
 /** 历史录像和 Arena 使用的原版指纹。 */
 export function fingerprint(s: GamePosition | Observation): string {
-  const text = JSON.stringify(s.events ? keyFields(s) : s);
+  const text = JSON.stringify(s.events ? keyFields(s) : s,legacyOrder);
   return `${hash(text).toString(36)}:${text.length}`;
 }
 export function planKey(s: GamePosition | Observation): string {

@@ -1,3 +1,4 @@
+import { kernelModule } from '../engine/wasm';
 import { search } from './planning/search';
 import type { Decision, SearchRequest, SearchResponse } from './types';
 declare const __HAOJIE_AI_WORKER__: string | undefined;
@@ -73,7 +74,7 @@ export class AiClient {
           if (data.id !== request.id) return;
           if (data.progress) {
             clearTimeout(timer);
-            timer = setTimeout(fallback, 4000);
+            timer = setTimeout(fallback, Math.max(8000,(request.limits?.milliseconds??0)+3000));
             return;
           }
           if (data.error) {
@@ -87,7 +88,7 @@ export class AiClient {
           fallback();
         };
         timer = setTimeout(fallback, Math.max(4000, (request.limits?.milliseconds ?? 1000) + 3000));
-        worker.postMessage(request);
+        worker.postMessage({...request,kernel:kernelModule()});
       } catch {
         fallback();
       }

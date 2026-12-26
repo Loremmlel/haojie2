@@ -1,3 +1,8 @@
+#[cfg(not(target_arch="wasm32"))]
+use std::time::Instant;
+#[cfg(target_arch="wasm32")]
+use crate::web::Instant;
+use std::time::Duration;
 mod reply_tree;
 mod turn_tree;
 use super::{
@@ -18,7 +23,7 @@ use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
     rc::Rc,
-    time::{Duration, Instant},
+
 };
 
 #[derive(Clone)]

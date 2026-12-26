@@ -155,25 +155,27 @@ pub fn position(observation: &Value) -> Result<State, String> {
     let state: State = serde_json::from_value(value).map_err(|e| e.to_string())?;
     Ok(crate::runtime::public_view(&state, crate::runtime::viewer(&state))?.into_position())
 }
-pub fn permitted_command(s: &State, actor: usize, c: &Command) -> bool {
-    if ![1, 2].contains(&actor)
-        || c.player.is_some_and(|v| v != actor)
-        || s.winner.is_some_and(Winner::terminal)
-    {
-        return false;
-    }
+pub fn actor_error(s: &State, actor: usize, c: &Command) -> Option<&'static str> {
+    if ![1,2].contains(&actor) {return Some("操作者必须是已认证的对局席位。");}
+    if c.player.is_some_and(|v| v != actor) {return Some("命令阵营与已认证席位不一致。");}
+    if s.winner.is_some_and(Winner::terminal) {return Some("对局已经结束。");}
     if let Some(r) = s.pending.first() {
-        return c.kind == "react" && r.owner == actor;
+        return (c.kind != "react" || r.owner != actor).then_some("请由效果所属玩家处理当前反应。");
+    }
+    if s.phase == crate::model::Phase::Draft {
+        if c.kind!="choose-shrine" {return Some("请先秘密选择神龛。");}
+        return s.shrine_draft.as_ref().is_some_and(|d|d.committed[actor]).then_some("本方已经锁定神龛。");
     }
     let u = c.unit_id.as_deref().and_then(|id| s.unit(id));
     if c.unit_id.is_some() && u.is_none_or(|u| u.owner != actor) {
-        return false;
+        return Some("不能操纵另一方或不存在的棋子。");
     }
-    actor == s.active
-        || (c.kind == "skill"
-            && u.is_some_and(|u| {
-                c.ability.as_ref().map_or(u.kind.is("u7"), |a| a.is("u7")) && u.has("u7")
-            }))
+    if actor == s.active || (c.kind=="skill" && u.is_some_and(|u| {
+        c.ability.as_ref().unwrap_or(&u.kind).is("u7") && u.has("u7")
+    })) {None} else {Some("当前操作不属于你的席位。")}
+}
+pub fn permitted_command(s: &State, actor: usize, c: &Command) -> bool {
+    actor_error(s,actor,c).is_none()
 }
 pub fn inspect(
     s: &State,

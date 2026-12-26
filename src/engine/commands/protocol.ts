@@ -1,6 +1,6 @@
 import { definition } from '../catalog';
 import { ensure } from '../core/state';
-import { allPieces, hasTrait } from '../core/traits';
+import {query} from '../wasm';
 import type { Command, GamePosition, Kind, Player } from '../types';
 import { isCommandKind } from './timing';
 
@@ -75,23 +75,5 @@ export function parseCommand(input: unknown): Command {
 
 /** 仅检查操作者权限，允许未完成的界面意图；费用、目标和阶段仍归引擎规则负责。 */
 export function actorCommandError(s: GamePosition, actor: Player, c: Command): string | null {
-  if (actor !== 1 && actor !== 2) return '操作者必须是已认证的对局席位。';
-  if (c.player !== undefined && c.player !== actor) return '命令阵营与已认证席位不一致。';
-  if (s.winner) return '对局已经结束。';
-  if (s.pending.length)
-    return c.type === 'react' && s.pending[0].owner === actor
-      ? null
-      : '请由效果所属玩家处理当前反应。';
-  if (s.phase === 'shrine-draft') {
-    if (c.type !== 'choose-shrine') return '请先秘密选择神龛。';
-    return s.shrineDraft?.committed[actor] ? '本方已经锁定神龛。' : null;
-  }
-  const unit = c.unitId ? allPieces(s).find((u) => u.id === c.unitId) : undefined;
-  if (c.unitId && (!unit || unit.owner !== actor)) return '不能操纵另一方或不存在的棋子。';
-  if (actor === s.active) return null;
-  // 当前唯一可在回合外执行的棋子命令是免费巨大化；不能使用 active
-  // 或 decisionOwner 作为全局联机锁，沉默、冻结、费用和落位由引擎验证。
-  if (c.type === 'skill' && unit && (c.ability ?? unit.kind) === 'u7' && hasTrait(unit, 'u7'))
-    return null;
-  return '当前操作不属于你的席位。';
+  return query(s,'actor',actor,c);
 }

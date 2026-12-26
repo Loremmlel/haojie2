@@ -35,12 +35,8 @@ import type {
   Target,
   Unit,
 } from '../types';
-export class RuleError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = 'RuleError';
-  }
-}
+import {RuleError} from '../wasm';
+export {RuleError};
 let inspectionDepth = 0;
 let presentationDepth = 0;
 /** 同步训练步保留原始规则事件与序号，只省略稍后会被清空的展示事实和日志。 */

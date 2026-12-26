@@ -1,3 +1,4 @@
+import { buildKernel } from './wasm.mjs';
 import { build } from 'esbuild';
 import { mkdir, writeFile, readdir, readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
@@ -6,9 +7,13 @@ import { bundlePage } from './bundle-page.mjs';
 
 /** 将 JavaScript 与 CSS 打包为单个 HTML，无 CDN、分包或运行时请求。 */
 export async function buildGame() {
+  await buildKernel();
   const worker = await build({
     entryPoints: ['src/ai/worker.ts'],
     bundle: true,
+    plugins:[{name:'shared-kernel',setup(builder){
+      builder.onLoad({filter:/[\\/]wasm[\\/]kernel\.ts$/},()=>({contents:"export default ''"}));
+    }}],
     write: false,
     format: 'iife',
     platform: 'browser',

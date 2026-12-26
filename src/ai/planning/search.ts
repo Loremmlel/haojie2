@@ -1,3 +1,4 @@
+import { call } from '../../engine/wasm';
 import { draftDecision } from './shrines';
 import { searchTurn, type Node } from './turn-tree';
 import {
@@ -563,6 +564,10 @@ export function* search(
   difficulty: Difficulty,
   limits: Partial<SearchLimits> = {},
 ): Generator<void, Decision> {
+  if(!observation.mode && !limits.trace && (limits.mode==='work'|| (limits.mode===undefined && difficulty!=='extreme') || (difficulty==='extreme' && (limits.milliseconds??5000)===5000))){
+    const timed=difficulty==='extreme' && limits.mode!=='work';
+    return call<Decision>('decide',observation,side,difficulty,timed?null:limits.simulations??DIFFICULTIES[difficulty].nodes);
+  }
   const start = time(),
     extreme = difficulty === 'extreme',
     cfg = DIFFICULTIES[difficulty],
