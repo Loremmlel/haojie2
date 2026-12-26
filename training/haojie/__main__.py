@@ -67,6 +67,12 @@ def main():
             training_writer(args.directory, clear_stop=args.clear_stop),
             MemoryGuard(args.directory) as guard,
         ):
+            if args.control_stdin:
+                import json
+                import os
+
+                # 取得目录锁并清理旧 STOP 之后再告知控制台，避免关闭请求被本次启动吞掉。
+                print(json.dumps(dict(event="writer_ready", pid=os.getpid())), flush=True)
             execute(parser, args, guard)
     else:
         execute(parser, args)

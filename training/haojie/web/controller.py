@@ -136,6 +136,8 @@ class Controller:
 
     def control(self, action, name=None, config=None, revision=None, session=None, since=0):
         with self.lock:
+            if self.closing.is_set():
+                raise ValueError("训练台正在关闭")
             if (revision, session) != (self.revision, self.session):
                 raise ValueError("运行状态已在其他页面改变，请刷新状态后重试")
             if type(since) is not int or not 0 <= since <= self.sequence:
@@ -282,6 +284,11 @@ class Controller:
             now = time.time()
             with self.lock:
                 if self.process is not None and self.process is not process:
+                    continue
+                if data.get("event") == "writer_ready":
+                    self.trainer_pid = data["pid"]
+                    if self.closing.is_set() and process.poll() is None:
+                        (self.directory(self.name) / "STOP").touch()
                     continue
                 if data.get("event") == "started":
                     self.trainer_pid = data.get("pid")
@@ -539,7 +546,8 @@ class Controller:
             if self.recovery_cancel:
                 self.recovery_cancel.set()
             process = self.process
-            if process and process.poll() is None:
+            # 启动过程中，目录可能仍属另一进程。若尚无回执，读线程会在取得锁后补发停止。
+            if process and self.trainer_pid is not None and process.poll() is None:
                 (self.directory(self.name) / "STOP").touch()
         if process:
             process.wait(timeout=60)

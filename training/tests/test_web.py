@@ -19,6 +19,26 @@ from training.haojie.web.settings import defaults, schema, validate
 
 
 class WebTests(unittest.TestCase):
+    def test_close_during_startup_waits_for_the_child_to_own_the_directory(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(Controller, "_sample_loop"):
+            control = Controller(folder)
+            control.name = "run"
+            path = control.directory(control.name)
+            path.mkdir()
+            stop = path / "STOP"
+            process = control.process = Mock()
+            process.poll.return_value = None
+            control.state = "starting"
+            # 模拟加载中关闭服务。子进程未取得锁时，目录可能仍属于另一位写者。
+            control.close()
+            self.assertFalse(stop.exists())
+            with self.assertRaisesRegex(ValueError, "关闭"):
+                control.control("start", "late", revision=control.revision, session=control.session)
+            process.stdout = io.StringIO(json.dumps(dict(event="writer_ready", pid=123)))
+            process.wait.return_value = 0
+            control._read(process)
+            self.assertTrue(stop.exists())
+
     def test_profile_sample_preserves_zero_gpu_and_omits_unknown_cpu(self):
         with tempfile.TemporaryDirectory() as folder:
             with patch.object(Controller, "_sample_loop"):
