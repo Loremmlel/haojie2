@@ -273,7 +273,12 @@ impl Port {
                 if op == "error" {
                     return Ok(json!(result.err().map(error)));
                 }
-                let next = result.map_err(error)?;
+                let mut next = result.map_err(error)?;
+                if op == "simulate" {
+                    // 搜索不携带战报。保留结算时产生的序号，避免宿主再改快照导致句柄失效。
+                    next.log = Default::default();
+                    next.events.clear();
+                }
                 let patch = changes(s, &next);
                 self.save(to, next, false)?;
                 Ok(patch)

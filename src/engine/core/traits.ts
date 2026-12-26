@@ -10,13 +10,15 @@ export const anyTrait = (u: Unit, kinds: readonly Kind[]): boolean =>
   kinds.some((k) => hasTrait(u, k));
 export const isLandmark = (u: Unit): boolean => !!definition(u.kind).landmark;
 export const isShrine = (u: Unit): boolean => definition(u.kind).tier === 'shrine';
-export const canDeployKind = (kind: Kind): boolean => {
-  const d = definition(kind);
-  return d.spell === undefined && d.weapon === undefined && !d.aura;
-};
-// 墓地保留来源 owner 兼容旧档与因果记录，实际阵营始终为中立。
+type Classification = { deploy: boolean; neutral: boolean };
+const classes = new Map<Kind, Classification>();
+function classification(kind: Kind) {
+  if (!classes.has(kind)) classes.set(kind, call('classification', kind));
+  return classes.get(kind)!;
+}
+export const canDeployKind = (kind: Kind) => classification(kind).deploy;
 export const allegiance = (_s: GamePosition, u: Unit): Player | 0 =>
-  u.kind === 'grave' ? 0 : u.owner;
+  classification(u.kind).neutral ? 0 : u.owner;
 export const passive = (_s: GamePosition, u: Unit) => !u.silenced;
 export const hasWeapon = (u: Unit, k: Kind) => u.equipment.includes(k);
 export const isRunner = (u: Unit) => traits(u).runner;

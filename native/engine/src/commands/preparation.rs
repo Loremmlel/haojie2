@@ -241,7 +241,7 @@ pub fn deploy_card(s: &State, c: &Command, catalog: &Catalog) -> Result<Card, Fa
     card(s, c)
         .filter(|v| {
             let d = &catalog[&v.kind.clone().key()];
-            d.spell.is_none() && d.weapon.is_none() && !d.aura
+            d.deployable()
         })
         .ok_or(Failure::Invalid("请选择待部署随从。"))
 }

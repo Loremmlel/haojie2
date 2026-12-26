@@ -118,6 +118,11 @@ impl Deref for Catalog {
         &self.entries
     }
 }
+impl Definition {
+    pub fn deployable(&self) -> bool {
+        self.spell.is_none() && self.weapon.is_none() && !self.aura
+    }
+}
 impl Catalog {
     /// 规则包内的数字和已登记名称均可直接索引，扩展编号仍按旧档的文本查询。
     pub fn by_kind(&self, k: &Kind) -> &Definition {

@@ -108,6 +108,8 @@ test('无私有随机状态的搜索根只接收显式概率带，成功和中�
   o.bases[1]--;
   const first = applySimulationCommand(root, command, () => 0.25);
   assert.deepEqual(observe(first), observe(applyCommand(original, command, () => 0.25)));
+  assert.deepEqual(first.events, []);
+  assert.deepEqual(first.log, []);
   const sibling = structuredClone(first);
   assert.throws(
     () =>

@@ -452,7 +452,7 @@ pub(crate) fn card_actions(s: &State, card: &crate::model::Card, catalog: &Catal
     let k = &card.kind;
     let d = catalog.by_kind(k);
     let card_id: Rc<str> = Rc::from(card.id.as_str());
-    let plans = if d.spell.is_none() && d.weapon.is_none() && !d.aura {
+    let plans = if d.deployable() {
         if k.is("1") {
             plans::CARD_CHARGE
         } else {

@@ -11,9 +11,16 @@ export async function buildGame() {
   const worker = await build({
     entryPoints: ['src/ai/worker.ts'],
     bundle: true,
-    plugins:[{name:'shared-kernel',setup(builder){
-      builder.onLoad({filter:/[\\/]wasm[\\/]kernel\.ts$/},()=>({contents:"export default ''"}));
-    }}],
+    plugins: [
+      {
+        name: 'shared-kernel',
+        setup(builder) {
+          builder.onLoad({ filter: /[\\/]wasm[\\/]kernel\.ts$/ }, () => ({
+            contents: "export default ''",
+          }));
+        },
+      },
+    ],
     write: false,
     format: 'iife',
     platform: 'browser',

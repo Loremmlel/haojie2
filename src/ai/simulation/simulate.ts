@@ -59,8 +59,11 @@ export function distribution(
       : hasRandomState(s)
         ? applyCommand(s, c, roll)
         : applySimulationCommand(s, c, roll);
-    result.log = [];
-    result.events = [];
+    if (hasRandomState(result)) {
+      result.log = [];
+      result.events = [];
+      return result;
+    }
     return borrowPosition(result);
   };
   const queue = [{ tape: [] as number[], weight: 1 }],
