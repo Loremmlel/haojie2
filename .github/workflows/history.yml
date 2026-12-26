@@ -44,5 +44,5 @@ jobs:
         run: |
           ln -s "$GITHUB_WORKSPACE/node_modules" artifacts/historical/node_modules
           for record in $RECORDS; do
-            npm --prefix artifacts/historical run play:cli -- --replay "$GITHUB_WORKSPACE/docs/playtests/$record"
+            npm test -- --experiment history "docs/playtests/$record"
           done

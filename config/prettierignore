@@ -9,5 +9,5 @@ artifacts/
 **/.ruff_cache/
 package-lock.json
 index.html
-# 确定字节规则包，哈希由生成器维护。
+# 内核的固定字节规则包。
 rules.json

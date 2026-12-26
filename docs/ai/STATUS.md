@@ -25,6 +25,6 @@
 ## 按任务查阅
 
 - 调参和排障见[训练台](TRAINING-WEB.md)、[线程、FFI 与 CUDA](TRAINING-RUNTIME.md)和[验证范围](../maintenance/TESTING.md)。
-- 修改搜索或目标见[训练设计](TRAINING.md)。游戏中的[四档手工 AI](AI.md)另有[TS 与 Rust 实现对照](RUNTIME.md)。
+- 修改搜索或目标见[训练设计](TRAINING.md)。游戏中的[四档手工 AI](AI.md)另有[规则内核与绑定](RUNTIME.md)。
 - [终局混合与校准实验](history/REPLAY-CALIBRATION.md)记录了离线对照、恢复验收和下一轮观测指标。[诊断命令](../../training/README.md#固定对手落点与价值诊断)可复查日志。
 - 历次对照按问题收在[实验索引](history/README.md)。更新本页时直接替换现行结论，实测数据和复现条件写入对应专题。

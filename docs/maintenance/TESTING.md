@@ -1,63 +1,35 @@
-# 测试范围与维护
+# 全仓测试
 
-按实际依赖选择测试。多模块改动取各范围的并集，同一检查只执行一次。测试、构建通过后，只有后续修改或失败涉及该范围才重跑。`npm test` 运行游戏和训练图表的 TS 单测，浏览器、Rust 与 Python 有各自的入口。
+在根目录执行 `npm test`。本地与 CI 使用同一入口 [scripts/test.mjs](../../scripts/test.mjs)。它从启动计时到所有子进程退出，逐项打印耗时与结果。任一阶段失败时显示摘要、返回非零退出码，依赖该产物的步骤停止，独立步骤继续。日常预算为本机已安装依赖、正常增量构建的 180 秒。外层计时还包含 npm 本身，实测见[迁移记录](RUST-MIGRATION.md)。
 
-## 改动与验收
+## 依赖与执行顺序
 
-| 改动范围                                  | 运行什么                                                                                                                       | 无需默认运行                       |
-| ----------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------- |
-| 文档、注释                                | 修改文件的格式、链接；增删/移动文件时 `check:structure`                                                                        | 行为测试、浏览器、训练             |
-| Python 模型、目标、对手池                 | `test_model`、`test_training`；模型张量/回放格式改变时增加 `test_storage`                                                      | 游戏 TS、Rust 引擎单测、游戏浏览器 |
-| Python 训练调度、GPU 执行、发布、保存恢复 | `test_model`、`test_training`、`test_pipeline`、`test_storage`；诊断路径涉及 `test_profiling`，评测路径涉及 `test_evaluation`  | 游戏 TS、Rust 规则差分、游戏浏览器 |
-| Python 回放/存储                          | `test_storage`；影响学习或运行时恢复时增加 `test_training`、`test_pipeline`                                                    | 无关游戏和 UI 测试                 |
-| Web 控制协议与配置                        | `test_web`；配置也影响运行时则加对应训练测试                                                                                   | 引擎测试、全量训练、游戏浏览器     |
-| 训练 UI、图表、页面构建                   | `check`、`test:training-ui`、`training:web:check`、`training:web:views`                                                        | GPU 训练、Rust 构建、游戏测试      |
-| TS 游戏规则、状态/存档或 AI               | 对应 `tests/core`、`ultimate`、`shrine`、`kernel`、`session`、`ai` 文件；共享规则/算法改动加相关 TS/Rust 差分                  | 训练 UI、无关 Python 训练          |
-| Rust 规则或手工 AI                        | 对应 `cargo test`、`native:check`、`native:rules:check`、原生构建及相关规则/AI差分                                             | 无关游戏浏览器                     |
-| Rust 神经搜索、编码、池/FFI               | Rust 对应单测、`test_pipeline`；编码/合法域改变加 `native:validate -- --classic`，学习张量改变加 `test_model`、`test_training` | 无关页面交互                       |
-| Python 原生桥                             | `test_pipeline`、`test_model`；学习张量改变加 `test_training`，跨端协议/编码语义变化核对 `native:validate -- --classic`        | 未修改的 Rust 引擎单测、游戏浏览器 |
-| 游戏 UI、交互、联机宿主适配               | 相关 TS 单测、`check`、`deploy:check` 和对应浏览器套件                                                                         | 训练后端、Rust 引擎测试            |
-| 共用 tokens、打包入口、依赖               | 实际受影响的页面构建与浏览器入口；共用 tokens 同时覆盖游戏和训练台                                                             | 未受影响的规则矩阵                 |
+使用 Node 22、Python 3.12、rustup 和平台链接器。入口在缺少 Node 依赖、训练虚拟环境、浏览器或 WASM 目标时准备相应依赖。已有环境可通过 `PYTHON`、`BROWSER_PATH` 指定。按[训练安装说明](../../training/README.md)预装符合设备的 PyTorch。首次下载和冷编译另计。CI 在 Windows 和 Linux 的独立环境准备 CPU 版依赖。
 
-Python 命令前缀为 `training/.venv/Scripts/python.exe -B -m unittest`，Linux 使用 `training/.venv/bin/python`。例如只改训练回放时：
+| 类别       | 覆盖及依赖                                                                                                                                                                        |
+| ---------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 工程       | TypeScript、Prettier、目录、Rust 格式及 Clippy。游戏、训练台各构建一次并比对提交的 HTML                                                                                           |
+| Rust       | 原生单测覆盖命令、反应、随机流、解码、监督、搜索及池。原生 CLI 和动态库同一次 release 构建，输出到 `artifacts/check-target`                                                       |
+| 规则与存档 | 自动发现 `tests/*/*.test.ts`，覆盖两种模式、复杂链、权限、公开观察、撤销重做、录像、CLI 和训练图表。测试造局的 WASM 使用 `artifacts/fixture-target`，与实际执行规则的生产模块分开 |
+| 跨语言     | `tests/kernel/runtime.test.ts` 使用旧版冻结的输入、预检和执行结果。检查原生后继、队列、驻留和历史网络关系。 `tests/native` 检查解码前缀、候选、数值与固定预算轨迹                 |
+| Python     | 原生库就绪后在一个解释器内自动发现 `training/tests/test_*.py`。覆盖 BF16、FP32、模型、C ABI、流水线、训练/评测、恢复、存储和控制协议。按硬件条件运行已有的 CUDA 与 Windows 用例   |
+| 浏览器     | 一个 Chromium 并行调度七个隔离游戏套件。使用真实离线文件、内联 Worker、无 Worker 回退、双客户端联机和 Pages 子路径。独立训练台视图使用合成观测。CI 保存截图与报告                 |
 
-```powershell
-training/.venv/Scripts/python.exe -B -m unittest training.tests.test_storage
+## 合并与保留
+
+- 取消按语言拆分的 npm 测试命令和重复工作流。游戏回放、管道 CLI 与神龛冒烟归原有用例，统一入口不重复运行。训练台控制与恢复由 Python 自动发现覆盖。
+- 旧 TS 运行时实体表、分支复制、内部预检捷径和动作生成器已经移除。对应内部调用计数、JS 引用别名和生成物同步断言随之移除。保留公开预检与正式结算比较、原子性、深层快照隔离、同长度替换和句柄回收验证。内核的路径与准备缓存由 Rust 单测覆盖。
+- 迁移前两套规则的逐函数比较改为冻结历史输入、原生 CLI 和生产 WASM 的对照。解码参照仅在 `tests/reference`，不进入发布依赖。相同公开观察只解码一次。共享夹具位于 `tests/fixtures`。
+- 四档开局使用独立浏览器上下文。专门的节奏与取消测试保留真实时钟，其他等待先检查本地存档变化，命中后仍使用界面导出核对。只在读取诊断轨迹的场景请求轨迹，搜索预算、抽样、数值精度和训练监督不变。
+
+## 显式实验
+
+下列命令仍由同一入口调度。性能对照使用可信的隔离副本和独立输出目录。真实生命周期实验创建临时运行目录。
+
+```sh
+npm test -- --experiment native artifacts/isolated/checkpoint.pt --commands 64 --warmups 1 --trials 3
+npm test -- --experiment pipeline --checkpoint artifacts/isolated/checkpoint.pt --output artifacts/pipeline-bench --tasks 128 --commands 8 --trials 1
+npm test -- --experiment training-web
 ```
 
-训练后端完整回归用自动发现，覆盖 `training/tests` 下所有 `test_*.py` 模块。单改控制服务可使用第二条命令，覆盖协议、配置与恢复调度。
-
-```powershell
-training/.venv/Scripts/python.exe -B -m unittest discover -s training/tests -v
-training/.venv/Scripts/python.exe -B -m unittest training.tests.test_web training.tests.test_recovery.RecoveryTests -v
-```
-
-运行完整回归前按[训练说明](../../training/README.md)准备原生库。修改设备探测时运行整个 `test_recovery`，修改进程保护时加 `test_memory_guard`。价值监控、公开特征与长射程路径分别由 `test_value_monitor`、`test_public_features` 和 `test_path_memory` 覆盖。
-
-TS 单文件示例为 `node --import tsx --test tests/session/persistence.test.ts`。游戏全套用 `npm run test:game`，训练图表独立用 `npm run test:training-ui`。格式检查使用仓库的 `config/prettier.json`，Python 可用 Black，Rust 使用 `cargo fmt`。
-
-## 浏览器与构建
-
-游戏浏览器验收统一由 `npm run test:browser`（`tests/browser/run.mjs`）单次启动 Chromium 驱动 7 个领域套件：`gameplay`（含主流程与反馈 3/4）、`library`（图鉴与规则词典）、`ai`（人机、工作台布局与节奏）、`shrine`（3.0 神龛）、`vfx`（特效）、`pages`（Pages 子路径与嵌入隔离）和 `online`（联机受控双客户端）。可按需只跑指定套件，例如 `npm run test:browser -- library` 或 `npm run test:browser -- gameplay online`；需要截图和报告时加 `--screenshots --report artifacts/browser-report.json`（CI 默认开启）。只改图鉴时无需启动训练台，只改训练台时无需跑游戏浏览器入口。
-
-`deploy:check` 本身会构建并核对发行 HTML，无需再先运行一次 `build`。页面源码变化后用 `deploy` 同步生成根 HTML；测试或文档改动无需重新生成页面。生产浏览器验收使用离线 `file://`；内存渲染只能报告渲染验收。
-
-训练台 `training:web:views` 使用明确标记的合成观测，只验证图表、键盘、布局、草稿和重连（默认不写入截图，显式 `--output <目录>` 才保存）。Python 可通过 `PYTHON` 环境变量指定，仅读取标准库 Config；`test_web` 仅需 psutil，不加载 PyTorch 或原生引擎。
-
-`training:web:test` 是本机 CUDA 的真实生命周期验收，保留开始、刷新、保存停止、继续、扩缩容、断线和实际训练数据接入。只有修改这些跨层行为、GPU/设备实现或准备发布训练运行时才运行；纯样式或图表改动不启动它。性能基准和历史回放均显式按需执行，不属于日常提交门禁。
-
-## CI 边界
-
-- `ci.yml`：游戏源码/测试/构建及共享规则夹具发生变化时运行游戏检查、结构检查（禁空目录与孤儿 `__pycache__`）和统一浏览器验收；不匹配 Python 训练或训练台文件。当前 79 命令回放、CLI 入口与神龛冒烟分别由 `arena-cli` 与 `shrine/integration` 单测覆盖，CI 不再重复单跑脚本。
-- `native.yml` 在原生、TS 规则或 AI、差分驱动及其依赖变化时，执行 Windows 和 Linux 原生单测与统一跨端验证 `npm run native:validate`（含 `--rules`、`--classic`、`--teacher`）。Linux 还运行 `npm run check`，覆盖只改差分驱动时的脚本类型检查。
-- `training.yml` 在训练后端、独立设备探测（`web/recovery.py`）或原生依赖变化时，双平台构建运行库并自动发现运行 `training/tests/` 下全部测试模块。
-- `training-web.yml` 在训练台、控制服务、配置和样式依赖变化时执行轻量控制、恢复调度、图表与视图检查，只安装 psutil 和前端依赖。共用的 `scripts/bundle-page.mjs` 会触发游戏与训练台两条工作流。
-- `history.yml`：只有手动触发时按记录原版本验证历史回放。
-
-自动运行采用 PR 和 main push，避免同一功能分支同时触发 push/PR 两套。工作流可手动执行；共用依赖改动会触发所有受影响入口。CI 的范围比局部开发回归稍宽，正式规则、原生平台、存档和恢复边界保持保护。
-
-## 删减原则与归属
-
-只删已有等价保护的重复、无用或恒真检查。断言较少、测试名字相似、跨语言执行相同规则，都不是单独的删除理由；跨层测试应验证该层独有的接线、资源或失败行为。
-
-U13 改判与卡牌种类归 `core/summon-synthesis`，实时部署与中立墓地归 `core/geometry`、`core/combat-effects` 与 `browser/suites/gameplay`，旧 Session 往返与 79 步回放归 `session/persistence` 与 `session/arena-cli`。FP32 主权重、WDL 与原生拼批一致归 `test_model`，目标与训练闭回归 `test_training`/`test_storage`，搜索屏障与后台保存归 `test_pipeline`，镜像对统计与独立评测归 `test_evaluation`。图鉴操作归 `browser/suites/library`，图表交互归轻量 `views`。确定性、隐私、随机流、非法命令原子性、BF16、暂停和存储恢复均有对应保护。
+历史工作流仅在手动触发时按录像原版本检出 `artifacts/historical`，用 `npm test -- --experiment history <录像路径>` 调用对应提交的 CLI。当前 79 步录像始终在常规测试中。压力与跨硬件性能数据单独解释，不能替代集成回归。

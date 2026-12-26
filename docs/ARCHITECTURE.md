@@ -2,58 +2,22 @@
 
 ## 运行入口
 
-| 入口             | 调用关系与职责                                                        |
-| ---------------- | --------------------------------------------------------------------- |
-| 离线游戏         | React 提交 Command，TS 引擎原子结算；UI 观察新的局面、事件和战报      |
-| 联机组件         | 宿主保存权威 GameState，按玩家下发 PlayerView；组件提交命令和显示回执 |
-| 本地 AI / TS CLI | 手工搜索仅接收公开 Observation，通过同一引擎执行命令                  |
-| 原生规则验证     | Rust 规则库与 TS 参照比较预检、正式命令及公开观察                     |
-
-`src/engine/index.ts` 是纯规则入口，不依赖 React、DOM、存储、音频、网络或系统时钟。公开状态、命令、随机边界和规则数据在 TS / Rust 两端保持对应；语言内部所有权实现见[运行内核](ai/RUNTIME.md)。
-
-跨模块的状态所有权、训练发布链、兼容验证和性能对照见[全仓审计与改造记录](maintenance/AUDIT-2026-12-26.md)。
-
-## 代码归属
-
-| 位置                                             | 职责                                                             |
-| ------------------------------------------------ | ---------------------------------------------------------------- |
-| `src/engine/types.ts`、`catalog.ts`              | 可序列化状态和命令协议；棋子、法术、武器、神龛及正式数值         |
-| `src/engine/core/`、`runtime/`                   | 状态、时钟、身份、几何查询、实体表示与工作分支                   |
-| `src/engine/commands/`、`setup/`                 | 命令协议、操作者权限、原子结算、召唤、合成、神龛与反应队列       |
-| `src/engine/session/`、`online/`                 | 存档和增量回放、玩家视图与宿主裁定                               |
-| `src/ai/planning/`、`evaluation/`、`simulation/` | AI 规划、缓存、启发式评分与独立概率模拟                          |
-| `src/match/`                                     | 本地对局、CLI 与人机设置                                         |
-| `src/ui/`                                        | 按 game、board、inspector、hand、library、session 等功能组织页面 |
-| `native/engine/src/`                             | Rust 类型、规则命令、状态分支及公开观察                          |
-| `scripts/native/engine/`                         | 规则包生成、规则夹具与双端差分                                   |
+| 入口            | 调用关系与职责                                                               |
+| --------------- | ---------------------------------------------------------------------------- |
+| 页面与 Node CLI | 通过 [TS 适配层](../src/engine/wasm.ts)调用 Rust/WASM，持有独立的 v2 快照    |
+| 联机宿主        | 校验外部命令结构并传入已认证席位，Rust 裁决、执行和生成分席公开视图          |
+| Web Worker      | 接收已编译的模块及公开观察，独立实例完成决策                                 |
+| 原生训练        | Rust 工作线程直接调用内部规则、编码和搜索，通过 C ABI 与 Python 交换批量结果 |
 
 ## 规则与状态
 
-引擎运行时依赖沿着命令、局面修改、基础查询的方向展开。
+[规则内核](../native/engine/src/library.rs)以 [命令时序](../native/engine/data/command-timing.rs)和[动作模板](../native/engine/data/action-plans.rs)组织预检、结算及反应。规则、图鉴和分类取自 [rules.json](../native/engine/data/rules.json)。[预检批次](../native/engine/src/commands/inspection.rs)在同一局面复用查询。结算分支成功才提交，随机带独立于权威局面。公开根、工作分支、存储和句柄生命周期见[运行内核](ai/RUNTIME.md)。
 
-- [特性](../src/engine/core/traits.ts)只读图鉴和实体。几何依赖特性与占位，属性再组合几何与时钟。带当前攻击距离的路线选择放在属性层。
-- [部署](../src/engine/setup/deployment.ts)维护入场、地标生命与旗帜同步。[召唤](../src/engine/setup/summoning.ts)持有抽牌、来源池、自选资格和扣费。[装备](../src/engine/setup/equipment.ts)持有装备槽与卡牌身份。神龛暗选和光环本身不需要初始化战斗。
-- [神龛效果](../src/engine/commands/shrine-effects.ts)与其他命令共同调用战斗、保护和反应。核心查询不导入部署和命令，部署不回调战斗。以[浏览器构建依赖测试](../tests/kernel/dependencies.test.ts)约束实际加载关系。
-
-命令格式、操作者权限和执行合法性分开处理。[命令协议](../src/engine/commands/protocol.ts)供 Session、CLI、联机和 AI 使用。联机宿主提供已认证席位，游戏负责核准可行动者。反应归属看队首，回合外免费巨大化看能力与棋子所属方，神龛选择看已锁定席位。只有完整可执行的命令才进入正式路线。
-
-[命令时序](../src/engine/commands/timing.ts)定义命令种类、限制次序、例外和拒绝原因。TS 的输入类型与解析器、Rust 的命令枚举与时序检查均来自此表。TS `prepareTransition` 和 Rust `command::stage_with_transit` 从局面取事实，包含反应队首、回合结算、穿行归属、神龛阶段、召唤候选和巨大化能力。每一项例外只放行对应的限制，先命中的拒绝原因对预检与提交一致。网络中的类别编号有独立历史语义，沿用原权重映射。
-
-[局面校验](../src/engine/runtime/validation.ts)共用实体、队列、状态、事件与占位约束。权威快照必须含正式随机流和完整暗选，玩家视图禁止正式随机流，并按席位检查对手隐藏选择。公开投影逐层列出允许的数据，原存档的未知扩展继续留在权威端。页面接收视图时无需合成种子或创建 Session。
-
-所有游戏变化通过引擎命令边界。`applyCommand(state, command)` 成功时返回新局面；非法命令保留原状态、手牌、资源及正式随机数。内部连续采样共用同一个规则内核和提交边界。UI 只暂存未选完的目标、落点、路径和材料，完整命令仍由引擎校验。
-
-[动作定义](../src/engine/commands/action-plans.ts)给出有序命令模板、选点流程和反应的放弃权限。网页直接绑定局面与展示信息，[生成器](../scripts/native/engine/action-plans.ts)在构建规则包时为 Rust 生成静态表。棋子当前能力、几何、队首反应是否强制以及执行后的连锁效果仍由规则查询和结算判断。客户端与 AI 可以据此提出命令，裁判独立检验合法性。
-
-全局 `ply`、各方 `turns`、单位 `offset` 和实际 `deployedAt` 分开。完整操作、连续攻击、冲撞步数、武器额外攻击各有预算，不能混用。`pending` 保存需要玩家决策的反应，支持在连锁中暂停、保存与恢复。
-
-占位查询统一处理叠放和 2×2 棋子；单体目标、区域作用和覆盖格遵循各自规则。图鉴、属性和规则描述来自同一个 catalog；状态词条来自 `engine/library/keywords.ts`。来源优先级和具体规则见[维护约束](maintenance/ENGINEERING-CONSTRAINTS.md)及[规则手册](RULES.md)。
+[命令协议](../src/engine/commands/protocol.ts)拒绝非法字段与越界数据。Rust 按队首反应、已锁定席位、棋子所有权及回合外巨大化判断权限。界面暂存未完成的路径和材料，向内核请求下一步选择和正式校验。客户端存档和公开视图各自经过[结构校验](../src/engine/runtime/validation.ts)。棋子时钟、行动预算和作者反馈优先级见[维护约束](maintenance/ENGINEERING-CONSTRAINTS.md)。
 
 ## AI 与训练
 
-网页四档 AI 位于 `src/ai`，评分和搜索位于规则引擎之外。AI 只接收 `observe` 的公开白名单，正式 seed/rng、整个 Session 和未揭示暗选留在权威宿主。独立模拟随机源不改变正式命令的随机序列。预算、收尾与缓存细节见[AI 算法](ai/AI.md)。
-
-React 的 opponent 控制层负责 Worker 调度、展示节奏和取消。标准构建将 Worker 内联为 Blob；宿主未注入 Worker 时使用相同搜索生成器分片运行。新局、载入、悔棋或卸载会取消旧任务，返回结果在执行前仍须检查当前局面。
+经典模式常规工作量和默认极难搜索在 Rust 内部完成。神龛、诊断轨迹和自定义限时的策略编排位于 `src/ai`，使用同一 Rust 内核模拟。预算、收尾与缓存见[AI 算法](ai/AI.md)。Worker 接收公开观察，页面控制取消、展示节奏和回执校验。
 
 普通局训练在单个 Python 进程内运行 GPU 主线程、协调线程和 Rust 固定工作线程池，通过批量 C ABI 交换数组。GPU 批量计算状态表示和胜平负预测，Rust 用同版本的冻结策略头在本地为合法前缀评分。手工 AI 只用于评测。Web 控制运行在独立进程。网络规模和默认参数见[当前状态](ai/STATUS.md)，搜索与监督目标见[训练设计](ai/TRAINING.md)，命令见[运行入口](../training/README.md)。
 
@@ -72,6 +36,8 @@ React 的 opponent 控制层负责 Worker 调度、展示节奏和取消。标�
 `UnitText` / `UnitLink` 共用图鉴与名称链接，`RuleReference` 以稳定类型区分同名单位和词条。查看实例时从最新公开局面派生，不把旧棋子对象保存为界面状态。
 
 ## React / Next.js 接入
+
+源码嵌入先在项目根执行 `npm run build` 准备内核模块。
 
 ```tsx
 'use client';
@@ -97,6 +63,6 @@ export function Match() {
 
 `Session` 保留 60 步运行时撤销缓存；持久化使用初始局面、全部实际命令路线和当前局面的增量记录。导入同版重放并核对终态后才替换会话。2.x / 3.0 继续使用 GameState v2 与 `haojie.session.v2`，旧存档兼容见[存档说明](session/SAVES.md)。
 
-esbuild 将 React、CSS、游戏和 Worker 内联为一个 HTML。构建拒绝运行时外部导入与额外分包，保留第三方许可。Pages 根发行物与源码一同提交，CI 用 `deploy:check` 检查一致性，见[发布说明](PAGES.md)。
+esbuild 将 WASM、React、CSS、游戏和 Worker 内联为一个 HTML。构建拒绝运行时外部导入与额外分包，保留第三方许可。Pages 根发行物与源码一同提交，CI 用 `deploy:check` 检查一致性，见[发布说明](PAGES.md)。
 
-行为测试维护可观察规则、非法操作原子性和数据恢复。浏览器测试直接操作离线发行物；原生验证比较 TS / Rust 预检、正式规则、完整后继、公开观察及驻留恢复。入口见根 [README](../README.md)。
+行为测试维护可观察规则、非法操作原子性和数据恢复。浏览器测试直接操作离线发行物；跨绑定验收比较原生与 WASM 预检、完整后继、公开观察和驻留恢复。入口见根 [README](../README.md)。

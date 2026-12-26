@@ -26,7 +26,7 @@ HaojieOnlineGame：宿主快照、连接状态、明确提交回执
 
 ## 公共入口
 
-服务端直接导入 `src/engine/index.ts`，不从React根入口导入：
+在项目根执行 `npm run build` 生成 WASM 模块后，服务端直接导入 `src/engine/index.ts`，不从React根入口导入：
 
 ```ts
 import {
@@ -137,12 +137,9 @@ type CommandReceipt = { ok: true; revision: number } | { ok: false; message: str
 自动测试位于 [online.test.ts](../tests/session/online.test.ts) 及 [online.mjs](../tests/browser/suites/online.mjs)，可配合[故障注入宿主](../tests/browser/fixtures/online-host.tsx)验证连续对局、视图、权限、路径、重复或旧更新、回执顺序、拒绝、断线、暗选、无本机存储或 AI、窄屏布局。
 
 ```sh
-npm run check
-node --import tsx --test tests/session/online.test.ts
-npm run deploy:check
-npm run test:browser -- online
+npm test
 ```
 
-浏览器测试可加 `--screenshots --report artifacts/browser-report.json` 保存结果。页面源码变更与历史回放分别按[测试范围](maintenance/TESTING.md)处理。真实网络与网站构建需在宿主环境验收。
+CI 自动保存浏览器报告与截图。页面源码变更与历史回放分别按[测试范围](maintenance/TESTING.md)处理。真实网络与网站构建需在宿主环境验收。
 
 接入依据为作者提供的 `haojie2-online-adaptation.md` 与 2026-09-20 的审阅补充。原始基线为 `6809bafb8cbe696810da34c8320a4de1fbd791c8`，当时的[分支验收](https://github.com/Loremmlel/haojie2/actions/runs/35485444677)对应 `5c1d228d8d3b1a40fd10e9f13f257ea4ebd3c156`。

@@ -18,7 +18,7 @@ applyCommand 完成规则 → 原有 GameEvent + 可选事实快照
   → Effects / Shapes（SVG）+ PieceFace / PiecePosition（原生局部动画）
 ```
 
-[事件事实](../src/engine/core/event-facts.ts)通过同步作用域给原有事件补充 action、stage、ability、actor、subject、area、causeId、parentId。来源和目标快照只含 ID、归属、种类、坐标、尺寸。范围只附到需要它的动作事件，避免每条伤害重复携带整行格子。
+[Rust 事件结算](../native/engine/src/core/resolution.rs)通过同步作用域给原有事件补充 action、stage、ability、actor、subject、area、causeId、parentId。来源和目标快照只含 ID、归属、种类、坐标、尺寸。范围只附到需要它的动作事件，避免每条伤害重复携带整行格子。
 
 不为视觉增加 serial-bearing 规则事件、不消耗正式随机数、不修改规则值；同一动作以已有事件 ID 分组。嵌套反击有独立 causeId 和 parentId；异常退出立即恢复上下文。引擎入口依旧不依赖 React、DOM、时钟或存储。较旧事件缺少新字段时，表现层安全降级；载入/重做并不重播存档里的历史事件。
 
@@ -43,4 +43,4 @@ SVG `animateMotion` 在插入时显式以相对当前时刻启动，不能假设
 牵引的 `impactTo` 表示钩子接触的旧位置，`to` 表示移动终点。先在旧位置显示接钩效果，位移动画结束后才显示收尾标记。移动与收尾共用时长，批次寿命覆盖整个动作。`appendBatch` 和规划器共用优先裁剪，直接传入超大批次也要保留数字优先级。
 
 - [表现层测试](../tests/session/presentation.test.ts)覆盖路径、身份快照、命中与反击、旧存档、批次并存与上限。
-- `npm run test:browser -- vfx` 使用与开发预览相同的构建函数，验收真实飞行、连续播放、减少动态效果、窄屏布局、即时扣血和清理。默认离线打开 `file://`。构建、发行与历史回放的验证范围见[维护说明](maintenance/TESTING.md)。
+- `npm test` 的特效套件 使用与开发预览相同的构建函数，验收真实飞行、连续播放、减少动态效果、窄屏布局、即时扣血和清理。默认离线打开 `file://`。构建、发行与历史回放的验证范围见[维护说明](maintenance/TESTING.md)。

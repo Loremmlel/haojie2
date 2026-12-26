@@ -7,8 +7,8 @@
 ## 游戏和公开边界
 
 - 生产只生成一个可离线打开的 HTML；禁止运行时 CDN、图片/字体服务器、分包和隐式请求。`src/engine/index.ts` 不依赖 React、DOM、存储、音频、时钟或网络；`src/index.ts` 提供 React 组件。
-- 所有游戏变化通过 `applyCommand`。输入不可变；非法命令不部分支付资源或消耗正式随机数；预览不消耗正式随机数。规则数字与图鉴共用 `catalog.ts`，状态词条共用 `engine/library/keywords.ts`。
-- 真实规则版本、随机数边界、来源/权限与公开信息边界不得因工程整理变化。AI 只接收 `observe` 白名单，不能收到 seed/rng、整份 Session 或暗选私有信息；TS 与 Rust 共用同一规则及 AI 算法流程。Node 变慢不构成单端分叉理由；语言机制可不同，算法对应关系须记录并双端验证。
+- 所有游戏变化通过 `applyCommand`。输入不可变；非法命令不部分支付资源或消耗正式随机数；预览不消耗正式随机数。规则数字与图鉴共用 `native/engine/data/rules.json`，状态词条共用 `engine/library/keywords.ts`。
+- 真实规则版本、随机数边界、来源/权限与公开信息边界不得因工程整理变化。AI 只接收 `observe` 白名单，不能收到 seed/rng、整份 Session 或暗选私有信息；Rust 是唯一的执行内核，网页、Worker、CLI 与联机使用 WASM，原生训练直接链接。固定工作量的经典策略须跨绑定验证。
 - 存档、训练记录与历史回放遵守原版本及指纹；旧档不伪造过程，旧未知结果不补胜负，不改写历史哈希。保持 `haojie.session.v2` 键、GameState v2 结构及离线发行、公开 `HaojieGame` / `HaojieOnlineGame` 接入契约；联网宿主的身份、房间与持久化不移入游戏规则。
 
 ## 工程和验证
@@ -21,5 +21,5 @@
 ## 细则索引
 
 - [规则与反馈](docs/RULES.md)、[2.5 合成](docs/changes/CHANGELOG-2.5.md)、[3.0 神龛](docs/changes/CHANGELOG-3.0.md)、[9 月 23 日反馈](docs/feedback/FEEDBACK-2026-09-23.md)：后续规则覆盖旧部署行快照，当前部署行从实时局面计算。
-- [AI 算法](docs/ai/AI.md)、[训练导航](docs/ai/TRAINING.md)、[TS/Rust 状态分支对应](docs/ai/RUNTIME.md)、[Rust 接口](native/engine/README.md)。
+- [AI 算法](docs/ai/AI.md)、[训练导航](docs/ai/TRAINING.md)、[内核与绑定](docs/ai/RUNTIME.md)、[Rust 接口](native/engine/README.md)。
 - [在线接入](docs/ONLINE-ADAPTATION.md)、[存档与训练记录](docs/session/SAVES.md)、[特效](docs/VFX.md)。

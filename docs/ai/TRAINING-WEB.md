@@ -132,4 +132,4 @@ Windows 的“内存与显存”图显示训练进程的私有提交量，标题
 
 ## 验收
 
-运行 `npm run training:web:build` 打包离线控制台，`npm run test:training-ui` 验证图表，Python 的 test_web 验证本机接口与配置。
+运行 `npm run training:web:build` 打包离线控制台，`npm test` 验证图表、控制接口、视图及恢复。

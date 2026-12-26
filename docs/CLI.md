@@ -8,7 +8,7 @@
 
 ```bash
 npm ci
-node --import tsx scripts/ai/play.ts --new --seed 20260907 --human 1 --difficulty extreme --save artifacts/my-match.json
+npm run play:cli -- --new --seed 20260907 --human 1 --difficulty extreme --save artifacts/my-match.json
 ```
 
 可执先或后，难度为 `easy`、`medium`、`hard`、`extreme`（极难）。`--new` 明确创建新局并替换指定存档/回放，不带它会读取已有的 `--save`。使用 `--load` 可载入网页导出的 JSON。不要同时用浏览器或两个 CLI 进程改写同一存档。
@@ -89,7 +89,7 @@ npm run play:cli -- --replay docs/playtests/current/cli-feedback5-20260923.jsonl
 
 ```sh
 npm run play:cli -- --new --rules shrine --seed 90 --human 1 --difficulty hard --save artifacts/shrine-match.json
-node --import tsx --test tests/shrine/integration.test.ts
+npm test
 ```
 
 `--rules classic|shrine`选择规则；原`--mode work|timed`仍只表示AI预算算法，二者独立。`show`显示公开的双方候选和锁定状态，不提前显示已锁定的选择；地标另列血量与休眠重建，永久光环另列状态。JSON命令覆盖全部能力。

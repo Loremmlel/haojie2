@@ -132,16 +132,12 @@ training/.venv/Scripts/python.exe -B -m training.tests.probe_calibration --direc
 
 ### 流水线基准
 
-工程回归与流水线基准使用正式库。单独测 Rust 时，`bench_native` 从可信保存点只取在途环境，以相同反馈推进单线程搜索。比较命令和请求数一致的各轮耗时，先确认命令摘要相同。
+工程回归与流水线基准使用独立构建目录和检查点副本。单独测 Rust 时，`bench_native` 从可信保存点只取在途环境，以相同反馈推进单线程搜索。比较命令和请求数一致的各轮耗时，先确认命令摘要相同。
 
 ```powershell
-npm run native:test
-npx tsx scripts/native/validate.ts --classic
-npm run training:web:build
-npm run test:training-ui
-training/.venv/Scripts/python.exe -B -m unittest discover -s training/tests -v
-training/.venv/Scripts/python.exe -B -m training.tests.bench_native artifacts/selfplay-v9/checkpoint.pt --commands 16 --warmups 1 --trials 2
-training/.venv/Scripts/python.exe -B -m training.tests.bench_pipeline --checkpoint artifacts/selfplay-v9/checkpoint.pt --output artifacts/selfplay-v9-benchmark --tasks 128 --commands 8 --trials 1
+npm test
+npm test -- --experiment native artifacts/isolated/checkpoint.pt --commands 16 --warmups 1 --trials 2
+npm test -- --experiment pipeline --checkpoint artifacts/isolated/checkpoint.pt --output artifacts/selfplay-v9-benchmark --tasks 128 --commands 8 --trials 1
 ```
 
 基准冻结反馈可供同一代网络、相同起点和预算重复比较。按起点、命令步号、上下文和该上下文的请求次序匹配，支持同轮跨批逆序返回。基准固定学习源，不将运行中即时产生的内部比较追加到学习批次。算法、存储与指标分别见[训练设计](../docs/ai/TRAINING.md)、[运行时](../docs/ai/TRAINING-RUNTIME.md)和[控制台](../docs/ai/TRAINING-WEB.md)。

@@ -78,4 +78,4 @@
 - `gameplay` 覆盖部署、选路、改判、蓄力、取消、悔棋、状态与 AI 中断，含 390px 和键盘操作。
 - `ai` 和 `shrine` 覆盖多宽度布局、阵营、神龛流程、Worker 与回退、离线请求。
 - `library` 和 `online` 覆盖名称引用、嵌套弹窗、焦点与权威视图更新。
-- 训练台的图表与布局使用 `training:web:views`，真实训练生命周期使用 `training:web:test`，控制协议由 `training/tests/test_web.py` 覆盖。
+- 训练台的图表与布局使用 `npm test`，真实训练生命周期使用 `npm test -- --experiment training-web`，控制协议由 `training/tests/test_web.py` 覆盖。

@@ -4,14 +4,11 @@
 
 仓库按 Pages 的 `Deploy from a branch → main → /(root)` 方式组织。根目录的 `index.html` 是完整离线游戏，`.nojekyll` 随页面保留。Pages 不会替项目运行 npm 脚本，单独生成 `dist/index.html` 只更新本地副本。
 
-首次开发先用 Node.js 22 执行 `npm ci`。游戏源码改变后按[测试范围](maintenance/TESTING.md)验证，发布前可运行以下检查。
+首次开发准备 rustup、平台链接器和 Node.js 22，再执行 `npm ci`。游戏源码改变后按[测试范围](maintenance/TESTING.md)验证，发布前可运行以下检查。
 
 ```sh
-npm run check
-npm run test:game
 npm run deploy
-npm run deploy:check
-npm run test:browser
+npm test
 ```
 
 `deploy` 只在本地生成发行文件。将源码和根 `index.html` 一起提交，合入远程 main 后才触发发布。`deploy:check` 会重新构建并逐字节核对成品。CI 和 Pages 各自运行，合入前先确认检查结果。
