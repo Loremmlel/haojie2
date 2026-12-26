@@ -1084,6 +1084,17 @@ class PipelineTests(unittest.TestCase):
                         break
         self.assertGreater(compact, 0)
 
+    def test_immediate_resave_uses_next_scheduled_rate_even_before_learning(self):
+        from training.haojie.runtime.gpu import Executor
+
+        with tempfile.TemporaryDirectory() as directory:
+            frozen = tiny_snapshot()
+            frozen.update(stats={"updates": 300000}, published=0, history=[], weights={0: frozen["model"]})
+            cfg = tiny_trainer_config(learning_rate=.0005)
+            ex = Executor(directory, cfg, frozen)
+            groups = ex.snapshot()["optimizer"]["adamw"]["param_groups"]
+            self.assertEqual([g["lr"] for g in groups], [cfg.learning_rate / 10] * 2)
+
     def test_frozen_slot_oom_keeps_eager_available(self):
         from training.haojie.profiling import GraphStats
         from training.haojie.runtime.gpu import Executor

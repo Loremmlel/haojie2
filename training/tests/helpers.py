@@ -14,6 +14,8 @@ def tiny_config(width=16, layers=1, heads=4, expansion=2):
 
 
 def legacy_inputs(weights, version="architecture_v9"):
+    if version == "architecture_v93":
+        return {version if k == Network.architecture_key else k: v for k, v in weights.items()}
     sizes = {"action.weight": 26, "local_policy.action.weight": 26, "relations.0.weight": 8}
     return {version if k == Network.architecture_key else k: v[:, :sizes[k]] if k in sizes else v
             for k, v in weights.items() if k not in Network.additions

@@ -8,6 +8,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
+from training.haojie.model import Network
 from training.haojie.runtime.compute import Compute, GRADIENT_LIMIT, POLICY_ENTROPY
 from training.haojie.runtime.config import Config
 from training.haojie.runtime.storage import Replay
@@ -19,7 +20,7 @@ def learner(checkpoint, device, seed):
     engine.config = Config.from_checkpoint(saved)
     engine.stats = Counter(updates=saved["stats"]["updates"])
     engine.initialize_network(device, saved["model"])
-    engine.restore_optimizer(saved["optimizer"])
+    engine.restore_optimizer(saved["optimizer"], legacy=Network.legacy_key(saved["model"]))
     torch.manual_seed(seed)
     return engine
 

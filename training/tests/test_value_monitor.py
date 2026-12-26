@@ -132,7 +132,7 @@ class ValueMonitorTests(unittest.TestCase):
         self.assertNotIn("shadow", detail)
         self.assertEqual(detail["calibration"], dict(
             draws=2, before=(1. + .5**2)/2, after=(1. + .5**2)/2))
-        self.assertEqual((detail["training_version"], detail["search_version"]), ("v9.11", "v9.6"))
+        self.assertEqual((detail["training_version"], detail["search_version"]), ("v9.12", "v9.7"))
         self.assertEqual(detail["multistep"]["draws"], 2)
 
     def test_partial_game_survives_resume_and_is_weighted_once(self):

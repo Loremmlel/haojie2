@@ -92,8 +92,10 @@ def masked_mean(values, mask):
 
 
 class EntityWDLNetwork(nn.Module):
-    architecture_key = "architecture_v93"
-    format = "entity-wdl-v9.3"
+    architecture_key = "architecture_v94"
+    format = "entity-wdl-v9.4"
+    narrow_layouts = ("architecture_v9", "architecture_v92")
+    mode_embeddings = ("categories.weight", "local_policy.categories.weight")
     additions = {
         "local_policy.modes": (2, 16),
         "local_policy.path_readout": (8,),
@@ -358,29 +360,47 @@ class EntityWDLNetwork(nn.Module):
 
     @classmethod
     def legacy_key(cls, weights):
-        return next((k for k in ("architecture_v9", "architecture_v92") if k in weights), None)
+        markers = [k for k in (*cls.narrow_layouts, "architecture_v93") if k in weights]
+        if len(markers) > 1 or (markers and cls.architecture_key in weights):
+            raise ValueError("v9 权重含多个架构标记")
+        return markers[0] if markers else None
+
+    @staticmethod
+    def split_path_mode(value):
+        # 第四组类别由 Rust MODES 编号。旧档的空路径入口原来使用 damage，
+        # 为新入口复制权重，保留原数组和所有 AdamW 动量，不影响历史版本。
+        if value.ndim != 2 or value.shape[0] != 7 * KIND_COUNT:
+            raise ValueError("旧动作类别嵌入形状无效")
+        result = value.clone()
+        result[3 * KIND_COUNT + 15] = value[3 * KIND_COUNT + 6]
+        return result
 
     @classmethod
     def upgrade_weights(cls, weights, *, frozen=False):
         marker = cls.legacy_key(weights)
         if marker is None:
             return weights
-        if cls.architecture_key in weights or cls.additions.keys() & weights.keys():
+        if marker in cls.narrow_layouts and cls.additions.keys() & weights.keys():
             raise ValueError("v9 归档混入新版策略参数")
-        result = {name: cls.migrate_tensor(name, value) for name, value in weights.items()}
+        result = ({name: cls.migrate_tensor(name, value) for name, value in weights.items()}
+                  if marker in cls.narrow_layouts else dict(weights))
         arch = result[cls.architecture_key] = result.pop(marker)
         if marker == "architecture_v92":
             for name, shape in cls.additions.items():
                 result[name] = result["local_policy.spatial"].new_zeros(shape)
-            return result
-        if "architecture_v92" in weights or any(k.startswith("local_policy.") for k in weights):
-            raise ValueError("v9 归档混入新版策略参数")
-        # 迁移不推进行动、学习或 CUDA 随机流。只读归档的整条旁路保持为零。
-        with torch.random.fork_rng(devices=[]):
-            torch.random.default_generator.manual_seed(92017)
-            branch = LocalPolicy(int(arch[0])).bfloat16()
-        for name, param in branch.state_dict().items():
-            result["local_policy." + name] = torch.zeros_like(param) if frozen else param
+        elif marker == "architecture_v9":
+            if any(k.startswith("local_policy.") for k in weights):
+                raise ValueError("v9 归档混入新版策略参数")
+            # 迁移不推进行动、学习或 CUDA 随机流。只读归档的整条旁路保持为零。
+            with torch.random.fork_rng(devices=[]):
+                torch.random.default_generator.manual_seed(92017)
+                branch = LocalPolicy(int(arch[0])).bfloat16()
+            for name, param in branch.state_dict().items():
+                result["local_policy." + name] = torch.zeros_like(param) if frozen else param
+        for name in cls.mode_embeddings:
+            if name not in result:
+                raise ValueError(f"旧网络缺少动作类别嵌入 {name}")
+            result[name] = cls.split_path_mode(result[name])
         return result
 
     @classmethod

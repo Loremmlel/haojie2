@@ -377,8 +377,9 @@ class Compute(Inference):
 
     @torch.no_grad()
     def restore_optimizer(self, state, *, legacy=None):
+        expand = legacy in Network.narrow_layouts
         expected = [k for k in self.master
-                    if not (legacy and k in Network.additions)
+                    if not (expand and k in Network.additions)
                     and not (legacy == "architecture_v9" and k.startswith("local_policy."))]
         if expected != list(state["master"]):
             raise ValueError("FP32 主权重与网络结构不符")
@@ -387,17 +388,19 @@ class Compute(Inference):
         _validate_optimizer(state, previous)
         restored = {}
         for name, saved in state["master"].items():
-            if legacy:
+            if expand:
                 saved = Network.migrate_tensor(name, saved)
+            if legacy and name in Network.mode_embeddings:
+                saved = Network.split_path_mode(saved)
             if saved.shape != self.master[name].shape:
                 raise ValueError(f"主权重形状无效 {name}")
             restored[name] = saved
         adamw = dict(state["adamw"])
         adamw["param_groups"] = [
-            dict(g, fused=self.device.type == "cuda", lr=self.config.learning_rate, param_names=group)
+            dict(g, fused=self.device.type == "cuda", lr=self.scheduled_lr(), param_names=group)
             for g, group in zip(adamw["param_groups"], names, strict=True)
         ]
-        if legacy:
+        if expand:
             # AdamW 按组而非按名字编号。每组末尾新增的参数都会移动后续组的编号。
             old_names = list(chain.from_iterable(previous))
             mapping = {n: i for i, n in enumerate(chain.from_iterable(names))}

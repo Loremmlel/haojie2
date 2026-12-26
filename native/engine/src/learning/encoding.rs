@@ -24,8 +24,21 @@ const UNIT_EXTRA: &[(usize, &str)] = &[
     (35, "hookExpiresAt"),
 ];
 const MODES: &[&str] = &[
-    "none", "move", "attack", "skill", "charge", "damage", "heal", "summon", "single", "double",
-    "row", "column", "pull", "normal",
+    "none",
+    "move",
+    "attack",
+    "skill",
+    "charge",
+    "damage",
+    "heal",
+    "summon",
+    "single",
+    "double",
+    "row",
+    "column",
+    "pull",
+    "normal",
+    "attack-path",
 ];
 const EFFECTS: &[&str] = &[
     "attack",
@@ -1104,6 +1117,13 @@ impl Compact {
                 "secondId" => c.second_id.as_deref(),
                 _ => c.target_id.as_deref(),
             };
+            // 双模式单位的普通伤害和自选路径原本都是 damage。只在尚未选起点的
+            // 动作入口区分两者，正式命令和选点后的路径仍保留真实模式。
+            let mode = if c.kind == "attack" && c.path.as_ref().is_some_and(Vec::is_empty) {
+                "attack-path"
+            } else {
+                c.mode.as_deref().unwrap_or("")
+            };
             ids.extend([
                 category(&c.kind, COMMANDS) as i32,
                 c.ability.as_ref().map_or(0, kind),
@@ -1116,7 +1136,7 @@ impl Compact {
                             .position(|r| r["id"].as_str() == Some(rid))
                     })
                     .map_or(0, |i| i as i32 + 1),
-                category(c.mode.as_deref().unwrap_or(""), MODES) as i32,
+                category(mode, MODES) as i32,
                 category(
                     c.direction.as_deref().unwrap_or(""),
                     &["up", "down", "left", "right"],

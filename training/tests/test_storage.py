@@ -883,30 +883,28 @@ class StorageTests(unittest.TestCase):
             path = Path(tmp) / "checkpoint.pt"
             a = torch.load(path, map_location="cpu", weights_only=False)
             self.assertEqual(a["stats"]["updates"], 2)
-            self.assertEqual(a["training_version"], "v9.11")
+            self.assertEqual(a["training_version"], "v9.12")
             self.assertEqual(a["default_inference_model_limit"], 24)
             self.assertEqual(Config.from_checkpoint(a).inference_model_limit, 16)
             self.assertEqual(json.loads((Path(tmp) / "status.json").read_bytes())["default_inference_model_limit"], 24)
             self.assertEqual(a["replay_rng"], t.replay_rng.bit_generator.state)
-            old = {**copy.deepcopy(a), "training_version": "v9.6"}
+            old = {**copy.deepcopy(a), "training_version": "v9.6", "search_version": "v9.6"}
             del old["replay_rng"]
             with patch.object(torch, "load", return_value=old):
                 upgraded = Trainer(tmp, cfg, resume=True)
             self.assertEqual(upgraded.rng.bit_generator.state, a["rng"])
             self.assertEqual(upgraded.replay_rng.bit_generator.state,
                              upgraded.rng.bit_generator.jumped().state)
-            expected = copy.deepcopy(a["workers"])
-            for lanes in expected.values():
-                for lane in lanes:
-                    lane["buffer"]["metadata"].pop("value_monitor", None)
-            equal_tree(upgraded.saved_workers, expected, exact=True)
             self.assertEqual(Trainer(tmp, cfg, resume=True).replay_rng.bit_generator.state, a["replay_rng"])
-            self.assertEqual(a.pop("search_version"), "v9.6")
+            self.assertEqual(a.pop("search_version"), "v9.7")
             # 搜索升级后丢弃不可比的旧树和监控，保留已走过的对局与首根 WDL。
             for lanes in a["workers"].values():
                 for lane in lanes:
                     lane["tree"] = {"old_search": True}
-            for previous in (a, *(dict(a, search_version=v) for v in ("v9.1", "v9.1.1", "v9.1.2", "v9.2", "v9.3", "v9.4", "v9.5"))):
+                    lane["buffer"]["metadata"]["deep_predictions"] = {1: (.2, 1)}
+                    lane["buffer"]["metadata"]["value_monitor"] = {"plies": {}}
+            versions = ("v9.1", "v9.1.1", "v9.1.2", "v9.2", "v9.3", "v9.4", "v9.5", "v9.6")
+            for previous in (a, *(dict(a, search_version=v) for v in versions)):
                 torch.save(previous, path)
                 t = Trainer(tmp, cfg, resume=True)
                 for index, lanes in t.saved_workers.items():
@@ -914,6 +912,7 @@ class StorageTests(unittest.TestCase):
                         self.assertNotIn("tree", lane)
                         meta = saved["buffer"]["metadata"].copy()
                         meta.pop("value_monitor", None)
+                        meta.pop("deep_predictions", None)
                         expected = {**saved, "buffer": {**saved["buffer"], "metadata": meta}}
                         expected.pop("tree")
                         equal_tree(lane, expected, exact=True)
@@ -924,7 +923,7 @@ class StorageTests(unittest.TestCase):
                 self.assertTrue(torch.equal(v, t.initial["optimizer"]["master"][key]))
             t.run()
             b = torch.load(path, map_location="cpu", weights_only=False)
-            self.assertEqual(b["search_version"], "v9.6")
+            self.assertEqual(b["search_version"], "v9.7")
             equal_tree(Trainer(tmp, cfg, resume=True).saved_workers, b["workers"], exact=True)
             self.assertEqual(b["stats"]["updates"], 4)
             name = "norm.weight"

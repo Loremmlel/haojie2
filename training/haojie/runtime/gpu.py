@@ -44,6 +44,8 @@ class Executor(Compute):
     def __init__(self, directory, config, initial):
         self.config = config
         self.models = Path(directory) / "models"
+        # 恢复参数组时就需要已完成步数。用户可能在第一次更新之前立即保存。
+        self.stats = {k: initial["stats"].get(k, 0) for k in GPU_KEYS if k != "loss"}
         if initial["optimizer"] is not None:
             validate_weights(initial["model"])
             for weights in initial["weights"].values():
@@ -55,7 +57,6 @@ class Executor(Compute):
             torch.set_rng_state(initial["torch_rng"])
         if self.device.type == "cuda" and initial["cuda_rng"] is not None:
             torch.cuda.set_rng_state_all(initial["cuda_rng"])
-        self.stats = {k: initial["stats"].get(k, 0) for k in GPU_KEYS if k != "loss"}
         self.inference_models, self.bindings = {}, {}
         self.spare = []
         self.cache = dict(requests=0, misses=0, evictions=0, builds=0, build_seconds=0.,

@@ -46,6 +46,89 @@ class ModelTests(unittest.TestCase):
     def setUp(self):
         torch.set_num_threads(1)
 
+    def test_u28_empty_path_has_a_separate_mode_before_the_first_point(self):
+        from training.tests.probe_defense import public_board
+
+        with Environment(713) as env:
+            snapshot = env.call("snapshot")
+            for kind in ("u21", "sage", 1):
+                board = public_board(1, ["u28"], [(1, kind, 5, 11, {})])
+                env.call("restore", snapshot=dict(snapshot, state={**snapshot["state"], **board}))
+                equip = dict(type="equip", cardId="c0", targetId="u0")
+                self.assertFalse(env.call("apply", command=equip).get("rejected"))
+                root, (_, sources, _) = env.decode(0)
+                unit = root["next"][sources[:, 7].tolist().index(3)]
+                front, (features, ids, paths) = env.decode(0, unit)
+                children = [env.decode(0, i) for i in front["next"]]
+                path = next(i for i, (row, _) in enumerate(children) if row.get("focus") == "path")
+                attack = next(i for i, (row, _) in enumerate(children)
+                              if row.get("focus") == "targetId" and ids[i, 0] == 7 and ids[i, 3] != 7)
+                self.assertEqual(paths.size, 0)
+                self.assertEqual(ids[path, 3], 15)
+                self.assertEqual(ids[attack, 3], 0 if kind == 1 else 6)
+                # 选择起始格后恢复真实的伤害模式，普通目标与自选路径仅在动作入口分流。
+                self.assertTrue((children[path][1][1][:, 3] == 6).all())
+                np.testing.assert_array_equal(features[path], features[attack])
+                np.testing.assert_array_equal(np.delete(ids[path], 3), np.delete(ids[attack], 3))
+
+    def test_v93_path_mode_migrates_once_and_keeps_adam_history(self):
+        from training.tests.helpers import equal_tree
+
+        damage, path = 3 * 128 + 6, 3 * 128 + 15
+        base = make_compute(width=16)
+        tables = ("categories.weight", "local_policy.categories.weight")
+        with torch.no_grad():
+            for name in tables:
+                p = base.master[name]
+                p[damage].fill_(.00123456)
+                p[path].fill_(-.5)
+                p.grad = torch.zeros_like(p)
+                p.grad[damage].fill_(.25)
+            base.master["action.bias"].fill_(3.)
+            base.master["local_policy.interaction"].fill_(.25)
+        base.optimizer.step()
+        base.sync_compute_weights()
+        old = legacy_inputs(base.model.state_dict(), "architecture_v93")
+        state = base.optimizer_snapshot()
+        for key in ("architecture_v9", "architecture_v92"):
+            with self.assertRaises(ValueError):
+                Network.upgrade_weights({**old, key: old["architecture_v93"]})
+        for key in ("architecture_v9", "architecture_v92", "architecture_v93"):
+            frozen = Network.from_weights(legacy_inputs(base.model.state_dict(), key), "cpu", frozen=True)
+            for name in tables:
+                weight = frozen.state_dict()[name]
+                self.assertTrue(torch.equal(weight[damage], weight[path]))
+        restored = make_compute(old)
+        restored.restore_optimizer(state, legacy=Network.legacy_key(old))
+        equal_tree(restored.optimizer.state_dict(), state["adamw"], exact=True)
+        for name, p in restored.master.items():
+            expected = state["master"][name].clone()
+            if name in tables:
+                self.assertFalse(torch.equal(expected[damage], expected[path]))
+                expected[path] = expected[damage]
+            self.assertTrue(torch.equal(p, expected), name)
+            self.assertTrue(torch.equal(restored.model.state_dict()[name], expected.bfloat16()), name)
+        # 旧权重对两个相同输入保持同分，分流后的监督能给独立类别相反梯度。
+        options = (np.zeros((2, ACTION_FEATURES), np.float32),
+                   np.zeros((2, 22), np.int32), np.empty((0, 4), np.int32))
+        options[1][:, 3] = [6, 15]
+        context = (torch.zeros(1, 3, 66), torch.zeros(1, 0, 32))
+        scores = restored.model.decode(context, *collate_options([options], "cpu"), spatial=False)
+        self.assertEqual(scores[0, 0], scores[0, 1])
+        (scores[0, 0] - scores[0, 1]).backward()
+        restored.copy_gradients()
+        for name in tables:
+            grad = restored.master[name].grad
+            self.assertGreater(grad[damage].count_nonzero(), 0)
+            self.assertTrue(torch.equal(grad[damage], -grad[path]))
+        restored.optimizer.step()
+        restored.sync_compute_weights()
+        # 新版独立学习后，重新载入不能再覆盖新行。
+        learned = restored.model.state_dict()
+        for name in tables:
+            self.assertFalse(torch.equal(learned[name][damage], learned[name][path]))
+        equal_tree(Network.from_weights(learned, "cpu").state_dict(), learned, exact=True)
+
     def test_qkv_limit_is_per_position_and_does_not_change_forward_or_state(self):
         # 同一批的极大、正常及零梯度，包含多个实体，不能按整批或按单实体缩放。
         for dtype in (torch.float32, torch.bfloat16):
@@ -217,7 +300,11 @@ class ModelTests(unittest.TestCase):
                 slots = {n: Network.migrate_tensor(k, v) if n != "step" else v
                          for n, v in legacy.state[masters[k]].items()}
                 equal_tree(c.optimizer.state[p], slots, exact=True)
-                equal_tree(p, Network.migrate_tensor(k, masters[k]), exact=True)
+                expected = Network.migrate_tensor(k, masters[k])
+                if k == "categories.weight":
+                    expected = expected.clone()
+                    expected[3 * 128 + 15] = expected[3 * 128 + 6]
+                equal_tree(p, expected, exact=True)
             else:
                 self.assertNotIn(p, c.optimizer.state)
 
@@ -403,7 +490,7 @@ class ModelTests(unittest.TestCase):
 
     def test_slot_roles_mask_counts_dropout(self):
         net = Network(tiny_config(32)).eval()
-        self.assertEqual(net.description()["format"], "entity-wdl-v9.3")
+        self.assertEqual(net.description()["format"], "entity-wdl-v9.4")
         self.assertEqual(net.kind_table.shape, (128, 16))
         self.assertEqual(net.kind_table.dtype, torch.bfloat16)
         self.assertNotIn("kind_table", net.state_dict())

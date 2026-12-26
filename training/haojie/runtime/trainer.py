@@ -78,7 +78,9 @@ class Trainer:
             self.initial = {k: saved[k] for k in self.initial}
             self.saved_workers = saved["workers"]
             previous_search = saved.get("search_version", "v9")
-            if previous_search not in ("v9", "v9.1", "v9.1.1", "v9.1.2", "v9.2", "v9.3", "v9.4", "v9.5", SEARCH_VERSION):
+            if previous_search not in (
+                "v9", "v9.1", "v9.1.1", "v9.1.2", "v9.2", "v9.3", "v9.4", "v9.5", "v9.6", SEARCH_VERSION
+            ):
                 raise ValueError(f"不支持该检查点的搜索版本 {previous_search}")
             if previous_search != SEARCH_VERSION or config.value_temperature != saved_config.value_temperature:
                 # 旧 Q 不能混入新回传或监控。保留正式局面、首根 WDL、重复历史与根预算签。
@@ -92,14 +94,6 @@ class Trainer:
                         meta = lane["buffer"]["metadata"]
                         meta.pop("value_monitor", None)
                         meta.pop("deep_predictions", None)
-            elif saved.get("training_version") == "v9.6":
-                # 只重开在途局的诊断窗口，保留搜索树、首根与深搜回传。已完成局的原始校准仍可比。
-                for lanes in self.saved_workers.values():
-                    for lane in lanes:
-                        lane["buffer"]["metadata"].pop("value_monitor", None)
-                for game in saved.get("value_monitor", {}).get("games", []):
-                    game.pop("teacher", None)
-                    game.pop("multistep", None)
             self.warmup_active = saved["warmup_active"]
             self.stats.update(saved["stats"])
             self.stats.pop("learning", None)
