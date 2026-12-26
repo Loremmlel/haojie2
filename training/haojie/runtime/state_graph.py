@@ -7,7 +7,7 @@ import time
 
 import torch
 from ..profiling import GraphStats
-from ..native import RELATION_WIDTH
+from ..features import RELATION_WIDTH, STATE_WIDTH
 from ..native_pool import PackedInputs
 from .storage import weight_storage
 
@@ -93,9 +93,9 @@ class StateGraphs:
             self.stats.counts["eviction"] += 1
         bf, mask, ids = torch.bfloat16, torch.bool, torch.long
         layout = (
-            ((bb, bn, 128), bf),
+            ((bb, bn, STATE_WIDTH), bf),
             ((bb, bn), mask),
-            ((bb, bm, 128), bf),
+            ((bb, bm, STATE_WIDTH), bf),
             ((bb, bm), mask),
             ((bb, bm), ids),
             ((bb, bn, 3), ids),

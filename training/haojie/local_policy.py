@@ -3,7 +3,7 @@
 import torch
 from torch import nn
 
-from .native import ACTION_FEATURES, KIND_COUNT
+from .features import ACTION_FEATURES, KIND_COUNT
 
 
 def board_coordinates(states, ids, mask):

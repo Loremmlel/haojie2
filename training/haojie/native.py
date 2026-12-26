@@ -1,57 +1,18 @@
 """Rust 规则库的进程内桥；热路径张量通过连续内存传输。"""
 
 import ctypes
-from functools import cache
 import json
 import os
 from pathlib import Path
 
 import numpy as np
 
-POLICY_WIDTH = 32
-ENTITY_WIDTH = 66
-STATE_WIDTH = 128
-ACTION_FEATURES = 32
-ACTION_IDS = 22
-RELATION_WIDTH = 16
-ROLE_COUNT = 32
-KIND_COUNT = 128
+from .features import (
+    POLICY_WIDTH, ENTITY_WIDTH, STATE_WIDTH, ACTION_FEATURES, ACTION_IDS, RELATION_WIDTH,
+    check_kind_table,
+)
+
 _library = None
-
-
-@cache
-def kind_attributes():
-    with Environment(1) as env:
-        table = env.call("kind-table")
-    attrs = np.asarray(table["attributes"], np.float32)
-    if (attrs.shape != (67, 16) or table["features"] != ACTION_FEATURES
-            or "laoqian" not in table["kinds"] or not np.isfinite(attrs).all()):
-        raise RuntimeError("经典属性表与 v9 不匹配，请重建原生训练库")
-    return np.pad(attrs, ((0, KIND_COUNT - len(attrs)), (0, 0)))
-
-
-def check_state_indices(owners, entity_ids, record_ids, lengths):
-    # 嵌入和记录归属索引在掩码之前使用，填充行也必须可寻址。
-    for ids in (entity_ids, record_ids):
-        if ids.size and (
-            ids[..., :2].min() < 0
-            or ids[..., 0].max() >= ROLE_COUNT
-            or ids[..., 1].max() >= KIND_COUNT
-        ):
-            raise ValueError("状态角色或种类索引越界")
-    if owners.size and (owners.min() < 0 or (owners.max(axis=1) >= lengths).any()):
-        raise ValueError("局部记录所属实体索引越界")
-
-
-def check_option_indices(ids, n, m, paths=None):
-    # 逐请求限制到自己的表，负引用不得绕到前一个局面的尾部。
-    categories, refs = ids[:, :7], ids[:, 7:]
-    if categories.size and (categories.min() < 0 or categories.max() >= KIND_COUNT):
-        raise ValueError("候选类别索引越界")
-    if refs.size and (refs.min() < -m or refs.max() >= n):
-        raise ValueError(f"候选引用越界，合法范围 [{-m}, {n})，实际 [{refs.min()}, {refs.max()}]")
-    if paths is not None and paths.size and (paths[:, 0].min() < 0 or paths[:, 0].max() >= len(ids)):
-        raise ValueError("路径所属候选索引越界")
 
 
 def library():
@@ -74,13 +35,17 @@ def library():
         lib.hc_tensor.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t]
         lib.hc_tensor.restype = ctypes.c_size_t
         lib.hc_close.argtypes = [ctypes.c_void_p]
+        lib.hc_close.restype = None
+        # 只在接入规则库时校验一次。尚未验证的句柄不进入进程缓存。
+        with Environment(1, _lib=lib) as env:
+            check_kind_table(env.call("kind-table"))
         _library = lib
     return _library
 
 
 class Environment:
-    def __init__(self, seed):
-        self.lib = library()
+    def __init__(self, seed, *, _lib=None):
+        self.lib = library() if _lib is None else _lib
         self.handle = self.lib.hc_new(seed)
         if not self.handle:
             raise RuntimeError("Rust 环境初始化失败")

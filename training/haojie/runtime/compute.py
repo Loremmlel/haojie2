@@ -16,7 +16,8 @@ from ..model import (
 )
 from ..profiling import GraphStats, Profile
 from .state_graph import StateGraphs
-from ..native import FrozenHead, check_option_indices
+from ..features import check_option_indices
+from ..native import FrozenHead
 from ..native_pool import PackedInputs
 
 # 只对普通策略行施加轻量熵正则，根胜招和内部证明均保持原监督。

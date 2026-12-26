@@ -46,6 +46,57 @@ class ModelTests(unittest.TestCase):
     def setUp(self):
         torch.set_num_threads(1)
 
+    def test_offline_network_construction_loading_and_scoring_need_no_native_library(self):
+        from training.haojie import native
+        from training.tests.helpers import empty_bundle
+
+        with patch.object(native, "_library", None), patch.object(
+            native.ctypes, "CDLL", side_effect=AssertionError("离线建模不能装载规则库")
+        ):
+            net = Network(tiny_config()).eval()
+            weights = net.state_dict()
+            self.assertNotIn("kind_table", weights)
+            restored = Network.from_weights(weights, "cpu")
+            inputs = collate_states([empty_bundle()], torch.device("cpu"))
+            with torch.inference_mode():
+                expected = net.evaluate(*inputs)
+                actual = restored.evaluate(*inputs)
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+            self.assertIsNone(native._library)
+
+    def test_kind_contract_rejects_same_shape_renumbering_and_fp32_drift_before_publication(self):
+        import ctypes
+        import json
+        from training.haojie import native
+
+        with Environment(713) as env:
+            table = env.call("kind-table")
+        swapped = copy.deepcopy(table)
+        ids = swapped["kinds"]
+        ids["1"], ids["2"] = ids["2"], ids["1"]
+        changed = copy.deepcopy(table)
+        old = np.float32(table["attributes"][1][0])
+        new = np.nextafter(old, np.float32(1.))
+        self.assertEqual(torch.tensor(old).bfloat16(), torch.tensor(new).bfloat16())
+        changed["attributes"][1][0] = float(new)
+        lib = Mock()
+        lib.hc_new.return_value = 713
+        with patch.object(native, "_library", None), patch.object(native.ctypes, "CDLL", return_value=lib):
+            for data in [swapped, changed, table]:
+                payload = json.dumps(data).encode()
+                buf = ctypes.create_string_buffer(payload)
+                lib.hc_call.return_value = ctypes.addressof(buf)
+                lib.hc_length.return_value = len(payload)
+                if data is table:
+                    self.assertIs(native.library(), lib)
+                    self.assertIs(native.library(), lib)
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "种类|属性"):
+                        native.library()
+                    self.assertIsNone(native._library)
+                lib.hc_close.assert_called_once_with(713)
+                lib.hc_close.reset_mock()
+
     def test_u28_empty_path_has_a_separate_mode_before_the_first_point(self):
         from training.tests.probe_defense import public_board
 
@@ -1014,7 +1065,7 @@ class ModelTests(unittest.TestCase):
                     batch.reply(np.zeros(batch.shape, np.float32), head)
 
     def test_host_rejects_cross_request_indices_before_device_upload(self):
-        from training.haojie.native import check_state_indices
+        from training.haojie.features import check_state_indices
 
         owners = np.array([[1], [3]], dtype=np.int64)
         ids = np.zeros((2, 4, 3), np.int64)
@@ -1028,7 +1079,7 @@ class ModelTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "角色或种类"):
             check_state_indices(owners, ids, records, [2, 4])
 
-        from training.haojie.native import check_option_indices
+        from training.haojie.features import check_option_indices
 
         fields = np.zeros((1, 22), np.int32)
         for ref in [2, -2]:

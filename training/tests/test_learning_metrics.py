@@ -117,9 +117,7 @@ class LearningMetricsTests(unittest.TestCase):
 
     def test_only_successful_steps_and_status_advance_the_interval(self):
         cfg = tiny_trainer_config()
-        with tempfile.TemporaryDirectory() as folder, patch(
-            "training.haojie.model.kind_attributes", return_value=np.zeros((128, 16), np.float32)
-        ):
+        with tempfile.TemporaryDirectory() as folder:
             trainer = Trainer(folder, cfg)
             initial = dict(trainer.initial, stats={"updates": 72, "learning": {"steps": 72}},
                            published=0, history=[])

@@ -9,7 +9,8 @@ import math
 
 import numpy as np
 
-from .native import ENTITY_WIDTH, POLICY_WIDTH, RELATION_WIDTH, library
+from .features import ENTITY_WIDTH, POLICY_WIDTH, RELATION_WIDTH, STATE_WIDTH
+from .native import library
 from .runtime.config import SEARCH_VERSION
 
 
@@ -143,9 +144,9 @@ class PackedInputs:
         if key not in self.layout:
             bf, mask, ids = torch.bfloat16, torch.bool, torch.long
             layout = (
-                (bf, (b, n, 128)),
+                (bf, (b, n, STATE_WIDTH)),
                 (mask, (b, n)),
-                (bf, (b, m, 128)),
+                (bf, (b, m, STATE_WIDTH)),
                 (mask, (b, m)),
                 (ids, (b, m)),
                 (ids, (b, n, 3)),

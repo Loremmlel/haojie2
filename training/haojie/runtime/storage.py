@@ -18,7 +18,7 @@ from pathlib import Path
 from dataclasses import dataclass
 import numpy as np
 import torch
-from ..native import ACTION_FEATURES, RELATION_WIDTH
+from ..features import ACTION_FEATURES, ACTION_IDS, RELATION_WIDTH, STATE_WIDTH
 from .config import Config
 from .value_monitor import record_teacher
 
@@ -82,8 +82,8 @@ def unpack_state(chunk, i):
     c, d = chunk["record_offsets"][i : i + 2]
     n, m = int(b - a), int(d - c)
     return (
-        _unpack_bf16_step(chunk["states"], chunk["state_blob_offsets"], i, (n, 128)),
-        _unpack_bf16_step(chunk["records"], chunk["record_blob_offsets"], i, (m, 128)),
+        _unpack_bf16_step(chunk["states"], chunk["state_blob_offsets"], i, (n, STATE_WIDTH)),
+        _unpack_bf16_step(chunk["records"], chunk["record_blob_offsets"], i, (m, STATE_WIDTH)),
         chunk["owners"][c:d],
         _unpack_bf16_step(chunk["relations"], chunk["relation_blob_offsets"], i, (n, n, RELATION_WIDTH)),
         chunk["state_ids"][a:b],
@@ -238,7 +238,7 @@ class GameBuffer:
                 option_ids=(
                     np.concatenate([o[1] for o in options])
                     if options
-                    else np.empty((0, 22), np.int32)
+                    else np.empty((0, ACTION_IDS), np.int32)
                 ),
                 paths=(
                     np.concatenate([o[2] for o in options])

@@ -9,9 +9,9 @@ from torch import nn
 from torch.nn import functional as F
 
 from .local_policy import LocalPolicy, board_coordinates
-from .native import (
+from .features import (
     STATE_WIDTH, ACTION_FEATURES, ACTION_IDS, ROLE_COUNT, KIND_COUNT,
-    check_state_indices, kind_attributes, POLICY_WIDTH, RELATION_WIDTH,
+    check_state_indices, KIND_ATTRIBUTES, POLICY_WIDTH, RELATION_WIDTH,
 )
 
 
@@ -112,7 +112,7 @@ class EntityWDLNetwork(nn.Module):
         self.state = nn.Linear(STATE_WIDTH - 2, d)
         self.roles = nn.Embedding(ROLE_COUNT, d)
         self.kinds = nn.Embedding(KIND_COUNT, d)
-        self.attributes = nn.Linear(16, d, bias=False)
+        self.attributes = nn.Linear(KIND_ATTRIBUTES.shape[1], d, bias=False)
         self.records = nn.Sequential(nn.Linear(d, d), nn.GELU(), nn.Linear(d, d))
         self.relations = nn.Sequential(
             nn.Linear(RELATION_WIDTH, 32),
@@ -151,7 +151,7 @@ class EntityWDLNetwork(nn.Module):
         self.to(dtype=dtype)
 
     def _init_static_buffers(self, *, device=None, dtype=torch.bfloat16):
-        self.register_buffer("kind_table", torch.tensor(kind_attributes(), device=device, dtype=dtype),
+        self.register_buffer("kind_table", torch.tensor(KIND_ATTRIBUTES, device=device, dtype=dtype),
                              persistent=False)
         self.register_buffer(
             "category_offsets",
