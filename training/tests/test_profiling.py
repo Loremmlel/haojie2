@@ -282,6 +282,56 @@ class ProfilingTests(unittest.TestCase):
                 with self.assertRaisesRegex(AssertionError, "多余"):
                     replay.infer(Stub(), make(8), asynchronous=False)
 
+    def test_benchmark_keeps_saved_opponents_distinct_beyond_sixteen_lanes(self):
+        import numpy as np
+        from training.tests.bench_pipeline import Feedback, records, saved_matchups
+
+        lanes = [
+            dict(steps=i, environment={"state": {"serial": i}},
+                 game=dict(seed=700+i, learner=1+i%2, opponent="history", version=i+5))
+            for i in range(65)
+        ]
+        lanes[1]["game"] = dict(seed=701, learner=2, opponent="self")
+        self.assertNotIn("version", saved_matchups(lanes)[1]["assignment"])
+        self.assertEqual(len(saved_matchups(lanes)), 64)
+        starts = saved_matchups(lanes[:17])
+        self.assertEqual(starts[16]["assignment"], dict(learner=1, opponent="history", version=21))
+        with self.assertRaisesRegex(ValueError, "历史对手"):
+            saved_matchups([dict(game=dict(opponent="teacher", learner=1))])
+
+        class Stub:
+            def infer(self, batch, *, asynchronous):
+                batch.reply(np.full((1, 4), batch.value, dtype=np.float32), None)
+
+        def player(feedback, game, version, value):
+            row = SimpleNamespace(index=0, game=game, step=1, context=3, entities=1, records=0)
+            batch = SimpleNamespace(rows=[row], count=1, value=value, reply=Mock(),
+                                    desc=SimpleNamespace(n=1, version=version))
+            send = batch.reply
+            feedback.infer(Stub(), batch, asynchronous=False)
+            return send.call_args.args[0][0, 0]
+
+        with tempfile.TemporaryDirectory() as folder, patch.dict(
+            os.environ, {"HAOJIE_BENCH_FEEDBACK": str(Path(folder) / "f.pkl")}
+        ):
+            options = dict(cases=len(starts), check_version=True)
+            record = Feedback(Stub, True, **options)
+            for i in range(17):
+                player(record, i, i + 5, i)
+            record.finish(17)
+            frozen = Feedback(Stub, False, **options)
+            self.assertEqual(player(frozen, 16, 21, -1), 16)
+            self.assertEqual(player(frozen, 17, 5, -1), 0)
+            with self.assertRaisesRegex(AssertionError, "冻结请求分岔"):
+                player(frozen, 0, 21, -1)
+
+        games = {i: {"metadata": dict(winner=None, status="truncated", timeline=[i % 17]),
+                     "chunks": []} for i in range(34)}
+        self.assertEqual(len(records(34, games, cases_count=17)["cases"]), 17)
+        games[33]["metadata"]["timeline"] = [0]
+        with self.assertRaises(AssertionError):
+            records(34, games, cases_count=17)
+
     def test_fixed_workload_ignores_live_comparisons_and_finishes_last_update(self):
         from training.haojie.runtime.storage import GameBuffer
         from training.haojie.runtime.trainer import Trainer

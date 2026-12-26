@@ -25,7 +25,23 @@ from training.haojie.runtime.storage import atomic_json
 from training.tests.helpers import equal_tree
 
 
-def starting_positions(saved, *, midgame=False, commands=8, simulations=4, device=None):
+def saved_matchups(lanes):
+    """保留真实中盘的双方角色与历史对手，重建搜索树与根预算。"""
+    starts = []
+    for lane in lanes[:64]:
+        game = lane["game"]
+        opponent = game["opponent"]
+        if opponent not in ("self", "history") or game["learner"] not in (1, 2):
+            raise ValueError("中盘基准只支持训练自博弈与历史对手")
+        assignment = dict(opponent=opponent, learner=game["learner"])
+        if opponent == "history":
+            assignment["version"] = game["version"]
+        starts.append(dict(source_game=game["seed"], source_step=lane["steps"],
+                           environment=lane["environment"], assignment=assignment))
+    return starts
+
+
+def starting_positions(saved, *, midgame=False, commands=8, simulations=4, device=None, saved_opponents=False):
     import torch
     from training.haojie.native import Environment
     from training.haojie.evaluation import FrozenNetworks
@@ -126,6 +142,9 @@ def starting_positions(saved, *, midgame=False, commands=8, simulations=4, devic
     replay = [games[i].flush() for i in range(16)]
     if not any(len(c["weights"]) for g in replay for c in g["chunks"]):
         raise ValueError("固定基准起点未产生策略监督")
+    # 仅替换自博弈起点。固定学习源仍取相同的 16 局，便于单独比较调度差异。
+    if saved_opponents:
+        positions = saved_matchups(lanes)
     return positions, replay
 
 
@@ -164,7 +183,8 @@ def starting_lane(game, starts):
 
 
 class Feedback:
-    def __init__(self, executor_class, record):
+    def __init__(self, executor_class, record, *, cases=16, check_version=False):
+        self.cases = cases
         self.path = Path(os.environ["HAOJIE_BENCH_FEEDBACK"])
         self.captured = {} if record else None
         self.values = {}
@@ -191,8 +211,11 @@ class Feedback:
                     cursor = self.positions[pos]
                     self.positions[pos] += 1
                     self.received[game] += 1
-                    key = game % 16, step, row.context
+                    case = game % cases
+                    key = case, step, row.context
                     desc = row.entities, row.records, row.context
+                    if check_version:
+                        desc += (batch.desc.version,)
                     out = outputs[row.index]
                     ent = out[: 4 + row.entities * ENTITY_WIDTH]
                     offset = 4 + batch.desc.n * ENTITY_WIDTH
@@ -200,7 +223,6 @@ class Feedback:
                     entries = self.values.setdefault(key, [])
                     if record and cursor == len(entries):
                         # 保留旧版文件布局，逐根编号只用于存储。
-                        case = game % 16
                         value = desc, ent.copy(), rec.copy()
                         self.captured[case, step, offsets[case, step]] = value
                         offsets[case, step] += 1
@@ -231,14 +253,14 @@ class Feedback:
         for (case, _, _), entries in self.values.items():
             counts[case] += len(entries)
         for game in range(tasks):
-            if not self.received[game] or self.received[game] != counts[game % 16]:
+            if not self.received[game] or self.received[game] != counts[game % self.cases]:
                 raise AssertionError(f"冻结请求数量不匹配，局号 {game}")
         if self.captured is not None:
             with self.path.open("xb") as stream:
                 pickle.dump(self.captured, stream)
 
 
-def records(count, buffered, *, exact=False):
+def records(count, buffered, *, cases_count=16, exact=False):
     cases = {}
     for number in range(count):
         game = buffered[number]
@@ -249,10 +271,11 @@ def records(count, buffered, *, exact=False):
             "timeline": meta["timeline"],
             "chunks": chunks,
         }
-        if number % 16 in cases:
-            equal_tree(case, cases[number % 16], f"repeated-case-{number}", exact=exact)
+        index = number % cases_count
+        if index in cases:
+            equal_tree(case, cases[index], f"repeated-case-{number}", exact=exact)
         else:
-            cases[number % 16] = case
+            cases[index] = case
     return {"cases": cases}
 
 
@@ -374,7 +397,10 @@ def execute(args):
             patches.enter_context(
                 patch.object(pipeline.Coordinator, "consume", observe_commands)
             )
-        feedback = Feedback(gpu.Executor, args.capture)
+        matches = "assignment" in starts[0]
+        if matches and args.tasks < len(starts):
+            raise ValueError("固定任务数须覆盖全部中盘对手")
+        feedback = Feedback(gpu.Executor, args.capture, cases=len(starts), check_version=matches)
         patches.enter_context(patch.object(gpu.Executor, "infer", feedback.infer))
         trainer = Trainer(directory, config, initial_weights=saved["model"])
         role("gpu")
@@ -392,14 +418,19 @@ def execute(args):
             trainer.initial["weights"] = {
                 trainer.published: weights.get(trainer.published)
             }
-            entry = next(
-                (e for e in saved["pool"] if e["version"] != trainer.published), None
-            )
-            if entry:
-                history = entry["version"]
-                filename = f"model-{history:08d}.pt"
+            archives = {e["version"]: e for e in saved["pool"]}
+            if matches:
+                versions = sorted({s["assignment"]["version"] for s in starts
+                                   if s["assignment"]["opponent"] == "history"})
+            else:
+                history = next((v for v in archives if v != trainer.published), None)
+                versions = [] if history is None else [history]
+            for version in versions:
+                if version not in archives:
+                    raise ValueError(f"固定中盘引用了检查点未收录的历史版本 {version}")
+                filename = f"model-{version:08d}.pt"
                 shutil.copyfile(source_models / filename, trainer.models / filename)
-                trainer.pool.entries = [entry.copy()]
+                trainer.pool.entries.append(archives[version].copy())
 
         fixed_learning(trainer, replay, updates, paced=args.pace_learning)
         last_progress = None
@@ -460,14 +491,17 @@ def execute(args):
                 state["assigned"] - state["completed"] == capacity
                 or state["assigned"] == args.tasks
             )
+            case = number % len(starts)
             assignment = {
                 "id": number,
-                "seed": 910001 + number % 16,
+                "seed": 910001 + case,
                 "learner": 1,
                 "opponent": "self",
                 "ply_limit": 0,
             }
-            if history is not None and (number % 16) % 5 == 0:
+            if matches:
+                assignment.update(starts[case]["assignment"])
+            elif history is not None and case % 5 == 0:
                 assignment.update(opponent="history", version=history)
             return assignment
 
@@ -518,7 +552,9 @@ def execute(args):
             if trainer.credit:
                 raise AssertionError(f"固定作业剩余学习信用 {trainer.credit}")
             feedback.finish(args.tasks)
-            signature = records(args.tasks, buffered, exact=bool(numerical))
+            signature = records(args.tasks, buffered, cases_count=len(starts), exact=bool(numerical))
+            if matches:
+                signature["matchups"] = [s["assignment"] for s in starts]
             signature["learning_rng"] = trainer.replay_rng.bit_generator.state
             signature["counts"] = {
                 k: trainer.stats[k]
@@ -582,6 +618,7 @@ def execute(args):
                 "batch_mean": trainer.stats["inference_queue_requests"]
                 / max(1, trainer.stats["inference_batches"]),
                 "source_steps": [s["source_step"] for s in starts],
+                "matchups": signature.get("matchups"),
                 "source_ply": [s["environment"]["state"]["ply"] for s in starts],
                 "new_positions_per_second": trainer.stats["samples"] / elapsed,
                 "collected_replay_bytes": sum(
@@ -887,6 +924,10 @@ def main():
         "--prepare-midgame", metavar="FILE", help="从真实中盘准备固定局面与学习批来源"
     )
     parser.add_argument(
+        "--saved-opponents", action="store_true",
+        help="准备中盘时保留至多 64 局的真实学习席和历史版本，仍固定发布版与学习源",
+    )
+    parser.add_argument(
         "--midgame", metavar="FILE", help="使用已准备的相同中盘局面与学习数据"
     )
     numerics = parser.add_mutually_exclusive_group()
@@ -914,6 +955,8 @@ def main():
     parser.add_argument("--sample")
     parser.add_argument("--sample-backend", choices=devices, default="cuda")
     args = parser.parse_args()
+    if args.saved_opponents and not args.prepare_midgame:
+        parser.error("--saved-opponents 只在 --prepare-midgame 时使用")
     if (args.save_numerics or args.compare_numerics) and not (
         args.execute and args.feedback and args.midgame
     ):
@@ -927,7 +970,8 @@ def main():
         if args.commands < 1 or (args.simulations is not None and args.simulations < 1):
             parser.error("中盘来源命令和模拟次数须为正")
         starts, replay = starting_positions(
-            saved, midgame=True, commands=args.commands, simulations=args.simulations or 4, device=args.device
+            saved, midgame=True, commands=args.commands, simulations=args.simulations or 4,
+            device=args.device, saved_opponents=args.saved_opponents
         )
         with Path(args.prepare_midgame).open("xb") as stream:
             pickle.dump(dict(starts=starts, replay=replay), stream)
