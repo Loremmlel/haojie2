@@ -21,7 +21,7 @@ test('共享动作定义只携带静态规则，返回的每份命令、路径�
     mode: 'heal',
     targetId: u.id,
   });
-  assert.deepEqual(attacks[3].command.path, []);
+  assert.equal(attacks[3].command.path?.length, 0);
   assert.deepEqual(
     first.filter((a) => a.command.ability !== undefined).map((a) => a.id),
     ['sacrifice-summon:14', 'sacrifice:14', 'siphon:u14', 'charge-move:u7', 'giant:u7'],
