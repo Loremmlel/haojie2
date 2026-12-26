@@ -286,15 +286,64 @@ test('local random transitions, turns and deployments are identical through the 
 
 test('host deduplicates the same submission and does not replay stale moves or summons', () => {
   const room = new DemoRoom('room', createGame(19));
-  const request = { requestId: 'one', baseRevision: 0, command: { type: 'summon' } };
+  const request = {
+    requestId: 'one',
+    baseRevision: 0,
+    command: { type: 'summon', ultimate: false },
+  };
   const first = room.submit(1, request),
     after = room.inspect();
   assert.deepEqual(first, { ok: true, revision: 1 });
   assert.deepEqual(room.submit(1, request), first);
+  assert.deepEqual(
+    room.submit(1, { ...request, command: { ultimate: false, type: 'summon' } }),
+    first,
+  );
+  assert.equal(room.submit(1, { ...request, baseRevision: 1 }).ok, false);
+  assert.deepEqual(room.submit(1, { ...request, requestId: 1 as unknown as string }), {
+    ok: false,
+    message: '请求编号或修订号不合法。',
+  });
   assert.deepEqual(room.inspect(), after);
   assert.equal(room.submit(1, { ...request, command: { type: 'end' } }).ok, false);
   assert.equal(room.submit(1, { ...request, requestId: 'stale' }).ok, false);
   assert.equal(room.revision, 1);
+});
+
+test('重试忽略路径点的字段顺序，保留路径和献祭的先后顺序', () => {
+  const room = new DemoRoom('room', createGame(19));
+  const command = {
+    type: 'move',
+    unitId: 'missing',
+    path: [
+      { x: 1, y: 2 },
+      { x: 1, y: 3 },
+    ],
+    sacrificeIds: ['a', 'b'],
+  };
+  const request = { requestId: 'path', baseRevision: 0, command };
+  const denied = room.submit(1, request);
+  assert.equal(denied.ok, false);
+  assert.deepEqual(
+    room.submit(1, {
+      ...request,
+      command: {
+        ...command,
+        path: [
+          { y: 2, x: 1 },
+          { y: 3, x: 1 },
+        ],
+      },
+    }),
+    denied,
+  );
+  for (const change of [{ path: [...command.path].reverse() }, { sacrificeIds: ['b', 'a'] }]) {
+    assert.deepEqual(room.submit(1, { ...request, command: { ...command, ...change } }), {
+      ok: false,
+      message: '同一请求编号不能代表不同命令。',
+    });
+  }
+  assert.equal(room.revision, 0);
 });
 
 test('same-revision independent secret selections are rebased only by game-owned policy', () => {

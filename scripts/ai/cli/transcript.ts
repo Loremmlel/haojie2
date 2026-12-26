@@ -1,7 +1,13 @@
 import { RULESET_ID } from '../../../src/engine/catalog';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
-import { applyCommand, parseSession, createSession, sessionSave } from '../../../src/engine';
+import {
+  applyCommand,
+  parseCommand,
+  parseSession,
+  createSession,
+  sessionSave,
+} from '../../../src/engine';
 import { sameRecordedState } from '../../../src/engine/session/recording';
 import type { Session } from '../../../src/engine';
 import type { ArenaEntry } from '../../../src/match/arena';
@@ -35,7 +41,7 @@ function replayLines(text: string) {
   let state = parseSession(JSON.stringify(rows[0].initial)).present;
   for (const [index, row] of rows.slice(1).entries()) {
     if (fingerprint(state) !== row.before) throw new Error(`第${index + 1}步之前不一致`);
-    state = applyCommand(state, row.command);
+    state = applyCommand(state, parseCommand(row.command));
     if (fingerprint(state) !== row.after) throw new Error(`第${index + 1}步之后不一致`);
   }
   return { state, commands: rows.length - 1 };

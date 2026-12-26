@@ -175,6 +175,12 @@ test('现行 79 步录像全量回放匹配，且拒绝不匹配的规则版本'
   const text = readFileSync('docs/playtests/current/cli-feedback5-20260923.jsonl', 'utf8');
   assert.equal(replayTranscript(text).commands, 79);
   const [header, ...commands] = text.trim().split('\n');
+  const first = JSON.parse(commands[0]);
+  first.command.unexpected = 123;
+  assert.throws(
+    () => replayTranscript([header, JSON.stringify(first)].join('\n')),
+    /命令参数 unexpected/,
+  );
   const initial = JSON.parse(header);
   initial.ruleset = 'different-ruleset';
   assert.throws(

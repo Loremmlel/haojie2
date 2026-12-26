@@ -1,5 +1,6 @@
 import { RULESET_ID } from '../catalog';
 import { applyCommand, createGame } from '../commands/game';
+import { ruleDataText } from '../core/clone';
 import { ensure } from '../core/state';
 import { allPieces } from '../core/traits';
 import type { Command, GameState, Player } from '../types';
@@ -29,21 +30,9 @@ export interface RecordedSave {
   present: GameState;
 }
 
-/** 忽略对象字段顺序和未序列化的 undefined，比较全部规则、随机及表现字段。 */
-function stateText(value: unknown): string {
-  return JSON.stringify(value, (_key, item) =>
-    item && typeof item === 'object' && !Array.isArray(item)
-      ? Object.fromEntries(
-          Object.keys(item)
-            .sort()
-            .map((key) => [key, item[key]]),
-        )
-      : item,
-  );
-}
-
+/** 比较全部规则、随机及表现字段。 */
 export function sameRecordedState(a: GameState, b: GameState): boolean {
-  return stateText(a) === stateText(b);
+  return ruleDataText(a) === ruleDataText(b);
 }
 
 /** 命令归属只用于已通过规则的历史或下一条重做，不代替执行前的席位校验。 */

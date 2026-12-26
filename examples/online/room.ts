@@ -6,6 +6,7 @@ import {
   type GameState,
   type Player,
 } from '../../src/engine';
+import { ruleDataText } from '../../src/engine/core/clone';
 import type { CommandReceipt, OnlineUpdate } from '../../src/ui/online/types';
 
 export interface DemoRequest {
@@ -41,6 +42,7 @@ export class DemoRoom {
   }
   submit(actor: Player, request: DemoRequest): CommandReceipt {
     if (
+      typeof request.requestId !== 'string' ||
       !request.requestId ||
       request.requestId.length > 128 ||
       !Number.isSafeInteger(request.baseRevision) ||
@@ -48,15 +50,16 @@ export class DemoRoom {
     )
       return { ok: false, message: '请求编号或修订号不合法。' };
     const key = `${actor}:${request.requestId}`;
-    const input = JSON.stringify({ baseRevision: request.baseRevision, command: request.command });
-    const cached = this.receipts.get(key);
-    if (cached)
-      return cached.input === input
-        ? structuredClone(cached.receipt)
-        : { ok: false, message: '同一请求编号不能代表不同命令。' };
+    let input: string | undefined;
     let receipt: CommandReceipt;
     try {
       const command = parseCommand(request.command);
+      input = ruleDataText({ baseRevision: request.baseRevision, command });
+      const cached = this.receipts.get(key);
+      if (cached)
+        return cached.input === input
+          ? structuredClone(cached.receipt)
+          : { ok: false, message: '同一请求编号不能代表不同命令。' };
       if (
         request.baseRevision > this.revision ||
         (request.baseRevision !== this.revision &&
@@ -73,7 +76,7 @@ export class DemoRoom {
     } catch (e) {
       receipt = { ok: false, message: e instanceof Error ? e.message : '命令未被接受。' };
     }
-    this.receipts.set(key, { input, receipt });
+    if (input !== undefined) this.receipts.set(key, { input, receipt });
     return structuredClone(receipt);
   }
 }
