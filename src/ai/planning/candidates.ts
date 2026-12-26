@@ -18,7 +18,7 @@ import { regularSummonCommands, summonChoices } from './shrines';
 import { availableSyntheses, synthesisDestinations } from '../../engine/setup/synthesis';
 import { canSkipReaction, hutSpawnPoints } from '../../engine/commands/reactions';
 import { transitUnit } from '../../engine/commands/movement';
-import { piercing, healingAttack } from '../../engine/core/state';
+import { canReviveRecord, piercing, healingAttack } from '../../engine/core/state';
 import { baseCoverValue, payloadCoverValue } from '../evaluation/threats';
 import { definition } from '../../engine/catalog';
 import {
@@ -485,14 +485,7 @@ function choices(
   if (step.kind === 'point') return points(s, a, c, filter).map((p) => ({ ...c, ...p }));
   if (step.kind === 'death')
     return s.deaths
-      .filter(
-        (d) =>
-          d.kind !== 'grave' &&
-          d.owner === s.active &&
-          !d.revived &&
-          s.ply - d.ply <= 4 &&
-          s.ply > d.ply,
-      )
+      .filter((d) => canReviveRecord(s, d, s.active))
       .sort((a, b) => definition(b.kind).attack - definition(a.kind).attack)
       .map((d) => ({ ...c, deathId: d.id }));
   const lines = Array.from({ length: step.kind === 'row' ? 13 : 9 }, (_, i) => ({

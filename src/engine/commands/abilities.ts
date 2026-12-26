@@ -56,6 +56,7 @@ import {
   chooseMode,
   counterChance,
   canCounterSpell,
+  canReviveRecord,
   draw,
   emit,
   ensure,
@@ -250,12 +251,7 @@ function prepareRevival(s: GamePosition, u: Unit, c: Command, range: number) {
 function revivalRecord(s: GamePosition, u: Unit, deathId: string | undefined) {
   const record = s.deaths.find((r) => r.id === deathId);
   ensure(
-    record &&
-      record.kind !== 'grave' &&
-      record.owner === u.owner &&
-      !record.revived &&
-      record.ply < s.ply &&
-      record.ply >= s.ply - 4,
+    record && canReviveRecord(s, record, u.owner),
     '只能选择前两个己方回合窗口内尚未复活的友方阵亡记录。',
   );
   return record;

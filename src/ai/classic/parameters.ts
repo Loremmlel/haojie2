@@ -12,7 +12,7 @@ import {
   validAttackRoute,
   expansionAnchors,
 } from '../../engine/core/geometry';
-import { getStats, allegiance, piercing } from '../../engine/core/state';
+import { getStats, allegiance, piercing, canReviveRecord } from '../../engine/core/state';
 import { SYNTHESIS_RECIPES, synthesisDestinations } from '../../engine/setup/synthesis';
 import { decisionOwner } from '../observation';
 import type { Observation } from '../types';
@@ -87,7 +87,8 @@ export function commandDomain(observation: Observation) {
         break;
       }
       case 'death':
-        for (const record of s.deaths) add({ ...command, deathId: record.id });
+        for (const record of s.deaths)
+          if (canReviveRecord(s, record, actor)) add({ ...command, deathId: record.id });
         break;
       case 'row':
       case 'column':

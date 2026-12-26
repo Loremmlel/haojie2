@@ -22,6 +22,7 @@ import { simulationRandom } from './random';
 import { COMBAT_RULES, definition, SUMMON_POOL, ULTIMATE_POOL } from '../catalog';
 import type {
   Card,
+  DeathRecord,
   Effect,
   GameEvent,
   GamePosition,
@@ -72,6 +73,16 @@ export function ensure(value: unknown, message: string): asserts value {
 }
 export const faction = (p: Player) => (p === 1 ? '苍穹方' : '赤焰方');
 export const now = (s: GamePosition, u: Unit) => s.ply + u.offset;
+/** 阵亡年龄用全局回合，号令和复活者的个人时钟不改变窗口。 */
+export function canReviveRecord(s: GamePosition, record: DeathRecord, owner: Player): boolean {
+  return (
+    record.owner === owner &&
+    record.kind !== 'grave' &&
+    !record.revived &&
+    record.ply < s.ply &&
+    record.ply >= s.ply - COMBAT_RULES.revivalWindow
+  );
+}
 export const effectClock = (s: GamePosition, e: Effect, u?: Unit) =>
   e.global || !u ? s.ply : now(s, u);
 export const activeEffect = (s: GamePosition, e: Effect, u?: Unit) =>

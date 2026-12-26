@@ -111,11 +111,6 @@ pub(super) fn attack_directions(
     (choices, equivalent)
 }
 
-pub(super) fn revivable(s: &State, record: &serde_json::Value) -> bool {
-    let ply = crate::model::number(&record["ply"]);
-    record["kind"] != "grave" && record["revived"] != true && ply < s.ply && ply >= s.ply - 4.
-}
-
 // 小屋可能堵住唯一出口。独行侠被策反后，原本停在空地的冲撞者也会落入友方禁区。
 fn can_block_transit(s: &State, c: &Command, catalog: &Catalog) -> bool {
     let source = match c.kind.as_str() {
@@ -377,9 +372,7 @@ pub(super) fn expand(
                 return Ok(values);
             };
             for record in s.deaths.iter() {
-                if !revivable(s, record)
-                    || crate::model::number(&record["owner"]) != unit.owner as f64
-                {
+                if !crate::abilities::revivable(s, record, Some(unit.owner), catalog) {
                     continue;
                 }
                 let mut next = c.clone();

@@ -1,6 +1,14 @@
 import type { Dispatch, SetStateAction } from 'react';
 import type { ActionSpec, GamePosition } from '../../engine';
-import { definition, faction, getStats, occupants, landmarkAt, allegiance } from '../../engine';
+import {
+  definition,
+  faction,
+  getStats,
+  occupants,
+  landmarkAt,
+  allegiance,
+  canReviveRecord,
+} from '../../engine';
 import type { Intent } from '../game/interaction/selection';
 import { DefinitionStats } from '../shared/DefinitionStats';
 import { Icon, Rune } from '../shared/visuals';
@@ -37,16 +45,7 @@ export function Inspector({
     d = card ? definition(card.kind) : inspected ? definition(inspected.kind) : undefined;
   const stats = inspected ? getStats(s, inspected) : null;
   const selectedBase = selectedId === 'base-1' ? 1 : selectedId === 'base-2' ? 2 : null;
-  const deaths = inspected
-    ? s.deaths.filter(
-        (r) =>
-          r.kind !== 'grave' &&
-          r.owner === inspected.owner &&
-          !r.revived &&
-          r.ply < s.ply &&
-          r.ply >= s.ply - 4,
-      )
-    : [];
+  const deaths = inspected ? s.deaths.filter((r) => canReviveRecord(s, r, inspected.owner)) : [];
 
   return (
     <aside className="inspection-rail" tabIndex={0} aria-label="棋子详情与操作">

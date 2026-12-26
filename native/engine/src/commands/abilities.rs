@@ -184,20 +184,33 @@ fn prepare_revival(
     range: f64,
     catalog: &Catalog,
 ) -> Result<(Value, Point), Failure> {
-    let record = revival_record(s, u, c.death_id.as_deref())?;
+    let record = revival_record(s, u, c.death_id.as_deref(), catalog)?;
     let to = revival_destination(s, u, c, range, &record, catalog)?;
     Ok((record, to))
 }
-fn revival_record(s: &State, u: &Unit, id: Option<&str>) -> Result<Value, Failure> {
+/// 编码保留双方仍在窗口内的记录，发令与候选生成进一步限定所属阵营。
+pub(crate) fn revivable(
+    s: &State,
+    record: &Value,
+    owner: Option<usize>,
+    catalog: &Catalog,
+) -> bool {
+    owner.is_none_or(|p| number(&record["owner"]) == p as f64)
+        && record["kind"] != "grave"
+        && record["revived"] != true
+        && record["ply"]
+            .as_f64()
+            .is_some_and(|ply| ply < s.ply && ply >= s.ply - catalog.combat.revival_window)
+}
+fn revival_record(
+    s: &State,
+    u: &Unit,
+    id: Option<&str>,
+    catalog: &Catalog,
+) -> Result<Value, Failure> {
     let record = s.deaths.iter().find(|r| r["id"].as_str() == id);
     ensure(
-        record.is_some_and(|r| {
-            r["kind"] != "grave"
-                && number(&r["owner"]) == u.owner as f64
-                && r["revived"] != true
-                && number(&r["ply"]) < s.ply
-                && number(&r["ply"]) >= s.ply - 4.0
-        }),
+        record.is_some_and(|r| revivable(s, r, Some(u.owner), catalog)),
         "只能选择前两个己方回合窗口内尚未复活的友方阵亡记录。",
     )?;
     Ok(record.unwrap().as_ref().clone())
@@ -261,7 +274,7 @@ impl SkillInspection {
             let record = self
                 .records
                 .entry(c.death_id.clone())
-                .or_insert_with(|| revival_record(s, &self.unit, c.death_id.as_deref()))
+                .or_insert_with(|| revival_record(s, &self.unit, c.death_id.as_deref(), catalog))
                 .as_ref()
                 .map_err(Clone::clone)?;
             crate::preparation::kind(&record["kind"]).key()
@@ -324,7 +337,9 @@ impl SkillInspection {
                 let record = self
                     .records
                     .entry(c.death_id.clone())
-                    .or_insert_with(|| revival_record(s, &self.unit, c.death_id.as_deref()))
+                    .or_insert_with(|| {
+                        revival_record(s, &self.unit, c.death_id.as_deref(), catalog)
+                    })
                     .as_ref()
                     .map_err(Clone::clone)?;
                 revival_destination(s, &self.unit, c, self.range, record, catalog)?;

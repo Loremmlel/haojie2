@@ -17,6 +17,7 @@ export { SAVE_SIZE_LIMIT, serializeSession, sessionSave } from './session/record
 export type { RecordedSave } from './session/recording';
 export {
   getStats,
+  canReviveRecord,
   faction,
   activeEffect,
   effectClock,

@@ -12,6 +12,32 @@ export function completeFixtures(): { name: string; job: Job }[] {
   const cases: { name: string; job: Job }[] = [];
   const push = (name: string, state: GameState, probes: Command[]) =>
     cases.push({ name: `complete-${name}`, job: { state, probes } });
+  {
+    const s = fixture();
+    s.ply = 7;
+    s.turns = { 1: 4, 2: 3 };
+    const mage = add(s, 'u19', 1, 4, 6);
+    mage.offset = 2;
+    s.deaths = [
+      { id: 'old', kind: 1, owner: 1, ply: 2, revived: false },
+      { id: 'edge', kind: 1, owner: 1, ply: 3, revived: false },
+      { id: 'other', kind: 1, owner: 2, ply: 4, revived: false },
+      { id: 'used', kind: 1, owner: 1, ply: 5, revived: true },
+      { id: 'recent', kind: 1, owner: 1, ply: 6, revived: false },
+      { id: 'current', kind: 1, owner: 1, ply: 7, revived: false },
+    ];
+    push(
+      'revival-window',
+      s,
+      s.deaths.map(({ id }) => ({
+        type: 'skill',
+        unitId: mage.id,
+        deathId: id,
+        x: 4,
+        y: 7,
+      })),
+    );
+  }
   for (const k of [5, 6, 7, 14, 19, 21, 'u6', 'u7', 'u14', 'u19', 'u21', 'u23', 'u24'] as Kind[]) {
     for (const mode of ['native', 'inherited', 'frozen', 'protected', 'last-life']) {
       const s = fixture(),

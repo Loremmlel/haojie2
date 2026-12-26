@@ -562,7 +562,7 @@ fn detailed(
     for (i, d) in s
         .deaths
         .iter()
-        .filter(|d| super::parameters::revivable(s, d))
+        .filter(|d| crate::abilities::revivable(s, d, None, catalog))
         .enumerate()
     {
         let age = s.ply - d["ply"].as_f64().unwrap_or(f64::NEG_INFINITY);

@@ -14,6 +14,22 @@ import { fixtures } from '../../scripts/native/engine/fixtures/movement';
 import { applyCommand, inspectCommand } from '../../src/engine/commands/game';
 import type { Command, Kind } from '../../src/engine/types';
 
+test('复活前缀与正式命令共用全局四回合窗口，个人时钟不缩短窗口', () => {
+  const { state, probes } = completeFixtures().find(
+    (f) => f.name === 'complete-revival-window',
+  )!.job;
+  const expected = ['edge', 'recent'];
+  assert.deepEqual(
+    probes.filter((c) => inspectCommand(state, c).status === 'available').map((c) => c.deathId),
+    expected,
+  );
+  const choices = decoderTree(observe(state)).find((n) => n.focus === 'death')!.choices!;
+  assert.deepEqual(
+    choices.map((c) => c.deathId),
+    expected,
+  );
+});
+
 test('普通局实体分别保留实际阵营和来源，反应中的墓地仍为中立', () => {
   const s = fixture();
   add(s, 1, 1, 3, 3);

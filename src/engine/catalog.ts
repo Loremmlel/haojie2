@@ -3,6 +3,7 @@ export const RULESET_ID = '3.0-feedback5-live-deployment-2026-09-23';
 /** 结算与 AI 只读估算共用的战斗数值。 */
 export const COMBAT_RULES = {
   sacrificeMaxHpCost: 20,
+  revivalWindow: 4,
   sageAuraAttack: 5,
   slayerReflectRate: 0.5,
   archmageCounterChance: 2 / 3,
@@ -710,8 +711,7 @@ export const CATALOG: Definition[] = [
     range: 4,
     actions: 1,
     move: 1,
-    description:
-      '技能：在射程内合法空格，复活上一或上上己方回合窗口内死亡的友方，恢复刚召唤的初始形态，无装备和临时效果；自己生命上限−20，不足20也可发动，扣至0时完成复活后自身离场，不给敌方人头。复活不重新抽取变体判定，每条阵亡记录只可使用一次。',
+    description: `在射程内合法空格复活此前${COMBAT_RULES.revivalWindow}个单方回合内阵亡的友方，不含当前回合。恢复刚召唤的初始形态，无装备和临时效果。自己生命上限−20，不足20也可发动，扣至0时完成复活后自身离场，不给敌方人头。复活不重新抽取变体判定，每条阵亡记录只可使用一次。`,
     skill: '复活',
     mage: true,
   },

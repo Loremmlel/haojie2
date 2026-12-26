@@ -144,6 +144,19 @@ class TrainingTests(unittest.TestCase):
             self.assertEqual(len(compact[0]), 4)
             self.assertEqual(len(compact[1]), 0)
             self.assertEqual(len(env.call("observe")["deaths"]), 50)
+            # 阵亡后第 4 个全局回合仍编码双方记录，第 5 个回合只从网络输入移除。
+            state = snapshot["state"]
+            state["deaths"][1]["owner"] = 2
+            for record in state["deaths"][2:]:
+                record["revived"] = True
+            for ply, count in ((5, 2), (6, 0)):
+                state["ply"] = ply
+                state["turns"] = {"1": (ply + 1) // 2, "2": ply // 2}
+                state["active"] = 1 if ply % 2 else 2
+                env.call("restore", snapshot=snapshot)
+                _, compact = env.encode()
+                self.assertEqual(len(compact[1]), count)
+                self.assertEqual(len(env.call("observe")["deaths"]), 50)
 
     def test_history_anchors_follow_archive_age_and_keep_baseline_once(self):
         pool = Opponents()

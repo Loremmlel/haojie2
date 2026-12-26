@@ -462,14 +462,7 @@ fn choices(
         let mut records: Vec<_> = s
             .deaths
             .iter()
-            .filter(|d| {
-                d["kind"] != "grave"
-                    && d["owner"] == s.active
-                    && d["revived"] != true
-                    && d["ply"]
-                        .as_f64()
-                        .is_some_and(|p| s.ply - p <= 4. && s.ply > p)
-            })
+            .filter(|d| crate::abilities::revivable(s, d, Some(s.active), c))
             .collect();
         records.sort_by(|a, b| {
             c.by_kind(&crate::preparation::kind(&b["kind"]))
