@@ -4,7 +4,7 @@ import { normalizeHornStorage } from './migrations';
 import { definition, RULESET_ID, SHRINE_POOL } from '../catalog';
 import { EVENT_ACTIONS } from '../core/event-facts';
 import { ensure } from '../core/state';
-import { parseCommand } from '../online/authority';
+import { parseCommand, validId } from '../commands/protocol';
 import { canDeployKind, hasTrait, isLandmark } from '../core/traits';
 import { landmarkSquare } from '../setup/shrines';
 import { cells, inside, key, basePoint, equal, deploymentRows } from '../core/geometry';
@@ -138,7 +138,6 @@ const num = (v: unknown, min = 0, max = 1e9) =>
   typeof v === 'number' && Number.isFinite(v) && v >= min && v <= max;
 const int = (v: unknown, min = 0, max = Number.MAX_SAFE_INTEGER) =>
   num(v, min, max) && Number.isSafeInteger(v);
-const text = (v: unknown, max = 150) => typeof v === 'string' && v.length > 0 && v.length <= max;
 const player = (p: unknown) => p === 1 || p === 2;
 const validParity = (kind: unknown, parity: unknown) =>
   parity === undefined ? kind !== 's9' : parity === 'odd' || parity === 'even';
@@ -173,7 +172,7 @@ function effects(v: unknown) {
         e.until > e.from &&
         player(e.owner) &&
         (e.amount === undefined || num(e.amount, -1e6)) &&
-        (e.sourceId === undefined || text(e.sourceId)) &&
+        (e.sourceId === undefined || validId(e.sourceId)) &&
         (e.global === undefined || typeof e.global === 'boolean'),
     )
   );
@@ -181,7 +180,7 @@ function effects(v: unknown) {
 function validUnit(u: unknown, dead = false): u is Unit {
   if (
     !object(u) ||
-    !text(u.id) ||
+    !validId(u.id) ||
     !validKind(u.kind, true) ||
     !player(u.owner) ||
     !inside(u as Unit) ||
@@ -226,7 +225,7 @@ function validUnit(u: unknown, dead = false): u is Unit {
     return false;
   if (
     !list(u.attacked) ||
-    !u.attacked.every((v) => text(v)) ||
+    !u.attacked.every((v) => validId(v)) ||
     !list(u.equipment, 1) ||
     !u.equipment.every((v) => validKind(v) && definition(v).weapon !== undefined) ||
     !effects(u.effects)
@@ -234,10 +233,10 @@ function validUnit(u: unknown, dead = false): u is Unit {
     return false;
   return (
     unitExtensions(u) &&
-    (u.group === undefined || text(u.group)) &&
+    (u.group === undefined || validId(u.group)) &&
     (u.guardSourceIds === undefined ||
       (list(u.guardSourceIds) &&
-        u.guardSourceIds.every((id) => text(id)) &&
+        u.guardSourceIds.every((id) => validId(id)) &&
         new Set(u.guardSourceIds).size === u.guardSourceIds.length)) &&
     (u.rerollUsedPly === undefined || int(u.rerollUsedPly, 1)) &&
     ['expiresAt', 'hookReadyAt', 'hookExpiresAt'].every((k) => u[k] === undefined || int(u[k]))
@@ -275,7 +274,7 @@ function unitExtensions(u: Record<string, any>): boolean {
         ))) &&
     (u.equipmentIds === undefined ||
       (object(u.equipmentIds) &&
-        Object.entries(u.equipmentIds).every(([k, v]) => u.equipment.includes(k) && text(v)))) &&
+        Object.entries(u.equipmentIds).every(([k, v]) => u.equipment.includes(k) && validId(v)))) &&
     (u.extraOperations === undefined || int(u.extraOperations, 0, 1000)) &&
     (u.bannerHp === undefined || (int(u.bannerHp, 0, 1000) && u.bannerHp % 10 === 0)) &&
     (u.overMaxFromBanner === undefined || typeof u.overMaxFromBanner === 'boolean') &&
@@ -289,7 +288,7 @@ function unitExtensions(u: Record<string, any>): boolean {
 function validCard(c: any, ids: Set<string>, zero: boolean): boolean {
   if (
     !object(c) ||
-    !text(c.id) ||
+    !validId(c.id) ||
     ids.has(c.id) ||
     !validKind(c.kind) ||
     !int(c.drawnAt) ||
@@ -297,7 +296,7 @@ function validCard(c: any, ids: Set<string>, zero: boolean): boolean {
     (c.expiresAt !== undefined && !int(c.expiresAt, 1))
   )
     return false;
-  if (c.group !== undefined && !text(c.group)) return false;
+  if (c.group !== undefined && !validId(c.group)) return false;
   if (c.summonPool !== undefined && !['normal', 'ultimate'].includes(c.summonPool)) return false;
   if (c.rerolled !== undefined && typeof c.rerolled !== 'boolean') return false;
   if (c.parity !== undefined && (c.kind !== 's9' || !['odd', 'even'].includes(c.parity)))
@@ -480,7 +479,7 @@ function shrineFields(
 function validEventActor(v: unknown) {
   return (
     object(v) &&
-    text(v.id) &&
+    validId(v.id) &&
     player(v.owner) &&
     (v.kind === undefined || validKind(v.kind, true)) &&
     int(v.size, 1, 2) &&
@@ -570,7 +569,7 @@ export function validState(s: unknown): s is GameState {
       (r: any) =>
         object(r) &&
         ['death-shot', 'reflect', 'bounce', 'hut-spawn', 'hit-pull'].includes(r.kind) &&
-        (r.targetId === undefined ? r.kind !== 'hit-pull' : text(r.targetId)) &&
+        (r.targetId === undefined ? r.kind !== 'hit-pull' : validId(r.targetId)) &&
         player(r.owner) &&
         validUnit(r.source, true) &&
         num(r.amount),
@@ -582,10 +581,10 @@ export function validState(s: unknown): s is GameState {
     !s.deaths.every(
       (r: any) =>
         object(r) &&
-        text(r.id) &&
+        validId(r.id) &&
         validKind(r.kind, true) &&
         player(r.owner) &&
-        (r.group === undefined || text(r.group)) &&
+        (r.group === undefined || validId(r.group)) &&
         int(r.ply, 1) &&
         typeof r.revived === 'boolean',
     )
@@ -596,9 +595,9 @@ export function validState(s: unknown): s is GameState {
     !s.hazards.every(
       (h: any) =>
         object(h) &&
-        text(h.id) &&
+        validId(h.id) &&
         player(h.owner) &&
-        (h.sourceId === undefined || text(h.sourceId)) &&
+        (h.sourceId === undefined || validId(h.sourceId)) &&
         ['row', 'column'].includes(h.axis) &&
         int(h.line, 1, h.axis === 'row' ? 13 : 9) &&
         int(h.due, 1),
@@ -610,8 +609,8 @@ export function validState(s: unknown): s is GameState {
     !s.iceMarks.every(
       (m: any) =>
         object(m) &&
-        text(m.id) &&
-        text(m.sourceId) &&
+        validId(m.id) &&
+        validId(m.sourceId) &&
         player(m.owner) &&
         inside({ x: m.x, y: m.y }) &&
         int(m.due, 1),
@@ -623,7 +622,7 @@ export function validState(s: unknown): s is GameState {
     !s.siphons.every(
       (l: any) =>
         object(l) &&
-        ['id', 'sourceId', 'fromId', 'toId'].every((k) => text(l[k])) &&
+        ['id', 'sourceId', 'fromId', 'toId'].every((k) => validId(l[k])) &&
         player(l.owner),
     )
   )
@@ -637,7 +636,7 @@ export function validState(s: unknown): s is GameState {
   return s.events.every(
     (e: any) =>
       object(e) &&
-      text(e.id) &&
+      validId(e.id) &&
       [
         'spawn',
         'move',
@@ -657,7 +656,7 @@ export function validState(s: unknown): s is GameState {
       (e.owner === undefined || player(e.owner)) &&
       (e.amount === undefined || Number.isFinite(e.amount)) &&
       (e.ultimate === undefined || typeof e.ultimate === 'boolean') &&
-      ['unitId', 'causeId', 'parentId'].every((k) => e[k] === undefined || text(e[k])) &&
+      ['unitId', 'causeId', 'parentId'].every((k) => e[k] === undefined || validId(e[k])) &&
       (e.action === undefined || EVENT_ACTIONS.includes(e.action)) &&
       (e.stage === undefined || ['apply', 'trigger', 'blocked'].includes(e.stage)) &&
       (e.ability === undefined || validKind(e.ability)) &&

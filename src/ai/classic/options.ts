@@ -6,7 +6,7 @@ import {
   type ActionSpec,
 } from '../../engine/commands/options';
 import { createCommandInspector, type CommandInspection } from '../../engine/commands/game';
-import { actorCommandError } from '../../engine/online/authority';
+import { actorCommandError } from '../../engine/commands/protocol';
 import { allPieces, hasTrait } from '../../engine/core/traits';
 import { ensure, getStats } from '../../engine/core/state';
 import { definition } from '../../engine/catalog';

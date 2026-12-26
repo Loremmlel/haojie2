@@ -11,11 +11,15 @@ import {
   canRebasePlayerCommand,
   commandError,
   createGame,
+  createSession,
+  dispatch,
   expansionAnchors,
   getPlayerView,
   inspectCommand,
   parseCommand,
+  parseSession,
   queryCommandError,
+  serializeSession,
   template,
   validState,
   type Command,
@@ -74,6 +78,23 @@ test('foreign command parsing rejects malformed parameters without touching auth
       { x: 1, y: 2 },
     ],
   );
+});
+
+test('旧 v2 的长 ID 在入档、联机、执行和续录间共用同一边界', () => {
+  const s = fixture(),
+    attacker = add(s, 1, 1, 4, 5),
+    victim = add(s, 1, 2, 4, 6);
+  attacker.id = 'a'.repeat(129);
+  victim.id = 'b'.repeat(150);
+  const saved = parseSession(JSON.stringify(createSession(s)));
+  const command = { type: 'attack', unitId: attacker.id, targetId: victim.id } as const;
+  const result = applyCommand(saved.present, command);
+  assert.deepEqual(applyPlayerCommand(saved.present, 1, command), result);
+  assert.deepEqual(parseSession(serializeSession(dispatch(saved, command))).present, result);
+  victim.id += 'x';
+  assert.equal(validState(s), false);
+  assert.throws(() => parseCommand({ ...command, targetId: victim.id }), /targetId/);
+  assert.throws(() => parseCommand({ type: 'cast', sacrificeIds: [victim.id] }), /sacrificeIds/);
 });
 
 test('authenticated seat cannot operate an enemy piece even when the rule is out-of-turn', () => {

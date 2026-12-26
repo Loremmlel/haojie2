@@ -43,7 +43,7 @@ import {
 
 `applyPlayerCommand(state, authenticatedPlayer, unknownCommand)` 先验证外来JSON字段、参数类型/范围和操作者，再调用原规则结算。操作者必须来自网站认证后的席位；命令中的 `player` 不可冒名。普通行动、反应、双方独立暗选与超级BW回合外技能均由游戏模块判断。非法命令抛出 `RuleError`，原状态和随机数不变。
 
-`actorCommandError` 只做操作者权限判断，可接受尚未选完目标的UI意图，不代替完整规则校验。`parseCommand` 接受普通JSON对象、拒绝未知字段，并限制ID、数组、路径长度及坐标；宿主仍需限制消息总字节数、提交频率和账号权限。
+`actorCommandError` 只做操作者权限判断，可接受尚未选完目标的 UI 意图。`parseCommand` 接受普通 JSON 对象、拒绝未知字段，并限制 ID、数组、路径长度及坐标。命令和 v2 存档共用实体 ID 的 1～150 个 UTF-16 码元上限，ID 数组仍最多 128 项。宿主单独限制消息总字节数、提交频率和账号权限。
 
 `getPlayerView(state, viewer)` 返回 `PlayerView`，包含 `viewVersion`、`ruleset`、`viewer` 和 `state`。顶层、反应源、时钟快照、棋子效果、事件身份/坐标均显式投影；不含Session、撤销历史、随机状态。双方手牌和神龛候选保持公开。共同揭示前仅保留查看者自己的最终选择/玉碎奇偶，暗选日志与动画使用封闭的公开描述。
 

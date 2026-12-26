@@ -1,6 +1,6 @@
 import { redo, rewindRecord, undo } from '../engine/session/history';
 import { commandOwner, HISTORY_LIMIT } from '../engine/session/recording';
-import { actorCommandError } from '../engine/online/authority';
+import { actorCommandError } from '../engine/commands/protocol';
 import type { Session } from '../engine/session/history';
 import type { Command, GameState } from '../engine/types';
 import { LOCAL_MATCH } from './settings';

@@ -98,8 +98,7 @@ export {
 
 export { inspectCommand, queryCommandError, canAttemptCommand } from './commands/game';
 export type { CommandInspection } from './commands/game';
-export { parseCommand, actorCommandError, applyPlayerCommand } from './online/authority';
+export { parseCommand, actorCommandError } from './commands/protocol';
+export { applyPlayerCommand, canRebasePlayerCommand } from './online/authority';
 export { getPlayerView, HAOJIE_RULESET, PLAYER_VIEW_VERSION } from './online/player-view';
 export type { PlayerView } from './online/player-view';
-
-export { canRebasePlayerCommand } from './online/authority';
