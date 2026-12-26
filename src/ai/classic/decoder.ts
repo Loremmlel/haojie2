@@ -5,7 +5,8 @@ import { distribution } from '../simulation/simulate';
 import { SUMMON_POOL } from '../../engine/catalog';
 import { applyCommand } from '../../engine/commands/game';
 import { transitUnit } from '../../engine/commands/movement';
-import { neighbors } from '../../engine/core/geometry';
+import { hutSpawnPoints } from '../../engine/commands/reactions';
+import { neighbors, occupants } from '../../engine/core/geometry';
 import { has, isRunner, piercing } from '../../engine/core/state';
 import { anyTrait, hasTrait } from '../../engine/core/traits';
 import type { Step } from './parameters';
@@ -14,26 +15,78 @@ import type { Observation } from '../types';
 
 /** 小屋占位或策反独行侠都可能封死仍在移动模式的冲撞者。 */
 function canBlockTransit(o: Observation, c: Command) {
+  // 回合末的反应完成后直接换方，旧方不再续步。
+  if (o.summonSlots === -1) return false;
   const reaction = c.type === 'react' && o.pending[0];
-  if (reaction && reaction.kind === 'hut-spawn' && c.x !== undefined)
-    return !!transitUnit(classicPosition(o));
+  if (reaction && reaction.kind === 'hut-spawn') return !!transitUnit(classicPosition(o));
+  if (c.type === 'move') {
+    const u = o.units.find((v) => v.id === c.unitId);
+    if (!u || u.silenced || !hasTrait(u, 'u12p') || (u.mode === 'move' && u.moves <= 1))
+      return false;
+    // 仍要续步的冲撞击杀敌军后，王城可能只有一个强制落点，须在进入反应前检查。
+    if (
+      o.units.some((v) => hasTrait(v, 'citadel') && !v.silenced && v.maxHp >= 10) &&
+      occupants(classicPosition(o), { x: c.x!, y: c.y! }).some(
+        (v) => v.owner !== u.owner && v.kind !== 'grave',
+      )
+    )
+      return true;
+  }
+  if (
+    c.type !== 'attack' &&
+    c.type !== 'skill' &&
+    c.type !== 'move' &&
+    c.type !== 'cast' &&
+    !(reaction && (c.targetId || reaction.kind === 'bounce'))
+  )
+    return false;
+  if (
+    !o.units.some((u) => u.owner === o.active && u.mode === 'move' && isRunner(u)) ||
+    !o.units.some((u) => u.owner !== o.active && hasTrait(u, 23) && !u.silenced)
+  )
+    return false;
+  // 只有范围伤害或双祭的亡语可能引发反击。纯附魔即使反制层数超出预算也仍然合法。
+  if (c.type === 'cast') {
+    if (c.mode === 'double') {
+      if (!o.units.some((u) => c.sacrificeIds?.includes(u.id) && anyTrait(u, ['sage', 'u21'])))
+        return false;
+    } else if (c.x === undefined && c.row === undefined && c.column === undefined) return false;
+  }
+  const s = classicPosition(o);
+  // 神行突袭会主动攻击。治疗或亡语也能引爆投石标记，引发厚脸皮之王的穿透反击。
   const source =
-    c.type === 'attack'
+    c.type === 'attack' || c.type === 'skill'
       ? o.units.find((v) => v.id === c.unitId)
       : reaction && reaction.kind === 'death-shot' && c.targetId && reaction.source;
   return (
-    source &&
-    has(classicPosition(o), source, 'convert') &&
-    o.units.some((u) => u.mode === 'move' && isRunner(u)) &&
-    o.units.some((u) => hasTrait(u, 23) && !u.silenced)
+    (source &&
+      (c.type !== 'skill' || (c.ability ?? source.kind) === 21) &&
+      has(s, source, 'convert')) ||
+    o.units.some(
+      (u) =>
+        u.owner === o.active &&
+        !u.silenced &&
+        hasTrait(u, 'u18') &&
+        piercing(u) &&
+        has(s, u, 'convert'),
+    )
   );
 }
 
-function hasExit(next: GameState) {
-  if (next.winner || !transitUnit(next)) return true;
-  while (next.pending[0]?.kind === 'hut-spawn') next = applyCommand(next, { type: 'react' });
+function hasExit(next: GameState): boolean {
   const runner = transitUnit(next);
-  if (next.pending.length || !runner) return true;
+  if (next.winner || !runner) return true;
+  const r = next.pending[0];
+  if (r?.kind === 'hut-spawn') {
+    // 王城有落点就必须召唤。每次扣费后都要重新读取棋盘和队列，最后十点可能腾出原格。
+    const city = hasTrait(r.source, 'citadel');
+    const points = city ? hutSpawnPoints(next, r) : undefined;
+    if (!points?.length && hasExit(applyCommand(next, { type: 'react' }))) return true;
+    return (points ?? hutSpawnPoints(next, r)).some((at) =>
+      hasExit(applyCommand(next, { type: 'react', ...at })),
+    );
+  }
+  if (r) return true;
   return neighbors(runner).some((at) => {
     const result = distribution(next, { type: 'move', unitId: runner.id, ...at }, 64, 0);
     return !result.sampled && result.outcomes.length > 0;
@@ -75,15 +128,8 @@ function decoder(observation: Observation) {
     if (offset === steps[a].length) {
       const status = inspect(c).status;
       if (status === 'invalid') return false;
-      if (canBlockTransit(observation, c)) {
-        const result = distribution(imagined(observation), c, 64, 0);
-        return (
-          !result.sampled &&
-          result.outcomes.length > 0 &&
-          result.outcomes.every((o) => hasExit(o.state))
-        );
-      }
-      if (status !== 'uncertain') return true;
+      const checkExit = canBlockTransit(observation, c);
+      if (!checkExit && status !== 'uncertain') return true;
       // 冲撞落脚、破碎名刀的实时射程和射手的重复攻击限制，都可能在首次随机效果后才裁决。
       const u = c.type === 'attack' && observation.units.find((v) => v.id === c.unitId);
       const checkHits =
@@ -91,22 +137,28 @@ function decoder(observation: Observation) {
         piercing(u) &&
         !u.silenced &&
         (hasTrait(u, '3p') || (hasTrait(u, 9) && u.attacked.length > 0));
-      if (c.type === 'cast' && c.mode === 'double') {
+      const reforge = c.type === 'cast' && c.mode === 'double';
+      if (reforge && !checkExit) {
         const first = observation.units.find((v) => v.id === c.sacrificeIds?.[0]);
         if (!first || first.silenced || !anyTrait(first, ['sage', 'u21'])) return true;
         const s = imagined(observation);
         if (!s.units.some((v) => v.owner === s.active && has(s, v, 'mark'))) return true;
-        // 亡语治疗可能引爆投石标记。到达抽牌池时所有资格已经通过，牌面不影响合法性。
-        const result = distribution(s, c, 64, 0, 0, undefined, undefined, (state, cmd, roll) =>
-          applyCommand(state, cmd, (cuts) =>
-            cuts.length === SUMMON_POOL.length + 1 ? 0 : roll!(cuts),
-          ),
-        );
-        return !result.sampled && result.outcomes.length > 0;
       }
-      if (c.type !== 'move' && !checkHits) return true;
-      const result = distribution(imagined(observation), c, 64, 0);
-      return !result.sampled && result.outcomes.length > 0;
+      if (!checkExit && !reforge && c.type !== 'move' && !checkHits) return true;
+      // 重铸到达抽牌池时两次献祭均已完成。牌面不影响合法性与落脚，只在预检时取代表值。
+      const s = imagined(observation);
+      const result = reforge
+        ? distribution(s, c, 64, 0, 0, undefined, undefined, (state, cmd, roll) =>
+            applyCommand(state, cmd, (cuts) =>
+              cuts.length === SUMMON_POOL.length + 1 ? 0 : roll!(cuts),
+            ),
+          )
+        : distribution(s, c, 64, 0);
+      return (
+        !result.sampled &&
+        result.outcomes.length > 0 &&
+        (!checkExit || result.outcomes.every((o) => hasExit(o.state)))
+      );
     }
     return expand(c, actions[a], steps[a][offset], offset + 1 === steps[a].length).some(
       ([next, repeat]) => possible(a, next, nextOffset(a, offset, next, repeat), depth + 1),

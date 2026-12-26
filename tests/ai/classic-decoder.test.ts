@@ -3,7 +3,7 @@ import test from 'node:test';
 import { isDeepStrictEqual } from 'node:util';
 import { add, fixture } from '../helpers';
 import { classicRelations } from '../../src/ai/classic/relations';
-import { selectableAttackRoutes } from '../../src/engine/core/geometry';
+import { ALL_CELLS, selectableAttackRoutes } from '../../src/engine/core/geometry';
 import { asTarget } from '../../src/engine/core/state';
 import { decoderFrontier, decoderTree } from '../../src/ai/classic/decoder';
 import { observe } from '../../src/ai/observation';
@@ -12,6 +12,7 @@ import { completeFixtures } from '../../scripts/native/engine/fixtures/phases';
 import { preparationFixtures } from '../../scripts/native/engine/fixtures/preparation';
 import { fixtures } from '../../scripts/native/engine/fixtures/movement';
 import { applyCommand, inspectCommand } from '../../src/engine/commands/game';
+import { hutSpawnPoints } from '../../src/engine/commands/reactions';
 import type { Command, Kind } from '../../src/engine/types';
 
 test('复活前缀与正式命令共用全局四回合窗口，个人时钟不缩短窗口', () => {
@@ -97,26 +98,115 @@ test('小屋反应不能封死小BW最后一步，仍可放弃、另选格子或
   }
 });
 
-test('主动攻击与死亡射击策反独行侠后须保留续步，随机免疫分支也必须能走', () => {
+test('小屋与王城来源耗尽后只保留无参反应，来源仍在时保留全部落点', () => {
+  for (const { name, job } of fixtures().filter((f) => f.name.startsWith('hut-queue-'))) {
+    const { state } = job;
+    const r = state.pending[0];
+    const live = name.startsWith('hut-queue-live-');
+    const points = hutSpawnPoints(state, r);
+    assert.equal(points.length > 0, live);
+    const tree = decoderTree(observe(state));
+    const leaves = tree.flatMap((f) => (f.command ? [f.command] : []));
+    if (live) {
+      const commands: Command[] = points.map((at) => ({ type: 'react', ...at }));
+      if (r.source.kind === 'u22') commands.unshift({ type: 'react' });
+      assert.deepEqual(leaves, commands);
+    } else {
+      const expected = applyCommand(state, { type: 'react' });
+      for (const at of ALL_CELLS)
+        assert.deepEqual(applyCommand(state, { type: 'react', ...at }), expected);
+      assert.ok(tree.every((f) => f.leaf || f.choices!.length === 1));
+      assert.deepEqual(leaves, [{ type: 'react' }]);
+    }
+  }
+});
+
+test('唯一王城召唤点必定堵门时须提前排除触发它的冲撞', () => {
+  for (const { name, job } of fixtures().filter((f) => f.name.startsWith('rush-into-city-'))) {
+    const move = job.probes[0];
+    const next = applyCommand(job.state, move);
+    const safe = name.endsWith('-open');
+    const at = { x: 4, y: 7 };
+    assert.deepEqual(hutSpawnPoints(next, next.pending[0]), [at]);
+    assert.equal(inspectCommand(next, { type: 'react' }).status, 'invalid');
+    const after = applyCommand(next, { type: 'react', ...at });
+    assert.equal(decoderFrontier(observe(after), []).choices!.length > 0, safe);
+    const tree = decoderTree(observe(job.state));
+    assert.equal(
+      tree.some((n) => isDeepStrictEqual(n.command, move)),
+      safe,
+    );
+  }
+});
+
+test('连续王城召唤须找到能续步的落点，最后十点上限召唤后释放原格', () => {
+  for (const { name, job } of fixtures().filter((f) => f.name.startsWith('rush-city-'))) {
+    const { state, probes } = job;
+    const before = structuredClone(state);
+    const sacrifice = name === 'rush-city-sacrifice';
+    const next = applyCommand(state, probes[1]);
+    assert.equal(next.pending.length, sacrifice ? 2 : 1);
+    assert.equal(inspectCommand(next, { type: 'react' }).status, 'invalid');
+    if (!sacrifice) {
+      const [first, second] = hutSpawnPoints(next, next.pending[0]);
+      assert.deepEqual(first, { x: 4, y: 7 });
+      for (const point of [first, second]) {
+        const after = applyCommand(next, { type: 'react', ...point });
+        assert.equal(decoderFrontier(observe(after), []).choices!.length > 0, point === second);
+      }
+    }
+    const tree = decoderTree(observe(state));
+    assert.ok(tree.every((f) => f.leaf || f.choices!.length > 0));
+    const leaves = tree.flatMap((f) => (f.command ? [f.command] : []));
+    assert.ok(leaves.every((c) => c.x !== undefined));
+    assert.ok(leaves.some((c) => isDeepStrictEqual(c, probes[1])));
+    assert.equal(
+      leaves.some((c) => isDeepStrictEqual(c, probes[0])),
+      sacrifice,
+      name,
+    );
+    assert.deepEqual(state, before);
+  }
+});
+
+test('普攻、死亡射击、突袭和治疗反击策反独行侠后须保留续步，致死突袭仍可选', () => {
   for (const { name, job } of fixtures().filter((f) => f.name.startsWith('rush-convert-'))) {
     const { state, probes } = job;
     const before = structuredClone(state);
-    const after = applyCommand(state, probes[0]);
-    assert.equal(after.units.find((u) => u.id === probes[0].targetId)!.owner, 1);
-    const safe = name === 'rush-convert-open';
-    assert.equal(decoderFrontier(observe(after), []).choices!.length > 0, safe, name);
     const tree = decoderTree(observe(state));
     assert.ok(
       tree.every((f) => f.leaf || f.choices!.length > 0),
       name,
     );
-    assert.equal(
-      tree.some((f) => isDeepStrictEqual(f.command, probes[0])),
-      safe,
-      name,
-    );
+    for (const [index, command] of probes.entries()) {
+      const after = applyCommand(state, command);
+      const lethal = name.endsWith('-lethal');
+      const beforeHeal = name.endsWith('-reforge') && index === 2;
+      const safe = name.endsWith('-open') || lethal || beforeHeal;
+      assert.equal(
+        after.units.find((u) => u.kind === 23)?.owner,
+        lethal ? undefined : beforeHeal ? 2 : 1,
+      );
+      assert.equal(decoderFrontier(observe(after), []).choices!.length > 0, safe, name);
+      assert.equal(
+        tree.some((f) => isDeepStrictEqual(f.command, command)),
+        safe,
+        name,
+      );
+    }
     assert.deepEqual(state, before);
   }
+});
+
+test('反制层数超出精确展开预算时仍保留不会触发反击的附魔', () => {
+  const { job } = fixtures().find((f) => f.name === 'rush-safe-enchantment')!;
+  const command = job.probes[0];
+  assert.equal(inspectCommand(job.state, command).status, 'uncertain');
+  for (const roll of [0, 0.99]) {
+    const next = applyCommand(job.state, command, () => roll);
+    assert.equal(next.units.find((u) => u.kind === 23)!.owner, 2);
+  }
+  assert.ok(decoderTree(observe(job.state)).some((f) => isDeepStrictEqual(f.command, command)));
 });
 
 test('穿透首击遇到随机免疫后，指定来向与逐格路径都要检查后续射程和重复攻击', () => {

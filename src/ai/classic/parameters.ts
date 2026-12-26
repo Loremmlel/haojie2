@@ -1,6 +1,7 @@
 import { classicActions, classicPosition, createClassicCommandInspector } from './options';
 import type { ClassicAction } from './options';
 import type { SelectionStep } from '../../engine/commands/options';
+import { hutSpawnPoints } from '../../engine/commands/reactions';
 import {
   ALL_CELLS,
   targets,
@@ -72,6 +73,11 @@ export function commandDomain(observation: Observation) {
         }
         break;
       case 'point': {
+        if (action.id === 'hut-spawn') {
+          // 来源离场或没有落点时，规则忽略坐标，解码只保留无参数的反应。
+          for (const point of hutSpawnPoints(s, s.pending[0])) add({ ...command, ...point });
+          break;
+        }
         const target = s.units.find((u) => u.id === command.targetId);
         const points =
           command.type === 'synthesize'

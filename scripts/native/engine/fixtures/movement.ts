@@ -54,6 +54,24 @@ export function fixtures(): { name: string; job: Job }[] {
     target.hp = 30;
     push(`rush-random-immunity-${moves}`, s, u);
   }
+  for (const kind of ['citadel', 'u22'] as const) {
+    const state = fixture(),
+      hut = add(state, kind, 1, 4, 6),
+      a = add(state, 1, 1, 3, 6),
+      b = add(state, 1, 1, 4, 7);
+    hut.hp = hut.maxHp = 10;
+    const live = applyCommand(state, {
+      type: 'cast',
+      cardId: card(state, 25),
+      mode: 'double',
+      sacrificeIds: [a.id, b.id],
+    });
+    // 双祭入队两次，首次召唤耗尽来源，余下反应无需选择坐标。
+    const probes: Command[] = [{ type: 'react', x: 5, y: 7 }, { type: 'react' }];
+    const stale = applyCommand(live, probes[0]);
+    cases.push({ name: `hut-queue-live-${kind}`, job: { state: live, probes } });
+    cases.push({ name: `hut-queue-stale-${kind}`, job: { state: stale, probes } });
+  }
   for (const variant of ['open', 'guarded', 'queued']) {
     let state = fixture();
     const runner = add(state, 'u12p', 1, 4, 10);
@@ -73,17 +91,119 @@ export function fixtures(): { name: string; job: Job }[] {
       job: { state, probes: [{ type: 'react', x: 4, y: 7 }, { type: 'react' }] },
     });
   }
-  for (const variant of ['open', 'blocked', 'death-shot', 'immunity']) {
+  for (const guarded of [false, true]) {
+    let state = fixture();
+    const runner = add(state, 'u12p', 1, 4, 10);
+    runner.charge = runner.readyCharge = 1;
+    runner.chargeType = 'move';
+    add(state, 12, 2, 4, 6);
+    add(state, 'citadel', 2, 5, 6);
+    if (guarded) add(state, 3, 2, 4, 13);
+    // 王城只够到一个空格 (4,7)，恰是第四次冲撞后唯一能回去的位置。
+    for (const [x, y] of [
+      [5, 7],
+      [4, 8],
+      [4, 9],
+    ])
+      add(state, 24, 2, x, y);
+    for (const [x, y] of [
+      [3, 6],
+      [4, 5],
+      [5, 5],
+      [6, 6],
+      [6, 7],
+      [5, 8],
+      [3, 7],
+      [3, 8],
+    ])
+      add(state, 24, 1, x, y);
+    for (let y = 9; y >= 7; y--)
+      state = applyCommand(state, { type: 'move', unitId: runner.id, x: 4, y });
+    cases.push({
+      name: `rush-into-city-${guarded ? 'guarded' : 'open'}`,
+      job: { state, probes: [{ type: 'move', unitId: runner.id, x: 4, y: 6 }] },
+    });
+  }
+  for (const variant of ['pair', 'sacrifice']) {
+    let state = fixture();
+    const runner = add(state, 'u12p', 1, 4, 10);
+    runner.charge = runner.readyCharge = 1;
+    runner.chargeType = 'move';
+    add(state, 12, 2, 4, 6);
+    const city = add(state, 'citadel', 2, 5, 6);
+    if (variant === 'sacrifice') city.hp = city.maxHp = 10;
+    add(state, 'citadel', 2, 4, 9);
+    add(state, 24, 1, 3, 6);
+    add(state, 24, 1, 4, 5);
+    // 首座选 (5,7) 后，次座的第一个落点 (4,7) 恰好堵门，后面还有可行落点。
+    add(state, 24, 1, 2, 7);
+    add(state, 24, 1, 3, 7);
+    add(state, 3, 2, 4, 13);
+    for (let y = 9; y >= 6; y--)
+      state = applyCommand(state, { type: 'move', unitId: runner.id, x: 4, y });
+    cases.push({
+      name: `rush-city-${variant}`,
+      job: {
+        state,
+        probes: [
+          { type: 'react', x: 4, y: 7 },
+          { type: 'react', x: 5, y: 7 },
+        ],
+      },
+    });
+  }
+  for (const variant of [
+    'open',
+    'blocked',
+    'death-shot',
+    'immunity',
+    'dash-open',
+    'dash-blocked',
+    'dash-lethal',
+    'heal',
+    'reforge',
+  ]) {
     let state = fixture();
     const runner = add(state, 'u12p', 1, 4, 10);
     runner.charge = runner.readyCharge = 1;
     runner.chargeType = 'move';
     const loner = add(state, 23, 2, 5, 6);
-    const shot = variant === 'death-shot';
-    const source = add(state, shot ? 2 : 26, 1, 5, 5);
-    source.effects.push({ type: 'convert', owner: 1, from: state.ply, until: state.ply + 2 });
+    const shot = variant === 'death-shot',
+      dash = variant.startsWith('dash-'),
+      counter = variant === 'heal' || variant === 'reforge';
+    const source = add(state, shot ? 2 : dash ? 21 : counter ? 'u18' : 26, 1, 5, 5);
+    source.effects.push({
+      type: 'convert',
+      owner: 1,
+      from: state.ply,
+      until: state.ply + 1,
+      global: true,
+    });
+    if (dash) {
+      source.charge = source.readyCharge = 2;
+      if (variant !== 'dash-lethal') {
+        loner.equipment = ['u28'];
+        loner.hp = loner.maxHp = 35;
+      }
+    }
+    const healer = counter && add(state, variant === 'heal' ? 2 : 'u21', 1, 6, 5);
+    if (counter) {
+      // 治疗回满引爆投石标记，厚脸皮之王反击时穿过独行侠。
+      const catapult = add(state, 10, 2, 6, 8);
+      source.equipment = ['u28'];
+      source.maxHp = 55;
+      source.operations = 1;
+      source.effects.push({
+        type: 'mark',
+        owner: 2,
+        sourceId: catapult.id,
+        from: state.ply - 1,
+        until: state.ply + 1,
+        global: true,
+      });
+    }
     if (variant === 'immunity') add(state, '17p', 2, 3, 6).hp = 30;
-    else if (variant !== 'open') add(state, 24, 1, 3, 6);
+    else if (!variant.endsWith('open')) add(state, 24, 1, 3, 6);
     for (let y = 9; y >= 6; y--)
       state = applyCommand(state, { type: 'move', unitId: runner.id, x: 4, y });
     if (shot) {
@@ -95,10 +215,28 @@ export function fixtures(): { name: string; job: Job }[] {
         sacrificeIds: [source.id, other.id],
       });
     }
-    const command: Command = shot
-      ? { type: 'react', targetId: loner.id }
-      : { type: 'attack', unitId: source.id, targetId: loner.id };
-    cases.push({ name: `rush-convert-${variant}`, job: { state, probes: [command] } });
+    const probes: Command[] = [];
+    if (shot) probes.push({ type: 'react', targetId: loner.id });
+    else if (dash)
+      probes.push({ type: 'skill', unitId: source.id, x: 6, y: 5, targetId: loner.id });
+    else if (healer && variant === 'reforge') {
+      const other = add(state, 1, 1, 7, 4);
+      const cardId = card(state, 25);
+      for (const sacrificeIds of [
+        [healer.id, other.id],
+        [other.id, healer.id],
+        [source.id, healer.id],
+      ])
+        probes.push({ type: 'cast', cardId, mode: 'double', sacrificeIds });
+    } else if (healer) probes.push({ type: 'attack', unitId: healer.id, targetId: source.id });
+    else probes.push({ type: 'attack', unitId: source.id, targetId: loner.id });
+    cases.push({ name: `rush-convert-${variant}`, job: { state, probes } });
+    if (variant === 'heal') {
+      const enchanted = structuredClone(state);
+      for (let x = 1; x <= 7; x++) add(enchanted, 'u3', 2, x, 2);
+      const command: Command = { type: 'cast', cardId: card(enchanted, 17), targetId: source.id };
+      cases.push({ name: 'rush-safe-enchantment', job: { state: enchanted, probes: [command] } });
+    }
   }
   for (const d of CATALOG.filter(
     (d) => d.spell === undefined && d.weapon === undefined && !d.aura,

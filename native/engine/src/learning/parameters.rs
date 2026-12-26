@@ -113,20 +113,68 @@ pub(super) fn attack_directions(
 
 // 小屋可能堵住唯一出口。独行侠被策反后，原本停在空地的冲撞者也会落入友方禁区。
 fn can_block_transit(s: &State, c: &Command, catalog: &Catalog) -> bool {
+    // 回合末的反应完成后直接换方，旧方不再续步。
+    if s.summon_slots == -1. {
+        return false;
+    }
+    let actor = || c.unit_id.as_deref().and_then(|id| s.unit(id));
     let source = match c.kind.as_str() {
         "react" => match s.pending.first() {
-            Some(r) if r.kind == "hut-spawn" && c.x.is_some() => {
+            Some(r) if r.kind == "hut-spawn" => {
                 return crate::movement::transit(s, catalog).is_some();
             }
             Some(r) if r.kind == "death-shot" && c.target_id.is_some() => Some(&r.source),
-            _ => None,
+            Some(r) if r.kind == "bounce" || c.target_id.is_some() => None,
+            _ => return false,
         },
-        "attack" => c.unit_id.as_deref().and_then(|id| s.unit(id)),
-        _ => None,
+        "attack" => actor(),
+        "skill" => actor().filter(|u| c.ability.as_ref().unwrap_or(&u.kind).is("21")),
+        "move" => {
+            let Some(u) = actor() else {
+                return false;
+            };
+            if u.silenced || !u.has("u12p") || (u.mode == "move" && u.moves <= 1.) {
+                return false;
+            }
+            // 仍要续步的冲撞击杀敌军后，王城可能只有一个强制落点，须在进入反应前检查。
+            if s.units
+                .iter()
+                .any(|v| v.has("citadel") && !v.silenced && v.max_hp >= 10.)
+                && let Ok(at) = crate::shrines::point(c)
+                && s.units
+                    .iter()
+                    .any(|v| v.owner != u.owner && !v.kind.is("grave") && geometry::covers(v, at))
+            {
+                return true;
+            }
+            None
+        }
+        // 只有范围伤害或双祭的亡语可能引发反击。纯附魔即使反制层数超出预算也仍然合法。
+        "cast" if c.x.is_some() || c.row.is_some() || c.column.is_some() => None,
+        "cast" if c.mode.as_deref() == Some("double") => None,
+        _ => return false,
     };
-    source.is_some_and(|u| s.effect(u, "convert"))
-        && s.units.iter().any(|u| u.mode == "move" && u.runner())
-        && s.units.iter().any(|u| u.has("23") && !u.silenced)
+    // 神行突袭会主动攻击。治疗或亡语也能引爆投石标记，引发厚脸皮之王的穿透反击。
+    s.units
+        .iter()
+        .any(|u| u.owner == s.active && u.mode == "move" && u.runner())
+        && s.units
+            .iter()
+            .any(|u| u.owner != s.active && u.has("23") && !u.silenced)
+        && (c.kind != "cast"
+            || c.mode.as_deref() != Some("double")
+            || c.sacrifice_ids.as_ref().is_some_and(|ids| {
+                ids.iter()
+                    .any(|id| s.unit(id).is_some_and(|u| u.any(&["sage", "u21"])))
+            }))
+        && (source.is_some_and(|u| s.effect(u, "convert"))
+            || s.units.iter().any(|u| {
+                u.owner == s.active
+                    && !u.silenced
+                    && u.has("u18")
+                    && u.piercing()
+                    && s.effect(u, "convert")
+            }))
 }
 
 fn has_exit(s: &State, catalog: &Catalog) -> Result<bool, String> {
@@ -136,27 +184,44 @@ fn has_exit(s: &State, catalog: &Catalog) -> Result<bool, String> {
     let Some(id) = crate::movement::transit(s, catalog) else {
         return Ok(true);
     };
-    // 普通局后续小屋可逐个放弃。其他反应（如免费弹出）本身就是后继。
-    let mut projected;
-    let mut next = s;
-    while next.pending.first().is_some_and(|r| r.kind == "hut-spawn") {
-        projected = crate::resolution::without_presentation(|| {
-            crate::command::apply_runtime(next, &Command::new("react"), catalog)
-        })
-        .map_err(|error| format!("小屋放弃试走失败: {error:?}"))?;
-        next = &projected;
-    }
-    if !next.pending.is_empty() {
-        return Ok(true);
+    if let Some(r) = s.pending.first() {
+        if r.kind != "hut-spawn" {
+            return Ok(true);
+        }
+        // 王城有落点就必须召唤。逐次扣费后重新读取棋盘和队列，最后十点可能腾出原格。
+        let try_spawn = |c: &Command| {
+            super::interrupt::check()?;
+            let next = crate::resolution::without_presentation(|| {
+                crate::command::apply_runtime(s, c, catalog)
+            })
+            .map_err(|error| format!("小屋召唤试走失败: {error:?}"))?;
+            has_exit(&next, catalog)
+        };
+        let mut spawn = Command::new("react");
+        let points = r
+            .source
+            .has("citadel")
+            .then(|| crate::reactions::hut_points(s, r, catalog));
+        if points.as_ref().is_none_or(Vec::is_empty) && try_spawn(&spawn)? {
+            return Ok(true);
+        }
+        for at in points.unwrap_or_else(|| crate::reactions::hut_points(s, r, catalog)) {
+            spawn.x = Some(at.x);
+            spawn.y = Some(at.y);
+            if try_spawn(&spawn)? {
+                return Ok(true);
+            }
+        }
+        return Ok(false);
     }
     // 最后一步可能撞死新随从，也可能触发名刀或随机免疫，不能只数空格。
-    let u = next.unit(id).ok_or("冲撞来源不存在")?;
+    let u = s.unit(id).ok_or("冲撞来源不存在")?;
     let mut step = Command::new("move");
     step.unit_id = Some(id.into());
     for at in geometry::neighbors(u.at()) {
         step.x = Some(at.x);
         step.y = Some(at.y);
-        if crate::ai::distribution::exact(next, &step, 64, catalog, None)? {
+        if crate::ai::distribution::exact_legal(s, &step, 64, catalog, None)? {
             return Ok(true);
         }
     }
@@ -181,16 +246,7 @@ pub(super) fn legal(
         return Ok(false);
     }
     if check_exit {
-        let mut result = crate::ai::distribution::Distribution::default();
-        if !crate::ai::distribution::exact(s, c, 64, catalog, Some(&mut result))? {
-            return Ok(false);
-        }
-        for outcome in result.outcomes {
-            if !has_exit(&outcome.state, catalog)? {
-                return Ok(false);
-            }
-        }
-        return Ok(true);
+        return crate::ai::distribution::exact_legal(s, c, 64, catalog, Some(has_exit));
     }
     if status != "uncertain" {
         return Ok(true);
@@ -218,7 +274,7 @@ pub(super) fn legal(
     if c.kind != "move" && !check_hits && !check_reforge {
         return Ok(true);
     }
-    crate::ai::distribution::exact(s, c, 64, catalog, None)
+    crate::ai::distribution::exact_legal(s, c, 64, catalog, None)
 }
 
 /// 枚举一个参数的规则域；最后参数执行完整预检，随机边界仍保留。
@@ -333,6 +389,9 @@ pub(super) fn expand(
                     c.material_ids.as_deref().unwrap_or(&[]),
                     catalog,
                 )
+            } else if action.id == "hut-spawn" {
+                // 来源离场或没有落点时，规则忽略坐标，解码只保留无参数的反应。
+                crate::reactions::hut_points(s, &s.pending[0], catalog)
             } else if action.id == "dash" {
                 let Some(u) = c.unit_id.as_deref().and_then(|id| s.unit(id)) else {
                     return Ok(values);

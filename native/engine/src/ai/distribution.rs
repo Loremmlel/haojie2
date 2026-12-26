@@ -16,13 +16,26 @@ pub struct Distribution {
     pub sampled: bool,
     pub attempts: usize,
 }
-/// 不收集后继时只验证合法性，不保留分支局面，也不以采样代替穷举。
-pub(crate) fn exact(
+type CheckOutcome = fn(&State, &Catalog) -> Result<bool, String>;
+
+/// 解码只验证命令及可选的后继条件，不向搜索返回用于预检的代表局面。
+pub(crate) fn exact_legal(
+    s: &State,
+    c: &Command,
+    limit: usize,
+    catalog: &Catalog,
+    check: Option<CheckOutcome>,
+) -> Result<bool, String> {
+    exact(s, c, limit, catalog, None, check)
+}
+
+fn exact(
     s: &State,
     c: &Command,
     limit: usize,
     catalog: &Catalog,
     mut output: Option<&mut Distribution>,
+    check: Option<CheckOutcome>,
 ) -> Result<bool, String> {
     let reforge = output.is_none() && c.kind == "cast" && c.mode.as_deref() == Some("double");
     let mut queue = VecDeque::from([(vec![], 1.)]);
@@ -37,6 +50,11 @@ pub(crate) fn exact(
         match next {
             Ok(mut state) => {
                 completed += 1;
+                if let Some(check) = check
+                    && !check(&state, catalog)?
+                {
+                    return Ok(false);
+                }
                 if let Some(result) = &mut output {
                     state.events.clear();
                     state.log = Default::default();
@@ -48,9 +66,15 @@ pub(crate) fn exact(
             }
             Err(Failure::Uncertain) if cuts.is_some() => {
                 let cuts = cuts.unwrap();
-                // 普通局重铸抵达抽牌池时，两次献祭和可选的自选资格已全部通过。
+                // 普通局双祭已结算完毕。牌面不影响出口，预检需要局面时只取首张作代表。
                 if reforge && cuts.len() == catalog.pools["normal"].len() + 1 {
-                    completed += 1;
+                    if check.is_some() {
+                        let mut draw = tape;
+                        draw.push(0.);
+                        queue.push_front((draw, weight));
+                    } else {
+                        completed += 1;
+                    }
                     continue;
                 }
                 let branches = cuts.len() - 1;
@@ -84,7 +108,7 @@ pub fn distribution(
     catalog: &Catalog,
 ) -> Result<Distribution, String> {
     let mut result = Distribution::default();
-    if !exact(s, c, limit, catalog, Some(&mut result))? {
+    if !exact(s, c, limit, catalog, Some(&mut result), None)? {
         result.outcomes.clear();
         if !result.sampled {
             return Ok(result);
@@ -135,6 +159,30 @@ mod tests {
     use super::*;
     use crate::runtime::{place_unit, play_state};
     use serde_json::json;
+
+    #[test]
+    fn reforge_legality_checks_the_board_without_replacing_the_search_draws() {
+        let (catalog, mut s) = play_state(19);
+        s.hands[1].push(serde_json::from_value(json!({"id":"card","kind":25})).unwrap());
+        place_unit(&mut s, "1", 1, 3., 3., "a", &catalog);
+        place_unit(&mut s, "1", 1, 3., 4., "b", &catalog);
+        let cast = serde_json::from_value(json!({
+            "type":"cast","mode":"double","cardId":"card","sacrificeIds":["a","b"]
+        }))
+        .unwrap();
+        let input = json!(s);
+        let removed =
+            |state: &State, _: &Catalog| Ok(state.unit("a").is_none() && state.unit("b").is_none());
+        assert!(exact_legal(&s, &cast, 64, &catalog, Some(removed)).unwrap());
+        assert!(!exact_legal(&s, &cast, 64, &catalog, Some(|_, _| Ok(false))).unwrap());
+        let full = distribution(&s, &cast, 64, None, &catalog).unwrap();
+        assert!(full.sampled && full.outcomes.is_empty());
+        let sampled = distribution(&s, &cast, 64, Some((3, &|| 19)), &catalog).unwrap();
+        assert!(sampled.sampled);
+        assert_eq!(sampled.outcomes.len(), 3);
+        assert!(sampled.outcomes.iter().all(|o| o.weight == 1. / 3.));
+        assert_eq!(json!(s), input);
+    }
 
     #[test]
     fn certain_critical_keeps_later_immunities_independent() {

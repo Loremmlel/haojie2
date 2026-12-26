@@ -626,6 +626,23 @@ impl Decoder {
                 canonical.direction = None;
             }
         }
+        // 旧解码器为失效的小屋反应保留了所有棋盘格。仅回查已合法的等价坐标。
+        if command.kind == "react"
+            && crate::shrines::point(command).is_ok_and(crate::geometry::inside)
+            && let Some(r) = s.pending.first()
+            && r.kind == "hut-spawn"
+            && crate::reactions::hut_points(s, r, catalog).is_empty()
+            && options::inspect(
+                s,
+                crate::runtime::viewer(s),
+                command,
+                catalog,
+                &mut self.queries,
+            )? != "invalid"
+        {
+            canonical.x = None;
+            canonical.y = None;
+        }
         let mut path = vec![];
         if !visit(
             self,
@@ -871,6 +888,41 @@ mod tests {
             let mut reverse = cast.clone();
             reverse.sacrifice_ids.as_mut().unwrap().reverse();
             assert!(decoder.trace(view, &catalog, &reverse).is_ok());
+        }
+    }
+
+    #[test]
+    fn spent_hut_has_one_forced_step_and_accepts_old_board_coordinates() {
+        for kind in ["citadel", "u22"] {
+            let (catalog, mut s) = play_state(19);
+            let hut = place_unit(&mut s, kind, 1, 4., 6., "hut", &catalog);
+            hut.hp = 10.;
+            hut.max_hp = 10.;
+            let reaction = crate::model::Reaction::new("hut-spawn", hut, 0.);
+            s.pending = vec![reaction.clone(), reaction];
+            let mut spawn = Command::new("react");
+            spawn.x = Some(5.);
+            spawn.y = Some(7.);
+            let skip = Command::new("react");
+            let mut d = Decoder::new(&s, &catalog).unwrap();
+            let path = d.trace(&s, &catalog, &spawn).unwrap();
+            if kind == "citadel" {
+                assert!(d.trace(&s, &catalog, &skip).is_err());
+            } else {
+                assert_ne!(path, d.trace(&s, &catalog, &skip).unwrap());
+            }
+            let next = crate::command::apply_runtime(&s, &spawn, &catalog).unwrap();
+            assert!(next.unit("hut").is_none());
+            let mut d = Decoder::new(&next, &catalog).unwrap();
+            let path = d.trace(&next, &catalog, &skip).unwrap();
+            assert_eq!(d.trace(&next, &catalog, &spawn).unwrap(), path);
+            for (id, _) in path {
+                assert_eq!(d.front(&next, &catalog, id).unwrap().children.len(), 1);
+            }
+            spawn.x = Some(0.);
+            assert!(d.trace(&next, &catalog, &spawn).is_err());
+            spawn.x = None;
+            assert!(d.trace(&next, &catalog, &spawn).is_err());
         }
     }
 
