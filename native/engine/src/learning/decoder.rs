@@ -281,9 +281,9 @@ impl Decoder {
         let first = self.completions.len();
         self.completions
             .resize_with(first + choices.len(), Completion::default);
-        // 普通末参已按完整命令过滤。路径可能继续延伸，移动点域还需枚举随机落脚。
+        // 只有已经通过完整预检的末参才能直接复用。移动点域还需枚举随机落脚。
         if last
-            && self.steps[p.action][p.offset].kind != "path"
+            && !super::parameters::deferred(self.steps[p.action][p.offset])
             && c.kind != "move"
             && p.depth < 256
         {
@@ -689,6 +689,36 @@ mod tests {
             assert_eq!(leaves(true), leaves(false));
             assert_eq!(json!(s), before);
         }
+    }
+
+    #[test]
+    fn target_witness_stops_early_but_expansion_checks_remaining_targets() {
+        let (catalog, mut s) = play_state(35);
+        place_unit(&mut s, "u21", 1, 4., 6., "caster", &catalog);
+        place_unit(&mut s, "1", 1, 3., 6., "near", &catalog);
+        place_unit(&mut s, "1", 1, 9., 12., "far", &catalog);
+        place_unit(&mut s, "1", 1, 5., 6., "last", &catalog);
+        let mut d = Decoder::new(&s, &catalog).unwrap();
+        let index = d
+            .actions
+            .iter()
+            .position(|a| a.id == "single-buff")
+            .unwrap();
+        let command = d.actions[index].command.clone();
+        let p = Parameter::root(index);
+        assert!(d.completable(&s, &catalog, p, &command).unwrap());
+        let (first, choices) = d.branches(&s, &catalog, p, &command).unwrap();
+        assert!(d.completions[first + choices.len() - 1].legal.is_none());
+        let prefix = d.push(command, Stage::Parameters(p));
+        let front = d.front(&s, &catalog, prefix).unwrap();
+        let ids: Vec<_> = front
+            .commands
+            .iter()
+            .map(|c| c.target_id.as_deref().unwrap())
+            .collect();
+        assert!(ids.ends_with(&["near", "last"]));
+        assert!(!ids.contains(&"far"));
+        assert!(front.leaves.iter().all(|&leaf| leaf));
     }
 
     #[test]

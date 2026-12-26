@@ -226,7 +226,12 @@ pub(super) fn legal(
     crate::ai::distribution::exact(s, c, 64, catalog, None)
 }
 
-/// 枚举一个参数的规则域；最后参数执行完整预检，随机边界仍保留。
+/// 路径可能继续延伸。目标和方向先找一条合法见证，选中前缀时再验完其余候选。
+pub(super) fn deferred(step: Step) -> bool {
+    matches!(step.kind, "path" | "target" | "direction")
+}
+
+/// 枚举一个参数的规则域。延迟项由解码器逐项预检，随机边界仍保留。
 pub(super) fn expand(
     s: &State,
     c: &Command,
@@ -580,7 +585,7 @@ pub(super) fn expand(
         }
         _ => return Err(format!("unsupported classic parameter {}", step.kind)),
     }
-    if last && step.kind != "path" {
+    if last && !deferred(step) {
         let mut valid = Vec::new();
         for value in values {
             if legal(s, &value.0, catalog, queries)? {
