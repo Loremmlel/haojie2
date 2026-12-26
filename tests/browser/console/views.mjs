@@ -229,7 +229,8 @@ let state = {
   running: true,
   checkpoint: true,
   sequence: 120,
-  logs: [],
+  history_start: 1,
+  logs: ['旧目录合成日志'],
   runs: [{ name: '界面验收样例', updated: now }],
   cpu_count: 16,
   memory_gib: 32,
@@ -242,6 +243,7 @@ let state = {
     started_at: now,
     completed: 12,
     total: 12,
+    progress: {},
     summary: Object.fromEntries(
       ['easy', 'medium', 'hard'].map((key) => [
         key,
@@ -264,6 +266,7 @@ let state = {
         winner: 1,
         steps: 200,
       },
+      { difficulty: 'easy', pair: 0, seed: 12345, learner: 2, winner: 'unknown', steps: 128 },
     ],
   },
   history_evaluation: {
@@ -352,13 +355,24 @@ try {
   await page.route('http://127.0.0.1:48765/**', async (route) => {
     const url = new URL(route.request().url());
     if (url.pathname === '/') return route.fulfill({ contentType: 'text/html', body: html });
-    if (url.pathname === '/api/schema') return route.fulfill({ json: schema });
+    if (url.pathname === '/api/schema')
+      return route.fulfill({
+        json:
+          state.session === 'restarted-service'
+            ? { ...schema, training_version: '重连测试版' }
+            : schema,
+      });
     if (url.pathname === '/api/control') {
       const body = route.request().postDataJSON();
       if (state.state === 'recovering') {
         assert.equal(body.action, 'stop');
         state = { ...state, state: 'saved', running: false, revision: state.revision + 1 };
         return route.fulfill({ json: { ...state, history } });
+      }
+      if (body.action === 'select') {
+        assert.equal(body.name, state.run);
+        state = { ...state, history_start: state.sequence + 1, revision: state.revision + 1 };
+        return route.fulfill({ json: { ...state, history: [] } });
       }
       assert.equal(body.action, 'apply');
       assert.equal(body.revision, state.revision);
@@ -380,10 +394,12 @@ try {
     return route.fulfill({
       json: {
         ...state,
-        history:
-          state.session === 'restarted-service'
-            ? []
-            : history.filter((p) => p.id > Number(url.searchParams.get('since') || 0)),
+        history: history.filter(
+          (p) =>
+            p.id >= state.history_start &&
+            p.id <= state.sequence &&
+            p.id > Number(url.searchParams.get('since') || 0),
+        ),
       },
     });
   });
@@ -548,6 +564,7 @@ try {
   await manual.getByText(/^逐局记录与镜像种子/).focus();
   await page.keyboard.press('Enter');
   await page.getByText('种子 12345 · 200 步', { exact: true }).waitFor();
+  assert.match(await manual.innerText(), /后手：未知/);
   await page.keyboard.press('Enter');
   assert.ok((await page.locator('.trend-line').first().getAttribute('d')).includes('C'));
   await page.getByLabel('图表时间范围').focus();
@@ -689,18 +706,37 @@ try {
   state = { ...state, state: 'recovering', running: true, revision: state.revision + 1 };
   await page.getByRole('button', { name: '取消自动恢复' }).click();
   await page.getByRole('button', { name: '继续训练' }).waitFor();
+  const selector = page.locator('#run-select');
+  await selector.selectOption('');
+  await page.locator('#run-name').waitFor();
+  assert.equal(await learning.count(), 0);
+  assert.equal(await page.locator('.trend-line').count(), 0);
+  assert.doesNotMatch(await manual.innerText(), /12 \/ 12/);
+  assert.doesNotMatch(await page.locator('.run-log').textContent(), /旧目录合成日志/);
+  await selector.selectOption(state.run);
+  await page.getByRole('button', { name: '继续训练' }).waitFor();
+  assert.equal(await page.locator('.trend-line').count(), 0);
+  assert.equal(await learning.count(), 1);
+
+  // 新服务已经有两次采样。客户端持有旧游标 120，须重取完整窗口及服务配置。
   state = {
     ...state,
     session: 'restarted-service',
     revision: 0,
-    run: null,
-    state: 'idle',
+    run: '重连样例',
+    runs: [{ name: '重连样例', updated: now }],
+    state: 'saved',
     running: false,
-    stats: {},
-    sequence: 0,
+    stats: { updates: 2 },
+    history_start: 1,
+    sequence: 2,
     evaluation: { state: 'failed', started_at: now, error: '合成评测失败' },
     history_evaluation: null,
   };
+  await page.getByRole('alert').filter({ hasText: '合成评测失败' }).waitFor();
+  assert.match(await page.locator('.stage-track').innerText(), /重连测试版/);
+  assert.ok((await page.locator('.trend-line').first().getAttribute('d')).includes('C'));
+  await selector.selectOption('');
   await page.locator('#run-name').waitFor();
   assert.equal(await learning.count(), 0);
   assert.equal(await page.locator('#device').inputValue(), 'cuda');
@@ -713,7 +749,7 @@ try {
   assert.equal(await page.getByRole('button', { name: '开始训练', exact: true }).isEnabled(), true);
   assert.equal(await page.locator('.trend-line').count(), 0);
   assert.equal(await page.getByRole('button', { name: /显存忙碌|带宽占用/ }).count(), 0);
-  await page.getByRole('alert').filter({ hasText: '合成评测失败' }).waitFor();
+  assert.equal(await page.getByRole('alert').filter({ hasText: '合成评测失败' }).count(), 0);
   assert.match(await historical.innerText(), /历史对弈已关闭/);
   console.log(
     '图表平滑、原始线、时间范围、键盘读数、桌面/手机布局、参数草稿和服务重启重连：通过（合成数据）。',

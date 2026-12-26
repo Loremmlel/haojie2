@@ -3,7 +3,8 @@ type Game = {
   pair: number;
   seed: number;
   learner: number;
-  winner?: number | 'draw' | null;
+  winner?: number | 'draw' | 'unknown' | null;
+  truncation?: string | null;
   steps?: number;
   error?: string;
 };
@@ -67,7 +68,7 @@ const percent = (value?: number | null) => (value == null ? '—' : `${(value * 
 const outcome = (game: Game) =>
   game.error
     ? '失败'
-    : game.winner == null
+    : game.truncation != null || ![1, 2, 'draw'].includes(game.winner ?? '')
       ? '未知'
       : game.winner === 'draw'
         ? '平'
@@ -89,7 +90,12 @@ export function Evaluation({
   games?: number;
 }) {
   const history = kind === 'history';
-  const progress = status?.progress;
+  // 早期进度记录缺少计时或明细时仍展示本轮结果和当前对局。
+  const p = status?.progress;
+  const progress =
+    p && Array.isArray(p.active) && Number.isFinite(p.budget_wait) && Number.isFinite(p.queue_wait)
+      ? p
+      : undefined;
   const active = status?.state === 'running' && progress?.active.length;
   const id = `${kind}-evaluation-title`;
   const opponents = history

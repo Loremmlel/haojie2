@@ -31,6 +31,7 @@ type Snapshot = {
   running: boolean;
   checkpoint: boolean;
   history: Point[];
+  history_start?: number;
   sequence: number;
   logs: string[];
   runs: { name: string; updated: number }[];
@@ -133,7 +134,7 @@ export default function App() {
       (data.revision < previous.revision ||
         (data.revision === previous.revision && data.sequence < previous.sequence))
     )
-      return;
+      return false;
     const sameRun = previous?.session === data.session && previous.run === data.run;
     if (sameRun && !('evaluation' in data)) {
       data.evaluation = previous.evaluation;
@@ -143,6 +144,8 @@ export default function App() {
     if (previous && (!sameRun || (!previous.running && data.running))) {
       setCreating(!data.run);
       setEdits({});
+      setError('');
+      setSharedCursor(null);
       setName(freshName());
       setDrawerOpen(!data.running);
     } else if (data.running && data.revision !== previous?.revision) {
@@ -155,7 +158,11 @@ export default function App() {
       setPoints(data.history.slice(-historyLimit));
     } else {
       const added = data.history.filter((p) => p.id > previous.sequence);
-      if (added.length) setPoints((old) => [...old, ...added].slice(-historyLimit));
+      // 重选同名目录也会清空服务端历史。沿用递增序号，按服务端窗口撤下旧点。
+      if (added.length || data.history_start !== previous.history_start) {
+        const start = data.history_start ?? 0;
+        setPoints((old) => [...old.filter((p) => p.id >= start), ...added].slice(-historyLimit));
+      }
     }
     setConnected(true);
     if (!initialized.current) {
@@ -188,6 +195,7 @@ export default function App() {
         if (saved.name) setName(saved.name);
       }
     }
+    return true;
   };
 
   useEffect(() => {
@@ -195,13 +203,19 @@ export default function App() {
     let timer: ReturnType<typeof setTimeout>;
     const poll = async () => {
       try {
-        const [data, definitions] = await Promise.all([
-          api(`/api/state?since=${latest.current?.sequence || 0}`),
+        const previous = latest.current;
+        let [data, definitions] = await Promise.all([
+          api(`/api/state?since=${previous?.sequence || 0}`),
           schema ? Promise.resolve(null) : api('/api/schema'),
         ]);
+        if (!cancelled && previous && data.session !== previous.session) {
+          // 服务重启后旧序号与旧默认配置均失效。收到新窗口和配置后再允许操作。
+          setConnected(false);
+          [data, definitions] = await Promise.all([api('/api/state?since=0'), api('/api/schema')]);
+        }
         if (!cancelled) {
-          accept(data, definitions?.defaults);
-          if (definitions) setSchema(definitions);
+          const accepted = accept(data, definitions?.defaults);
+          if (accepted && definitions) setSchema(definitions);
         }
       } catch {
         if (!cancelled) setConnected(false);
@@ -264,6 +278,7 @@ export default function App() {
   const onlyHotChanged = changed && changedKeys.every((k) => hotFields.some((f) => f.key === k));
 
   const act = async (action: string, selected?: string) => {
+    if (!connected || pending || !state) return;
     setError('');
     if (['start', 'resume', 'apply'].includes(action) && schema) {
       if (conflict) return;
@@ -299,7 +314,8 @@ export default function App() {
         session: state?.session,
         since: state?.sequence,
       });
-      accept(data);
+      // 旧服务的回执不能覆盖重连后的新页面或清空新草稿。
+      if (latest.current?.session !== state.session || !accept(data)) return;
       if (action === 'stop') {
         setDrawerOpen(true);
       } else {
@@ -308,6 +324,7 @@ export default function App() {
         if (action === 'start' || action === 'resume') setDrawerOpen(false);
       }
     } catch (e) {
+      if (latest.current?.session !== state.session) return;
       const message = e instanceof Error ? e.message : '操作失败，请重试';
       setError(message);
       const field = schema?.fields.find((f) => message.startsWith(f.label));
@@ -320,11 +337,14 @@ export default function App() {
     }
   };
 
-  const recent = points.at(-1);
+  // 新建仅是本页草稿。控制请求仍要携带服务端修订号，监控区则不展示上一个目录。
+  const observed = creating ? undefined : state;
+  const recent = creating ? undefined : points.at(-1);
   const activePoints = useMemo(() => {
+    if (creating) return [];
     const start = (recent?.t ?? 0) - range;
     return points.filter((p) => p.t >= start);
-  }, [points, recent, range]);
+  }, [creating, points, recent, range]);
   const resourceSeries = useMemo(
     () =>
       activePoints.some((p) => typeof p.vram_busy === 'number')
@@ -332,7 +352,7 @@ export default function App() {
         : utilization,
     [activePoints],
   );
-  const stat = state?.stats || {};
+  const stat = observed?.stats || {};
   const commitFree =
     typeof recent?.commit_free === 'number'
       ? recent.commit_free
@@ -422,6 +442,8 @@ export default function App() {
               if (!e.target.value) {
                 setCreating(true);
                 setEdits({});
+                setError('');
+                setSharedCursor(null);
                 setName(freshName());
                 setDrawerOpen(true);
               } else void act('select', e.target.value);
@@ -447,9 +469,9 @@ export default function App() {
             {state?.cpu_count || '—'} 核 / {state?.memory_gib || '—'} GiB
           </small>
         </div>
-        <span className={`state-pill ${state?.state || 'idle'}`}>
+        <span className={`state-pill ${observed?.state || 'idle'}`}>
           <i />
-          {connected ? names[state?.state || 'idle'] : state ? '连接中断' : '正在连接'}
+          {connected ? names[observed?.state || 'idle'] : state ? '连接中断' : '正在连接'}
         </span>
         <div className="main-actions">
           <button
@@ -497,7 +519,9 @@ export default function App() {
           {warning ||
             (!connected && state
               ? '暂时无法连接控制服务。保留当前读数，恢复连接后可继续操作。'
-              : state?.message || '正在连接本地训练服务…')}
+              : creating && state?.run
+                ? '正在配置新训练，开始后将使用独立目录。'
+                : state?.message || '正在连接本地训练服务…')}
         </div>
         {curriculum && (
           <span className="curriculum-note" aria-label="训练阶段">
@@ -724,27 +748,21 @@ export default function App() {
           )}
           {stat.value_monitor && <ValueMonitor data={stat.value_monitor} compute={compute} />}
           <Evaluation
-            status={state?.evaluation}
-            nextSeconds={state?.state === 'running' ? stat.device_load?.eval_next_seconds : null}
-            interval={Number(
-              state?.config.evaluation_seconds ?? schema?.defaults.evaluation_seconds ?? 14400,
-            )}
+            status={observed?.evaluation}
+            nextSeconds={observed?.state === 'running' ? stat.device_load?.eval_next_seconds : null}
+            interval={Number(baseline.evaluation_seconds ?? 14400)}
           />
           <Evaluation
             kind="history"
-            status={state?.history_evaluation}
-            games={Number(
-              state?.config.history_evaluation_games ??
-                schema?.defaults.history_evaluation_games ??
-                0,
-            )}
+            status={observed?.history_evaluation}
+            games={Number(baseline.history_evaluation_games ?? 0)}
             interval={0}
           />
           <details className="run-log">
             <summary>
-              运行记录 <span>{state?.logs.length || 0} 条</span>
+              运行记录 <span>{observed?.logs.length || 0} 条</span>
             </summary>
-            <pre>{state?.logs.join('\n') || '暂无异常或额外运行消息。'}</pre>
+            <pre>{observed?.logs.join('\n') || '暂无异常或额外运行消息。'}</pre>
           </details>
         </section>
 
@@ -798,6 +816,7 @@ export default function App() {
                 <input
                   id="run-name"
                   value={name}
+                  disabled={pending}
                   maxLength={64}
                   onChange={(e) => setName(e.target.value)}
                   autoComplete="off"
