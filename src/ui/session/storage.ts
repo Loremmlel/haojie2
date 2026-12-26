@@ -4,21 +4,23 @@ import { createSession, parseSession, serializeSession } from '../../engine';
 /** 保留历史存储键，由解析器识别快照或增量格式，不因升级丢失旧局。 */
 export const DEFAULT_STORAGE_KEY = 'haojie.session.v2';
 export type StoragePort = Pick<Storage, 'getItem' | 'setItem'>;
-export type SaveStatus = 'saved' | 'snapshot' | 'disabled' | 'blocked' | 'unavailable';
+export type SaveStatus = 'saved' | 'snapshot' | 'disabled' | 'blocked' | 'conflict' | 'unavailable';
 export const SAVE_LABELS: Record<SaveStatus, string> = {
   saved: '对局已保存在此浏览器',
   snapshot: '已保存局面 · 历史请导出',
   disabled: '由宿主管理存档',
   blocked: '旧存档无法读取 · 自动保存已暂停',
+  conflict: '存档已在别处更改 · 暂停保存，请导出',
   unavailable: '无法本机保存 · 请导出存档',
 };
 export function readStoredSession(storage: StoragePort, key: string, fallback: () => Session) {
   try {
     const raw = storage.getItem(key);
-    if (raw) {
+    if (raw !== null) {
       try {
         const session = parseSession(raw);
         return {
+          raw,
           session,
           restored: true,
           notice:
@@ -29,6 +31,7 @@ export function readStoredSession(storage: StoragePort, key: string, fallback: (
         };
       } catch {
         return {
+          raw,
           session: fallback(),
           restored: false,
           notice:
@@ -39,6 +42,7 @@ export function readStoredSession(storage: StoragePort, key: string, fallback: (
     }
     const old = storage.getItem('haojie2.session.v1');
     return {
+      raw,
       session: fallback(),
       restored: false,
       writable: true,
@@ -46,6 +50,7 @@ export function readStoredSession(storage: StoragePort, key: string, fallback: (
     };
   } catch {
     return {
+      raw: null,
       session: fallback(),
       restored: false,
       writable: false,
@@ -57,14 +62,29 @@ export function writeStoredSession(
   storage: StoragePort,
   key: string,
   session: Session,
+  previous: { current: string | null },
 ): SaveStatus {
+  function write(next: Session, status: 'saved' | 'snapshot'): SaveStatus {
+    const value = serializeSession(next);
+    // localStorage 没有原子比较写入，只能拦截写前已经可见的变化。降级重试也要复读。
+    let current: string | null;
+    try {
+      current = storage.getItem(key);
+    } catch {
+      return 'unavailable';
+    }
+    if (current !== value) {
+      if (current !== previous.current) return 'conflict';
+      storage.setItem(key, value);
+    }
+    previous.current = value;
+    return status;
+  }
   try {
-    storage.setItem(key, serializeSession(session));
-    return 'saved';
+    return write(session, 'saved');
   } catch {
     try {
-      storage.setItem(key, serializeSession(createSession(session.present, session.match)));
-      return 'snapshot';
+      return write(createSession(session.present, session.match), 'snapshot');
     } catch {
       return 'unavailable';
     }

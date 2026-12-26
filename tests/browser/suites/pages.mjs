@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { bundlePage } from '../../../scripts/bundle-page.mjs';
 import { gameplayScenarios } from '../fixtures/scenarios.ts';
-import { testContext } from '../support/harness.mjs';
+import { createGameDriver, installExportProbe, testContext } from '../support/harness.mjs';
 
 export async function run({ browser, record, errors, network, trackPage }) {
   const html = await readFile('index.html', 'utf8');
@@ -89,6 +89,36 @@ export async function run({ browser, record, errors, network, trackPage }) {
     assert.deepEqual((await exported()).present, first.present);
     record('replacement HTML and a reopened tab retain the full match and undo history');
 
+    const stale = await context.newPage();
+    stale.setDefaultTimeout(10000);
+    await stale.goto(origin + '/haojie2/');
+    await stale.getByRole('gridcell').first().waitFor();
+    await installExportProbe(stale);
+    const local = createGameDriver(stale);
+    assert.deepEqual(await local.readSession(), first);
+    await page.getByRole('button', { name: '重做', exact: true }).click();
+    await page.waitForFunction(
+      () => JSON.parse(localStorage.getItem('haojie.session.v2')).commands.length === 1,
+    );
+    const latest = await page.evaluate(() => localStorage.getItem('haojie.session.v2'));
+    await local.cell(3, 4).click();
+    await local.button('攻击').click();
+    await local.cell(5, 4).click();
+    await stale.locator('.log-footer').filter({ hasText: '存档已在别处更改' }).waitFor();
+    const divergent = await local.readSession();
+    assert.equal(divergent.present.units[2].hp, 60);
+    assert.equal(await page.evaluate(() => localStorage.getItem('haojie.session.v2')), latest);
+    await local.button('悔棋').click();
+    assert.equal(await page.evaluate(() => localStorage.getItem('haojie.session.v2')), latest);
+    await local.loadSession(divergent);
+    await stale.locator('.log-footer').filter({ hasText: '已保存在此浏览器' }).waitFor();
+    assert.deepEqual(
+      await page.evaluate(() => JSON.parse(localStorage.getItem('haojie.session.v2'))),
+      divergent,
+    );
+    await stale.close();
+    record('同键旧标签分支可导出和悔棋，明确导入后才恢复写入');
+
     const raw = '{broken-old-save';
     await page.evaluate((value) => localStorage.setItem('haojie.session.v2', value), raw);
     await page.reload();
@@ -159,6 +189,20 @@ export async function run({ browser, record, errors, network, trackPage }) {
     assert.deepEqual(await page.evaluate(() => window.testStates[0]), newSave.present);
     assert.equal(await page.evaluate(() => localStorage.getItem('slot-b')), '{broken');
     record('切换宿主存储键重新读取各自会话，保留只读旧档、损坏保护及默认键');
+
+    await page.evaluate(() => window.renderHost('slot-b', true));
+    await left.locator('.log-footer').filter({ hasText: '暂停' }).waitFor();
+    await page.waitForFunction(() => window.testStates[0].seed === window.testStates[1].seed);
+    assert.equal(await page.evaluate(() => localStorage.getItem('slot-b')), '{broken');
+    await page.evaluate(() => window.renderHost('slot-a', true));
+    await page.waitForFunction(
+      () => JSON.parse(localStorage.getItem('slot-a')).present.seed === window.testStates[1].seed,
+    );
+    assert.deepEqual(
+      await page.evaluate(() => JSON.parse(localStorage.getItem('slot-a')).present),
+      initial[1],
+    );
+    record('宿主初始局面仍优先显示，正常槽可保存，损坏槽受保护');
   } finally {
     await context.close();
     await new Promise((resolve) => server.close(resolve));

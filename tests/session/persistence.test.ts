@@ -395,7 +395,10 @@ test('旧v2无限号令迁移、haojie.session.v2 本地存储、损坏保护、
     },
   };
   const session = dispatch(createSession(createGame(7)), { type: 'summon' });
-  assert.equal(writeStoredSession(storage, DEFAULT_STORAGE_KEY, session), 'saved');
+  assert.equal(
+    writeStoredSession(storage, DEFAULT_STORAGE_KEY, session, { current: null }),
+    'saved',
+  );
   const loaded = readStoredSession(storage, DEFAULT_STORAGE_KEY, () => {
     throw new Error('must not start a new game');
   });
@@ -421,13 +424,15 @@ test('旧v2无限号令迁移、haojie.session.v2 本地存储、损坏保护、
 
   let value = '';
   const quota = {
-    getItem: () => null,
+    getItem: () => value || null,
     setItem: (_key: string, raw: string) => {
       if (JSON.parse(raw).commands.length) throw new Error('quota');
       value = raw;
     },
   };
-  assert.equal(writeStoredSession(quota, DEFAULT_STORAGE_KEY, session), 'snapshot');
+  const previous = { current: null as string | null };
+  assert.equal(writeStoredSession(quota, DEFAULT_STORAGE_KEY, session, previous), 'snapshot');
+  assert.equal(previous.current, value);
   assert.deepEqual(JSON.parse(value).present, session.present);
   assert.equal(session.past.length, 1);
   assert.equal(
@@ -440,6 +445,7 @@ test('旧v2无限号令迁移、haojie.session.v2 本地存储、损坏保护、
       },
       DEFAULT_STORAGE_KEY,
       session,
+      { current: null },
     ),
     'unavailable',
   );
@@ -467,6 +473,54 @@ test('旧v2无限号令迁移、haojie.session.v2 本地存储、损坏保护、
     },
     'test',
     aiSession,
+    { current: null },
   );
   assert.deepEqual(JSON.parse(aiStored).match, aiSession.match);
+});
+
+test('同键旧页只认领相同结果，不覆盖新进度、删除、损坏或降级期间的外部写入', () => {
+  const key = DEFAULT_STORAGE_KEY;
+  const initial = createSession(createGame(42));
+  const one = dispatch(initial, { type: 'summon' });
+  const two = dispatch(one, { type: 'summon' });
+  const next = dispatch(two, { type: 'begin' });
+  let raw: string | null = serializeSession(initial);
+  let writes = 0;
+  const storage = {
+    getItem: () => raw,
+    setItem: (_key: string, value: string) => {
+      writes++;
+      raw = value;
+    },
+  };
+  const first = { current: raw },
+    second = { current: raw },
+    stale = { current: raw };
+  assert.equal(writeStoredSession(storage, key, two, first), 'saved');
+  assert.equal(writeStoredSession(storage, key, one, stale), 'conflict');
+  assert.equal(raw, serializeSession(two));
+  assert.equal(writeStoredSession(storage, key, two, second), 'saved');
+  assert.equal(writes, 1);
+  assert.equal(writeStoredSession(storage, key, next, second), 'saved');
+  assert.equal(raw, serializeSession(next));
+  for (const replacement of [null, '', '{broken']) {
+    raw = replacement;
+    assert.equal(writeStoredSession(storage, key, one, second), 'conflict');
+    assert.equal(raw, replacement);
+    if (raw !== null) assert.equal(readStoredSession(storage, key, () => initial).writable, false);
+  }
+  raw = first.current;
+  storage.setItem = () => {
+    writes++;
+    raw = serializeSession(next);
+    throw new Error('quota');
+  };
+  assert.equal(writeStoredSession(storage, key, one, first), 'conflict');
+  assert.equal(writes, 3);
+  assert.equal(raw, serializeSession(next));
+  storage.getItem = () => {
+    throw new Error('denied');
+  };
+  assert.equal(writeStoredSession(storage, key, one, first), 'unavailable');
+  assert.equal(writes, 3);
 });
