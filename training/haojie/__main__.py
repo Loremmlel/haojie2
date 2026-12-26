@@ -58,6 +58,7 @@ def main():
     web = commands.add_parser("web", help="本地训练控制台")
     web.add_argument("--root", default="artifacts/training")
     web.add_argument("--port", type=int, default=8765)
+    web.add_argument("--open", action="store_true", help="自动打开页面，端口占用时只复用同版本训练台")
     args = parser.parse_args()
     if args.command == "run":
         from .runtime.memory_guard import MemoryGuard, training_writer
@@ -118,7 +119,7 @@ def execute(parser, args, guard=None):
     elif args.command == "web":
         from .web.server import serve
 
-        serve(args.root, args.port)
+        serve(args.root, args.port, open_browser=args.open)
     elif args.command == "evaluate-round":
         from .evaluation import evaluate_round
 

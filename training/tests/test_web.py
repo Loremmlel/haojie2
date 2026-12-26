@@ -15,7 +15,7 @@ from urllib.request import Request, urlopen
 
 from training.haojie.runtime.config import CHECKPOINT_FORMAT, Config, HOT_FIELDS
 from training.haojie.web.controller import Controller
-from training.haojie.web.server import server
+from training.haojie.web.server import _open_existing, serve, server
 from training.haojie.web.settings import defaults, schema, validate
 
 
@@ -523,11 +523,37 @@ class WebTests(unittest.TestCase):
                 # 同端口不能静默重复监听，防止旧控制台抢占本机请求。
                 with self.assertRaises(OSError):
                     server(control, http.server_port)
+                # 双击启动器只复用同版本同目录的训练台，不能修改原控制器。
+                with patch("training.haojie.web.server.webbrowser.open") as opened:
+                    serve(directory, http.server_port, open_browser=True)
+                    opened.assert_called_once_with(url)
+                    with self.assertRaisesRegex(SystemExit, "其他训练目录"):
+                        serve(Path(directory) / "other", http.server_port, open_browser=True)
+                    opened.assert_called_once()
+                self.assertIsNone(control.process)
             finally:
                 http.shutdown()
                 http.server_close()
                 thread.join()
                 control.close()
+
+    def test_launcher_never_opens_stale_or_unidentified_loopback_service(self):
+        with patch("training.haojie.web.server.HTTPConnection") as connect, patch(
+            "training.haojie.web.server.webbrowser.open"
+        ) as opened:
+            response = connect.return_value.getresponse.return_value
+            for status, body in (
+                (200, b'{"training_version":"v9.6"}'),
+                (200, b'{"name":"other"}'),
+                (200, b"<html>unrelated</html>"),
+                (302, b""),
+            ):
+                response.status = status
+                response.read.return_value = body
+                with self.assertRaises(SystemExit):
+                    _open_existing(8765, Path.cwd())
+            connect.return_value.request.assert_called_with("GET", "/api/schema")
+            opened.assert_not_called()
 
     def test_deleted_selected_run_resets_controller_to_idle(self):
         with tempfile.TemporaryDirectory() as folder, patch.object(

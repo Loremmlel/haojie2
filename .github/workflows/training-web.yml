@@ -11,6 +11,7 @@ on:
       - 'training/haojie/runtime/profile_log.py'
       - 'training/haojie/runtime/status.py'
       - 'training/haojie/__main__.py'
+      - 'start-training.cmd'
       - 'training/requirements.txt'
       - 'training/tests/test_web.py'
       - 'training/tests/test_recovery.py'
