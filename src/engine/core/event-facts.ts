@@ -7,31 +7,33 @@ export interface EventActor extends Point {
   kind?: Kind;
   size: number;
 }
-export type EventAction =
-  | 'attack'
-  | 'mend'
-  | 'charge'
-  | 'pull'
-  | 'rush'
-  | 'bomb'
-  | 'storm'
-  | 'cross'
-  | 'ward'
-  | 'execution'
-  | 'conversion'
-  | 'freeze'
-  | 'burn'
-  | 'mark'
-  | 'siphon'
-  | 'buff'
-  | 'equip'
-  | 'counter'
-  | 'judgement'
-  | 'silence'
-  | 'ice-mark'
-  | 'clock'
-  | 'inner-fire'
-  | 'quake';
+export const EVENT_ACTIONS = [
+  'attack',
+  'mend',
+  'charge',
+  'pull',
+  'rush',
+  'bomb',
+  'storm',
+  'cross',
+  'ward',
+  'execution',
+  'conversion',
+  'freeze',
+  'burn',
+  'mark',
+  'siphon',
+  'buff',
+  'equip',
+  'counter',
+  'judgement',
+  'silence',
+  'ice-mark',
+  'clock',
+  'inner-fire',
+  'quake',
+] as const;
+export type EventAction = (typeof EVENT_ACTIONS)[number];
 export interface EventFacts {
   action?: EventAction;
   stage?: 'apply' | 'trigger' | 'blocked';

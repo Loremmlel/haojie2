@@ -155,7 +155,16 @@ pub struct ShrineDraft {
     pub extra: Map<String, Value>,
 }
 impl ShrineDraft {
-    pub fn visible(&self, side: usize) -> Self {
+    pub fn visible(&self, side: usize) -> Option<Self> {
+        // 不能单凭外部局面的揭示标记公开另一方的暗选。
+        if self.revealed
+            && !(self.committed[1]
+                && self.committed[2]
+                && self.choices.contains_key("1")
+                && self.choices.contains_key("2"))
+        {
+            return None;
+        }
         let mut choices = std::collections::BTreeMap::new();
         for p in 1..=2 {
             let k = p.to_string();
@@ -176,12 +185,12 @@ impl ShrineDraft {
         offers.extra.clear();
         let mut committed = self.committed.clone();
         committed.extra.clear();
-        Self {
+        Some(Self {
             offers,
             committed,
             choices,
             revealed: self.revealed,
             extra: Default::default(),
-        }
+        })
     }
 }

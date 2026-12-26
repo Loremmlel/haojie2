@@ -156,6 +156,30 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn one_secret_choice_cannot_be_revealed_by_an_imported_flag() {
+        let catalog = crate::catalog::embedded().unwrap();
+        let mut wire = json!(crate::runtime::create(30, true, &catalog).unwrap());
+        let d = &mut wire["shrineDraft"];
+        d["committed"]["2"] = json!(true);
+        d["choices"]["2"] = json!({"kind":"s9","parity":"even"});
+        let loaded: State = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(
+            observe(&loaded, 1).unwrap()["shrineDraft"]["choices"],
+            json!({})
+        );
+        assert_eq!(
+            observe(&loaded, 2).unwrap()["shrineDraft"]["choices"]["2"]["parity"],
+            "even"
+        );
+        wire["shrineDraft"]["revealed"] = json!(true);
+        let invalid: State = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(observe(&invalid, 1).unwrap_err(), "神龛揭示状态无效。");
+        wire["shrineDraft"]["committed"]["1"] = json!(true);
+        let missing: State = serde_json::from_value(wire).unwrap();
+        assert!(observe(&missing, 1).is_err());
+    }
+
+    #[test]
     fn typed_records_and_all_nested_unit_copies_have_the_same_boundary() {
         let (catalog, mut state) = play_state(41);
         place_unit(&mut state, "u21", 1, 3., 6., "actor", &catalog);

@@ -26,16 +26,23 @@ export interface PlayerView {
   viewer: Player;
   state: GamePosition;
 }
+// 宿主可以直接传入局面。即使跳过存档解析，也不能把标量位置的嵌套对象交给观察者。
+function scalar<T>(value: T): T {
+  ensure(
+    typeof value === 'string' || typeof value === 'boolean' || Number.isFinite(value),
+    '公开字段应为字符串、布尔值或有限数字。',
+  );
+  return value;
+}
 const pick = <T extends object, K extends keyof T>(value: T, keys: readonly K[]): Pick<T, K> =>
-  Object.fromEntries(keys.filter((k) => value[k] !== undefined).map((k) => [k, value[k]])) as Pick<
-    T,
-    K
-  >;
+  Object.fromEntries(
+    keys.filter((k) => value[k] !== undefined).map((k) => [k, scalar(value[k])]),
+  ) as Pick<T, K>;
 const pair = <T, R>(value: Record<Player, T>, map: (v: T) => R): Record<Player, R> => ({
   1: map(value[1]),
   2: map(value[2]),
 });
-const point = (p: Point): Point => ({ x: p.x, y: p.y });
+const point = (p: Point): Point => ({ x: scalar(p.x), y: scalar(p.y) });
 const effect = (v: Effect): Effect =>
   pick(v, ['type', 'from', 'until', 'owner', 'amount', 'sourceId', 'global']);
 const card = (v: Card): Card =>
@@ -109,11 +116,11 @@ function unit(v: Unit): Unit {
       'hookReadyAt',
       'hookExpiresAt',
     ]),
-    attacked: [...v.attacked],
+    attacked: v.attacked.map(scalar),
     effects: v.effects.map(effect),
-    equipment: [...v.equipment],
-    ...(v.traits ? { traits: [...v.traits] } : {}),
-    ...(v.guardSourceIds ? { guardSourceIds: [...v.guardSourceIds] } : {}),
+    equipment: v.equipment.map(scalar),
+    ...(v.traits ? { traits: v.traits.map(scalar) } : {}),
+    ...(v.guardSourceIds ? { guardSourceIds: v.guardSourceIds.map(scalar) } : {}),
     ...(v.abilityUsage
       ? { abilityUsage: kindMap(v.abilityUsage, (a) => pick(a, ['once', 'free'])) }
       : {}),
@@ -124,7 +131,7 @@ function unit(v: Unit): Unit {
           ),
         }
       : {}),
-    ...(v.equipmentIds ? { equipmentIds: kindMap(v.equipmentIds, (id) => id) } : {}),
+    ...(v.equipmentIds ? { equipmentIds: kindMap(v.equipmentIds, scalar) } : {}),
     ...(v.receivedDamage
       ? { receivedDamage: v.receivedDamage.map((d) => pick(d, ['ply', 'amount'])) }
       : {}),
@@ -158,21 +165,30 @@ const event = (v: GameEvent): GameEvent => ({
   ...(v.subject ? { subject: actor(v.subject) } : {}),
 });
 const frame = (v: ClockFrame): ClockFrame => ({
-  ply: v.ply,
-  turns: pair(v.turns, (n) => n),
+  ply: scalar(v.ply),
+  turns: pair(v.turns, scalar),
   units: v.units.map(unit),
 });
 
 /** 与 AI 观察共用；共同揭示前只保留当前查看者的实际选择。 */
 export function visibleShrineDraft(d: ShrineDraft, viewer: Player): ShrineDraft {
+  ensure(
+    d.revealed === false ||
+      (d.revealed === true &&
+        d.committed[1] === true &&
+        d.committed[2] === true &&
+        d.choices[1] &&
+        d.choices[2]),
+    '神龛揭示状态无效。',
+  );
   const choices: ShrineDraft['choices'] = {};
   for (const p of [1, 2] as Player[]) {
     const c = d.choices[p];
     if (c && (d.revealed || p === viewer)) choices[p] = pick(c, ['kind', 'parity']);
   }
   return {
-    offers: pair(d.offers, (v) => [...v]),
-    committed: pair(d.committed, (v) => v),
+    offers: pair(d.offers, (v) => v.map(scalar)),
+    committed: pair(d.committed, scalar),
     revealed: d.revealed,
     choices,
   };
@@ -182,19 +198,19 @@ export function visibleShrineDraft(d: ShrineDraft, viewer: Player): ShrineDraft 
 export function publicPosition(s: GameState, viewer: Player): Omit<GamePosition, 'log' | 'events'> {
   ensure(viewer === 1 || viewer === 2, '玩家视图需要有效席位。');
   return {
-    version: s.version,
-    serial: s.serial,
-    ply: s.ply,
-    active: s.active,
-    phase: s.phase,
-    summonSlots: s.summonSlots,
-    ...(s.transitUnitId ? { transitUnitId: s.transitUnitId } : {}),
-    turns: pair(s.turns, (v) => v),
-    bases: pair(s.bases, (v) => v),
+    version: scalar(s.version),
+    serial: scalar(s.serial),
+    ply: scalar(s.ply),
+    active: scalar(s.active),
+    phase: scalar(s.phase),
+    summonSlots: scalar(s.summonSlots),
+    ...(s.transitUnitId ? { transitUnitId: scalar(s.transitUnitId) } : {}),
+    turns: pair(s.turns, scalar),
+    bases: pair(s.bases, scalar),
     baseEffects: pair(s.baseEffects, (v) => v.map(effect)),
-    heads: pair(s.heads, (v) => v),
+    heads: pair(s.heads, scalar),
     hands: pair(s.hands, (v) => v.map(card)),
-    bonus: pair(s.bonus, (v) => v),
+    bonus: pair(s.bonus, scalar),
     deployRows: { 1: deploymentRows(s, 1), 2: deploymentRows(s, 2) },
     units: s.units.map(unit),
     pending: s.pending.map((r) => ({
@@ -205,22 +221,22 @@ export function publicPosition(s: GameState, viewer: Player): Omit<GamePosition,
     hazards: s.hazards.map((h) => pick(h, ['id', 'owner', 'sourceId', 'axis', 'line', 'due'])),
     siphons: s.siphons.map((v) => pick(v, ['id', 'sourceId', 'owner', 'fromId', 'toId'])),
     iceMarks: s.iceMarks.map((v) => pick(v, ['id', 'sourceId', 'owner', 'due', 'x', 'y'])),
-    ...(s.mode ? { mode: s.mode } : {}),
+    ...(s.mode ? { mode: scalar(s.mode) } : {}),
     ...(s.landmarks ? { landmarks: s.landmarks.map(landmark) } : {}),
     ...(s.auras
       ? { auras: pair(s.auras, (v) => v.map((a: Aura) => pick(a, ['kind', 'parity', 'usedPly']))) }
       : {}),
-    ...(s.regularSummons !== undefined ? { regularSummons: s.regularSummons } : {}),
+    ...(s.regularSummons !== undefined ? { regularSummons: scalar(s.regularSummons) } : {}),
     ...(s.summonOffer
       ? {
           summonOffer: {
-            owner: s.summonOffer.owner,
-            count: s.summonOffer.count,
+            owner: scalar(s.summonOffer.owner),
+            count: scalar(s.summonOffer.count),
             groups: s.summonOffer.groups.map((g) => g.map(card)),
           },
         }
       : {}),
-    ...(s.shrineSetupDone ? { shrineSetupDone: [...s.shrineSetupDone] } : {}),
+    ...(s.shrineSetupDone ? { shrineSetupDone: s.shrineSetupDone.map(scalar) } : {}),
     ...(s.clockFrames
       ? {
           clockFrames: pair(s.clockFrames, (f) => ({
@@ -230,7 +246,7 @@ export function publicPosition(s: GameState, viewer: Player): Omit<GamePosition,
         }
       : {}),
     ...(s.shrineDraft ? { shrineDraft: visibleShrineDraft(s.shrineDraft, viewer) } : {}),
-    ...(s.winner ? { winner: s.winner } : {}),
+    ...(s.winner ? { winner: scalar(s.winner) } : {}),
   };
 }
 
@@ -247,9 +263,9 @@ export function getPlayerView(s: GameState, viewer: Player): PlayerView {
             .filter((p) => s.shrineDraft!.committed[p])
             .map((p) => `${p}方已锁定神龛。`),
         ]
-      : [...s.log],
+      : s.log.map(scalar),
     events: hiddenDraft
-      ? s.events.map((e) => ({ id: e.id, type: 'turn' as const, text: '神龛选择中' }))
+      ? s.events.map((e) => ({ id: scalar(e.id), type: 'turn' as const, text: '神龛选择中' }))
       : s.events.map(event),
   };
   return { viewVersion: PLAYER_VIEW_VERSION, ruleset: HAOJIE_RULESET, viewer, state };

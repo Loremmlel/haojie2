@@ -49,7 +49,10 @@ impl Simulation {
         next.deploy_rows = Default::default();
         let viewer = viewer(&next);
         if let Some(draft) = next.shrine_draft.as_ref() {
-            next.shrine_draft = Some(draft.visible(viewer).into()).into();
+            let visible = draft
+                .visible(viewer)
+                .ok_or(crate::model::Failure::Invalid("神龛揭示状态无效。"))?;
+            next.shrine_draft = Some(visible.into()).into();
         }
         Ok(PublicPosition {
             position: next,
@@ -99,7 +102,12 @@ pub fn public_view(s: &State, viewer: usize) -> Result<PublicPosition, String> {
         shrine_draft: s
             .shrine_draft
             .as_ref()
-            .map(|d| d.visible(viewer).into())
+            .map(|d| {
+                d.visible(viewer)
+                    .map(std::rc::Rc::new)
+                    .ok_or("神龛揭示状态无效。")
+            })
+            .transpose()?
             .into(),
         summon_offer: s.summon_offer.clone(),
         shrine_setup_done: s.shrine_setup_done.clone(),

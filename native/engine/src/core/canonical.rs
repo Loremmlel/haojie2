@@ -699,7 +699,7 @@ impl State {
             .and_then(|(p, _)| {
                 self.shrine_draft
                     .as_ref()
-                    .map(|d| std::rc::Rc::new(d.visible(p)))
+                    .and_then(|d| d.visible(p).map(std::rc::Rc::new))
             })
             .into();
         let draft = if view.is_some() {

@@ -2,6 +2,7 @@ import { validMatch, type MatchSettings } from '../../match/settings';
 import { applyCommand, createGame } from '../commands/game';
 import { normalizeHornStorage } from './migrations';
 import { definition, RULESET_ID, SHRINE_POOL } from '../catalog';
+import { EVENT_ACTIONS } from '../core/event-facts';
 import { ensure } from '../core/state';
 import { parseCommand } from '../online/authority';
 import { canDeployKind, hasTrait, isLandmark } from '../core/traits';
@@ -139,6 +140,8 @@ const int = (v: unknown, min = 0, max = Number.MAX_SAFE_INTEGER) =>
   num(v, min, max) && Number.isSafeInteger(v);
 const text = (v: unknown, max = 150) => typeof v === 'string' && v.length > 0 && v.length <= max;
 const player = (p: unknown) => p === 1 || p === 2;
+const validParity = (kind: unknown, parity: unknown) =>
+  parity === undefined ? kind !== 's9' : parity === 'odd' || parity === 'even';
 const list = (v: unknown, max = 2000): v is any[] => Array.isArray(v) && v.length <= max;
 const validKind = (k: unknown, unit = false) => {
   try {
@@ -339,7 +342,7 @@ function shrineFields(
             object(v) &&
             validKind(v.kind) &&
             definition(v.kind).aura &&
-            (v.kind !== 's9' || ['odd', 'even'].includes(v.parity)) &&
+            validParity(v.kind, v.parity) &&
             (v.usedPly === undefined || int(v.usedPly, 0, s.ply)),
         ) ||
         new Set(a.map((v) => v.kind)).size !== a.length
@@ -353,6 +356,7 @@ function shrineFields(
     for (const raw of s.landmarks) {
       const l = raw as Landmark;
       if (
+        !object(l) ||
         !validUnit(l, l.dormantSince !== undefined) ||
         !isLandmark(l) ||
         l.size !== 1 ||
@@ -402,11 +406,11 @@ function shrineFields(
       )
         return false;
       if (
-        d.committed[p] !== !!choice ||
-        (choice &&
+        d.committed[p] !== (choice !== undefined) ||
+        (choice !== undefined &&
           (!object(choice) ||
             !offers.includes(choice.kind) ||
-            (choice.kind === 's9' && !['odd', 'even'].includes(choice.parity))))
+            !validParity(choice.kind, choice.parity)))
       )
         return false;
     }
@@ -472,6 +476,19 @@ function shrineFields(
     }
   return true;
 }
+/** 早期事件没有特效事实。新增快照只在存在时校验，基地没有棋种。 */
+function validEventActor(v: unknown) {
+  return (
+    object(v) &&
+    text(v.id) &&
+    player(v.owner) &&
+    (v.kind === undefined || validKind(v.kind, true)) &&
+    int(v.size, 1, 2) &&
+    inside({ x: v.x, y: v.y })
+  );
+}
+const eventPoints = (v: unknown, max: number) =>
+  list(v, max) && v.every((p) => object(p) && inside({ x: p.x, y: p.y }));
 /**
  * 存档信任边界：递归检查字段、占位、身份唯一性和嵌套快照的容量限制。
  * 只判断当前数据是否可接收，不重开回合、不修复随机状态，也不补算部署区域。
@@ -525,7 +542,7 @@ export function validState(s: unknown): s is GameState {
         !(
           u.size === 1 &&
           ((hasTrait(u, 'u12') &&
-            s.pending.some((r: any) => r.kind === 'bounce' && r.source?.id === u.id)) ||
+            s.pending.some((r: any) => r?.kind === 'bounce' && r.source?.id === u.id)) ||
             ((hasTrait(u, 'u12p') || hasTrait(u, 'u12')) && u.mode === 'move' && u.moves > 0))
         )
       )
@@ -553,7 +570,7 @@ export function validState(s: unknown): s is GameState {
       (r: any) =>
         object(r) &&
         ['death-shot', 'reflect', 'bounce', 'hut-spawn', 'hit-pull'].includes(r.kind) &&
-        (r.kind !== 'hit-pull' || text(r.targetId)) &&
+        (r.targetId === undefined ? r.kind !== 'hit-pull' : text(r.targetId)) &&
         player(r.owner) &&
         validUnit(r.source, true) &&
         num(r.amount),
@@ -568,6 +585,7 @@ export function validState(s: unknown): s is GameState {
         text(r.id) &&
         validKind(r.kind, true) &&
         player(r.owner) &&
+        (r.group === undefined || text(r.group)) &&
         int(r.ply, 1) &&
         typeof r.revived === 'boolean',
     )
@@ -580,6 +598,7 @@ export function validState(s: unknown): s is GameState {
         object(h) &&
         text(h.id) &&
         player(h.owner) &&
+        (h.sourceId === undefined || text(h.sourceId)) &&
         ['row', 'column'].includes(h.axis) &&
         int(h.line, 1, h.axis === 'row' ? 13 : 9) &&
         int(h.due, 1),
@@ -635,8 +654,18 @@ export function validState(s: unknown): s is GameState {
         (k) => e[k] === undefined || (object(e[k]) && num(e[k].x, 0, 10) && num(e[k].y, 0, 14)),
       ) &&
       (e.text === undefined || typeof e.text === 'string') &&
-      (e.path === undefined ||
-        (list(e.path, 200) && e.path.every((p: any) => object(p) && inside({ x: p.x, y: p.y })))),
+      (e.owner === undefined || player(e.owner)) &&
+      (e.amount === undefined || Number.isFinite(e.amount)) &&
+      (e.ultimate === undefined || typeof e.ultimate === 'boolean') &&
+      ['unitId', 'causeId', 'parentId'].every((k) => e[k] === undefined || text(e[k])) &&
+      (e.action === undefined || EVENT_ACTIONS.includes(e.action)) &&
+      (e.stage === undefined || ['apply', 'trigger', 'blocked'].includes(e.stage)) &&
+      (e.ability === undefined || validKind(e.ability)) &&
+      (e.actor === undefined || validEventActor(e.actor)) &&
+      (e.subject === undefined || validEventActor(e.subject)) &&
+      (e.area === undefined || eventPoints(e.area, 117)) &&
+      (e.path === undefined || (eventPoints(e.path, 200) && e.path.length > 0)) &&
+      (e.type !== 'move' || e.action !== 'pull' || !e.actor || e.from !== undefined),
   );
 }
 /** 只在导入时校验整条路线，游标以后的局面依次丢弃，不信任外部重做缓存。 */
