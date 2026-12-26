@@ -14,6 +14,8 @@ import {
   deploymentRows,
   dispatch,
   getPlayerView,
+  getStats,
+  hutSpawnPoints,
   movementPath,
   other,
   parseSession,
@@ -402,6 +404,38 @@ test('单来源纯落点射程场保留多格起点、敌方终点、基地封�
           );
       }
       assert.deepEqual(s, before);
+    }
+});
+
+test('小屋和王城的整批召唤格与逐格占位、射程和棋盘顺序一致', () => {
+  for (const owner of [1, 2] as const)
+    for (const kind of ['u22', 'citadel'] as const) {
+      const s = fixture();
+      const hut = add(s, kind, owner, 3, 5);
+      if (kind === 'citadel') hut.size = 2;
+      add(s, 'wall', other(owner), 5, 5);
+      add(s, 23, owner, 7, 8);
+      add(s, 'u25', owner, 2, 8);
+      add(s, 'u25', owner, 2, 8);
+      add(s, 'grave', other(owner), 4, 7);
+      const runner = add(s, 'u12p', 1, 4, 7);
+      runner.mode = 'move';
+      runner.moves = 1;
+      s.transitUnitId = runner.id;
+      s.landmarks = [template('s1', other(owner), 0, { x: 3, y: 4 }, 'land')];
+      const r = { kind: 'hut-spawn' as const, source: structuredClone(hut), owner, amount: 0 };
+      for (const bonus of [-3.5, 0.5, 20]) {
+        hut.rangeBonus = bonus;
+        const before = structuredClone(s);
+        const range = getStats(s, hut).range;
+        const expected = ALL_CELLS.filter(
+          (at) =>
+            canPlace(s, template(20, owner, s.turns[owner], at), at) &&
+            attackPath(s, hut, at, range),
+        );
+        assert.deepEqual(hutSpawnPoints(s, r), expected);
+        assert.deepEqual(s, before);
+      }
     }
 });
 

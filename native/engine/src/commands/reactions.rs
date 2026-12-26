@@ -1,6 +1,9 @@
 use crate::combat::{Options, perform};
 use crate::damage::{Source, alive, damage, kill, protected};
-use crate::geometry::{Target, attack_path, can_place, distance, empty_for, neighbors, targets};
+use crate::geometry::{
+    PlacementQuery, PointAttackQuery, Target, attack_path, can_place, distance, empty_for,
+    neighbors, targets,
+};
 use crate::model::{Catalog, Command, Failure, Point, State, Unit, ensure};
 use crate::movement::{can_enter, consume, finish, sync};
 use crate::resolution::{Resolution, add_unit, normalize_guards, template, terminal};
@@ -135,20 +138,11 @@ pub fn hut_points(s: &State, r: &crate::model::Reaction, catalog: &Catalog) -> V
         return vec![];
     }
     let ghost = template(s, "20", owner, Point { x: 1.0, y: 1.0 }, "preview", catalog);
-    let range = stats(s, hut, catalog).range;
+    // 整个点域共享当前占位和射程场。下一次反应须按扣费、离场和新随从重新计算。
+    let occupied = PlacementQuery::new(s);
+    let reachable = PointAttackQuery::new(s, hut, stats(s, hut, catalog).range);
     crate::geometry::all_cells()
-        .filter(|p| {
-            can_place(s, &ghost, *p, catalog)
-                && attack_path(
-                    s,
-                    hut,
-                    &crate::geometry::point_target(*p),
-                    range,
-                    None,
-                    false,
-                )
-                .is_some()
-        })
+        .filter(|&p| reachable.has(p) && occupied.can_place(s, &ghost, p, catalog))
         .collect()
 }
 pub fn prepare_hut(
@@ -332,4 +326,61 @@ pub fn react(
         crate::lifecycle::switch(s, catalog, ctx)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::{place_unit, play_state};
+
+    #[test]
+    fn hut_points_match_individual_placement_and_paths_in_board_order() {
+        for owner in [1, 2] {
+            for kind in ["u22", "citadel"] {
+                let (catalog, mut s) = play_state(19);
+                let hut = place_unit(&mut s, kind, owner, 3., 5., "hut", &catalog);
+                if kind == "citadel" {
+                    hut.size = 2.;
+                }
+                let r = crate::model::Reaction::new("hut-spawn", hut, 0.);
+                place_unit(&mut s, "wall", 3 - owner, 5., 5., "wall", &catalog);
+                place_unit(&mut s, "23", owner, 7., 8., "loner", &catalog);
+                place_unit(&mut s, "u25", owner, 2., 8., "a", &catalog);
+                place_unit(&mut s, "u25", owner, 2., 8., "b", &catalog);
+                place_unit(&mut s, "grave", 3 - owner, 4., 7., "grave", &catalog);
+                let runner = place_unit(&mut s, "u12p", 1, 4., 7., "runner", &catalog);
+                runner.mode = "move".into();
+                runner.moves = 1.;
+                s.landmarks = Some(vec![template(
+                    &s,
+                    "s1",
+                    3 - owner,
+                    Point { x: 3., y: 4. },
+                    "land",
+                    &catalog,
+                )]);
+                for bonus in [-3.5, 0.5, 20.] {
+                    s.unit_mut("hut").unwrap().range_bonus = bonus;
+                    let hut = s.unit("hut").unwrap();
+                    let range = stats(&s, hut, &catalog).range;
+                    let expected: Vec<_> = crate::geometry::all_cells()
+                        .filter(|&at| {
+                            let ghost = template(&s, "20", owner, at, "preview", &catalog);
+                            can_place(&s, &ghost, at, &catalog)
+                                && attack_path(
+                                    &s,
+                                    hut,
+                                    &crate::geometry::point_target(at),
+                                    range,
+                                    None,
+                                    false,
+                                )
+                                .is_some()
+                        })
+                        .collect();
+                    assert_eq!(hut_points(&s, &r, &catalog), expected);
+                }
+            }
+        }
+    }
 }
