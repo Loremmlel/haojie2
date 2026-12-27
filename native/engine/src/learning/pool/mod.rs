@@ -1105,7 +1105,7 @@ mod wave_tests {
             q.requests.entry(-1).or_default().push_back(item);
         }
         let mut held = vec![];
-        q.take_group(&plan, 8, 4, &mut held);
+        q.take_group(&plan, 8, 2, &mut held);
         assert_eq!(held.iter().map(|r| r.id).collect::<Vec<_>>(), [0, 3]);
         assert!(held.iter().all(|r| r.model == 8));
         assert_eq!(q.requests[&-1][0].at, start + Duration::from_micros(1));
@@ -1113,8 +1113,40 @@ mod wave_tests {
         let mut next = batching::Plan::new(9, 64, 64, Take::Wait, true);
         next.tpu = true;
         q.take_group(&next, 9, 2, &mut held);
-        assert_eq!(held.iter().map(|r| r.id).collect::<Vec<_>>(), [1, 2]);
+        assert_eq!(held.iter().map(|r| r.id).collect::<Vec<_>>(), [1]);
+        assert_eq!(q.requests[&-1][0].id, 2);
+        held.clear();
+        q.take_group(&next, 9, 1, &mut held);
+        assert_eq!(held[0].id, 2);
         assert!(held.iter().all(|r| r.model == 9));
+        assert!(q.requests.is_empty());
+    }
+
+    #[test]
+    fn tpu_checkpoint_drain_keeps_shapes_and_defers_unbound_roots() {
+        let start = Instant::now();
+        let mut plan = batching::Plan::new(7, 48, 48, Take::Drain, true);
+        plan.tpu = true;
+        let mut q = Queues::default();
+        for (id, version, n, m) in [
+            (0, 7, 144, 96),
+            (1, -1, 96, 300),
+            (2, -1, 136, 12),
+            (3, 7, 88, 260),
+        ] {
+            let mut item = queued(id, version, start + Duration::from_micros(id));
+            let bundle = Arc::get_mut(&mut item.request.bundle).unwrap();
+            bundle.relation_shape[0] = n;
+            bundle.owners = vec![0; m];
+            q.requests.entry(version).or_default().push_back(item);
+        }
+        let mut held = vec![];
+        q.take_group(&plan, 7, 4, &mut held);
+        assert_eq!(held.iter().map(|r| r.id).collect::<Vec<_>>(), [0, 2]);
+        assert_eq!(q.requests[&-1][0].model, -1);
+        held.clear();
+        q.take_group(&plan, 7, 2, &mut held);
+        assert_eq!(held.iter().map(|r| r.id).collect::<Vec<_>>(), [1, 3]);
         assert!(q.requests.is_empty());
     }
 

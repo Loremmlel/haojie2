@@ -22,6 +22,23 @@ const SHAPE_TIERS_HIGH: [(usize, usize); 2] = [(packing::GRAPH_MAX_N, 192), (48,
 // 与训练端 SMALL_FROZEN_BATCH 一致。更大的冻结批借主图，不覆盖小批槽。
 const SMALL_FROZEN_BATCH: usize = 3;
 
+// 按 TPU 常见的实体和记录容量分组。超长实体和超长记录分开，避免两种离群行相乘。
+fn tpu_group(row: &RequestEnvelope) -> (usize, usize) {
+    let input = &row.request.bundle;
+    match (input.relation_shape[0], input.owners.len()) {
+        (0..=32, 0..=48) => (32, 48),
+        (0..=64, 0..=128) => (64, 128),
+        (n, m) => (
+            match n {
+                0..=128 => 128,
+                129..=144 => 144,
+                _ => n.next_power_of_two(),
+            },
+            m.max(256).next_power_of_two(),
+        ),
+    }
+}
+
 #[derive(Clone, Default, serde::Serialize)]
 struct BatchGroup {
     wait_ns: u64,
@@ -258,7 +275,11 @@ impl Queues {
         count: usize,
         held: &mut Vec<RequestEnvelope>,
     ) {
-        for _ in 0..count {
+        // 保存前排空队列时也要沿用 TPU 分组，避免这一批才首次编译混合长宽的程序。
+        let group_tpu = plan.tpu && (plan.training || plan.mode == Take::Drain);
+        let mut deferred = Vec::new();
+        let mut target = None;
+        while held.len() < count {
             let key = if version == plan.published
                 && let Some(first) = self.requests.get(&-1)
                 && self
@@ -270,23 +291,32 @@ impl Queues {
             } else {
                 version
             };
-            let q = self.requests.get_mut(&key).unwrap();
-            held.push(q.pop_front().unwrap());
+            let Some(q) = self.requests.get_mut(&key) else {
+                break;
+            };
+            let row = q.pop_front().unwrap();
             if q.is_empty() {
                 self.requests.swap_remove(&key);
             }
+            if group_tpu {
+                // 保留全队最老的一行，越过异形请求向后补齐本批。退回的新根仍未绑定版本。
+                let shape = tpu_group(&row);
+                if *target.get_or_insert(shape) != shape {
+                    deferred.push(row);
+                    continue;
+                }
+            }
+            held.push(row);
         }
-        // GPU 按图上限拆分。TPU 单独处理超出常用编译形状的行，避免一条长局放大整批关系矩阵。
+        for row in deferred.into_iter().rev() {
+            self.requests.entry(row.model).or_default().push_front(row);
+        }
+        // GPU 按图上限拆分。
         // 始终保留队首所属一侧，确保离群请求到达队首时立即出队，不会饿死。
-        if plan.training && held.len() >= 2 {
+        if plan.training && !plan.tpu && held.len() >= 2 {
             let regular = |r: &RequestEnvelope| {
                 let bundle = &r.request.bundle;
-                let (n, m) = (bundle.relation_shape[0], bundle.owners.len());
-                if plan.tpu {
-                    n <= 128 && m <= 256
-                } else {
-                    packing::graphable(n, m)
-                }
+                packing::graphable(bundle.relation_shape[0], bundle.owners.len())
             };
             let n_in = held.iter().filter(|r| regular(r)).count();
             if n_in > 0 && n_in < held.len() {
@@ -300,7 +330,11 @@ impl Queues {
         // 两侧都有足够工作才分批，始终保留队首所属的一侧。另一侧按原队列、
         // 原时间和原顺序归还；期间发布换版时，未绑定根仍能跟随新版本。
         let kept = held.len();
-        if plan.high_batch && version == plan.published && kept >= MIN_SMALL_HIGH + MIN_LARGE_HIGH {
+        if !plan.tpu
+            && plan.high_batch
+            && version == plan.published
+            && kept >= MIN_SMALL_HIGH + MIN_LARGE_HIGH
+        {
             for &(max_n, max_m) in &SHAPE_TIERS_HIGH {
                 let light = |r: &RequestEnvelope| {
                     r.request.bundle.relation_shape[0] <= max_n
@@ -317,6 +351,7 @@ impl Queues {
                 }
             }
         } else if plan.training
+            && !plan.tpu
             && !plan.high_batch
             && version == plan.published
             && kept >= MIN_SMALL + MIN_LARGE

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import os
+from pathlib import Path
 import re
 
 from .config import cpu_limit
@@ -66,6 +67,11 @@ SEARCH_COLAB_PRESET = dict(
 
 
 PROFILE_SPECS = (
+    dict(
+        id="tpu-v6e",
+        label="Cloud TPU v6e（单芯片）",
+        summary="JAX · 40 线程 × 24 局，推理批 48，学习批 64",
+    ),
     dict(
         id="tpu-v5e",
         label="Cloud TPU v5e（单芯片）",
@@ -136,6 +142,19 @@ def system_ram_gib() -> float:
     return host_memory_bytes() / (1024**3)
 
 
+def tpu_generation(devices=Path("/sys/bus/pci/devices")):
+    # 与 JAX 的硬件识别表一致。只读取 PCI 标识，避免 Web 父进程提前占用设备。
+    for entry in devices.glob("*"):
+        try:
+            if (entry / "vendor").read_text(encoding="ascii").strip() == "0x1ae0":
+                device = (entry / "device").read_text(encoding="ascii").strip()
+                if device in ("0x0063", "0x006f"):
+                    return "v6e" if device == "0x006f" else "v5e"
+        except OSError:
+            continue
+    return ""
+
+
 def detect_hardware(*, allow_missing: bool = False, device: str | None = None) -> HardwareInfo:
     vcpus = cpu_limit()
     ram_gib = system_ram_gib()
@@ -143,7 +162,8 @@ def detect_hardware(*, allow_missing: bool = False, device: str | None = None) -
     if device == "tpu" or (device is None and requested == "tpu"):
         # Web 父进程不能抢占 TPU。实际设备和 BF16 在单一设备所有者内验证。
         present = os.path.exists("/dev/vfio/0") or os.path.exists("/dev/accel0")
-        return HardwareInfo("Cloud TPU" if present else "", 0., present, vcpus, ram_gib, "tpu")
+        name = f"Cloud TPU {tpu_generation()}".rstrip() if present else ""
+        return HardwareInfo(name, 0., present, vcpus, ram_gib, "tpu")
     try:
         import torch
         from ..backends.pytorch import accelerator, torch_version
@@ -182,7 +202,7 @@ def detect_hardware(*, allow_missing: bool = False, device: str | None = None) -
 
 def infer_profile_name(hw: HardwareInfo) -> str:
     if hw.backend == "tpu":
-        return "tpu-v5e"
+        return "tpu-v6e" if "v6" in hw.gpu_name.lower() else "tpu-v5e"
     upper = (hw.gpu_name or "").upper()
     if "MI300X" in upper or (hw.backend == "rocm" and hw.vram_gib >= 170):
         return "mi300x"
@@ -233,12 +253,26 @@ def hardware_preset(
         raise ValueError(f"不支持的硬件预设：{profile}")
 
     vcpus = max(1, int(hw.vcpus))
-    if resolved == "tpu-v5e":
-        workers = min(8, max(1, vcpus - 2))
-        base = dict(workers=workers, games_per_worker=28, inference_batch=48,
-                    batch=64, wave_slots=2, record_window=4, inference_model_limit=24,
-                    max_graphs=72, frozen_capacity=144, weights_cache_mib=4096,
-                    replay_games=512, replay_mib=12288, replay_compress=0, opponent_window=4)
+    if resolved in ("tpu-v5e", "tpu-v6e"):
+        v6 = resolved == "tpu-v6e"
+        # 给协调器、JAX 主线程和几何表拼批留出执行空间。回放局数须能容纳所有在途局。
+        workers = min(40, max(1, vcpus - 4)) if v6 else min(8, max(1, vcpus - 2))
+        base = dict(
+            workers=workers,
+            games_per_worker=24 if v6 else 28,
+            inference_batch=48,
+            batch=64,
+            wave_slots=2,
+            record_window=4,
+            inference_model_limit=48 if v6 else 24,
+            max_graphs=72,
+            frozen_capacity=192 if v6 else 144,
+            weights_cache_mib=8192 if v6 else 4096,
+            replay_games=2048 if v6 else 512,
+            replay_mib=32768 if v6 else 12288,
+            replay_compress=0,
+            opponent_window=4,
+        )
     elif resolved == "home-6g":
         workers = max(1, min(8, vcpus - 2 if vcpus >= 6 else vcpus))
         games_per_worker = _fit_games_per_worker(workers, 64, minimum=4)

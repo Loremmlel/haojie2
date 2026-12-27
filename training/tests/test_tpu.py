@@ -23,7 +23,7 @@ from training.haojie.model import collate_states
 from training.haojie.native_pool import NativePool, PackedInputs
 from training.haojie.runtime.compute import validate_checkpoint_state
 from training.haojie.runtime.gpu import Executor
-from training.haojie.runtime.presets import detect_hardware, select_profile
+from training.haojie.runtime.presets import detect_hardware, select_profile, tpu_generation
 from training.haojie.runtime.storage import TrainingSample
 from training.tests.helpers import empty_bundle, equal_tree, tiny_trainer_config
 
@@ -104,7 +104,8 @@ class TestTpu(unittest.TestCase):
                 np.asarray(result).astype(np.float32), expected.float().numpy()
             )
 
-    def test_detect_tpu_without_initializing_accelerator(self):
+    @patch("training.haojie.runtime.presets.tpu_generation", return_value="v5e")
+    def test_detect_tpu_without_initializing_accelerator(self, _generation):
         with patch("training.haojie.runtime.presets.os.path.exists", return_value=True):
             hw = detect_hardware(device="tpu")
         profile, config = select_profile(hw)
@@ -115,6 +116,26 @@ class TestTpu(unittest.TestCase):
         with patch("training.haojie.runtime.presets.os.path.exists", return_value=False):
             with self.assertRaisesRegex(RuntimeError, "TPU"):
                 select_profile(detect_hardware(device="tpu"))
+
+    def test_v6e_host_detection_and_profile(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pci = Path(tmp) / "device0"
+            pci.mkdir()
+            (pci / "vendor").write_text("0x1ae0\n", encoding="ascii")
+            for device, tag in (("0x0042", ""), ("0x0063", "v5e"), ("0x006f", "v6e")):
+                (pci / "device").write_text(device, encoding="ascii")
+                self.assertEqual(tpu_generation(Path(tmp)), tag)
+        with (
+            patch("training.haojie.runtime.presets.tpu_generation", return_value="v6e"),
+            patch("training.haojie.runtime.presets.os.path.exists", return_value=True),
+        ):
+            hw = detect_hardware(device="tpu")
+        name, cfg = select_profile(replace(hw, vcpus=44, ram_gib=176))
+        self.assertEqual((name, hw.gpu_name), ("tpu-v6e", "Cloud TPU v6e"))
+        self.assertEqual((cfg["workers"], cfg["games_per_worker"]), (40, 24))
+        self.assertGreaterEqual(cfg["replay_games"], cfg["workers"] * cfg["games_per_worker"])
+        self.assertEqual(cfg["replay_mib"], 32768)
+        self.assertEqual((cfg["inference_batch"], cfg["batch"]), (48, 64))
 
     def test_ragged_options_and_units(self):
         cfg = tiny_trainer_config(batch=2)

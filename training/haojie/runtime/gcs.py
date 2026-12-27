@@ -13,6 +13,7 @@ from uuid import uuid4
 import zipfile
 
 from .backup import DriveBackupMirror, checkpoint_status, evaluation_files
+from .presets import tpu_generation
 
 try:
     if sys.version_info >= (3, 14):
@@ -118,6 +119,7 @@ class CloudBackup:
         self.synced = None
         self.captured = None
         self.cache = None
+        self.cache_prefix = self.prefix + "jax-cache/"
         self.cached = set()
         blob = self.bucket.get_blob(self.prefix + "latest.json")
         self.generation = int(blob.generation) if blob else 0
@@ -214,10 +216,16 @@ class CloudBackup:
         path = self.directory / ".jax-cache"
         if path.is_symlink():
             raise OSError("编译缓存目录不能是符号链接")
-        path.mkdir(exist_ok=True)
+        # v5e 保留既有路径。v6e 单独归档，跨代续训无需下载另一种芯片的可执行文件。
+        if tpu_generation() == "v6e":
+            path = path / "v6e"
+            self.cache_prefix = self.prefix + "jax-cache/v6e/"
+            if path.is_symlink():
+                raise OSError("编译缓存目录不能是符号链接")
+        path.mkdir(parents=True, exist_ok=True)
         self.cache = path
         os.environ["JAX_COMPILATION_CACHE_DIR"] = str(path)
-        prefix = self.prefix + "jax-cache/"
+        prefix = self.cache_prefix
         try:
             with tempfile.TemporaryDirectory(dir=path) as tmp, ThreadPoolExecutor(max_workers=4) as pool:
 
@@ -247,7 +255,7 @@ class CloudBackup:
             return
 
         def upload(path):
-            key = self.prefix + "jax-cache/" + path.name
+            key = self.cache_prefix + path.name
             if not self.bucket.get_blob(key):
                 self.bucket.blob(key).upload_from_filename(str(path), if_generation_match=0)
             return path.name

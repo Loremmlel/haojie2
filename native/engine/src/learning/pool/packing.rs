@@ -270,49 +270,77 @@ pub unsafe extern "C" fn hc_pool_pack_padded(
         let indices = indices[0].row::<i64>(0, batch.links)?;
         let values = values[0].row::<u16>(0, batch.links * LINKS)?;
         let mut links = indices.iter_mut().zip(values.as_chunks_mut::<LINKS>().0);
-        for (i, item) in requests.iter().enumerate() {
-            let bundle = &item.request.bundle;
-            let size = bundle.states.len() / 128;
-            let records = bundle.owners.len();
-            if !valid_ids(&bundle.state_ids)
-                || !valid_ids(&bundle.record_ids)
-                || bundle.owners.iter().any(|&x| x < 0 || x as usize >= size)
-            {
-                return Err("状态或归属索引越界".into());
-            }
-            for (buf, mask_buf, id_buf, source, categories, max, rows) in [
-                (0, 1, 5, &bundle.states, &bundle.state_ids, n, size),
-                (2, 3, 6, &bundle.records, &bundle.record_ids, m, records),
-            ] {
-                bf16(source, out[buf].row::<u16>(i, max * 128)?);
-                mask(out[mask_buf].row::<u8>(i, max)?, rows);
-                ids(categories, out[id_buf].row::<i64>(i, max * 3)?);
-            }
-            ids(&bundle.owners, out[4].row::<i64>(i, m)?);
-            for &(row_idx, col_idx, features) in &item.relations.links {
-                let (offset, row) = links.next().ok_or("指向关系过多")?;
-                *offset = ((i * n + row_idx as usize) * n + col_idx as usize) as i64;
-                row.copy_from_slice(&features);
-            }
-            let stride = n * GEOMETRY;
-            let dst = out[7].row::<u16>(i, n * stride)?;
-            dst[size * stride..].fill(0);
-            if size == n {
-                dst.copy_from_slice(&item.relations.geometry);
-            } else {
-                for (src, row) in item
-                    .relations
-                    .geometry
-                    .chunks_exact(size * GEOMETRY)
-                    .zip(dst.chunks_exact_mut(stride))
+        let (out, geometry) = out.split_at_mut(7);
+        let width = n * n * GEOMETRY;
+        let geometry = geometry[0].row::<u16>(0, requests.len() * width)?;
+        let mut fields = |mut inline: Option<&mut [u16]>| -> Result<(), String> {
+            for (i, item) in requests.iter().enumerate() {
+                let bundle = &item.request.bundle;
+                let size = bundle.states.len() / 128;
+                let records = bundle.owners.len();
+                if !valid_ids(&bundle.state_ids)
+                    || !valid_ids(&bundle.record_ids)
+                    || bundle.owners.iter().any(|&x| x < 0 || x as usize >= size)
                 {
-                    row[..src.len()].copy_from_slice(src);
-                    row[src.len()..].fill(0);
+                    return Err("状态或归属索引越界".into());
+                }
+                for (buf, mask_buf, id_buf, source, categories, max, rows) in [
+                    (0, 1, 5, &bundle.states, &bundle.state_ids, n, size),
+                    (2, 3, 6, &bundle.records, &bundle.record_ids, m, records),
+                ] {
+                    bf16(source, out[buf].row::<u16>(i, max * 128)?);
+                    mask(out[mask_buf].row::<u8>(i, max)?, rows);
+                    ids(categories, out[id_buf].row::<i64>(i, max * 3)?);
+                }
+                ids(&bundle.owners, out[4].row::<i64>(i, m)?);
+                for &(row_idx, col_idx, features) in &item.relations.links {
+                    let (offset, row) = links.next().ok_or("指向关系过多")?;
+                    *offset = ((i * n + row_idx as usize) * n + col_idx as usize) as i64;
+                    row.copy_from_slice(&features);
+                }
+                if let Some(dst) = inline.as_mut() {
+                    fill_geometry(item, n, &mut dst[i * width..(i + 1) * width]);
                 }
             }
+            Ok(())
+        };
+        // 大局的几何表远大于其余输入。分成两段独占切片拷贝，与状态和稀疏关系转换重叠。
+        if pool.config.tpu && requests.len() >= 16 && n >= 128 {
+            let half = requests.len().div_ceil(2);
+            std::thread::scope(|scope| {
+                for (rows, dst) in requests.chunks(half).zip(geometry.chunks_mut(half * width)) {
+                    scope.spawn(move || {
+                        for (item, row) in rows.iter().zip(dst.chunks_exact_mut(width)) {
+                            fill_geometry(item, n, row);
+                        }
+                    });
+                }
+                fields(None)
+            })?;
+        } else {
+            fields(Some(geometry))?;
         }
         Ok(1)
     })
+}
+
+fn fill_geometry(item: &super::RequestEnvelope, n: usize, dst: &mut [u16]) {
+    let size = item.request.bundle.relation_shape[0];
+    let stride = n * GEOMETRY;
+    dst[size * stride..].fill(0);
+    if size == n {
+        dst.copy_from_slice(&item.relations.geometry);
+    } else {
+        for (src, row) in item
+            .relations
+            .geometry
+            .chunks_exact(size * GEOMETRY)
+            .zip(dst.chunks_exact_mut(stride))
+        {
+            row[..src.len()].copy_from_slice(src);
+            row[src.len()..].fill(0);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -324,10 +352,20 @@ mod tests {
     use std::time::Instant;
     #[test]
     fn encode_and_value_pack_into_identical_rows_in_the_explicit_slot() {
-        let pool = Pool::new(json!({"workers":1})).unwrap();
+        check_pack(2, false);
+    }
+
+    #[test]
+    fn parallel_geometry_packs_the_odd_tail_and_clears_padding() {
+        check_pack(17, true);
+    }
+
+    fn check_pack(count: usize, padded: bool) {
+        let device = if padded { "tpu" } else { "cpu" };
+        let pool = Pool::new(json!({"workers":1, "device":device})).unwrap();
         let mut host = Host::new(713).unwrap();
         let (_, bundle) = host.encode_typed(0).unwrap();
-        for id in 0..2 {
+        for id in 0..count as u64 {
             pool.requests[1].lock().unwrap().push(RequestEnvelope {
                 id,
                 lane: 0,
@@ -345,7 +383,7 @@ mod tests {
             });
         }
         let desc = Batch::describe(&pool.requests[1].lock().unwrap()).unwrap();
-        let (n, m) = (desc.n, desc.m);
+        let (n, m) = if padded { (128, 256) } else { (desc.n, desc.m) };
         assert_eq!((desc.roots, desc.boundaries), (1, 1));
         assert!(!valid_ids(&[32, 1, 0]) && !valid_ids(&[0, -1, 0]));
         let strides = [
@@ -365,7 +403,7 @@ mod tests {
             .iter()
             .zip(widths)
             .map(|(&s, w)| {
-                let mut words = vec![0; (2 * s * w).div_ceil(8)];
+                let mut words = vec![0; (count * s * w).div_ceil(8)];
                 words[..s * w / 8].fill(u64::MAX);
                 words
             })
@@ -375,18 +413,26 @@ mod tests {
             .zip(strides)
             .map(|(s, stride)| Buffer {
                 data: s.as_mut_ptr().cast(),
-                len: stride * 2,
+                len: stride * count,
             })
             .collect();
 
-        assert_eq!(
-            unsafe { hc_pool_pack(&pool, 1, buffers.as_mut_ptr(), buffers.len()) },
-            1
-        );
+        let ptr = buffers.as_mut_ptr();
+        let len = buffers.len();
+        let result = unsafe {
+            if padded {
+                hc_pool_pack_padded(&pool, 1, ptr, len, n, m)
+            } else {
+                hc_pool_pack(&pool, 1, ptr, len)
+            }
+        };
+        assert_eq!(result, 1);
         for ((buf, stride), width) in buffers.iter().zip(strides).zip(widths) {
             let row = stride * width;
-            let bytes = unsafe { input(buf.data.cast::<u8>(), row * 2) }.unwrap();
-            assert_eq!(&bytes[..row], &bytes[row..]);
+            let bytes = unsafe { input(buf.data.cast::<u8>(), row * count) }.unwrap();
+            for i in 1..count {
+                assert_eq!(&bytes[..row], &bytes[i * row..(i + 1) * row]);
+            }
         }
         assert_eq!(
             unsafe { input(buffers[1].data.cast::<u8>(), n) }.unwrap()[0],

@@ -124,7 +124,8 @@ class TestCloud(unittest.TestCase):
         self.assertEqual((self.root / "last/test/checkpoint.pt").read_bytes(), b"three")
         self.assertEqual(len([x for x in self.bucket.data if "models/" in x]), 1)
 
-    def test_cache_is_optional_and_local_to_the_run(self):
+    @patch("training.haojie.runtime.gcs.tpu_generation", return_value="v5e")
+    def test_cache_is_optional_and_local_to_the_run(self, generation):
         m = self.mirror()
         with patch.dict(os.environ, JAX_COMPILATION_CACHE_DIR="shared"):
             m.prepare_jax_cache()
@@ -141,6 +142,18 @@ class TestCloud(unittest.TestCase):
             self.assertEqual((other.cache / "jit__step-123-cache").read_bytes(), b"jit")
             self.assertFalse((other.cache / "unrelated").exists())
             self.assertEqual(str(other.cache), os.environ["JAX_COMPILATION_CACHE_DIR"])
+        generation.return_value = "v6e"
+        with patch.dict(os.environ, JAX_COMPILATION_CACHE_DIR=""):
+            new = self.mirror("v6")
+            new.restore()
+            new.prepare_jax_cache()
+            self.assertFalse((new.cache / "jit__step-123-cache").exists())
+            (new.cache / "jit__step-456-cache").write_bytes(b"v6")
+            new._save_jax_cache()
+        with patch.dict(os.environ, JAX_COMPILATION_CACHE_DIR=""):
+            replica = self.mirror("v6-restart")
+            replica.prepare_jax_cache()
+            self.assertEqual((replica.cache / "jit__step-456-cache").read_bytes(), b"v6")
 
     def test_missing_archive_is_never_published(self):
         m = self.mirror()
