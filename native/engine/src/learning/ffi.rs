@@ -342,7 +342,8 @@ impl Host {
         &mut self,
         id: u64,
         want_labels: bool,
-    ) -> Result<Option<Vec<(usize, usize)>>, String> {
+    ) -> Result<Option<super::search::WinProof>, String> {
+        use super::search::WinProof;
         let _scope = timing::scope(Phase::ImmediateWin);
         let p = self.positions.get_mut(&id).ok_or("缺少内部局面")?;
         let s = p.public.position();
@@ -351,9 +352,12 @@ impl Host {
             return Ok(None);
         };
         if !want_labels {
-            return Ok(Some(vec![]));
+            return Ok(Some(WinProof::Path(vec![])));
         }
-        p.decoder.trace(s, &self.catalog, &command).map(Some)
+        Ok(Some(match p.decoder.try_trace(s, &self.catalog, &command)? {
+            Some(path) => WinProof::Path(path),
+            None => WinProof::Missing(format!("直接胜招缺少合法解码路径：{}", json!(command))),
+        }))
     }
     pub(super) fn rush_attack(&mut self, id: u64, c: &Command) -> Result<Vec<usize>, String> {
         let _scope = timing::scope(Phase::Decoder);

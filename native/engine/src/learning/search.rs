@@ -36,6 +36,11 @@ fn leaf_value(value: f64, temperature: f64) -> f64 {
     (CENTER + (1. - CENTER) * (tail.atanh() / temperature).tanh()).copysign(value)
 }
 
+pub(crate) enum WinProof {
+    Path(Vec<(usize, usize)>),
+    Missing(String),
+}
+
 pub(crate) trait Environment {
     fn known_choice(&mut self, _id: u64) -> Result<bool, String> {
         Ok(false)
@@ -44,7 +49,7 @@ pub(crate) trait Environment {
         &mut self,
         _id: u64,
         _want_labels: bool,
-    ) -> Result<Option<Vec<(usize, usize)>>, String> {
+    ) -> Result<Option<WinProof>, String> {
         Ok(None)
     }
     fn rush_attack(&mut self, _id: u64, _c: &Command) -> Result<Vec<usize>, String> {
@@ -86,7 +91,7 @@ impl Environment for Host {
         &mut self,
         id: u64,
         want_labels: bool,
-    ) -> Result<Option<Vec<(usize, usize)>>, String> {
+    ) -> Result<Option<WinProof>, String> {
         self.immediate_win(id, want_labels)
     }
     fn rush_attack(&mut self, id: u64, c: &Command) -> Result<Vec<usize>, String> {
@@ -772,7 +777,14 @@ impl Search {
                 if !node.checked_win {
                     node.checked_win = true;
                     let want_labels = self.learning && self.policy && self.comparison.is_none();
-                    if let Some(path) = host.immediate_win(id, want_labels)? {
+                    if let Some(proof) = host.immediate_win(id, want_labels)? {
+                        // 只隔离缺少监督路径的局面，底层错误仍按原路径上报。
+                        let path = match proof {
+                            WinProof::Path(path) => path,
+                            WinProof::Missing(reason) => {
+                                return Ok(Progress::Blocked { context: id, reason });
+                            }
+                        };
                         node.immediate = true;
                         if want_labels {
                             let labels = proof_labels(host, id, &path)?;

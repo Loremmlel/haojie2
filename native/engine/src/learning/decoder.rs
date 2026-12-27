@@ -554,12 +554,22 @@ impl Decoder {
     pub(super) fn release_queries(&mut self) {
         self.queries = Queries::default();
     }
+    #[cfg(test)]
     pub fn trace(
         &mut self,
         s: &State,
         catalog: &Catalog,
         command: &Command,
     ) -> Result<Vec<(usize, usize)>, String> {
+        self.try_trace(s, catalog, command)?
+            .ok_or_else(|| "合法命令在解码器中没有对应路径".into())
+    }
+    pub(super) fn try_trace(
+        &mut self,
+        s: &State,
+        catalog: &Catalog,
+        command: &Command,
+    ) -> Result<Option<Vec<(usize, usize)>>, String> {
         // 合成材料是集合；逐前缀匹配集合成员，其他数组保留顺序。
         fn agrees(part: &Value, full: &Value) -> bool {
             part.as_object().is_some_and(|p| {
@@ -647,9 +657,9 @@ impl Decoder {
             &serde_json::to_value(&canonical).map_err(|e| e.to_string())?,
             &mut path,
         )? {
-            return Err("legal teacher command absent from decoder".into());
+            return Ok(None);
         }
-        Ok(path)
+        Ok(Some(path))
     }
 }
 
