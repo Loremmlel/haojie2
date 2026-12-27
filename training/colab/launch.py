@@ -15,6 +15,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from training.haojie.runtime.backup import DriveBackupMirror, atomic_copy as _atomic_copy
+from training.haojie.runtime.gcs import is_gcs
 from training.haojie.runtime.presets import (
     HARDWARE_PRESET_FIELDS,
     MODEL_28M_PRESET,
@@ -63,8 +64,8 @@ def build_command(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="浩劫多显卡高并发启动器")
-    parser.add_argument("--backend", choices=("auto", "cuda", "rocm", "xpu"),
-                        help="校验 PyTorch GPU 后端，默认按镜像自动识别")
+    parser.add_argument("--backend", choices=("auto", "cuda", "rocm", "xpu", "tpu"),
+                        help="GPU 默认按镜像识别，tpu 使用单芯片 JAX 后端")
     parser.add_argument("--run-name", default="colab-run", help="运行目录名")
     parser.add_argument(
         "--work-root",
@@ -74,9 +75,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--backup-root",
-        type=Path,
         default=None,
-        help="可选持久备份根目录（如 /content/drive/MyDrive/haojie/runs）",
+        help="持久备份根目录或 gs://桶名/前缀",
     )
     parser.add_argument(
         "--profile",
@@ -120,13 +120,18 @@ def main(argv: list[str] | None = None) -> int:
     hw = detect_hardware()
     profile_name, profile_args = select_profile(hw, args.profile)
     work_dir = args.work_root / args.run_name
-    backup_dir = (args.backup_root / args.run_name) if args.backup_root else None
+    cloud = is_gcs(args.backup_root)
+    backup_dir = Path(args.backup_root) / args.run_name if args.backup_root and not cloud else None
+    if cloud:
+        extra.extend(["--backup-root", args.backup_root, "--backup-interval", str(args.backup_interval)])
+    if args.resume and not any(x.split("=", 1)[0] == "--device" for x in extra):
+        extra.extend(["--device", hw.backend if hw.backend in ("xpu", "tpu") else "cuda"])
 
     if args.resume and backup_dir is not None and not args.dry_run:
         restored = DriveBackupMirror.restore(backup_dir, work_dir)
         print(f"[colab-launch] 从备份恢复状态：{restored} ({backup_dir} -> {work_dir})", flush=True)
 
-    if args.resume and not args.dry_run and not (work_dir / "checkpoint.pt").is_file():
+    if args.resume and not cloud and not args.dry_run and not (work_dir / "checkpoint.pt").is_file():
         parser.error("续训目录缺少 checkpoint.pt，请核对工作目录和备份")
     cmd = build_command(
         sys.executable,
@@ -144,7 +149,7 @@ def main(argv: list[str] | None = None) -> int:
                 hardware=hw.__dict__,
                 profile=profile_name,
                 work_dir=str(work_dir),
-                backup_dir=str(backup_dir) if backup_dir else None,
+                backup_dir=f"{args.backup_root.rstrip('/')}/{args.run_name}" if cloud else str(backup_dir) if backup_dir else None,
                 command=cmd,
             ),
             ensure_ascii=False,

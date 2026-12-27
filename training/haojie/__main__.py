@@ -1,11 +1,12 @@
 """普通局训练命令行。"""
 
 import argparse
+from contextlib import nullcontext
 import os
 from dataclasses import fields
 from pathlib import Path
 
-from .runtime.config import Config
+from .runtime.config import Config, requested_device
 from .runtime.presets import PROFILE_CHOICES
 
 
@@ -14,6 +15,8 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True)
     run = commands.add_parser("run")
     run.add_argument("--directory", required=True)
+    run.add_argument("--backup-root", help="Cloud Storage 根目录 gs://桶名/前缀，按训练目录名隔离")
+    run.add_argument("--backup-interval", type=float, default=30.)
     run.add_argument("--control-stdin", action="store_true", help=argparse.SUPPRESS)
     run.add_argument("--clear-stop", action="store_true", help=argparse.SUPPRESS)
     start = run.add_mutually_exclusive_group()
@@ -79,9 +82,8 @@ def main():
     )
     web.add_argument(
         "--backup-root",
-        type=Path,
         default=None,
-        help="可选持久备份根目录（例如 Google Drive），控制台自动从该目录恢复并异步镜像检查点",
+        help="可选本地持久目录或 gs://桶名/前缀，自动恢复并异步备份",
     )
     web.add_argument(
         "--backup-interval",
@@ -114,32 +116,44 @@ def main():
     )
     for command in (run, evaluate, evaluation_round, web):
         command.add_argument(
-            "--backend", choices=("auto", "cuda", "rocm", "xpu"),
-            help="GPU 后端默认随 PyTorch 构建选择，显式指定时检查匹配性，不写入检查点",
+            "--backend", choices=("auto", "cuda", "rocm", "xpu", "tpu"),
+            help="GPU 默认按 PyTorch 构建选择，tpu 使用单芯片 JAX 后端",
         )
     args = parser.parse_args()
     if getattr(args, "backend", None):
         os.environ["HAOJIE_BACKEND"] = args.backend
-    default_xpu = os.environ.get("HAOJIE_BACKEND", "").lower() == "xpu"
-    if args.command in ("run", "evaluate") and args.device is None:
-        if default_xpu:
-            args.device = "xpu"
-        elif args.command == "evaluate":
-            args.device = Config.device
+    requested = requested_device()
+    if requested == "tpu" or getattr(args, "device", None) == "tpu":
+        os.environ["TORCH_DEVICE_BACKEND_AUTOLOAD"] = "0"
+    if args.command in ("run", "evaluate"):
+        if args.device is None:
+            args.device = requested or (Config.device if args.command == "evaluate" else None)
+        elif requested and args.device != requested and "tpu" in (requested, args.device):
+            parser.error("所选后端和设备不一致，请检查 --backend、--device 及 HAOJIE_BACKEND")
     if args.command == "run":
+        from .runtime.gcs import CloudBackup, is_gcs
         from .runtime.memory_guard import MemoryGuard, training_writer
 
         # Web 与命令行共用本入口。先建立保护，再反序列化检查点和加载 CUDA。
-        with (
-            training_writer(args.directory, clear_stop=args.clear_stop),
-            MemoryGuard(args.directory) as guard,
-        ):
-            execute(parser, args, guard)
+        with training_writer(args.directory, clear_stop=args.clear_stop):
+            backup = None
+            if args.backup_root:
+                if not is_gcs(args.backup_root):
+                    parser.error("run --backup-root 须为 gs://桶名/前缀")
+                backup = CloudBackup(args.backup_root, args.directory, poll_seconds=args.backup_interval)
+                if args.resume:
+                    backup.restore()
+                    if not backup.checkpoint.is_file():
+                        parser.error("本地和指定的 Cloud Storage 前缀都没有同名检查点")
+                elif backup.head:
+                    parser.error("云端已有同名训练，请使用 --resume 或换目录")
+            with MemoryGuard(args.directory) as guard:
+                execute(parser, args, guard, backup)
     else:
         execute(parser, args)
 
 
-def execute(parser, args, guard=None):
+def execute(parser, args, guard=None, backup=None):
     if args.command == "run":
         from .runtime.trainer import Trainer
 
@@ -157,9 +171,10 @@ def execute(parser, args, guard=None):
             )
             for key, value in preset_values.items():
                 overrides.setdefault(key, value)
+            capacity = f", {hw.vram_gib:.1f} GiB" if hw.vram_gib else ""
             print(
                 f"已按当前硬件实时适配运行参数：{profile_name} "
-                f"({hw.gpu_name}, {hw.vram_gib:.1f} GiB, {hw.vcpus} vCPU, {hw.ram_gib:.1f} GiB RAM)",
+                f"({hw.gpu_name}{capacity}, {hw.vcpus} vCPU, {hw.ram_gib:.1f} GiB RAM)",
                 flush=True,
             )
         initial = None
@@ -173,14 +188,21 @@ def execute(parser, args, guard=None):
             for name, size in asdict(arch).items():
                 if overrides.setdefault(name, size) != size:
                     parser.error(f"--{name.replace('_', '-')} 与导入权重不匹配")
-        trainer = Trainer(args.directory, overrides, args.resume, initial_weights=initial)
+        trainer = Trainer(
+            args.directory, overrides, args.resume, initial_weights=initial,
+            checkpoint_ready=backup.capture if backup else None,
+        )
         trainer.memory_guard = guard
         if args.control_stdin:
             import sys
 
             trainer.control_input = sys.stdin
         del initial
-        trainer.run()
+        if backup and trainer.config.device == "tpu":
+            backup.prepare_jax_cache()
+        # 只有可以成功加载的训练目录才启动后台发布，避免将错误输入覆盖到云端。
+        with backup or nullcontext():
+            trainer.run()
     elif args.command == "average-weights":
         from .evaluation import average_recent_weights
 
@@ -215,8 +237,8 @@ def execute(parser, args, guard=None):
                 f"已加载硬件预设默认配置：{profile_name} / {args.model_preset} / {args.search_mode}",
                 flush=True,
             )
-        if os.environ.get("HAOJIE_BACKEND", "").lower() == "xpu":
-            overrides = dict(overrides or {}, device="xpu")
+        if requested := requested_device():
+            overrides = dict(overrides or {}, device=requested)
         serve(
             args.root,
             args.port,

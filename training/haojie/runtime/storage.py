@@ -26,9 +26,19 @@ def _array_storage(array):
 
 
 class CheckpointPickle:
-    class Pickler(pickle.Pickler):
-        # 仅作用于本次检查点，不修改进程全局的 NumPy 序列化行为。
-        dispatch_table = {**copyreg.dispatch_table, np.ndarray: _array_storage}
+    class Pickler:
+        def __init__(self, *args, **kwargs):
+            self.args, self.kwargs = args, kwargs
+
+        def dump(self, value):
+            # 长局有数百万个普通字段。仅跳过确知不可能是张量存储的内置类型，
+            # 其子类和其他对象仍由 torch.save 提供的 persistent_id 判定。
+            plain = {list, dict, tuple, int, float, str, bool, bytes, type(None)}
+            identify = self.persistent_id
+            writer = pickle.Pickler(*self.args, **self.kwargs)
+            writer.dispatch_table = {**copyreg.dispatch_table, np.ndarray: _array_storage}
+            writer.persistent_id = lambda obj: None if type(obj) in plain else identify(obj)
+            writer.dump(value)
 
 
 def replace_saved_file(temporary, path):

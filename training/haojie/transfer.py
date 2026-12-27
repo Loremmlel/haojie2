@@ -10,9 +10,8 @@ import zipfile
 import numpy as np
 import torch
 
-from .runtime.backup import evaluation_files
+from .runtime.backup import DriveBackupMirror, checkpoint_status, evaluation_files
 from .runtime.config import Config
-from .runtime.profile_log import PROFILE_FILES
 
 
 def export_run(directory, output):
@@ -33,6 +32,7 @@ def export_run(directory, output):
         root / n
         for n in (
             "training/requirements.txt",
+            "training/requirements-tpu.txt",
             "training/haojie/web/index.html",
             "training/colab/continue.ipynb",
             "training/colab/modelscope.ipynb",
@@ -55,13 +55,11 @@ def export_run(directory, output):
                 stream.seek(0)
                 with archive.open("run/checkpoint.pt", "w", force_zip64=True) as dest:
                     shutil.copyfileobj(stream, dest, 1024 * 1024)
-            # 导出的状态与同一次保存严格对应，运行中的 status.json 可能已领先多个更新。
-            status = dict(saved["stats"], status="saved", config=saved["config"], published=saved["published"])
-            for key in ("training_version", "search_version", "default_save_seconds", "default_inference_model_limit"):
-                if key in saved:
-                    status[key] = saved[key]
+            status = checkpoint_status(saved)
             archive.writestr("run/status.json", json.dumps(status, ensure_ascii=False, allow_nan=False))
-            for name in PROFILE_FILES:
+            for name in DriveBackupMirror.LOGS:
+                if not name.endswith(".jsonl"):
+                    continue
                 profile = directory / name
                 if profile.is_symlink() or not profile.is_file():
                     continue

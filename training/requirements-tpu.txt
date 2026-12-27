@@ -1,0 +1,4 @@
+-r requirements.txt
+jax[tpu]==0.12.2
+google-cloud-storage>=3,<4
+backports.zstd>=1,<2; python_version < "3.14"

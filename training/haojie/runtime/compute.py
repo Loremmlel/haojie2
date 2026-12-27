@@ -270,7 +270,12 @@ class Compute(Inference):
             adamw["state"] = moments
         self.optimizer.load_state_dict(adamw)
         for name, saved in restored.items():
-            self.master[name].copy_(saved)
+            p = self.master[name]
+            p.copy_(saved)
+            # 早期 TPU 存档可能保存列主序动量，融合 AdamW 要求与当前主权重同布局。
+            for key, value in self.optimizer.state.get(p, {}).items():
+                if key in ("exp_avg", "exp_avg_sq", "max_exp_avg_sq") and value.stride() != p.stride():
+                    self.optimizer.state[p][key] = torch.empty_like(p).copy_(value)
         self.sync_compute_weights()
 
     @torch.no_grad()
@@ -499,37 +504,43 @@ class Compute(Inference):
         if self.device_api is not None:
             yield self.device_api.current_stream(self.device).record_event()
         with self.profile.stage("training.report_sync"):
-            self.stats["updates"] += 1
-            self.stats["trained_samples"] += len(batch)
-            self.stats["supervised_samples"] = self.stats.get("supervised_samples", 0) + sum(
-                int(s.supervised()) for s in batch
+            self.record_update(
+                batch, lr, stages, total, gradient, dict(zip(terms, values, strict=True)),
+                active if shares is not None else (), shares,
             )
-            self.stats["effective_lr"] = lr
-            for k, count in zip(("source_labels", "action_labels", "parameter_labels"), stages):
-                self.stats[k] = self.stats.get(k, 0) + count
-            self.stats["consistency_samples"] = self.stats.get("consistency_samples", 0) + sum(b.consistency for b in batch)
-            self.stats["mixed_samples"] = self.stats.get("mixed_samples", 0) + sum(b.mixed for b in batch)
-            for offset in (4, 6):
-                key = f"t{offset}_samples"
-                self.stats[key] = self.stats.get(key, 0) + sum(offset in b.horizons for b in batch)
-            self.stats["value_samples"] += sum(b.terminal and not b.course for b in batch)
-            self.stats["course_value_samples"] += sum(b.terminal and b.course for b in batch)
-            self.stats["soft_value_samples"] += sum(b.bootstrap for b in batch)
-            self.stats["weighted_value_samples"] += sum(
-                int(b.value_weight > 0) for b in batch
-            )
-            # 自然真值同批同权，课程期不作稀疏缩放。用主机读数还原旧口径，不再回读设备。
-            weight = next((s.value_weight for s in batch if s.terminal and not s.course and s.value_weight > 0), 1.)
-            metrics = dict(zip(terms, values, strict=True), gradient_norm=gradient)
-            metrics["terminal_raw"] = metrics["terminal"] / weight
-            metrics["gradient_scale"] = min(1., GRADIENT_LIMIT / (gradient + 1e-6))
-            self.stats["loss"] = metrics
-            spike = None
-            if shares is not None:
-                ranked = sorted(zip(active, shares.tolist(), strict=True), key=lambda pair: -pair[1])
-                mass = sum(v for _, v in ranked)
-                spike = dict(updates=self.stats["updates"], total=total,
-                             top_parameters={k: v / mass for k, v in ranked[:5]})
-            self.learning_metrics.add(batch, metrics, spike=spike)
         self.profile.collect()
         self.stats["learning_seconds"] += time.perf_counter() - started
+
+    def record_update(self, batch, lr, stages, total, gradient, terms, active, shares):
+        self.stats["updates"] += 1
+        self.stats["trained_samples"] += len(batch)
+        self.stats["supervised_samples"] = self.stats.get("supervised_samples", 0) + sum(
+            int(s.supervised()) for s in batch
+        )
+        self.stats["effective_lr"] = lr
+        for k, count in zip(("source_labels", "action_labels", "parameter_labels"), stages):
+            self.stats[k] = self.stats.get(k, 0) + count
+        self.stats["consistency_samples"] = self.stats.get("consistency_samples", 0) + sum(b.consistency for b in batch)
+        self.stats["mixed_samples"] = self.stats.get("mixed_samples", 0) + sum(b.mixed for b in batch)
+        for offset in (4, 6):
+            key = f"t{offset}_samples"
+            self.stats[key] = self.stats.get(key, 0) + sum(offset in b.horizons for b in batch)
+        self.stats["value_samples"] += sum(b.terminal and not b.course for b in batch)
+        self.stats["course_value_samples"] += sum(b.terminal and b.course for b in batch)
+        self.stats["soft_value_samples"] += sum(b.bootstrap for b in batch)
+        self.stats["weighted_value_samples"] += sum(
+            int(b.value_weight > 0) for b in batch
+        )
+        # 自然真值同批同权，课程期不作稀疏缩放。用主机读数还原旧口径，不再回读设备。
+        weight = next((s.value_weight for s in batch if s.terminal and not s.course and s.value_weight > 0), 1.)
+        metrics = dict(terms, gradient_norm=gradient)
+        metrics["terminal_raw"] = metrics["terminal"] / weight
+        metrics["gradient_scale"] = min(1., GRADIENT_LIMIT / (gradient + 1e-6))
+        self.stats["loss"] = metrics
+        spike = None
+        if shares is not None:
+            ranked = sorted(zip(active, shares.tolist(), strict=True), key=lambda pair: -pair[1])
+            mass = sum(v for _, v in ranked)
+            spike = dict(updates=self.stats["updates"], total=total,
+                         top_parameters={k: v / mass for k, v in ranked[:5]})
+        self.learning_metrics.add(batch, metrics, spike=spike)

@@ -67,6 +67,11 @@ SEARCH_COLAB_PRESET = dict(
 
 PROFILE_SPECS = (
     dict(
+        id="tpu-v5e",
+        label="Cloud TPU v5e（单芯片）",
+        summary="JAX · 8 线程 × 28 局，推理批 48，学习批 64",
+    ),
+    dict(
         id="home-6g",
         label="家用 6–8G",
         summary="RTX 3060 / 4060 档位 · 单状态图槽 + 压缩回放省内存",
@@ -134,6 +139,11 @@ def system_ram_gib() -> float:
 def detect_hardware(*, allow_missing: bool = False, device: str | None = None) -> HardwareInfo:
     vcpus = cpu_limit()
     ram_gib = system_ram_gib()
+    requested = os.environ.get("HAOJIE_BACKEND", "auto").lower()
+    if device == "tpu" or (device is None and requested == "tpu"):
+        # Web 父进程不能抢占 TPU。实际设备和 BF16 在单一设备所有者内验证。
+        present = os.path.exists("/dev/vfio/0") or os.path.exists("/dev/accel0")
+        return HardwareInfo("Cloud TPU" if present else "", 0., present, vcpus, ram_gib, "tpu")
     try:
         import torch
         from ..backends.pytorch import accelerator, torch_version
@@ -141,7 +151,6 @@ def detect_hardware(*, allow_missing: bool = False, device: str | None = None) -
         if allow_missing:
             return HardwareInfo("", 0.0, False, vcpus, ram_gib, "cpu")
         raise
-    requested = os.environ.get("HAOJIE_BACKEND", "auto").lower()
     if device is None:
         # 控制台可以展示核显能力。运行入口仍需显式选择 XPU。
         use_xpu = requested == "xpu" or (
@@ -172,6 +181,8 @@ def detect_hardware(*, allow_missing: bool = False, device: str | None = None) -
 
 
 def infer_profile_name(hw: HardwareInfo) -> str:
+    if hw.backend == "tpu":
+        return "tpu-v5e"
     upper = (hw.gpu_name or "").upper()
     if "MI300X" in upper or (hw.backend == "rocm" and hw.vram_gib >= 170):
         return "mi300x"
@@ -222,7 +233,13 @@ def hardware_preset(
         raise ValueError(f"不支持的硬件预设：{profile}")
 
     vcpus = max(1, int(hw.vcpus))
-    if resolved == "home-6g":
+    if resolved == "tpu-v5e":
+        workers = min(8, max(1, vcpus - 2))
+        base = dict(workers=workers, games_per_worker=28, inference_batch=48,
+                    batch=64, wave_slots=2, record_window=4, inference_model_limit=24,
+                    max_graphs=72, frozen_capacity=144, weights_cache_mib=4096,
+                    replay_games=512, replay_mib=12288, replay_compress=0, opponent_window=4)
+    elif resolved == "home-6g":
         workers = max(1, min(8, vcpus - 2 if vcpus >= 6 else vcpus))
         games_per_worker = _fit_games_per_worker(workers, 64, minimum=4)
         base = dict(
@@ -459,6 +476,8 @@ def select_profile(
     include_session_defaults: bool = True,
 ) -> tuple[str, dict]:
     if not hw.bf16_supported:
+        if hw.backend == "tpu":
+            raise RuntimeError("未找到单芯片 TPU 设备，请检查 Cloud TPU VM 分配")
         if hw.backend == "xpu":
             raise RuntimeError("Intel XPU 未报告原生 BF16，兼容模式请显式指定 --device xpu 并省略硬件预设")
         raise RuntimeError(
@@ -469,7 +488,7 @@ def select_profile(
     base = hardware_preset(resolved, hw, clamp_to_host=True)
     if include_session_defaults:
         base.update(
-            save_seconds=600,
+            save_seconds=90 if hw.backend == "tpu" else 600,
             evaluation_seconds=0,
             history_evaluation_games=0,
         )

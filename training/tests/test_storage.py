@@ -2,6 +2,7 @@
 
 import copy
 import gc
+import io
 import json
 import os
 import tempfile
@@ -18,7 +19,7 @@ from training.haojie.runtime.config import Config
 from training.haojie.model import Network
 from training.haojie.native import ACTION_FEATURES, RELATION_WIDTH
 from training.haojie.transfer import export_run
-from training.haojie.runtime.storage import GameBuffer, Replay, Weights, atomic_json
+from training.haojie.runtime.storage import CheckpointPickle, GameBuffer, Replay, Weights, atomic_json
 from training.haojie.runtime.trainer import Trainer
 from training.tests.helpers import empty_bundle, equal_tree, tiny_config, tiny_snapshot, tiny_trainer_config
 
@@ -37,6 +38,23 @@ def sample(writer, step=1, winner=None):
 
 
 class StorageTests(unittest.TestCase):
+    def test_checkpoint_builtin_fast_path_preserves_torch_storage_and_types(self):
+        shared = torch.arange(18, dtype=torch.float32)
+        plain = {0: [dict(step=2**99, name="测试", flags=(True, None, 1.25, b"data"))]}
+        payload = dict(workers=plain, model=shared, view=shared[2:6])
+        stream = io.BytesIO()
+        torch.save(payload, stream, pickle_module=CheckpointPickle)
+        stream.seek(0)
+        loaded = torch.load(stream, weights_only=True, map_location="cpu")
+        equal_tree(loaded, payload, exact=True)
+        loaded["view"][0] = 99
+        self.assertEqual(loaded["model"][2].item(), 99)
+        stream = io.BytesIO()
+        array = np.array([1.0, 2.0], np.float32)
+        torch.save(array, stream, pickle_module=CheckpointPickle)
+        stream.seek(0)
+        equal_tree(torch.load(stream, weights_only=False), array, exact=True)
+
     def test_terminal_masks_follow_trim_and_keep_draw_order(self):
         writer = GameBuffer(dict(id=9))
         replay = Replay()
@@ -934,10 +952,14 @@ class StorageTests(unittest.TestCase):
 
             archive = Path(tmp) / "transfer.zip"
             (Path(tmp) / "status.json").write_text('{"updates":999}', encoding="utf-8")
+            (Path(tmp) / "learning.jsonl").write_bytes(b'{"a":1}\n{"a":')
+            (Path(tmp) / "value-monitor.jsonl").write_bytes(b'{"b":2}\n')
             info = export_run(tmp, archive)
             self.assertEqual(info["format"], b["format"])
             with zipfile.ZipFile(archive) as z:
                 self.assertIn("run/checkpoint.pt", z.namelist())
+                self.assertEqual(z.read("run/learning.jsonl"), b'{"a":1}\n')
+                self.assertEqual(z.read("run/value-monitor.jsonl"), b'{"b":2}\n')
                 status = json.loads(z.read("run/status.json"))
                 self.assertEqual(status["updates"], b["stats"]["updates"])
                 self.assertEqual(status["config"], b["config"])
@@ -949,6 +971,8 @@ class StorageTests(unittest.TestCase):
                 )
                 self.assertNotIn("training/haojie/legacy_model.py", z.namelist())
                 self.assertIn("training/haojie/model.py", z.namelist())
+                self.assertIn("training/haojie/backends/jax_tpu/learner.py", z.namelist())
+                self.assertIn("training/requirements-tpu.txt", z.namelist())
                 self.assertIn("training/colab/modelscope.ipynb", z.namelist())
 
     def test_old_queued_roots_keep_saved_depth_when_resuming_with_new_budget(self):

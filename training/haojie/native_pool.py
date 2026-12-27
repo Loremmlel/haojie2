@@ -83,11 +83,12 @@ class Buffer(C.Structure):
 class PackedInputs:
     """每槽预分配一段连续内存。槽在 D2H 完成后交还，前一次 H2D 同样已完成。"""
 
-    def __init__(self, device, capacity=64, slots=2):
+    def __init__(self, device, capacity=64, slots=2, *, borrow_host=False):
         import torch
 
         self.device = device
         self.pinned = device.type != "cpu"
+        self.borrow_host = borrow_host and not self.pinned
         self.host = [
             torch.zeros(capacity * 65536, dtype=torch.uint8, pin_memory=self.pinned)
             for _ in range(slots)
@@ -133,24 +134,34 @@ class PackedInputs:
         rows, board = self._pack(batch, with_board=True, spatial=spatial)
         return self.expand(rows), board
 
-    def _pack(self, batch, *, with_board=False, spatial=True):
+    def _pack(self, batch, *, with_board=False, spatial=True, padded=None):
         b, d, slot = batch.count, batch.desc, batch.slot
         links = 1 << max(0, d.links - 1).bit_length() if d.links else 0
-        key = b, d.n, d.m, links, with_board
+        shape = padded or (b, d.n, d.m)
+        key = (*shape, links, with_board)
         pool = batch.owner()
         cached = self.views[slot].get(key)
         if cached is None:
             cached = self._allocate(slot, key)
-            if self.pinned:
+            if self.pinned or self.borrow_host:
                 if len(self.views[slot]) >= 512:
                     self.views[slot].pop(next(iter(self.views[slot])))
                 self.views[slot][key] = cached
         host, buffers, device, tensors, source, board = cached
-        pool.check(pool.lib.hc_pool_pack(pool.handle, slot, buffers, len(buffers)))
+        if padded is None:
+            pool.check(pool.lib.hc_pool_pack(pool.handle, slot, buffers, len(buffers)))
+        else:
+            # TPU 使用固定形状。原生层直接按目标跨度写入和清零，末尾的空局由主机补齐。
+            pool.check(pool.lib.hc_pool_pack_padded(pool.handle, slot, buffers, len(buffers), *shape[1:]))
+            if b < shape[0]:
+                for t in tensors[:8]:
+                    t[b:].zero_()
+                tensors[1][b:, 0] = True
         if source is not None:
             states, ids, mask, features = source
             features.fill(states, ids, mask, spatial=spatial)
-        device.copy_(host, non_blocking=self.pinned)
+        if device is not host:
+            device.copy_(host, non_blocking=self.pinned)
         rows = tensors[:8] + (tensors[8][:d.links], tensors[9][:d.links])
         return rows, board
 
@@ -199,6 +210,9 @@ class PackedInputs:
             if buf is None or buf.numel() < size:
                 buf = self.device_slots[slot] = torch.empty_like(self.host[slot], device=self.device)
             device = buf[:size]
+        elif self.borrow_host:
+            # 只供保证同一槽回填完才能再次拼批的执行器使用。
+            device = host
         else:
             device = torch.empty_like(host)
 
@@ -342,10 +356,14 @@ class NativePool:
             "wake": ([C.c_void_p], None),
             "close": ([C.c_void_p], None),
         }
+        values = asdict(config) if not isinstance(config, dict) else dict(config)
+        if values.get("device") == "tpu":
+            if not hasattr(self.lib, "hc_pool_pack_padded"):
+                raise RuntimeError("当前原生库缺少 TPU 定长拼批接口，请重建 Rust 原生库")
+            signatures["pack_padded"] = (signatures["pack"][0] + [C.c_size_t, C.c_size_t], C.c_int32)
         for name, (args, result) in signatures.items():
             function = getattr(self.lib, "hc_pool_" + name)
             function.argtypes, function.restype = args, result
-        values = asdict(config) if not isinstance(config, dict) else dict(config)
         values.update(audit=audit, record_window=record_window, wave_slots=wave_slots)
         data = json.dumps(values, separators=(",", ":")).encode()
         self.handle = self.lib.hc_pool_new(data, len(data))

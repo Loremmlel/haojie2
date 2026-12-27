@@ -167,6 +167,14 @@ class Executor(Compute):
         self.prune_models()
 
     @torch.inference_mode()
+    def bootstrap(self, state):
+        from ..model import collate_states
+
+        model = self.inference_model(self.published)
+        _, logits, _ = model.encode(*collate_states([state], self.device))
+        return logits.softmax(-1)[0].tolist()
+
+    @torch.inference_mode()
     def publish(self, version):
         self.published = version
         slot = self._slot()
@@ -390,14 +398,7 @@ class Local(DeviceQueue):
                     group["lr"] = executor.scheduled_lr()
                 result = None
             elif op == "bootstrap":
-                from ..model import collate_states
-
-                with torch.inference_mode():
-                    model = executor.inference_model(executor.published)
-                    _, logits, _ = model.encode(
-                        *collate_states([payload["state"]], executor.device)
-                    )
-                    result = logits.softmax(-1)[0].tolist()
+                result = executor.bootstrap(payload["state"])
             elif op == "publish":
                 executor.publish(payload["version"])
                 result = None
@@ -487,8 +488,10 @@ class Local(DeviceQueue):
 class TorchExecution:
     """PyTorch 独占设备，统一服务 CUDA、ROCm、XPU 和 CPU 的推理波与学习控制。"""
 
+    executor_type = Executor
+
     def __init__(self, directory, config, initial):
-        self.executor = Executor(directory, config, initial)
+        self.executor = self.executor_type(directory, config, initial)
         self.trace = None
 
     def describe(self):

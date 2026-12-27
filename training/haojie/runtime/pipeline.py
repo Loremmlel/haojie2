@@ -581,6 +581,10 @@ class Coordinator:
 
 
 def run(trainer, *, backend_factory=None):
+    if backend_factory is None and trainer.config.device == "tpu":
+        from ..backends.jax_tpu import JaxExecution
+
+        backend_factory = JaxExecution
     if backend_factory is None:
         from .gpu import TorchExecution
 
@@ -588,7 +592,8 @@ def run(trainer, *, backend_factory=None):
     # 诊断只描述本次启动；恢复模型时不沿用上次运行的分段计数。
     for key in ("profile_gpu", "profile_native", "profile_coordinator", "model_cache", "device_load",
                 "inference_mix", "paired_requests", "cuda_graphs", "backend", "torch_version",
-                "hip_version", "bf16_mode", "xpu_allocated_bytes", "graph_mode", "graph_probe", "graph_fallback"):
+                "hip_version", "bf16_mode", "xpu_allocated_bytes", "graph_mode", "graph_probe", "graph_fallback",
+                "jax_version", "tpu_kind"):
         trainer.stats.pop(key, None)
     started = time.perf_counter()
     initial = trainer.initial
@@ -605,7 +610,7 @@ def run(trainer, *, backend_factory=None):
     )
     progress = getattr(trainer.memory_guard, "progress", None)
     if progress is not None:
-        progress.cuda = trainer.config.device != "cpu"
+        progress.cuda = trainer.config.device in ("cuda", "xpu")
         progress.commands = trainer.stats["commands"]
         progress.updates = trainer.stats["updates"]
         progress.phase = LOADING
@@ -641,9 +646,12 @@ def run(trainer, *, backend_factory=None):
             pool.close()
         backend.close(trainer.stats)
         raise
-    previous = signal.signal(
-        signal.SIGINT, lambda *_: setattr(trainer, "stop_requested", True)
-    )
+    # Spot 关机时尽力执行同样的存档流程，强制回收仍以最后一代已发布备份为准。
+    signals = (signal.SIGINT, signal.SIGTERM) if os.name == "posix" else (signal.SIGINT,)
+    previous = {
+        sig: signal.signal(sig, lambda *_: setattr(trainer, "stop_requested", True))
+        for sig in signals
+    }
     coordinator.gpu_thread_id = threading.get_native_id()
     trainer.remote = coordinator.local
     thread = threading.Thread(target=coordinator.run, name="haojie-io")
@@ -669,5 +677,6 @@ def run(trainer, *, backend_factory=None):
         thread.join()
         pool.close()
         del trainer.remote
-        signal.signal(signal.SIGINT, previous)
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
         backend.close(trainer.stats)

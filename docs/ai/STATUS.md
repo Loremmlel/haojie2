@@ -1,12 +1,14 @@
 # AI 与训练状态
 
-普通局自对弈使用 **v9.11 训练、v9.6 搜索**，网络为 `entity-wdl-v9.3`，检查点为 `haojie-selfplay-training-v9`。手工 AI 只用于对弈评测。当前页面说明代码和默认配置，具体训练进度以本机控制台和保存点为准。
+普通局自对弈使用 **v9.11 训练、v9.6 搜索**。通用网络为 `entity-wdl-v9.3`，28m 预设为 `entity-wdl-v9.4`，共用 `haojie-selfplay-training-v9` 检查点。手工 AI 只用于对弈评测。当前页面说明代码和默认配置，具体训练进度以本机控制台和保存点为准。
 
 ## 继续已有训练
 
 本分支使用 Python 3.12、PyTorch 2.12 及以上。CUDA 和 ROCm 在 PyTorch 2.12～2.14 上使用独立图工作区，2.15 起使用默认图路径。ROCm 启动时在子进程[验证 HIP Graph](TRAINING-RUNTIME.md#状态图)，通过后开启图推理，失败回退 Eager。保持 `TORCH_CUBLAS_WORKSPACE_CACHE` 未设置。多显卡入口默认使用 27,242,770 参数的 `28m` 预设，见[魔搭 A10 和 MI300X](../../training/README.md#魔搭-a10-和-mi300x)。下文的 256 宽与 64 局对应通用入口。
 
 [Intel XPU](../../training/README.md#intel-xpu) 使用 BF16 Eager。训练台启动传 `--backend xpu`，单次训练和评测传 `--device xpu`。设备兼容模式通过 BF16 实算后可显式使用，控制台会标出兼容模式。
+
+[单芯片 TPU](../../training/README.md#单芯片-tpu-与-cloud-storage) 使用 JAX/XLA。训练台和多设备启动器传 `--backend tpu`，训练及评测传 `--device tpu`。与 PyTorch 共用 v9 检查点，换设备时显式选择目标设备。Spot 用 `--backup-root gs://桶名/前缀` 按运行目录名备份，在新机器的空工作目录加 `--resume` 恢复。
 
 1. 保存停止后退出旧控制服务。升级时同步更新 Python 和 Rust 代码，并按[安装说明](../../training/README.md#安装)重建原生库。重启训练台并确认顶部为 v9.11。刷新浏览器仍会连到旧进程。
 2. 日常续训在训练台确认版本，选择原目录继续。命令行使用 [`--resume`](../../training/README.md#运行与恢复)。`--init-weights` 用于只继承权重的新训练。

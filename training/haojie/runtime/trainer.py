@@ -34,8 +34,9 @@ ENDGAME_CAPACITY = 128
 
 
 class Trainer:
-    def __init__(self, directory, config: Config | dict, resume=False, *, initial_weights=None):
+    def __init__(self, directory, config: Config | dict, resume=False, *, initial_weights=None, checkpoint_ready=None):
         self.directory = Path(directory).resolve()
+        self.checkpoint_ready = checkpoint_ready
         path = self.directory / "checkpoint.pt"
         if resume:
             saved = torch.load(path, map_location="cpu", weights_only=False)
@@ -154,6 +155,8 @@ class Trainer:
             consistency_weight=config.consistency_weight,
         )
         self.stats["replay_sources"] = self.replay.contributions
+        if resume and self.checkpoint_ready:
+            self.checkpoint_ready(saved)
 
     @property
     def simulations(self):
@@ -447,6 +450,8 @@ class Trainer:
         path = self.directory / "checkpoint.pt"
         torch.save(payload, path.with_suffix(".tmp"), pickle_module=CheckpointPickle)
         replace_saved_file(path.with_suffix(".tmp"), path)
+        if self.checkpoint_ready:
+            self.checkpoint_ready(payload)
         return time.perf_counter() - started
 
     def run(self, *, backend_factory=None):

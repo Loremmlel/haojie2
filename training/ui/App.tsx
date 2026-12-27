@@ -444,12 +444,18 @@ export default function App() {
     const start = (recent?.t ?? 0) - range;
     return points.filter((p) => p.t >= start);
   }, [points, recent, range]);
+  const tpu = draft.device === 'tpu';
+  const hardware = schema?.hardware;
+  const hardwareName = hardware?.gpu_name
+    ? hardware.gpu_name.replace(/^NVIDIA\s+/i, '') +
+      (hardware.vram_gib ? ` ${hardware.vram_gib}G` : '')
+    : '';
   const resourceSeries = useMemo(
     () => [
-      ...utilization,
+      ...utilization.filter(({ key }) => !tpu || key !== 'gpu'),
       ...memoryActivity.filter(({ key }) => activePoints.some((p) => typeof p[key] === 'number')),
     ],
-    [activePoints],
+    [activePoints, tpu],
   );
   const stat = state?.stats || {};
   const xpu = draft.device === 'xpu';
@@ -575,12 +581,11 @@ export default function App() {
             {!creating && stat.parameters
               ? `${(stat.parameters / 1e6).toFixed(2)}M`
               : `${draft.width}×${draft.layers}×${draft.heads}`}{' '}
-            · {xpu && 'XPU · '}BF16{compatibleBf16 && ' 兼容执行'}
+            · {tpu ? 'JAX TPU · ' : xpu && 'XPU · '}BF16
+            {compatibleBf16 && ' 兼容执行'}
           </span>
           <small>
-            {schema?.hardware?.gpu_name
-              ? `${schema.hardware.gpu_name.replace(/^NVIDIA\s+/i, '')} ${schema.hardware.vram_gib}G · `
-              : ''}
+            {hardwareName && `${hardwareName} · `}
             {state?.cpu_count || '—'} 核 / {state?.memory_gib || '—'} GiB
           </small>
         </div>
@@ -679,14 +684,22 @@ export default function App() {
           }
         />
         <Metric
-          label={processMemory ? 'GPU / 进程张量' : 'GPU / 显存'}
-          value={recent?.gpu != null ? `${number(recent.gpu as number, 0)}%` : '—'}
+          label={tpu ? 'TPU 更新速度' : processMemory ? 'GPU / 进程张量' : 'GPU / 显存'}
+          value={
+            tpu
+              ? number(recent?.ups as number, 2)
+              : recent?.gpu != null
+                ? `${number(recent.gpu as number, 0)}%`
+                : '—'
+          }
           unit={
-            processMemory
-              ? `${number(stat.xpu_allocated_bytes / 1024 ** 3, 2)} GiB`
-              : recent?.vram != null
-                ? `${number(recent.vram as number, 2)} GiB`
-                : ''
+            tpu
+              ? '次 / 秒'
+              : processMemory
+                ? `${number(stat.xpu_allocated_bytes / 1024 ** 3, 2)} GiB`
+                : recent?.vram != null
+                  ? `${number(recent.vram as number, 2)} GiB`
+                  : ''
           }
           hint={
             `CPU ${number(recent?.cpu as number, 0)}% · RAM ${number(recent?.ram as number, 2)} GiB` +
@@ -790,22 +803,28 @@ export default function App() {
             />
             <Chart
               title="计算资源"
-              subtitle="CPU / 整卡 GPU"
+              subtitle={tpu ? '训练 CPU' : 'CPU / 整卡 GPU'}
               unit="%"
               ceiling={100}
               series={resourceSeries}
               {...chartProps('utilization')}
             />
             <Chart
-              title="内存与显存"
+              title={tpu ? '内存与回放' : '内存与显存'}
               subtitle={
                 commitFree != null
                   ? `系统可提交余量 ${number(commitFree, 2)} GiB`
-                  : 'RAM / 显存 / 回放'
+                  : tpu
+                    ? 'RAM / 回放'
+                    : 'RAM / 显存 / 回放'
               }
               unit="GiB"
               series={
-                recent?.private != null || stat.memory?.private != null ? memoryWithCommit : memory
+                tpu
+                  ? memory.filter(({ key }) => key !== 'vram')
+                  : recent?.private != null || stat.memory?.private != null
+                    ? memoryWithCommit
+                    : memory
               }
               {...chartProps('memory')}
             />
@@ -931,8 +950,8 @@ export default function App() {
               <div className="preset-head">
                 <strong>硬件预设</strong>
                 <span>
-                  {schema.hardware?.gpu_name
-                    ? `${schema.hardware.gpu_name.replace(/^NVIDIA\s+/i, '')} · ${schema.hardware.vram_gib}G · ${schema.hardware.vcpus}核`
+                  {hardwareName
+                    ? `${hardwareName} · ${hardware?.vcpus}核`
                     : `${schema.hardware?.vcpus ?? state?.cpu_count ?? '—'} 核 · 未检出 BF16 GPU`}
                 </span>
               </div>
@@ -1053,6 +1072,7 @@ export default function App() {
                       : 'GPU（CUDA / ROCm 自动）'}
                   </option>
                   <option value="xpu">Intel GPU（XPU）</option>
+                  <option value="tpu">Google TPU（JAX 单芯片）</option>
                   <option value="cpu">CPU</option>
                 </select>
               </label>

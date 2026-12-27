@@ -131,6 +131,10 @@ def _check_product(device):
 
 
 def check_device(name="cuda"):
+    if name == "tpu":
+        from .jax_tpu import check_device as check_tpu
+
+        return check_tpu()
     device = device_for_bf16(name)
     if device.type == "cuda":
         _check_product(device)

@@ -632,6 +632,67 @@ class WebTests(unittest.TestCase):
                 thread.join()
                 control.close()
 
+    def test_web_cli_forwards_cloud_settings_and_initial_device(self):
+        from training.haojie.__main__ import main
+
+        for backend, device in (("tpu", "tpu"), ("rocm", "cuda"), ("xpu", "xpu")):
+            with (
+                self.subTest(backend=backend),
+                patch.dict(os.environ),
+                patch("sys.argv", ["haojie", "web", "--backend", backend, "--backup-root", "gs://test/runs"]),
+                patch("training.haojie.web.server.serve") as serve,
+            ):
+                main()
+                self.assertEqual(serve.call_args.kwargs["default_overrides"]["device"], device)
+                self.assertEqual(serve.call_args.kwargs["backup_root"], "gs://test/runs")
+
+    def test_cloud_tpu_resume_passes_original_uri_to_single_writer(self):
+        from training.haojie.runtime.presets import HardwareInfo
+
+        uri = "gs://test-private/runs"
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.dict(os.environ, HAOJIE_BACKEND="tpu"),
+            patch.object(Controller, "_sample_loop"),
+            patch("training.haojie.web.controller.restore_root") as restore,
+        ):
+            hw = HardwareInfo("Cloud TPU", 0, True, 24, 47, "tpu")
+            control = Controller(tmp, backup_root=uri, hardware_detector=lambda: hw)
+            try:
+                restore.assert_called_once_with(uri, Path(tmp).resolve())
+                path = control.directory("cross-device")
+                path.mkdir()
+                (path / "checkpoint.pt").write_bytes(b"model")
+                cfg = dict(defaults(), device="cuda", learning_rate=0.00015)
+                with patch.dict(os.environ, HAOJIE_BACKEND="rocm"):
+                    cross = dict(cfg, device="tpu")
+                    (path / "status.json").write_text(json.dumps({"config": cross}), encoding="utf8")
+                    control.control("select", name=path.name, revision=control.revision, session=control.session)
+                    self.assertEqual(control.config["device"], "cuda")
+                with (
+                    patch.dict(os.environ, HAOJIE_BACKEND="auto"),
+                    patch.object(control, "auto_adapt_hardware", True),
+                    patch.object(control, "_hardware_detector",
+                                 return_value=HardwareInfo("L4", 24, True, 8, 32, "cuda")),
+                ):
+                    control.control("select", name=path.name, revision=control.revision, session=control.session)
+                    self.assertEqual(control.config["device"], "cuda")
+                (path / "status.json").write_text(json.dumps({"config": cfg}), encoding="utf8")
+                control.control("select", name=path.name, revision=control.revision, session=control.session)
+                with patch("subprocess.Popen") as launch, patch.object(Controller, "_read"):
+                    control.control("resume", hardware_preset="auto",
+                                    revision=control.revision, session=control.session)
+                    control.reader.join()
+                cmd = launch.call_args.args[0]
+                self.assertIn("--resume", cmd)
+                self.assertEqual(cmd[cmd.index("--device") + 1], "tpu")
+                self.assertEqual(cmd[cmd.index("--backup-root") + 1], uri)
+                self.assertEqual(control.config["learning_rate"], cfg["learning_rate"])
+                self.assertIsNone(control._mirror)
+            finally:
+                control.process = None
+                control.close()
+
     def test_schema_presets_and_dynamic_hardware_switch_on_resume(self):
         from training.haojie.runtime.presets import HardwareInfo, PROFILE_NAMES
 
@@ -713,7 +774,7 @@ class WebTests(unittest.TestCase):
         captured = {}
 
         class FakeTrainer:
-            def __init__(self, directory, overrides, resume, initial_weights=None):
+            def __init__(self, directory, overrides, resume, initial_weights=None, checkpoint_ready=None):
                 captured["directory"] = directory
                 captured["overrides"] = dict(overrides)
                 captured["resume"] = resume

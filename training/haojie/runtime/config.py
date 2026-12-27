@@ -5,7 +5,13 @@ import os
 from dataclasses import dataclass, fields
 from pathlib import Path
 
-DEVICES = ("cuda", "xpu", "cpu")
+DEVICES = ("cuda", "xpu", "tpu", "cpu")
+
+
+def requested_device():
+    """显式选择的执行后端决定续训设备，auto 留给保存点和界面选择。"""
+    backend = os.environ.get("HAOJIE_BACKEND", "auto").lower()
+    return {"cuda": "cuda", "rocm": "cuda", "xpu": "xpu", "tpu": "tpu"}.get(backend)
 
 
 def cpu_limit():
@@ -264,4 +270,4 @@ class Config:
         ):
             raise ValueError("混合比例和自举权重须在 0 到 1 内，历史评测局数须为偶数")
         if self.device not in DEVICES:
-            raise ValueError("设备仅支持 cuda、xpu 或 cpu")
+            raise ValueError("设备仅支持 cuda、xpu、tpu 或 cpu")

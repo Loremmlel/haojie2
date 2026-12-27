@@ -324,7 +324,7 @@ def validate(values, previous=None, *, resume=False):
         if field["integer"]:
             config[field["key"]] = int(value)
     if config["device"] not in DEVICES:
-        raise ValueError("设备仅支持 cuda、xpu 或 cpu")
+        raise ValueError("设备仅支持 cuda、xpu、tpu 或 cpu")
     if previous and not resume and config["device"] != previous.get("device", base["device"]):
         raise ValueError("请先保存停止，再选择续训设备")
     if previous and any(config[k] != previous.get(k, base[k]) for k in INITIAL):

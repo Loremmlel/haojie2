@@ -1,5 +1,7 @@
 # 本地训练控制台
 
+单芯片 TPU 可用 `python -B -m training.haojie web --backend tpu --colab-preset auto --root /mnt/haojie/runs --backup-root gs://my-private-bucket/runs`。将示例桶名换为自己的私有桶。服务启动时按运行名恢复云端保存点，已有本地存档保留。选择原 GPU 运行后可在 JAX TPU 上继续。设备进程独占 TPU，父进程仅检查设备节点。Spot 回收后在新 VM 上用相同桶和空工作根目录启动，参见[安装与恢复](../../training/README.md#单芯片-tpu-与-cloud-storage)。
+
 控制台管理本机 v9.11 自对弈训练，顶部显示服务版本，评测显示实际搜索版本、深度和叶估值温度。新建时指定宽度、层数、头数、设备和种子，恢复时沿用架构。运行指标区分标准开局与自产分叉的自然终局、未知截断和实际深搜、局部和快速命令数。回放贡献按真终局、截断、在途和人工课程分别记录去重局数、不同位置数、抽样次数与累计价值权重。
 
 配置草稿绑定服务会话和训练目录，只保存改动字段及其编辑时的基准值。其他页面修改不同字段后，未编辑的值随服务端刷新。同字段冲突时重新编辑或撤销。控制操作按采样游标返回新增趋势，评测状态由轮询独立加载。
@@ -58,11 +60,11 @@
 
 「计算资源」按所选时段内实际存在的读数增加曲线。没有传感器时不生成读数，实测零值保留。三类指标的分母不同。
 
-| 训练台与日志 | 测量口径 |
-| --- | --- |
-| 显存忙碌 `vram_busy` | [AMDGPU](https://docs.kernel.org/gpu/amdgpu/thermal.html#busy-percent) 的 `mem_busy_percent` 或 ROCm SMI 的读写活动率。[NVIDIA](https://docs.nvidia.com/deploy/nvidia-smi/index.html#utilization) 的 `utilization.memory` 为采样期内设备显存有读写的时间比例。两者均不能当作峰值带宽占比。 |
-| 带宽占用 `vram_bandwidth` | [PyTorch XPU](https://docs.pytorch.org/docs/2.14/generated/torch.xpu.memory_usage.html) 按字节计数差、采样时长和驱动报告的峰值带宽计算。部分核显没有该计数器。 |
-| 显存 `vram` | 设备已使用容量，以 GiB 计。进程张量、系统剩余可提交内存另行标注。 |
+| 训练台与日志              | 测量口径                                                                                                                                                                                                                                                                                   |
+| ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| 显存忙碌 `vram_busy`      | [AMDGPU](https://docs.kernel.org/gpu/amdgpu/thermal.html#busy-percent) 的 `mem_busy_percent` 或 ROCm SMI 的读写活动率。[NVIDIA](https://docs.nvidia.com/deploy/nvidia-smi/index.html#utilization) 的 `utilization.memory` 为采样期内设备显存有读写的时间比例。两者均不能当作峰值带宽占比。 |
+| 带宽占用 `vram_bandwidth` | [PyTorch XPU](https://docs.pytorch.org/docs/2.14/generated/torch.xpu.memory_usage.html) 按字节计数差、采样时长和驱动报告的峰值带宽计算。部分核显没有该计数器。                                                                                                                             |
+| 显存 `vram`               | 设备已使用容量，以 GiB 计。进程张量、系统剩余可提交内存另行标注。                                                                                                                                                                                                                          |
 
 流水线基准的 `utilization.json` 分别使用 `memory_active_percent` 和 `memory_bandwidth_percent`。配合时间线中的内核、拷贝和主机提交耗时判断瓶颈。单凭功率、整卡利用率或显存占用率，无法确定矩阵单元是否饱和。
 

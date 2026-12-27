@@ -16,9 +16,10 @@ import psutil
 from .settings import defaults, validate
 from . import recovery
 from ..runtime.backup import DriveBackupMirror
+from ..runtime.gcs import is_gcs, restore_root
 from ..runtime.evaluation import read_evaluation
 from ..backends import cuda, rocm, xpu
-from ..runtime.config import HOT_FIELDS, cpu_limit, resume_settings
+from ..runtime.config import HOT_FIELDS, cpu_limit, requested_device, resume_settings
 from ..runtime.memory_guard import host_memory_bytes, sample
 from ..runtime.profile_log import append_sample
 from ..runtime.presets import (
@@ -43,7 +44,7 @@ class Controller:
     ):
         self.root = Path(root).resolve()
         self.root.mkdir(parents=True, exist_ok=True)
-        self.backup_root = Path(backup_root).resolve() if backup_root else None
+        self.backup_root = backup_root if is_gcs(backup_root) else Path(backup_root).resolve() if backup_root else None
         self.backup_interval = max(5.0, float(backup_interval))
         self.auto_adapt_hardware = bool(auto_adapt_hardware)
         self._hardware_detector = hardware_detector or (
@@ -51,7 +52,9 @@ class Controller:
         )
         self._mirror = None
         self._mirror_name = None
-        if self.backup_root is not None:
+        if is_gcs(self.backup_root):
+            restore_root(self.backup_root, self.root)
+        elif self.backup_root is not None:
             DriveBackupMirror.restore_root(self.backup_root, self.root)
         self.base_defaults = (
             validate(default_overrides) if default_overrides else defaults()
@@ -110,7 +113,7 @@ class Controller:
         return mirror
 
     def _start_mirror(self, name):
-        if self.backup_root is None:
+        if self.backup_root is None or is_gcs(self.backup_root):
             return
         if self._mirror is not None and self._mirror_name == name:
             return
@@ -251,6 +254,13 @@ class Controller:
                 except FileNotFoundError:
                     raise ValueError("缺少 status.json，控制台无法读取配置。可通过命令行 --resume 恢复检查点。") from None
                 self.config = validate({}, resume_settings(status))
+                if device := requested_device():
+                    self.config["device"] = device
+                elif self.config["device"] == "tpu" and self.auto_adapt_hardware:
+                    # 由显卡笔记本接回 TPU 保存点时使用真正检测到的构建，用户仍可改选。
+                    hw = self._hardware_detector()
+                    if hw.bf16_supported and hw.backend in ("cuda", "rocm", "xpu"):
+                        self.config["device"] = "xpu" if hw.backend == "xpu" else "cuda"
                 self.name, self.stats = name, status
                 self.history.clear()
                 self.logs.clear()
@@ -330,6 +340,8 @@ class Controller:
             command.append("--clear-stop")
         if resume:
             command.append("--resume")
+        if is_gcs(self.backup_root):
+            command.extend(["--backup-root", self.backup_root, "--backup-interval", str(self.backup_interval)])
         for key, value in config.items():
             command.extend(["--" + key.replace("_", "-"), str(value)])
         env = {**os.environ, "PYTHONIOENCODING": "utf-8"}
@@ -391,8 +403,9 @@ class Controller:
                         "cuda": cuda.sample_gpu, "rocm": rocm.sample_gpu, "xpu": xpu.sample_gpu,
                     }.get(driver)
                     if driver:
+                        framework = f"JAX {data.get('jax_version')}" if driver == "tpu" else f"PyTorch {data.get('torch_version')}"
                         self.logs.append(
-                            f"计算后端 {driver} · PyTorch {data.get('torch_version')} · {data.get('graph_mode')}"
+                            f"计算后端 {driver} · {framework} · {data.get('graph_mode')}"
                             + (" · BF16 兼容执行" if data.get("bf16_mode") == "compatible" else "")
                         )
                     initial = dict(updates=data.get("updates", 0), completed=data.get("completed", 0))
@@ -442,6 +455,7 @@ class Controller:
                             for key, counter in (
                                 ("cps", "commands"),
                                 ("sps", "trained_samples"),
+                                ("ups", "updates"),
                             )
                         }
                     self.rate_base = (now, data)
@@ -628,7 +642,7 @@ class Controller:
                 record = dict(session=profile["session"], time=point["t"])
                 for key in (
                     "cpu", "gpu", "gpu_watts", "vram_busy", "vram_bandwidth",
-                    "ram", "vram", "cps", "sps", "mean_batch", "status_time", "commands", "updates",
+                    "ram", "vram", "cps", "sps", "ups", "mean_batch", "status_time", "commands", "updates",
                 ):
                     if point.get(key) is not None:
                         record[key] = point[key]

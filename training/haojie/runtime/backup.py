@@ -12,6 +12,15 @@ import threading
 from .profile_log import PROFILE_FILES
 
 
+def checkpoint_status(saved):
+    """备份与交接包展示同一保存点的数据，避免拿到更晚的运行中状态。"""
+    status = dict(saved["stats"], status="saved", config=saved["config"], published=saved["published"])
+    for key in ("training_version", "search_version", "default_save_seconds", "default_inference_model_limit"):
+        if key in saved:
+            status[key] = saved[key]
+    return status
+
+
 def atomic_copy(src: Path | bytes, dst: Path) -> None:
     dst.parent.mkdir(parents=True, exist_ok=True)
     tmp = dst.with_name(dst.name + ".incoming")

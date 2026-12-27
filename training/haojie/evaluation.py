@@ -39,7 +39,7 @@ def read_weights(path, *, frozen=False):
 
 
 def load(path, device):
-    return Network.from_weights(read_weights(path, frozen=True), device)
+    return Network.from_weights(read_weights(path, frozen=True), "cpu" if device == "tpu" else device)
 
 
 def average_recent_weights(directory, output, count=4):
@@ -202,13 +202,28 @@ def native_game(row, number, scripted=True):
 class FrozenNetworks(Inference):
     def __init__(self, config, models, shared=False):
         self.config = config
-        self.device = (
-            torch.device(config.device) if shared else device_for_bf16(config.device)
-        )
+        if config.device == "tpu":
+            self.device = torch.device("cpu")
+        else:
+            self.device = torch.device(config.device) if shared else device_for_bf16(config.device)
         self.profile = Profile()
         self.stats = Counter()
         self.models = [model.eval() for model in models]
         self.init_inference(self.models[0] if self.models else None)
+        if config.device == "tpu":
+            from .backends.jax_tpu import check_device
+
+            if not shared:
+                self.graphs.runtime.update(check_device())
+            else:
+                self.graphs.runtime.update(backend="tpu", graph_mode="jax-jit")
+
+    def infer(self, batch, *, asynchronous=False):
+        if self.config.device == "tpu":
+            from .backends.jax_tpu import infer_batch
+
+            return infer_batch(self, batch, asynchronous=asynchronous)
+        return super().infer(batch, asynchronous=asynchronous)
 
     def inference_model(self, version):
         return self.models[version]
@@ -219,7 +234,7 @@ class FrozenNetworks(Inference):
             batches=self.stats["inference_batches"],
             encodes=self.stats["inference_roots"] + self.stats["inference_values"],
             inference_seconds=self.stats["inference_seconds"],
-            graphs=self.graphs.exact.report() if self.graphs.enabled else None,
+            graphs=self.graphs.exact.report() if self.graphs.enabled and self.device.type == "cuda" else None,
         )
 
 
@@ -536,10 +551,10 @@ def evaluate_round(directory, shared=None, publish=None):
                 paths += [(v, directory / f"opponent-{v}.pt") for v in opponents]
             if shared is None:
                 torch.set_num_threads(1)
-                device = device_for_bf16(manifest["device"])
+                device = "tpu" if manifest["device"] == "tpu" else device_for_bf16(manifest["device"])
                 models = [load(path, device) for _, path in paths]
             else:
-                device = torch.device(manifest["device"])
+                device = "tpu" if manifest["device"] == "tpu" else torch.device(manifest["device"])
                 models = shared.local.call("round_models", paths=paths, rounds=shared)
 
             def progress_batch(progress):
@@ -581,7 +596,7 @@ def evaluate(args):
            simulations=args.simulations, max_commands=args.max_commands,
            value_temperature=args.value_temperature).validate()
     torch.set_num_threads(1)
-    device = device_for_bf16(args.device)
+    device = "tpu" if args.device == "tpu" else device_for_bf16(args.device)
     model = load(args.checkpoint, device)
     scripted = args.opponent in (*SCHEDULED_OPPONENTS, "extreme")
     other = None if scripted else load(args.opponent, device)

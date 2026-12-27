@@ -60,6 +60,7 @@ impl Schedule {
 
 struct Config {
     training_batches: bool,
+    tpu: bool,
     record_window: usize,
     wave_slots: usize,
     width: usize,
@@ -88,6 +89,7 @@ impl Config {
     fn read(v: &Value) -> Result<Self, String> {
         let result = Self {
             training_batches: v["training_batches"] == true,
+            tpu: v["device"] == "tpu",
             record_window: v["record_window"].as_u64().unwrap_or(1).clamp(1, 8) as usize,
             wave_slots: v["wave_slots"].as_u64().unwrap_or(2).clamp(2, 8) as usize,
             width: v["width"].as_u64().unwrap_or(256) as usize,
@@ -799,8 +801,9 @@ impl Pool {
             } else {
                 live
             };
-            let plan =
+            let mut plan =
                 batching::Plan::new(published, maximum, live, mode, self.config.training_batches);
+            plan.tpu = self.config.tpu;
             let (selected, batch_deadline) = queues.select(&plan, now, deadline);
             if flush || selected.is_some() || queues.wake_requests || now >= deadline {
                 if let Some((version, n)) = selected {
@@ -1086,6 +1089,33 @@ mod wave_tests {
         held.clear();
         q.take_group(&drain, 1, 1, &mut held);
         assert_eq!(q.frozen_reuse, None);
+    }
+
+    #[test]
+    fn tpu_separates_long_rows_without_binding_waiting_roots() {
+        let start = Instant::now();
+        let mut plan = batching::Plan::new(8, 64, 64, Take::Wait, true);
+        plan.tpu = true;
+        let mut q = Queues::default();
+        for (id, n, m) in [(0, 128, 256), (1, 129, 8), (2, 96, 257), (3, 116, 90)] {
+            let mut item = queued(id, -1, start + Duration::from_micros(id));
+            let bundle = Arc::get_mut(&mut item.request.bundle).unwrap();
+            bundle.relation_shape[0] = n;
+            bundle.owners = vec![0; m];
+            q.requests.entry(-1).or_default().push_back(item);
+        }
+        let mut held = vec![];
+        q.take_group(&plan, 8, 4, &mut held);
+        assert_eq!(held.iter().map(|r| r.id).collect::<Vec<_>>(), [0, 3]);
+        assert!(held.iter().all(|r| r.model == 8));
+        assert_eq!(q.requests[&-1][0].at, start + Duration::from_micros(1));
+        held.clear();
+        let mut next = batching::Plan::new(9, 64, 64, Take::Wait, true);
+        next.tpu = true;
+        q.take_group(&next, 9, 2, &mut held);
+        assert_eq!(held.iter().map(|r| r.id).collect::<Vec<_>>(), [1, 2]);
+        assert!(held.iter().all(|r| r.model == 9));
+        assert!(q.requests.is_empty());
     }
 
     #[test]

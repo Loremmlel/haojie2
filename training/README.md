@@ -108,6 +108,35 @@ XPU 推理打包时用已量化的公开实体行计算存活、手牌掩码和�
 
 驱动未报告原生支持时标为 `bf16_mode=compatible`，不自动套用硬件预设。BF16 不可用时直接报错。可用 `training/.venv/Scripts/python.exe -B -m pip install pyzes` 开启驱动提供的利用率、瓦数和显存读数。缺测显示空值，核显无独立显存读数时另标进程张量占用。Windows 内存保护同时检查进程私有内存和全系统剩余可提交内存，核显张量占用不能代替这两项。
 
+### 单芯片 TPU 与 Cloud Storage
+
+在 Linux 单芯片 Cloud TPU 上用 Python 3.12，先安装 CPU 版 PyTorch 读取共享检查点和准备主机批次，网络及 AdamW 由 JAX 执行。实测环境为 v5e、PyTorch 2.15 和 JAX 0.12.2。在仓库根目录执行以下命令。
+
+```bash
+python3.12 -m venv training/.venv
+source training/.venv/bin/activate
+python -m pip install 'torch==2.15.0' --index-url https://download.pytorch.org/whl/cpu
+python -m pip install -r training/requirements-tpu.txt
+cargo build --locked --release --lib --manifest-path native/engine/Cargo.toml --target-dir artifacts/native-target
+export JAX_PLATFORMS=tpu TORCH_DEVICE_BACKEND_AUTOLOAD=0
+```
+
+首次从 ZIP 迁入时，将含 `checkpoint.pt` 和 `models/` 的目录解到 `/mnt/haojie/runs/haojie-28m-colab/`。交接包内该目录名为 `run/`。如果云端已经有同名备份，直接用空目录恢复。以下示例保留存档内的搜索、网络、学习批量与并发局数，按单芯片 v5e 的长局实测调整推理。将 `my-private-bucket` 换成自己的私有桶名。
+
+```bash
+python -B -u -m training.haojie run \
+  --directory /mnt/haojie/runs/haojie-28m-colab --resume --device tpu \
+  --inference-batch 48 --wave-slots 2 \
+  --backup-root gs://my-private-bucket/runs --backup-interval 10 --save-seconds 90
+```
+
+- 新机器使用相同的目录名、桶与前缀，工作目录留空，重跑同一条命令。已有本地保存点会核对云端代号，发现不同来源或其他写者已前进时停止，保留两边的数据。换回 GPU 用相应的 PyTorch 环境和 `--device cuda`（含 ROCm）或 `--device xpu`，可加 `--hardware-preset auto` 调整并发。启用云备份的 GPU 环境需要 `python -m pip install 'google-cloud-storage>=3,<4' 'backports.zstd>=1,<2; python_version < "3.14"'`。单纯读取解包后的本地 v9 保存点仍只需原有依赖。
+- 新建运行选新目录并省去 `--resume`。多设备启动器 `python -m training.colab.launch --backend tpu` 可用 `--profile tpu-v5e`，续训时传 `--keep-saved-hardware` 保留已有并发。训练台用 `--backend tpu` 并传同样的 `--backup-root`，独立评测传 `--device tpu`。一个进程独占一颗 TPU，训练中使用内置评测。
+- 使用 [应用默认凭据](https://docs.cloud.google.com/docs/authentication/application-default-credentials)。VM 可绑定服务账号，授予备份前缀的对象读、创建、更新和删除权限，训练台枚举运行还需要列出对象。只加载自己信任的桶和存档，检查点会反序列化 Python 对象。避免把凭据放入代码、ZIP 或命令参数。
+- 本地按 `--save-seconds` 保存，文件替换成功立即通知后台上传。`--backup-interval` 控制兜底检查和失败重试间隔。按版本增量上传历史模型，压缩检查点、日志和评测记录，最后用[代号前置条件](https://docs.cloud.google.com/storage/docs/request-preconditions)更新 `运行名/latest.json`。保留最近两个快照，正常停止等待最后一次上传。Spot 强制回收后从最后成功发布的一代继续，进程内回放按原有机制重建。存储桶自身的软删除、版本和保留策略也会影响费用。
+- 云端快照内的检查点优先用 Zstandard 压缩，旧版普通 ZIP 同样能恢复。自动恢复会解包并合并独立备份的历史权重。需要单个可携带文件时，在恢复好的目录上执行 `python -B -m training.haojie export-run --directory /mnt/haojie/runs/haojie-28m-colab --output handoff.zip`，检查点在 `run/checkpoint.pt`，源码在包内同级目录。
+- 单芯片 TPU 使用云备份且未指定 `JAX_COMPILATION_CACHE_DIR` 时，复用训练目录下的 `.jax-cache/`。启动时从云端 `jax-cache/` 补齐缺失的 JIT 缓存文件，保存点发布成功后再上传新编译的文件。需要列出对象的权限。缓存读取失败时可重新编译，显式指定缓存路径时由用户管理。只允许可信写者修改它，[编译缓存](https://docs.jax.dev/en/latest/persistent_compilation_cache.html)包含可执行代码。
+
 ## 运行与恢复
 
 升级时先保存停止，退出旧控制台服务，按上文更新依赖并重建原生库，再启动新版服务并核对顶部版本。冻结小批调度在原生库内生效，沿用 v9.6 搜索版本。命令行和控制台启动的训练进程会独占运行目录。控制台手动继续时在取得锁后移除 `STOP`。进程退出自动释放锁，保留的 `.training.lock` 文件无需手动清理。以下命令在仓库根目录运行，新建用空目录，续训使用原目录。

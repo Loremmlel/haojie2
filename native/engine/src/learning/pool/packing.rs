@@ -228,10 +228,39 @@ pub unsafe extern "C" fn hc_pool_pack(
     buffers: *mut Buffer,
     len: usize,
 ) -> i32 {
+    unsafe { hc_pool_pack_padded(pool, slot, buffers, len, 0, 0) }
+}
+
+/// # Safety
+/// 与 hc_pool_pack 相同。可指定设备的实体和记录跨度，直接按目标步长写入有效行。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hc_pool_pack_padded(
+    pool: *const Pool,
+    slot: usize,
+    buffers: *mut Buffer,
+    len: usize,
+    n: usize,
+    m: usize,
+) -> i32 {
     checked(unsafe { pool_ref(pool) }, 0, |pool| {
         let requests = pool.request_batch(slot)?.lock().unwrap();
         let batch = Batch::describe(&requests)?;
-        let (n, m) = (batch.n, batch.m);
+        let (n, m) = if n == 0 && m == 0 {
+            (batch.n, batch.m)
+        } else {
+            if n < batch.n || m < batch.m {
+                return Err("拼批跨度小于实际输入".into());
+            }
+            (n, m)
+        };
+        if n.max(m).checked_mul(128).is_none()
+            || n.checked_mul(n)
+                .and_then(|pairs| pairs.checked_mul(GEOMETRY))
+                .and_then(|stride| stride.checked_mul(requests.len()))
+                .is_none()
+        {
+            return Err("拼批跨度溢出".into());
+        }
         if len != 10 {
             return Err("拼批缓冲段数错误".into());
         }

@@ -112,6 +112,7 @@ pub(super) struct Plan {
     mode: Take,
     training: bool,
     high_batch: bool,
+    pub(super) tpu: bool,
 }
 
 impl Plan {
@@ -136,6 +137,7 @@ impl Plan {
             mode,
             training: training && mode != Take::Drain,
             high_batch,
+            tpu: false,
         }
     }
 }
@@ -274,19 +276,22 @@ impl Queues {
                 self.requests.swap_remove(&key);
             }
         }
-        // 先剥离超出 CUDA Graph 尺寸上限的极少数离群盘面，防止单条超长局把整批正常局面拖入 Eager。
+        // GPU 按图上限拆分。TPU 单独处理超出常用编译形状的行，避免一条长局放大整批关系矩阵。
         // 始终保留队首所属一侧，确保离群请求到达队首时立即出队，不会饿死。
         if plan.training && held.len() >= 2 {
-            let in_graph = |r: &RequestEnvelope| {
-                packing::graphable(
-                    r.request.bundle.relation_shape[0],
-                    r.request.bundle.owners.len(),
-                )
+            let regular = |r: &RequestEnvelope| {
+                let bundle = &r.request.bundle;
+                let (n, m) = (bundle.relation_shape[0], bundle.owners.len());
+                if plan.tpu {
+                    n <= 128 && m <= 256
+                } else {
+                    packing::graphable(n, m)
+                }
             };
-            let n_in = held.iter().filter(|r| in_graph(r)).count();
+            let n_in = held.iter().filter(|r| regular(r)).count();
             if n_in > 0 && n_in < held.len() {
-                let first = in_graph(&held[0]);
-                let rest: Vec<_> = held.extract_if(.., |r| in_graph(r) != first).collect();
+                let first = regular(&held[0]);
+                let rest: Vec<_> = held.extract_if(.., |r| regular(r) != first).collect();
                 for row in rest.into_iter().rev() {
                     self.requests.entry(row.model).or_default().push_front(row);
                 }

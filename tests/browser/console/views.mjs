@@ -717,6 +717,32 @@ try {
   assert.equal(await page.getByRole('button', { name: /显存忙碌|带宽占用/ }).count(), 0);
   await page.getByRole('alert').filter({ hasText: '合成评测失败' }).waitFor();
   assert.match(await historical.innerText(), /历史对弈已关闭/);
+  // TPU 只上报模型更新速度，缺失的显存容量不能显示为硬件规格。
+  schema.hardware = { backend: 'tpu', gpu_name: 'Cloud TPU', vram_gib: 0, vcpus: 24 };
+  schema.defaults = { ...schema.defaults, device: 'tpu' };
+  state = {
+    ...state,
+    session: 'tpu-fixture',
+    config: schema.defaults,
+    state: 'running',
+    running: true,
+    run: 'TPU 样例',
+    sequence: history.length,
+    stats: { backend: 'tpu' },
+  };
+  for (const point of history) {
+    point.ups = 1.75;
+    delete point.gpu;
+    delete point.vram;
+    delete point.gpu_watts;
+    delete point.vram_busy;
+  }
+  await page.reload();
+  const tpuSpeed = page.locator('.metric').filter({ hasText: 'TPU 更新速度' });
+  await tpuSpeed.filter({ hasText: '1.75' }).waitFor();
+  const tpuHeader = await page.locator('.stage-track').innerText();
+  assert.match(tpuHeader, /JAX TPU · BF16/);
+  assert.doesNotMatch(tpuHeader, /Cloud TPU 0G/);
   console.log(
     '图表平滑、原始线、时间范围、键盘读数、桌面/手机布局、参数草稿和服务重启重连：通过（合成数据）。',
   );
