@@ -40,5 +40,8 @@ exec python -B -u -m training.haojie run --device tpu --hardware-preset auto \
     --save-seconds 90 --backup-interval 10
 TRAIN
 )
+# 异常退出后冷却一分钟，同一小时内含首次启动最多三次，正常停训不重启。
 exec systemd-run --unit=haojie-train --uid=haojie-train --gid=haojie-train \
+    --property=LimitMEMLOCK=infinity --property=Restart=on-failure --property=RestartSec=60s \
+    --property=StartLimitIntervalSec=1h --property=StartLimitBurst=3 \
     /bin/bash -c "$worker" -- "$@"
