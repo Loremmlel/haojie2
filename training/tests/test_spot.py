@@ -198,10 +198,44 @@ class SpotTests(unittest.TestCase):
         ):
             self.assertEqual(request("GET"), "not-found")
             self.assertEqual(request(path="/arm"), "not-found")
+            self.assertEqual(request(path="/status"), "would-create")
+            self.assertEqual(self.cloud.generation, 1)
             self.assertEqual(request(), "requested")
             self.assertEqual(request(), "creating")
             self.assertEqual(self.cloud.state["remaining"], 1)
             self.assertEqual(self.cloud.created[0][0], "us-south1-ai1b")
+
+    def test_only_replenish_the_original_after_a_platform_event(self):
+        c = self.cloud
+        c.state = {}
+        c.nodes.return_value = [
+            dict(
+                name=NODE,
+                state="READY",
+                acceleratorType="v6e-1",
+                schedulingConfig={"spot": True},
+                createTime="2026-12-27T12:50:11Z",
+            )
+        ]
+        c.preempted = Mock(return_value=False)
+        with (
+            patch("sys.argv", ["spot", "arm", "--after-preemption", "--starts", "1"]),
+            patch.object(spot, "Cloud", return_value=c),
+            patch.object(spot.Settings, "from_env", return_value=CFG),
+            patch("builtins.print"),
+        ):
+            spot.main()
+        self.assertEqual(c.state["original"], dict(zone="us-east1-d", since="2026-12-27T12:50:11Z"))
+        self.assertEqual(self.apply(), "occupied")
+        c.nodes.return_value = []
+        self.assertEqual(self.apply(), "awaiting-preemption")
+        self.assertFalse(c.created)
+        c.preempted.return_value = True
+        self.assertEqual(self.apply(), "requested")
+        c.get.return_value = dict(done=True)
+        self.assertEqual(self.apply(), "completed")
+        self.assertEqual(self.apply(), "limit")
+        self.assertEqual(len(c.created), 1)
 
     def test_local_arm_and_pause_do_not_create_or_discard_inflight(self):
         c = self.cloud

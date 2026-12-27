@@ -21,6 +21,12 @@ python -m training.spot.main arm --hours 2 --starts 1 --ceiling 0.60
 python -m training.spot.main check
 ```
 
+若已在训练，且只打算在这台 Spot 被平台回收后补一台，可改用下面的授权。它记录当前唯一就绪的单芯片 v6e Spot 的区和创建时间，不设时限。只有节点已消失，且在原区查到该时间以后的内部回收审计事件，才允许补机。人工删除、暂时查不到节点或事件尚未写入时会留在 `awaiting-preemption`。此模式需要 Cloud Logging 的 `logging.logEntries.list` 权限。再次授权会替换原有授权。
+
+```bash
+python -m training.spot.main arm --after-preemption --starts 1 --ceiling 0.60
+```
+
 停止后续补机用 `python -m training.spot.main pause`。手动停训、删机或改用 GPU 前先暂停，并确认没有在途申请。暂停、次数耗尽和到期只阻止新申请，不会撤销已经登记的申请，也不会关闭正在付费的实例。限价按申请时的[公开 SKU](https://docs.cloud.google.com/billing/docs/reference/pricing-api/rest/v2beta/skus.price/get)筛选，不限制后续调价、总运行时长、存储、跨区流量或其他服务费用。
 
 ## 准备条件
@@ -50,6 +56,6 @@ gcloud run deploy haojie-spot --source training/spot --project "$HAOJIE_PROJECT"
   --min-instances 0 --max-instances 1 --concurrency 1 --timeout 120s
 ```
 
-按 [Cloud Scheduler 调用私有 Cloud Run](https://docs.cloud.google.com/run/docs/triggering/using-scheduler) 配置时，可每分钟向服务地址加 `/check` 发一次空的 POST。OIDC 受众为服务根地址，调用账号仅需本服务的 `roles/run.invoker`。开关、项目、区、启动命令均不从 HTTP 请求读取。先保持暂停，确认匿名请求被拒绝、有权调用返回 `paused`，再按需要限次授权。不要把服务公开到互联网或向请求体放入密钥。
+按 [Cloud Scheduler 调用私有 Cloud Run](https://docs.cloud.google.com/run/docs/triggering/using-scheduler) 配置时，可每 15 分钟向服务地址加 `/check` 发一次空的 POST。OIDC 受众为服务根地址，调用账号仅需本服务的 `roles/run.invoker`。开关、项目、区、启动命令均不从 HTTP 请求读取。先保持暂停，确认匿名请求被拒绝、有权调用返回 `paused`，再按需要限次授权。需要用服务账号核对价格、归档和备份时，向 `/status` 发送已认证的 POST，只读查询不会申请资源。不要把服务公开到互联网或向请求体放入密钥。
 
 本地故障演练使用 `python -B -m unittest training.tests.test_spot training.tests.test_gcs`，不访问真实云资源。

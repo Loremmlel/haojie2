@@ -104,6 +104,7 @@ def node_spec(cfg, ticket, artifacts):
         "labels": {"haojie-ticket": ticket},
         "metadata": {
             "block-project-ssh-keys": "TRUE",
+            "enable-guest-attributes": "TRUE",
             "startup-script": script.replace("@BOOT_ARGS@", shlex.join(args)),
         },
     }
@@ -164,7 +165,7 @@ class Cloud:
             page = self.get(
                 url,
                 pageToken=token,
-                fields="nodes(name,state,acceleratorType,schedulingConfig,labels,health),nextPageToken,unreachable",
+                fields="nodes(name,state,acceleratorType,schedulingConfig,labels,health,createTime),nextPageToken,unreachable",
             )
             if page.get("unreachable"):
                 raise RuntimeError("部分可用区无法检查")
@@ -174,6 +175,30 @@ class Cloud:
             token = page.get("nextPageToken")
             if not token:
                 return matches
+
+    def preempted(self, original):
+        # 项目内实测，Spot 回收用内部删除事件，人工删除走公开的 DeleteNode。
+        zone, since = original["zone"], original["since"]
+        if zone not in ZONES or not re.fullmatch(r"[0-9T:.Z-]+", since):
+            raise ValueError("原机区域或创建时间无效")
+        path = f"/locations/{zone}/nodes/{self.cfg.node}"
+        response = self.http.post(
+            "https://logging.googleapis.com/v2/entries:list",
+            json={
+                "resourceNames": [f"projects/{self.cfg.project}"],
+                "filter": (
+                    f'timestamp >= "{since}" AND log_id("cloudaudit.googleapis.com/activity") '
+                    'AND protoPayload.methodName="google.internal.cloud.tpu.v1internal.TpuInternal.DeleteNode" '
+                    f'AND protoPayload.resourceName =~ "^projects/[^/]+{path}$" '
+                    "AND NOT protoPayload.status.code > 0"
+                ),
+                "orderBy": "timestamp desc",
+                "pageSize": 1,
+            },
+            timeout=15,
+        )
+        response.raise_for_status()
+        return bool(response.json().get("entries"))
 
     def prices(self):
         rates = {
@@ -239,6 +264,8 @@ def check(cloud, *, apply=False):
         inputs=cloud.inputs(),
         prices=cloud.prices(),
     )
+    if state.get("original"):
+        preview["preempted"] = cloud.preempted(state["original"])
     return dict(decide(cloud, state, generation, preview=preview), **preview)
 
 
@@ -291,8 +318,12 @@ def decide(cloud, state, generation, *, preview=None):
         return dict(status="no-capacity" if error else "completed", zone=zone)
     if state.get("enabled") is not True:
         return dict(status="paused")
-    if time.time() >= state["expires"] or state["remaining"] <= 0:
+    if state["remaining"] <= 0 or (state["expires"] is not None and time.time() >= state["expires"]):
         return dict(status="limit")
+    if state.get("original") and not (
+        cloud.preempted(state["original"]) if apply else preview["preempted"]
+    ):
+        return dict(status="awaiting-preemption")
     prices = cloud.prices() if apply else preview["prices"]
     zones = [z for z in sorted(prices, key=prices.get) if prices[z] <= Decimal(state["ceiling"])]
     if not zones:
@@ -303,7 +334,7 @@ def decide(cloud, state, generation, *, preview=None):
         return dict(status="would-create", zone=zone, usd=str(prices[zone]))
     ticket = uuid4().hex
     spec = node_spec(cfg, ticket, cloud.inputs())
-    if time.time() >= state["expires"]:
+    if state["expires"] is not None and time.time() >= state["expires"]:
         return dict(status="limit")
     claim = dict(zone=zone, ticket=ticket)
     reserved = dict(state, pending=claim, remaining=state["remaining"] - 1, cursor=index + 1)
@@ -322,11 +353,13 @@ def decide(cloud, state, generation, *, preview=None):
 def application(environ, start_response):
     # 仅由 Cloud Run IAM 验证过的调用者触发。请求体不提供项目、训练命令或资源参数。
     status = "200 OK"
-    if environ["REQUEST_METHOD"] != "POST" or environ["PATH_INFO"] != "/check":
+    path = environ["PATH_INFO"]
+    if environ["REQUEST_METHOD"] != "POST" or path not in ("/check", "/status"):
         status, result = "404 Not Found", {"status": "not-found"}
     else:
         try:
-            result = check(Cloud(Settings.from_env()), apply=True)
+            result = check(Cloud(Settings.from_env()), apply=path == "/check")
+            print(json.dumps({"action": path, **result}, default=str), flush=True)
             if result["status"] in ("unconfirmed", "blocked", "multiple-nodes", "stale-backup"):
                 logging.warning("补机需要检查：%s", result)
         except Conflict:
@@ -334,7 +367,7 @@ def application(environ, start_response):
         except Exception as exc:
             logging.error("单次检查失败：%s", type(exc).__name__)
             status, result = "503 Service Unavailable", {"status": "check-failed"}
-    body = json.dumps(result).encode()
+    body = json.dumps(result, default=str).encode()
     start_response(status, [("Content-Type", "application/json")])
     return [body]
 
@@ -346,7 +379,11 @@ def main():
     sub.add_parser("check", help="按已授权意图执行一次检查")
     sub.add_parser("pause", help="暂停后续补机，保留在途操作和现有实例")
     arm = sub.add_parser("arm", help="限定补机窗口和次数，不会直接申请机器")
-    arm.add_argument("--hours", type=int, required=True)
+    window = arm.add_mutually_exclusive_group(required=True)
+    window.add_argument("--hours", type=int)
+    window.add_argument(
+        "--after-preemption", action="store_true", help="仅当当前 v6e Spot 被平台回收时补一台"
+    )
     arm.add_argument("--starts", type=int, required=True)
     arm.add_argument("--ceiling", type=Decimal, default=Decimal("0.60"))
     args = parser.parse_args()
@@ -361,7 +398,12 @@ def main():
         if state and state["run"] != cfg.run:
             parser.error("当前控制对象已绑定其他训练")
         if args.command == "arm":
-            if min(args.hours, args.starts) < 1 or not args.ceiling.is_finite() or args.ceiling <= 0:
+            if (
+                (args.hours is not None and args.hours < 1)
+                or args.starts < 1
+                or not args.ceiling.is_finite()
+                or args.ceiling <= 0
+            ):
                 parser.error("时长、次数和每小时限价必须为正数")
             if state.get("pending"):
                 parser.error("请先核实尚未确认的申请，不允许直接重置")
@@ -370,9 +412,23 @@ def main():
                 enabled=True,
                 remaining=args.starts,
                 ceiling=str(args.ceiling),
-                expires=int(time.time()) + args.hours * 3600,
+                expires=int(time.time()) + args.hours * 3600 if args.hours else None,
                 cursor=0,
             )
+            if args.after_preemption:
+                nodes = cloud.nodes()
+                if (
+                    args.starts != 1
+                    or len(nodes) != 1
+                    or nodes[0]["state"] != "READY"
+                    or nodes[0]["acceleratorType"] != "v6e-1"
+                    or not nodes[0].get("schedulingConfig", {}).get("spot")
+                ):
+                    parser.error("需要唯一就绪的 v6e-1 Spot 且只允许一次补机")
+                original = dict(zone=nodes[0]["name"].split("/")[3], since=nodes[0]["createTime"])
+                if cloud.preempted(original):
+                    parser.error("当前节点已出现回收事件，请核实节点状态")
+                state["original"] = original
         else:
             state.update(run=cfg.run, enabled=False)
         cloud.write(state, generation)
