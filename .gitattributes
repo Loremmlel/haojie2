@@ -1,6 +1,7 @@
 # 发行页面与构建结果按字节核对，检出时保持生成器使用的 LF。
 /index.html text eol=lf
 /training/haojie/web/index.html text eol=lf
+/training/spot/startup.sh text eol=lf
 # 与 Prettier 的 LF 输出一致，Windows 检出也可直接运行格式检查。
 *.ts text eol=lf
 *.tsx text eol=lf

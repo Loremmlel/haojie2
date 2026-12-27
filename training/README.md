@@ -137,6 +137,8 @@ python -B -u -m training.haojie run \
 - 云端快照内的检查点优先用 Zstandard 压缩，旧版普通 ZIP 同样能恢复。自动恢复会解包并合并独立备份的历史权重。需要单个可携带文件时，在恢复好的目录上执行 `python -B -m training.haojie export-run --directory /mnt/haojie/runs/haojie-28m-colab --output handoff.zip`，检查点在 `run/checkpoint.pt`，源码在包内同级目录。
 - 单芯片 TPU 使用云备份且未指定 `JAX_COMPILATION_CACHE_DIR` 时，复用训练目录下的 `.jax-cache/`。v6e 在本地和云端都用独立的 `v6e/` 子目录，换代时复用同一份模型与优化器，分别编译并保存各自的执行程序。启动时从云端 `jax-cache/` 补齐缺失的 JIT 缓存文件，保存点发布成功后再上传新编译的文件。需要列出对象的权限。缓存读取失败时可重新编译，显式指定缓存路径时由用户管理。只允许可信写者修改它，[编译缓存](https://docs.jax.dev/en/latest/persistent_compilation_cache.html)包含可执行代码。
 
+Spot 实例回收后可用[单芯片 v6e 补机入口](spot/README.md)检查项目内的同名节点、价格与可恢复存档。默认暂停，需显式限定时长和次数才可申请。手动停训或转回其他设备前先暂停补机。
+
 ## 运行与恢复
 
 升级时先保存停止，退出旧控制台服务，按上文更新依赖并重建原生库，再启动新版服务并核对顶部版本。冻结小批调度在原生库内生效，沿用 v9.6 搜索版本。命令行和控制台启动的训练进程会独占运行目录。控制台手动继续时在取得锁后移除 `STOP`。进程退出自动释放锁，保留的 `.training.lock` 文件无需手动清理。以下命令在仓库根目录运行，新建用空目录，续训使用原目录。
