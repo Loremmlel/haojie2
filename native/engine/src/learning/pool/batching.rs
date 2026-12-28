@@ -28,6 +28,7 @@ fn tpu_group(row: &RequestEnvelope) -> (usize, usize) {
     match (input.relation_shape[0], input.owners.len()) {
         (0..=32, 0..=48) => (32, 48),
         (0..=64, 0..=128) => (64, 128),
+        (65..=96, 0..=128) => (96, 128),
         (n, m) => (
             match n {
                 0..=128 => 128,
@@ -300,7 +301,11 @@ impl Queues {
             }
             if group_tpu {
                 // 保留全队最老的一行，越过异形请求向后补齐本批。退回的新根仍未绑定版本。
-                let shape = tpu_group(&row);
+                let mut shape = tpu_group(&row);
+                // 冻结版本只剩一小批时，拆开仍会各自补到 8 行。只在常规尺寸内合并。
+                if version != plan.published && count <= 8 && shape.0 <= 128 && shape.1 <= 256 {
+                    shape = (128, 256);
+                }
                 if *target.get_or_insert(shape) != shape {
                     deferred.push(row);
                     continue;

@@ -1123,6 +1123,68 @@ mod wave_tests {
     }
 
     #[test]
+    fn tpu_medium_batch_defers_either_overflow_without_binding() {
+        let start = Instant::now();
+        let mut plan = batching::Plan::new(8, 48, 48, Take::Wait, true);
+        plan.tpu = true;
+        let mut q = Queues::default();
+        for (id, n, m) in [
+            (0, 65, 1),
+            (1, 97, 128),
+            (2, 96, 129),
+            (3, 64, 128),
+            (4, 96, 128),
+        ] {
+            let mut item = queued(id, -1, start + Duration::from_micros(id));
+            let bundle = Arc::get_mut(&mut item.request.bundle).unwrap();
+            bundle.relation_shape[0] = n;
+            bundle.owners = vec![0; m];
+            q.requests.entry(-1).or_default().push_back(item);
+        }
+        let mut held = vec![];
+        q.take_group(&plan, 8, 2, &mut held);
+        assert_eq!(held.iter().map(|r| r.id).collect::<Vec<_>>(), [0, 4]);
+        assert!(held.iter().all(|r| r.model == 8));
+        assert_eq!(
+            q.requests[&-1].iter().map(|r| r.id).collect::<Vec<_>>(),
+            [1, 2, 3]
+        );
+        assert!(q.requests[&-1].iter().all(|r| r.model == -1));
+    }
+
+    #[test]
+    fn tpu_frozen_tail_coalesces_only_regular_rows_of_one_version() {
+        let start = Instant::now();
+        let mut plan = batching::Plan::new(8, 48, 48, Take::Prefetch, true);
+        plan.tpu = true;
+        let mut q = Queues::default();
+        for (id, version, n, m) in [
+            (0, 3, 32, 48),
+            (1, 3, 129, 4),
+            (2, 3, 64, 128),
+            (3, 3, 88, 80),
+            (4, 3, 128, 256),
+            (5, 3, 60, 257),
+            (6, 4, 64, 128),
+        ] {
+            let mut item = queued(id, version, start + Duration::from_micros(id));
+            let bundle = Arc::get_mut(&mut item.request.bundle).unwrap();
+            bundle.relation_shape[0] = n;
+            bundle.owners = vec![0; m];
+            q.requests.entry(version).or_default().push_back(item);
+        }
+        let mut held = vec![];
+        q.take_group(&plan, 3, 6, &mut held);
+        assert_eq!(held.iter().map(|r| r.id).collect::<Vec<_>>(), [0, 2, 3, 4]);
+        assert!(held.iter().all(|r| r.model == 3));
+        assert_eq!(
+            q.requests[&3].iter().map(|r| r.id).collect::<Vec<_>>(),
+            [1, 5]
+        );
+        assert_eq!(q.requests[&4][0].id, 6);
+    }
+
+    #[test]
     fn tpu_checkpoint_drain_keeps_shapes_and_defers_unbound_roots() {
         let start = Instant::now();
         let mut plan = batching::Plan::new(7, 48, 48, Take::Drain, true);

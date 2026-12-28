@@ -63,6 +63,14 @@ def sparse_inputs(index, links, b, n):
     return ids, padded(links, count, links.shape[1])
 
 
+def inference_shape(entities, records):
+    # 与 Rust 取队逻辑保持一致。中等长度推理只增加一种尺寸，学习批维持原来的编译缓存。
+    if 64 < entities <= 96 and records <= 128:
+        return 96, 128
+    n = entity_capacity(entities)
+    return n, record_capacity(records, n)
+
+
 class InferenceInputs(PackedInputs):
     """原生输入按波槽借用，回包完成前不覆盖。"""
 
@@ -72,8 +80,7 @@ class InferenceInputs(PackedInputs):
 
     def prepare(self, batch):
         b = next((s for s in (8, 24, 48, 64, 96) if batch.count <= s < self.limit), self.limit)
-        n = entity_capacity(batch.desc.n)
-        m = record_capacity(batch.desc.m, n)
+        n, m = inference_shape(batch.desc.n, batch.desc.m)
         ts, _ = self._pack(batch, padded=(b, n, m))
         return ts[:4] + tuple(t.int() for t in ts[4:7]) + (ts[7],) + sparse_inputs(*ts[8:], b, n)
 

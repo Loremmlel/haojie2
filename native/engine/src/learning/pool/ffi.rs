@@ -193,6 +193,12 @@ fn equivalent_cost(
     (n as f64 + (n * n) as f64 / quad_denom + m as f64 / rec_denom) * b as f64 / real_b as f64
 }
 
+enum ReplyLayout {
+    States,
+    Values,
+    Padded(usize, usize),
+}
+
 fn reply_batch(
     pool: &Pool,
     slot: usize,
@@ -200,21 +206,27 @@ fn reply_batch(
     data: *const f32,
     len: usize,
     graphed: bool,
-    values_only: bool,
+    layout: ReplyLayout,
 ) -> Result<i32, String> {
     let head = &unsafe { input(head, 1)? }[0];
     let mut held = pool.request_batch(slot)?.lock().unwrap();
     let desc = super::packing::Batch::describe(&held)?;
-    let stride = if values_only {
-        if desc.boundaries != held.len() {
+    let (input_n, input_m) = match layout {
+        ReplyLayout::States => (desc.n, desc.m),
+        ReplyLayout::Values if desc.boundaries == held.len() => (0, 0),
+        ReplyLayout::Values => {
             return Err("纯价值回应仅适用于全边界批次".into());
         }
-        4
-    } else {
-        4 + desc.n * ENTITY_WIDTH + desc.m * WIDTH
+        ReplyLayout::Padded(n, m) if n >= desc.n && m >= desc.m => (n, m),
+        ReplyLayout::Padded(..) => return Err("推理回复跨度小于有效输入".into()),
     };
+    let stride = input_n
+        .checked_mul(ENTITY_WIDTH)
+        .and_then(|v| v.checked_add(input_m.checked_mul(WIDTH)?))
+        .and_then(|v| v.checked_add(4))
+        .ok_or("推理回复跨度溢出")?;
     if desc.version != head.version
-        || len != stride * held.len()
+        || stride.checked_mul(held.len()) != Some(len)
         || (graphed && desc.graph_b == 0)
     {
         return Err("冻结头版本或推理矩阵尺寸错误".into());
@@ -246,7 +258,7 @@ fn reply_batch(
         } else {
             let entities = item.request.bundle.states.len() / 128;
             let m = item.request.bundle.owners.len();
-            let (tokens, records) = raw[4..].split_at(desc.n * ENTITY_WIDTH);
+            let (tokens, records) = raw[4..].split_at(input_n * ENTITY_WIDTH);
             Context::new(
                 head.clone(),
                 &tokens[..entities * ENTITY_WIDTH],
@@ -289,7 +301,32 @@ pub unsafe extern "C" fn hc_pool_reply_states(
     graphed: bool,
 ) -> i32 {
     checked(unsafe { pool_ref(pool) }, 0, |pool| {
-        reply_batch(pool, slot, head, data, len, graphed, false)
+        reply_batch(pool, slot, head, data, len, graphed, ReplyLayout::States)
+    })
+}
+
+/// # Safety
+/// 与 hc_pool_reply_states 相同。行内跨度按设备补齐后的 N、M 计算，行数只含真实请求。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hc_pool_reply_padded(
+    pool: *const Pool,
+    slot: usize,
+    head: *const Arc<Head>,
+    data: *const f32,
+    len: usize,
+    n: usize,
+    m: usize,
+) -> i32 {
+    checked(unsafe { pool_ref(pool) }, 0, |pool| {
+        reply_batch(
+            pool,
+            slot,
+            head,
+            data,
+            len,
+            false,
+            ReplyLayout::Padded(n, m),
+        )
     })
 }
 
@@ -305,7 +342,7 @@ pub unsafe extern "C" fn hc_pool_reply_values(
     graphed: bool,
 ) -> i32 {
     checked(unsafe { pool_ref(pool) }, 0, |pool| {
-        reply_batch(pool, slot, head, data, len, graphed, true)
+        reply_batch(pool, slot, head, data, len, graphed, ReplyLayout::Values)
     })
 }
 
@@ -693,6 +730,25 @@ mod tests {
                 bundle,
             },
         });
+        for (n, m, expected) in [
+            (1, 128, "跨度小于"),
+            (usize::MAX, 128, "跨度溢出"),
+            (128, usize::MAX, "跨度溢出"),
+            (128, 256, "尺寸错误"),
+        ] {
+            let error = reply_batch(
+                &pool,
+                3,
+                &head,
+                values.as_ptr(),
+                values.len(),
+                false,
+                ReplyLayout::Padded(n, m),
+            )
+            .unwrap_err();
+            assert!(error.contains(expected));
+            assert!(!pool.requests[3].lock().unwrap()[0].replied);
+        }
         assert_eq!(
             unsafe { hc_pool_reply_values(&pool, 3, &head, values.as_ptr(), values.len(), false) },
             0

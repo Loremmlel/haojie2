@@ -48,11 +48,38 @@ fn bf16(x: f32) -> f32 {
     let bits = x.to_bits();
     f32::from_bits(bits.wrapping_add(0x7fff + ((bits >> 16) & 1)) & 0xffff0000)
 }
+
+// 正常批次全部有限。按位归并让编译器向量化，避免为每个浮点数设置提前返回分支。
+fn finite_context(entities: &[f32], records: &[f32]) -> bool {
+    entities
+        .iter()
+        .chain(records)
+        .fold(true, |valid, v| valid & v.is_finite())
+}
+
+#[test]
+fn context_checks_both_slices_including_short_tails() {
+    let mut entities = [0.0; ENTITY_WIDTH];
+    let mut records = [f32::MAX; WIDTH];
+    assert!(finite_context(&[], &[]));
+    assert!(finite_context(&entities, &records));
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        for i in [0, 31, ENTITY_WIDTH - 1] {
+            entities[i] = bad;
+            assert!(!finite_context(&entities, &records));
+            entities[i] = 0.0;
+        }
+        records[WIDTH - 1] = bad;
+        assert!(!finite_context(&entities, &records));
+        records[WIDTH - 1] = 0.0;
+    }
+}
+
 impl Context {
     pub fn new(head: Arc<Head>, entities: &[f32], records: &[f32]) -> Result<Self, String> {
         if !entities.len().is_multiple_of(ENTITY_WIDTH)
             || !records.len().is_multiple_of(WIDTH)
-            || entities.iter().chain(records).any(|v| !v.is_finite())
+            || !finite_context(entities, records)
         {
             return Err("非有限策略表示或策略表宽度错误".into());
         }

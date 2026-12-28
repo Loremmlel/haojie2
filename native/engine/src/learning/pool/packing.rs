@@ -305,7 +305,7 @@ pub unsafe extern "C" fn hc_pool_pack_padded(
             Ok(())
         };
         // 大局的几何表远大于其余输入。分成两段独占切片拷贝，与状态和稀疏关系转换重叠。
-        if pool.config.tpu && requests.len() >= 16 && n >= 128 {
+        if pool.config.tpu && requests.len() >= 16 && n >= 96 {
             let half = requests.len().div_ceil(2);
             std::thread::scope(|scope| {
                 for (rows, dst) in requests.chunks(half).zip(geometry.chunks_mut(half * width)) {

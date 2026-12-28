@@ -257,26 +257,28 @@ class StateBatch:
     def shape(self):
         return self.count, 4 + self.desc.n * ENTITY_WIDTH + self.desc.m * POLICY_WIDTH
 
-    def reply(self, values, head, graphed=False):
+    def reply(self, values, head, graphed=False, *, padded=None):
         pool = self.owner()
         if head.version != self.desc.version:
             raise ValueError("策略版本与请求不符")
+        if padded is not None:
+            n, m = padded
+            if graphed or n < self.desc.n or m < self.desc.m:
+                raise ValueError("推理回复跨度无效")
+            shape = (self.count, 4 + n * ENTITY_WIDTH + m * POLICY_WIDTH)
+        else:
+            shape = self.shape
         if (
             values.dtype != np.float32
             or not values.flags.c_contiguous
-            or values.shape != self.shape
+            or values.shape != shape
         ):
             raise ValueError("推理回复须为连续 FP32 矩阵")
-        pool.check(
-            pool.lib.hc_pool_reply_states(
-                pool.handle,
-                self.slot,
-                head.handle,
-                values.ctypes.data,
-                values.size,
-                graphed,
-            )
-        )
+        args = pool.handle, self.slot, head.handle, values.ctypes.data, values.size
+        if padded is None:
+            pool.check(pool.lib.hc_pool_reply_states(*args, graphed))
+        else:
+            pool.check(pool.lib.hc_pool_reply_padded(*args, n, m))
 
     def reply_values(self, values, head, graphed=False):
         pool = self.owner()
@@ -358,9 +360,10 @@ class NativePool:
         }
         values = asdict(config) if not isinstance(config, dict) else dict(config)
         if values.get("device") == "tpu":
-            if not hasattr(self.lib, "hc_pool_pack_padded"):
-                raise RuntimeError("当前原生库缺少 TPU 定长拼批接口，请重建 Rust 原生库")
+            if not hasattr(self.lib, "hc_pool_pack_padded") or not hasattr(self.lib, "hc_pool_reply_padded"):
+                raise RuntimeError("当前原生库缺少 TPU 定长拼批或回填接口，请重建 Rust 原生库")
             signatures["pack_padded"] = (signatures["pack"][0] + [C.c_size_t, C.c_size_t], C.c_int32)
+            signatures["reply_padded"] = (signatures["reply_states"][0][:-1] + [C.c_size_t, C.c_size_t], C.c_int32)
         for name, (args, result) in signatures.items():
             function = getattr(self.lib, "hc_pool_" + name)
             function.argtypes, function.restype = args, result
