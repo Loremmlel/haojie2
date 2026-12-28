@@ -7,6 +7,7 @@ import jax.numpy as jnp
 import numpy as np
 import torch
 
+from . import Pending
 from ...runtime.compute import GRADIENT_LIMIT, SPIKE_NORM
 from .batch import participates, prepare
 from .network import losses, put
@@ -61,7 +62,7 @@ class Learner:
             params[k] = jnp.where(active[i], updated, master[k])
         return (params, mu, nu), jnp.concatenate((report, norm[None], squared))
 
-    def update(self, rows):
+    def update_steps(self, rows):
         if not any(r.supervised() for r in rows):
             return
         start = time.perf_counter()
@@ -81,13 +82,15 @@ class Learner:
                     1.0 - lr * group["weight_decay"],
                 )
         with ex.profile.stage("training.jax_step"):
-            new, info = jax.block_until_ready(
-                self.step(self.state, put(batch), jax.device_put(settings), self.table)
-            )
+            new, info = self.step(self.state, put(batch), jax.device_put(settings), self.table)
+            info.copy_to_host_async()
+        # 等待反向计算期间可以回填冻结推理。发布和保存仍在本次更新确认之后。
+        yield Pending(info)
+        with ex.profile.stage("training.jax_result"):
             metrics = np.asarray(info)
             if not np.isfinite(metrics).all():
                 raise FloatingPointError("TPU 损失或梯度非有限")
-            self.state = new
+            self.state = jax.block_until_ready(new)
         for i, k in enumerate(self.names):
             if settings[i, 0]:
                 self.steps[k] += 1

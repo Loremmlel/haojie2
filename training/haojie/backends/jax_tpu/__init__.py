@@ -8,7 +8,7 @@ import numpy as np
 import torch
 
 from ...model import ModelConfig, collate_states
-from ...native import ENTITY_WIDTH, POLICY_WIDTH, FrozenHead
+from ...native import FrozenHead
 from ...runtime.gpu import Executor, TorchExecution
 from .batch import CPU, InferenceInputs, pad_states
 
@@ -46,17 +46,18 @@ def _compiled(architecture):
 
 
 def _dispatch(model, ts):
-    from .network import put
+    from .network import as_np, put
 
     if getattr(model, "_jax_params", None) is None:
         model._jax_params = put(dict(model.named_parameters(), kind_table=model.kind_table))
-    result = _compiled(astuple(model.config))(model._jax_params, put(ts))
+    # 参数驻留设备，输入由 JIT 直接从主机视图提交。回填完成后才能重用该槽。
+    result = _compiled(astuple(model.config))(model._jax_params, tuple(map(as_np, ts)))
     result.copy_to_host_async()
     return result, ts[0].shape[1]
 
 
 class Pending:
-    """让原有多槽队列在 TPU 计算期间准备下一批。结果和冻结策略头一直借到回填结束。"""
+    """把 JAX 结果接入推理和学习共用的完成事件接口。"""
 
     def __init__(self, result):
         self.query = result.is_ready
@@ -85,22 +86,15 @@ def infer_batch(owner, batch, *, asynchronous=False):
         owner.profile.observe("state.padded_pairs", tensors[0].shape[0] * tensors[0].shape[1] ** 2)
     with owner.profile.stage("inference.state.network_submit"):
         result, n = _dispatch(model, tensors)
+        m = tensors[2].shape[1]
     owner.stats["inference_roots"] += b - d.boundaries
     owner.stats["inference_values"] += d.boundaries
     owner.stats["inference_batches"] += 1
 
     def finish():
         with owner.profile.stage("inference.state.return"):
-            data = np.asarray(result)[:b]
-            if d.boundaries == b:
-                batch.reply_values(np.ascontiguousarray(data[:, :4]), head)
-            else:
-                offset = 4 + n * ENTITY_WIDTH
-                out = np.empty(batch.shape, dtype=np.float32)
-                split = 4 + d.n * ENTITY_WIDTH
-                out[:, :split] = data[:, :split]
-                out[:, split:] = data[:, offset : offset + d.m * POLICY_WIDTH]
-                batch.reply(out, head)
+            # Rust 直接按设备跨度读取有效列，跳过填充和纯价值行的策略上下文。
+            batch.reply(np.asarray(result)[:b], head, padded=(n, m))
         elapsed = time.perf_counter() - start
         if owner.profile.enabled and group:
             owner.profile.observe(f"state.service_us.{group}", round(elapsed * 1e6))
@@ -134,8 +128,8 @@ class JaxExecutor(Executor):
             slot._jax_params = None
         super()._retire(version, live)
 
-    def update(self, batch):
-        self.learner.update(batch)
+    def update_steps(self, batch):
+        return self.learner.update_steps(batch)
 
     def bootstrap(self, state):
         out, _ = _dispatch(

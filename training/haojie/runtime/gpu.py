@@ -330,14 +330,20 @@ class Local(DeviceQueue):
             _, _, future, _ = self.updating
             future.set_exception(error)
 
+    def _advance_learning(self, executor, steps):
+        # JAX 自己管理异步提交。只有 PyTorch 加速器需要显式切换学习流。
+        if self.learn_stream is None:
+            return next(steps, None)
+        with executor.device_api.stream(self.learn_stream):
+            return next(steps, None)
+
     def execute_one(self, executor, waves=None):
         if self.updating is not None:
             steps, ready, future, size = self.updating
             if not ready.query():
                 return
             try:
-                with executor.device_api.stream(self.learn_stream):
-                    ready = next(steps, None)
+                ready = self._advance_learning(executor, steps)
                 if ready is None:
                     self.updating = None
                     self.progress.updates += 1
@@ -379,14 +385,11 @@ class Local(DeviceQueue):
                     if self.learn_stream is None:
                         self.learn_stream = api.Stream(device=executor.device)
                     self.learn_stream.wait_stream(api.current_stream(executor.device))
-                    steps = executor.update_steps(payload["batch"])
-                    with api.stream(self.learn_stream):
-                        ready = next(steps, None)
-                    if ready is not None:
-                        self.updating = steps, ready, future, len(payload["batch"])
-                        return
-                else:
-                    executor.update(payload["batch"])
+                steps = executor.update_steps(payload["batch"])
+                ready = self._advance_learning(executor, steps)
+                if ready is not None:
+                    self.updating = steps, ready, future, len(payload["batch"])
+                    return
                 result = {"stats": executor.report(), "samples": len(payload["batch"])}
             elif op == "inference_model_limit":
                 executor.trim_inference_models(payload["value"])

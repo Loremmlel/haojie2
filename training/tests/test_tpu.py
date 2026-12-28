@@ -5,7 +5,7 @@ import importlib.util
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 import torch
@@ -22,7 +22,7 @@ from training.haojie.backends.jax_tpu.batch import (
 from training.haojie.model import collate_states
 from training.haojie.native_pool import NativePool, PackedInputs
 from training.haojie.runtime.compute import validate_checkpoint_state
-from training.haojie.runtime.gpu import Executor
+from training.haojie.runtime.gpu import Executor, Local
 from training.haojie.runtime.presets import detect_hardware, select_profile, tpu_generation
 from training.haojie.runtime.storage import TrainingSample
 from training.tests.helpers import empty_bundle, equal_tree, tiny_trainer_config
@@ -58,6 +58,44 @@ def sample(path=False, *, count=2):
 
 
 class TestTpu(unittest.TestCase):
+    def test_async_learning_keeps_snapshot_behind_result_validation(self):
+        local = Local(Mock())
+        event = Mock()
+        event.is_ready.side_effect = [False, True]
+        ex = Mock(device_api=None)
+        order = []
+
+        def update_steps(rows):
+            order.append("submit")
+            yield Pending(event)
+            order.append("validate")
+
+        ex.update_steps = update_steps
+        ex.snapshot.side_effect = lambda: order.append("save")
+        local.learn([sample()])
+        snapshot = local.submit("snapshot")
+        local.execute_one(ex)
+        local.execute_one(ex)
+        self.assertEqual(order, ["submit"])
+        self.assertFalse(local.pending.done())
+        self.assertFalse(snapshot.done())
+        local.execute_one(ex)
+        local.collect()
+        self.assertEqual(local.completed[0]["samples"], 1)
+        self.assertFalse(snapshot.done())
+        local.execute_one(ex)
+        snapshot.result(timeout=1)
+        self.assertEqual(order, ["submit", "validate", "save"])
+
+    def test_inference_shape_respects_both_medium_limits(self):
+        from training.haojie.backends.jax_tpu.batch import inference_shape
+
+        for pair, expected in [
+            ((64, 128), (64, 128)), ((65, 1), (96, 128)), ((96, 128), (96, 128)),
+            ((97, 128), (128, 256)), ((96, 129), (128, 256)), ((129, 257), (144, 512)),
+        ]:
+            self.assertEqual(inference_shape(*pair), expected)
+
     def test_native_padded_pack_matches_dense_with_reused_slot(self):
         from training.tests.test_pipeline import feedback
 
@@ -75,6 +113,31 @@ class TestTpu(unittest.TestCase):
                     for src, dst in zip(expected, PackedInputs.expand(compact), strict=True):
                         torch.testing.assert_close(src, dst, rtol=0, atol=0)
                 feedback(batch)
+
+    def test_padded_reply_skips_both_padding_regions(self):
+        from training.haojie.native import ENTITY_WIDTH, POLICY_WIDTH
+        from training.tests.test_pipeline import frozen_head
+        from training.tests.probe_defense import public_board
+
+        view = public_board(1, [1], [(1, 9, 2, 3, {"attacked": ["u1"]}), (2, 1, 4, 3, {})])
+        with NativePool(tiny_trainer_config(device="tpu")) as pool:
+            game = dict(id=0, seed=713, learner=1, opponent="self", ply_limit=200, endgame=True)
+            pool.assign(0, game, opening=view)
+            with pool.take_requests(8, wait_ms=3000, published=17) as batch:
+                d = batch.desc
+                head = frozen_head(d.version, 0)
+                self.assertGreater(d.m, 0)
+                n, m = d.n + 32, d.m + 24
+                offset = 4 + n * ENTITY_WIDTH
+                result = np.full((batch.count, offset + m * POLICY_WIDTH), np.nan, np.float32)
+                result[:, :4 + d.n * ENTITY_WIDTH] = 0
+                result[:, 1:4] = [0.5, 0, 0.5]
+                result[:, offset:offset + d.m * POLICY_WIDTH] = 1
+                with self.assertRaisesRegex(ValueError, "跨度"):
+                    batch.reply(result, head, padded=(d.n - 1, m))
+                with self.assertRaisesRegex(ValueError, "连续 FP32"):
+                    batch.reply(result[:, :-1], head, padded=(n, m))
+                batch.reply(result, head, padded=(n, m))
 
     def test_short_native_stride_fails_before_writing(self):
         with NativePool(tiny_trainer_config(device="tpu")) as pool:
@@ -111,7 +174,7 @@ class TestTpu(unittest.TestCase):
         profile, config = select_profile(hw)
         self.assertEqual((hw.backend, profile), ("tpu", "tpu-v5e"))
         self.assertEqual((config["batch"], config["inference_batch"]), (64, 48))
-        self.assertEqual(config["games_per_worker"], 28)
+        self.assertEqual((config["games_per_worker"], config["wave_slots"]), (28, 2))
         self.assertEqual(config["save_seconds"], 90)
         with patch("training.haojie.runtime.presets.os.path.exists", return_value=False):
             with self.assertRaisesRegex(RuntimeError, "TPU"):
@@ -132,7 +195,7 @@ class TestTpu(unittest.TestCase):
             hw = detect_hardware(device="tpu")
         name, cfg = select_profile(replace(hw, vcpus=44, ram_gib=176))
         self.assertEqual((name, hw.gpu_name), ("tpu-v6e", "Cloud TPU v6e"))
-        self.assertEqual((cfg["workers"], cfg["games_per_worker"]), (40, 24))
+        self.assertEqual((cfg["workers"], cfg["games_per_worker"], cfg["wave_slots"]), (40, 12, 4))
         self.assertGreaterEqual(cfg["replay_games"], cfg["workers"] * cfg["games_per_worker"])
         self.assertEqual(cfg["replay_mib"], 32768)
         self.assertEqual((cfg["inference_batch"], cfg["batch"]), (48, 64))
@@ -269,3 +332,14 @@ class TestTpu(unittest.TestCase):
                 self.assertAlmostEqual(cpu.stats["loss"][field], other.stats["loss"][field], delta=0.035)
             for name, p in cpu.master.items():
                 self.assertEqual(other.learner.steps[name], int(cpu.optimizer.state[p]["step"]), name)
+
+            # 异步结果未通过数值检查时，主权重、动量和参数步数都不能提交。
+            import jax
+
+            previous, steps = other.learner.state, other.learner.steps.copy()
+            invalid = jax.device_put(np.array([np.nan], np.float32))
+            with patch.object(other.learner, "step", return_value=(None, invalid)):
+                with self.assertRaisesRegex(FloatingPointError, "非有限"):
+                    other.update(mixture)
+            self.assertIs(other.learner.state, previous)
+            self.assertEqual(other.learner.steps, steps)
