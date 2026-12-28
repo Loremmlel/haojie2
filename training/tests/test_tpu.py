@@ -58,6 +58,43 @@ def sample(path=False, *, count=2):
 
 
 class TestTpu(unittest.TestCase):
+    def test_queued_roots_do_not_stall_tpu_publication_when_slots_are_free(self):
+        from types import SimpleNamespace
+        from training.haojie.runtime.pipeline import Coordinator
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = tiny_trainer_config(inference_model_limit=48, publish_updates=128)
+            ex = Executor(tmp, cfg, dict(
+                model=None, optimizer=None, weights={}, torch_rng=None, stats={},
+                published=53344, history=[6198],
+                pending_versions={1: 52656, 2: 52656, 3: 52498, 4: 53344, 5: 6198, 6: 51874},
+            ))
+            versions = [53344, 52656, 52656, 52498, 52983, 6198]
+            ex.bindings = {i: ((i + 100, 1), v) for i, v in enumerate(versions)}
+            latest = ex.report()
+            self.assertEqual((latest["live_temp_versions"], latest["pinned_restore_versions"]), (4, 2))
+            coordinator = Coordinator.__new__(Coordinator)
+            t = coordinator.trainer = SimpleNamespace(
+                config=replace(cfg, device="tpu"), published=53344, publish=Mock(),
+                stats=dict(latest, updates=54530),
+            )
+            coordinator.maybe_publish()
+            t.publish.assert_called_once_with()
+            t.publish.reset_mock()
+            t.stats["live_temp_versions"] = 5
+            coordinator.maybe_publish()
+            t.stats["live_temp_versions"] = 4
+            t.config = cfg
+            coordinator.maybe_publish()
+            t.config = replace(cfg, device="tpu", inference_model_limit=8)
+            coordinator.maybe_publish()
+            t.config = replace(cfg, device="tpu")
+            t.stats["model_cache"]["active"] = 48
+            coordinator.maybe_publish()
+            t.publish.assert_not_called()
+            ex.pending_versions.clear()
+            self.assertEqual(ex.report()["pinned_restore_versions"], 0)
+
     def test_async_learning_keeps_snapshot_behind_result_validation(self):
         local = Local(Mock())
         event = Mock()

@@ -33,7 +33,7 @@ class Settings:
     node: str = "haojie-tpu"
     run: str = "haojie-28m-colab"
     environment: str = "archive/v5e-20261227.tar.zst"
-    release: str = "archive/colab-tpu-v6e-20261228-perf.tar.gz"
+    release: str = "archive/colab-tpu-v6e-20261228-queue.tar.gz"
 
     @classmethod
     def from_env(cls):

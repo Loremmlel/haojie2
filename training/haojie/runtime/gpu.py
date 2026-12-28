@@ -185,6 +185,7 @@ class Executor(Compute):
 
     def report(self, *, include_learning=False, advance_interval=False):
         api = self.device_api
+        temporary = self.active_versions() - self.weights.history
         host_stats = (
             api.memory.host_memory_stats()
             if api is not None and hasattr(api.memory, "host_memory_stats")
@@ -206,7 +207,11 @@ class Executor(Compute):
             "cpu_weight_versions": len(self.weights.states),
             "model_cache": dict(self.cache, resident=len(self.inference_models), active=len(self.live_versions()),
                                 disk_reads=self.weights.disk_reads),
-            "live_temp_versions": len(self.active_versions() - self.weights.history),
+            "live_temp_versions": len(temporary),
+            # 同一个旧版既在运行又被待恢复的根引用，发布新权重也不能释放它。
+            "pinned_restore_versions": len(
+                (temporary - {self.published}).intersection(self.pending_versions.values())
+            ),
         }
         if self.device.type == "xpu":
             result["xpu_allocated_bytes"] = api.memory_allocated(self.device)

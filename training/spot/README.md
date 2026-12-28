@@ -33,7 +33,7 @@ python -m training.spot.main arm --after-preemption --starts 1 --ceiling 0.60
 
 - 默认桶名为 `项目名-haojie`，节点为 `haojie-tpu`，运行名为 `haojie-28m-colab`，训练账号为 `haojie-tpu@项目名.iam.gserviceaccount.com`。可在受信任的部署环境设置 `HAOJIE_BUCKET`、`HAOJIE_NODE`、`HAOJIE_RUN` 和 `HAOJIE_TPU_ACCOUNT`。所有调用端要使用同一控制对象。该节点名只给这个训练用，不要在其他区并行手动申请。
 - 需要已有的[云端备份](../README.md#单芯片-tpu-与-cloud-storage)，包含 `runs/运行名/latest.json` 引用的快照和历史权重。新机使用临时系统盘，恢复最近已发布的版本。程序不从空权重开始。
-- 默认 `HAOJIE_ENVIRONMENT=archive/v5e-20261227.tar.zst`。此归档也用于 v6e，在 `/mnt/haojie` 下解出 `tpu-bench/{python,venv,tools}`，包含 CPU PyTorch、JAX TPU 和 uv。虚拟环境依赖该绝对路径。默认 `HAOJIE_RELEASE=archive/colab-tpu-v6e-20261228-perf.tar.gz`，压缩包根目录包含 `training/haojie/` 和匹配的 `artifacts/native-target/release/libhaojie_native.so`。两个对象均由受信任的发布者维护。更换版本用新对象名，控制器把本次读取的对象代号传入[启动脚本](startup.sh)。
+- 默认 `HAOJIE_ENVIRONMENT=archive/v5e-20261227.tar.zst`。此归档也用于 v6e，在 `/mnt/haojie` 下解出 `tpu-bench/{python,venv,tools}`，包含 CPU PyTorch、JAX TPU 和 uv。虚拟环境依赖该绝对路径。默认 `HAOJIE_RELEASE=archive/colab-tpu-v6e-20261228-queue.tar.gz`，压缩包根目录包含 `training/haojie/` 和匹配的 `artifacts/native-target/release/libhaojie_native.so`。两个对象均由受信任的发布者维护。更换版本用新对象名，控制器把本次读取的对象代号传入[启动脚本](startup.sh)。
 - 使用 Cloud TPU API 和 Cloud Billing API，在用量归属项目上启用并验证接口。控制账号需要在该项目列出节点、读取操作、创建节点、使用指定网络和代表指定训练账号运行实例的权限。只给它对运行目录和发布包的读权限、对指定控制对象的读写权限。替换对象需要创建及删除权限。
 - 训练账号只读归档、列出对象并读写对应的 `runs/` 路径，不能写 `archive/` 或 `control/`。虚拟机使用默认 VPC 和外部 IP 访问服务及 Python 包源。启动脚本在普通用户下运行，使用单芯片 `v6e-1`、`v6e-ubuntu-2204`、`--resume --hardware-preset auto`。每 300 秒触发本地保存，写完立即后台上传。10 秒轮询用于失败重试和漏通知。正常停训立即保存并等待最后一次上传，强制回收时从最后成功发布的云档恢复。检查启动和训练日志可用 `journalctl -u haojie-train.service`。
 

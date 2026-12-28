@@ -124,7 +124,13 @@ class Coordinator:
         if trainer.stats["updates"] - trainer.published < config.publish_updates:
             return
         # 限制同时在途的未归档临时版本数，避免多版本碎片化打碎拼批并触发 GPU 权重抖动。
-        temp_limit = min(3, max(2, config.inference_model_limit // 2))
+        # TPU 缩减并发时，旧根会陆续从等待队列入场。仅在有空槽时为已保留的旧版留额，
+        # 新发布的临时版仍受原有数量限制，所有临时版合计最多占一半推理槽。
+        reserved = 0
+        if (config.device == "tpu"
+                and trainer.stats.get("model_cache", {}).get("active", 0) < config.inference_model_limit):
+            reserved = trainer.stats.get("pinned_restore_versions", 0)
+        temp_limit = min(3 + reserved, max(2, config.inference_model_limit // 2))
         if trainer.stats.get("live_temp_versions", 0) < temp_limit:
             trainer.publish()
 
