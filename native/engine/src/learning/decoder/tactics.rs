@@ -7,6 +7,37 @@ use crate::model::{Catalog, Command, Point, State, Winner};
 mod tests {
     use super::*;
     #[test]
+    fn grave_replacing_runner_keeps_archer_win_in_public_decoder() {
+        let (catalog, mut s) = crate::runtime::play_state(77);
+        s.bases[2] = 10.;
+        let runner = crate::runtime::place_unit(&mut s, "12", 2, 6., 12., "runner", &catalog);
+        runner.hp = 1.;
+        crate::runtime::place_unit(&mut s, "9", 1, 5., 8., "archer", &catalog);
+        s.hands[1].push(serde_json::from_value(serde_json::json!({"id":"bomb","kind":8})).unwrap());
+        // 父局面已经建过索引。爆弹令首个单位死亡，墓地追加在射手后面，单位数不变。
+        let archer = s.entities.handle(&s, "archer").unwrap();
+        let mut cast = Command::new("cast");
+        cast.card_id = Some("bomb".into());
+        cast.x = Some(6.);
+        cast.y = Some(11.);
+        let next = crate::command::apply_runtime(&s, &cast, &catalog).unwrap();
+        assert_eq!(next.units.len(), 2);
+        assert_eq!(next.units[0].id, "archer");
+        assert!(next.units[1].has("grave"));
+        let view = crate::runtime::public_view(&next, 1).unwrap();
+        let public = view.position();
+        let mut d = Decoder::default();
+        let win = immediate_win(public, &catalog, &mut d.queries).unwrap();
+        assert_eq!(win.unit_id.as_deref(), Some("archer"));
+        assert_eq!(win.target_id.as_deref(), Some("base-2"));
+        assert!(d.try_trace(public, &catalog, &win).unwrap().is_some());
+        assert!(public.unit("runner").is_none());
+        assert!(public.unit(&next.units[1].id).unwrap().has("grave"));
+        assert_eq!(public.entity(archer).unwrap().id, "archer");
+        assert_eq!(s.entity(archer).unwrap().id, "archer");
+        assert!(s.unit("runner").is_some());
+    }
+    #[test]
     fn deployment_pair_keeps_card_and_square_and_only_switches_mode() {
         let (catalog, mut s) = crate::runtime::play_state(15);
         s.hands[1].push(serde_json::from_value(serde_json::json!({"id":"a","kind":1})).unwrap());
