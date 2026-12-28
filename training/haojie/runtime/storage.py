@@ -12,7 +12,7 @@ from collections import OrderedDict
 from itertools import islice
 from operator import itemgetter
 from pathlib import Path
-from dataclasses import astuple, dataclass
+from dataclasses import dataclass
 import numpy as np
 import torch
 from ..native import ACTION_FEATURES, RELATION_WIDTH
@@ -23,6 +23,22 @@ from .value_monitor import record_teacher
 def _array_storage(array):
     # 零拷贝交给 torch 的独立存储记录；加载时还原 NumPy，训练数据结构不变。
     return np.asarray, (torch.from_numpy(array),)
+
+
+class PackedRecords:
+    """预编码在途局的普通数据，避免每个数值都回到 Python 做张量存储判定。"""
+
+    __slots__ = ("data",)
+
+    def __init__(self, records):
+        self.data = pickle.dumps(records, protocol=4)
+
+    def unpack(self):
+        return pickle.loads(self.data)
+
+    def __reduce__(self):
+        # 只引用标准库。普通 torch.load 仍直接得到原来的字典和列表。
+        return pickle.loads, (self.data,)
 
 
 class CheckpointPickle:
@@ -303,9 +319,9 @@ def _consistency_target(meta, actor, ply, mix):
         raw_win, raw_loss = win, loss
         if calibrate and win > 0 and loss > 0:
             # 只将非和棋条件下的胜负对数赔率除以 2。直接开方，保留小概率和原和棋质量。
-            w, l = math.sqrt(win), math.sqrt(loss)
-            mass = (win + loss) / (w + l)
-            win, loss = mass * w, mass * l
+            root_win, root_loss = math.sqrt(win), math.sqrt(loss)
+            mass = (win + loss) / (root_win + root_loss)
+            win, loss = mass * root_win, mass * root_loss
         baseline += win - loss
         if mix and (entry := returns.get(future)):
             # 每个时点按自己的和棋质量投影。深搜已在叶节点校准，不二次降温。

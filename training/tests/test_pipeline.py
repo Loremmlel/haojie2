@@ -985,6 +985,43 @@ class PipelineTests(unittest.TestCase):
             self.assertEqual(restored.endgames,t.endgames)
             self.assertEqual(restored.game(),t.game())
 
+    def test_tpu_snapshot_keeps_legacy_openings_and_isolates_live_updates(self):
+        from training.haojie.runtime.storage import GameBuffer, PackedRecords
+
+        with tempfile.TemporaryDirectory() as directory:
+            cfg = tiny_trainer_config(warmup=0, course_fraction=0)
+            t = Trainer(directory, cfg)
+            game = dict(self.game, collect_endgame=True)
+            buf = GameBuffer(game)
+            meta = buf.metadata
+            entry = dict(observation={"ply": 4, "bases": {"1": 10, "2": 30}, "name": "射手"},
+                         metrics=[1.5, 2, 0, 0])
+            meta.update(recent=[entry], timeline=[[10, 1, 2, 3, 4]], steps=1,
+                        predictions={4: (1, [0.4, 0.1, 0.5])}, deep_predictions={4: (0.5, 1)},
+                        unit_hp={4: {1: 0.75}}, unit_keys={"a": 1})
+            workers = {0: [dict(game=game, lane=0, buffer=buf.data)]}
+            frozen = tiny_snapshot()
+            t.write_checkpoint(t.checkpoint_snapshot(workers, frozen))
+            tpu = Trainer(directory, {"device": "tpu"}, resume=True)
+            live = tpu.saved_workers[0][0]["buffer"]
+            current = live["metadata"]
+            self.assertIsInstance(current["recent"][0], PackedRecords)
+            payload = tpu.checkpoint_snapshot(tpu.saved_workers, frozen)
+            current["unit_hp"][4] = {2: 0.0}
+            current["unit_keys"]["b"] = 2
+            current["timeline"].append([11, 0, 0, 0, 1])
+            current["predictions"][5] = (2, [0.0, 0.0, 1.0])
+            current["deep_predictions"][4] = (1.5, 2)
+            tpu.event(dict(type="done", game=game, data=live, winner=1))
+            self.assertEqual(tpu.endgames, [entry])
+            tpu.write_checkpoint(payload)
+            raw = torch.load(Path(directory) / "checkpoint.pt", map_location="cpu", weights_only=False)
+            restored = raw["workers"][0][0]["buffer"]["metadata"]
+            self.assertIs(type(restored["recent"][0]), dict)
+            self.assertEqual(restored, meta)
+            cpu = Trainer(directory, {"device": "cpu"}, resume=True)
+            self.assertEqual(cpu.saved_workers[0][0]["buffer"]["metadata"], meta)
+
     def test_two_waves_own_independent_buffers(self):
         cfg = Config(workers=2, games_per_worker=1, simulations=2)
         with NativePool(cfg) as pool:

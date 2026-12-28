@@ -23,7 +23,7 @@ from .config import (
     TRAINING_VERSION,
     Config,
 )
-from .storage import CheckpointPickle, Replay, TrainingSample, atomic_json, replace_saved_file
+from .storage import CheckpointPickle, PackedRecords, Replay, TrainingSample, atomic_json, replace_saved_file
 from .value_monitor import ValueMonitor
 
 WARMUP_SIMULATIONS = 4
@@ -86,6 +86,12 @@ class Trainer:
             self.initial = {k: saved[k] for k in self.initial}
             self.initial["xpu_rng"] = saved.get("xpu_rng")
             self.saved_workers = saved["workers"]
+            if config.device == "tpu":
+                for lanes in self.saved_workers.values():
+                    for lane in lanes:
+                        meta = lane["buffer"]["metadata"]
+                        if meta.get("recent"):
+                            meta["recent"] = [PackedRecords(entry) for entry in meta["recent"]]
             previous_search = saved.get("search_version", "v9")
             if previous_search not in ("v9", "v9.1", "v9.1.1", "v9.1.2", "v9.2", "v9.3", "v9.4", "v9.5", SEARCH_VERSION):
                 raise ValueError(f"不支持该检查点的搜索版本 {previous_search}")
@@ -360,6 +366,8 @@ class Trainer:
         if winner is not None and game.get("collect_endgame") and recent:
             final_ply = meta["timeline"][-1][0]
             for position in recent:
+                if isinstance(position, PackedRecords):
+                    position = position.unpack()
                 if 2 <= final_ply - position["observation"]["ply"] <= 16 and position not in self.endgames:
                     self.endgames.append(position)
             del self.endgames[:-ENDGAME_CAPACITY]
@@ -405,10 +413,12 @@ class Trainer:
             for lane in lanes:
                 data = lane["buffer"]
                 self.event({"type": "data", "data": data})
-                # 原生快照为本次独占。时间线和公开起点只增删整行，价值累计量会就地更新。
+                # 时间线、公开起点、回合血量和预测都只增删或替换整行。价值累计量会就地更新。
                 meta = data["metadata"]
                 frozen_meta = {
-                    k: v.copy() if k in ("timeline", "recent") else copy.deepcopy(v)
+                    k: v.copy() if k in (
+                        "timeline", "recent", "unit_hp", "unit_keys", "predictions", "deep_predictions"
+                    ) else copy.deepcopy(v)
                     for k, v in meta.items()
                 }
                 compact[index].append(
@@ -448,7 +458,16 @@ class Trainer:
         started = time.perf_counter()
         validate_checkpoint_state(payload)
         path = self.directory / "checkpoint.pt"
-        torch.save(payload, path.with_suffix(".tmp"), pickle_module=CheckpointPickle)
+        if self.config.device == "tpu":
+            # 在途局已剥离样本张量，分局编码限制单次持锁时间。模型、优化器仍走 PyTorch。
+            workers = {
+                index: [PackedRecords(lane) for lane in lanes]
+                for index, lanes in payload["workers"].items()
+            }
+            torch.save(dict(payload, workers=workers), path.with_suffix(".tmp"),
+                       pickle_module=CheckpointPickle, pickle_protocol=4)
+        else:
+            torch.save(payload, path.with_suffix(".tmp"), pickle_module=CheckpointPickle)
         replace_saved_file(path.with_suffix(".tmp"), path)
         if self.checkpoint_ready:
             self.checkpoint_ready(payload)

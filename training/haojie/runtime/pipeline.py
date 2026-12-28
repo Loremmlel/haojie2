@@ -16,7 +16,7 @@ from ..native_pool import NativePool
 from ..profiling import Profile
 from ..backends import DeviceQueue, TrainingBackend
 from .evaluation import EvaluationSchedule, HistoryEvaluationSchedule, SharedRounds
-from .storage import GameBuffer, atomic_json
+from .storage import GameBuffer, PackedRecords, atomic_json
 from .memory_guard import FINISHING, LOADING, SAVING, TRAINING, cuda_fault, sample
 from .config import HOT_FIELDS, SEARCH_FIELDS, SEARCH_VERSION, TRAINING_VERSION
 from .trainer import DEFAULT_STEP_LIMIT
@@ -214,7 +214,8 @@ class Coordinator:
                 entry = dict(observation=record["opening"], metrics=record["info"]["metrics"])
                 if writer.game.get("collect_endgame"):
                     recent = writer.metadata.setdefault("recent", [])
-                    recent.append(entry)
+                    # 公开观察只编码一次，课程起点仍使用原字典。
+                    recent.append(PackedRecords(entry) if config.device == "tpu" else entry)
                     del recent[:-16]
                 if record.get("course_start") and trainer.course_fraction:
                     trainer.course_starts.append(entry)
