@@ -269,7 +269,7 @@ def hardware_preset(
             frozen_capacity=192 if v6 else 144,
             weights_cache_mib=8192 if v6 else 4096,
             replay_games=2048 if v6 else 512,
-            replay_mib=32768 if v6 else 12288,
+            replay_mib=61440 if v6 else 12288,
             replay_compress=0,
             opponent_window=4,
         )

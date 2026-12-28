@@ -235,7 +235,9 @@ class TestTpu(unittest.TestCase):
         self.assertEqual((cfg["workers"], cfg["games_per_worker"], cfg["wave_slots"]), (40, 12, 4))
         self.assertEqual(cfg["save_seconds"], 300)
         self.assertGreaterEqual(cfg["replay_games"], cfg["workers"] * cfg["games_per_worker"])
-        self.assertEqual(cfg["replay_mib"], 32768)
+        self.assertEqual(cfg["replay_mib"], 60 * 1024)
+        _, smaller = select_profile(replace(hw, vcpus=44, ram_gib=64))
+        self.assertEqual(smaller["replay_mib"], int(64 * 1024 * 0.35))
         self.assertEqual((cfg["inference_batch"], cfg["batch"]), (48, 64))
 
     def test_ragged_options_and_units(self):
