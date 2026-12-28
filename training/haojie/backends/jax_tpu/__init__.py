@@ -1,5 +1,6 @@
 """单芯片 JAX TPU 设备执行。主机保留 PyTorch v9 状态和冻结槽，复用同一个 Rust 线程池。"""
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import astuple, replace
 from functools import lru_cache
 import time
@@ -45,13 +46,18 @@ def _compiled(architecture):
     return jax.jit(lambda params, ts: infer(config, params, ts))
 
 
-def _dispatch(model, ts):
-    from .network import as_np, put
+def _parameters(model):
+    from .network import put
 
     if getattr(model, "_jax_params", None) is None:
         model._jax_params = put(dict(model.named_parameters(), kind_table=model.kind_table))
-    # 参数驻留设备，输入由 JIT 直接从主机视图提交。回填完成后才能重用该槽。
-    result = _compiled(astuple(model.config))(model._jax_params, tuple(map(as_np, ts)))
+    return model._jax_params
+
+
+def _dispatch(model, ts):
+    from .network import as_np
+
+    result = _compiled(astuple(model.config))(_parameters(model), tuple(map(as_np, ts)))
     result.copy_to_host_async()
     return result, ts[0].shape[1]
 
@@ -64,6 +70,19 @@ class Pending:
         self.synchronize = result.block_until_ready
 
 
+class PendingDispatch:
+    """拼批线程完成提交后，仍要等待设备执行。提交异常交给设备主线程处理。"""
+
+    def __init__(self, future):
+        self.future = future
+
+    def query(self):
+        return self.future.done() and self.future.result()[0].is_ready()
+
+    def synchronize(self):
+        self.future.result()[0].block_until_ready()
+
+
 @torch.no_grad()
 def infer_batch(owner, batch, *, asynchronous=False):
     start = time.perf_counter()
@@ -74,24 +93,41 @@ def infer_batch(owner, batch, *, asynchronous=False):
         head = model._frozen_head = FrozenHead(d.version, model.policy_weights())
     if not hasattr(owner, "packed_inputs"):
         owner.packed_inputs = InferenceInputs(owner.config.inference_batch, owner.config.wave_slots)
-    with owner.profile.stage("inference.state.native_pack"):
+    # 主线程固定参数与策略头。即使等待拼批时模型槽被淘汰，任务也不再查询或读取该槽。
+    params = _parameters(model)
+    forward = _compiled(astuple(model.config))
+    submitted = time.perf_counter()
+
+    def submit():
+        begin = time.perf_counter()
         tensors = owner.packed_inputs.prepare(batch)
+        packed = time.perf_counter()
+        result = forward(params, tensors)
+        result.copy_to_host_async()
+        return result, tensors[0].shape[:2], tensors[2].shape[1], begin, packed, time.perf_counter()
+
+    workers = getattr(owner, "dispatchers", None)
+    future = workers.submit(submit) if asynchronous and workers is not None else None
+    ready = None if future is not None else submit()
     group, _ = owner._count_batch(d.version, b)
     if owner.profile.enabled:
         owner.profile.observe("state.batch", b)
         owner.profile.observe("state.elements", d.entities)
         owner.profile.observe("state.records", d.records)
         owner.profile.observe("state.attention_pairs", d.pairs)
-        owner.profile.observe("state.padded_rows", tensors[0].shape[0])
-        owner.profile.observe("state.padded_pairs", tensors[0].shape[0] * tensors[0].shape[1] ** 2)
-    with owner.profile.stage("inference.state.network_submit"):
-        result, n = _dispatch(model, tensors)
-        m = tensors[2].shape[1]
     owner.stats["inference_roots"] += b - d.boundaries
     owner.stats["inference_values"] += d.boundaries
     owner.stats["inference_batches"] += 1
 
     def finish():
+        result, (rows, n), m, begin, packed, sent = future.result() if future else ready
+        if owner.profile.enabled:
+            # 并行阶段按每批耗时统计，不累计到主线程的互斥时间。
+            owner.profile.observe("state.padded_rows", rows)
+            owner.profile.observe("state.padded_pairs", rows * n * n)
+            owner.profile.observe("state.dispatch_wait_us", round((begin - submitted) * 1e6))
+            owner.profile.observe("state.pack_us", round((packed - begin) * 1e6))
+            owner.profile.observe("state.submit_us", round((sent - packed) * 1e6))
         with owner.profile.stage("inference.state.return"):
             # Rust 直接按设备跨度读取有效列，跳过填充和纯价值行的策略上下文。
             batch.reply(np.asarray(result)[:b], head, padded=(n, m))
@@ -101,7 +137,7 @@ def infer_batch(owner, batch, *, asynchronous=False):
         owner.stats["inference_seconds"] += elapsed
 
     if asynchronous:
-        return Pending(result), finish
+        return (PendingDispatch(future) if future else Pending(ready[0])), finish
     finish()
 
 
@@ -150,3 +186,18 @@ class JaxExecutor(Executor):
 
 class JaxExecution(TorchExecution):
     executor_type = JaxExecutor
+
+    def connect(self, pool, progress):
+        local = super().connect(pool, progress)
+        self.executor.dispatchers = ThreadPoolExecutor(
+            max_workers=min(3, self.waves.slots), thread_name_prefix="haojie-tpu"
+        )
+        self.executor.learn_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="haojie-learn")
+        return local
+
+    def close(self, stats):
+        for name in ("dispatchers", "learn_worker"):
+            workers = getattr(self.executor, name, None)
+            if workers is not None:
+                workers.shutdown(wait=True, cancel_futures=True)
+        super().close(stats)

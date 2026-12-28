@@ -7,7 +7,7 @@ import jax.numpy as jnp
 import numpy as np
 import torch
 
-from . import Pending
+from . import Pending, PendingDispatch
 from ...runtime.compute import GRADIENT_LIMIT, SPIKE_NORM
 from .batch import participates, prepare
 from .network import losses, put
@@ -62,30 +62,44 @@ class Learner:
             params[k] = jnp.where(active[i], updated, master[k])
         return (params, mu, nu), jnp.concatenate((report, norm[None], squared))
 
+    def _submit(self, rows, lr):
+        start = time.perf_counter()
+        batch, enabled, stages = prepare(rows, self.executor.config)
+        settings = np.empty((len(self.names), 4), np.float32)
+        for i, k in enumerate(self.names):
+            group = self.options[k]
+            b1, b2 = group["betas"]
+            step = self.steps[k] + 1
+            settings[i] = (
+                participates(k, enabled),
+                lr / (1.0 - b1**step),
+                math.sqrt(1.0 - b2**step),
+                1.0 - lr * group["weight_decay"],
+            )
+        prepared = time.perf_counter()
+        new, info = self.step(self.state, put(batch), jax.device_put(settings), self.table)
+        info.copy_to_host_async()
+        return info, new, settings, enabled, stages, prepared - start, time.perf_counter() - prepared
+
     def update_steps(self, rows):
         if not any(r.supervised() for r in rows):
             return
         start = time.perf_counter()
         ex = self.executor
-        with ex.profile.stage("training.prepare"):
-            batch, enabled, stages = prepare(rows, ex.config)
-            lr = ex.scheduled_lr()
-            settings = np.empty((len(self.names), 4), np.float32)
-            for i, k in enumerate(self.names):
-                group = self.options[k]
-                b1, b2 = group["betas"]
-                step = self.steps[k] + 1
-                settings[i] = (
-                    participates(k, enabled),
-                    lr / (1.0 - b1**step),
-                    math.sqrt(1.0 - b2**step),
-                    1.0 - lr * group["weight_decay"],
-                )
-        with ex.profile.stage("training.jax_step"):
-            new, info = self.step(self.state, put(batch), jax.device_put(settings), self.table)
-            info.copy_to_host_async()
-        # 等待反向计算期间可以回填冻结推理。发布和保存仍在本次更新确认之后。
-        yield Pending(info)
+        lr = ex.scheduled_lr()
+        # 仍只有一次更新在途。拼批和上传期间设备主线程继续分发推理，发布和保存等待确认。
+        worker = getattr(ex, "learn_worker", None)
+        if worker is None:
+            submitted = self._submit(rows, lr)
+            yield Pending(submitted[0])
+        else:
+            future = worker.submit(self._submit, rows, lr)
+            yield PendingDispatch(future)
+            submitted = future.result()
+        info, new, settings, enabled, stages, packed, sent = submitted
+        if ex.profile.enabled:
+            ex.profile.observe("training.prepare_us", round(packed * 1e6))
+            ex.profile.observe("training.submit_us", round(sent * 1e6))
         with ex.profile.stage("training.jax_result"):
             metrics = np.asarray(info)
             if not np.isfinite(metrics).all():

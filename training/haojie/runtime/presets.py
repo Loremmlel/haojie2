@@ -70,7 +70,7 @@ PROFILE_SPECS = (
     dict(
         id="tpu-v6e",
         label="Cloud TPU v6e（单芯片）",
-        summary="JAX · 40 线程 × 12 局，推理批 48，学习批 64，四槽",
+        summary="JAX · 40 线程 × 12 局，推理批 64，学习批 64，八槽",
     ),
     dict(
         id="tpu-v5e",
@@ -260,9 +260,9 @@ def hardware_preset(
         base = dict(
             workers=workers,
             games_per_worker=12 if v6 else 28,
-            inference_batch=48,
+            inference_batch=64 if v6 else 48,
             batch=64,
-            wave_slots=4 if v6 else 2,
+            wave_slots=8 if v6 else 2,
             record_window=4,
             inference_model_limit=48 if v6 else 24,
             max_graphs=72,

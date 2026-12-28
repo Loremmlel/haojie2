@@ -81,7 +81,7 @@ def encode(c, p, ts, drop=None):
         pool = (w @ local) / count
         x = x + pool[:, :n] + pool[:, n:]
     bias = mlp(relations, p, "relations").reshape(b, n, n, c.layers, h).transpose(3, 0, 4, 1, 2)
-    bias = j.where(mask[None, :, None, None, :], bias, -j.inf)
+    valid_keys = mask[:, None, None, :]
     for i in range(c.layers):
         k = f"blocks.{i}."
         a = layer(norm(x, p, k + "norm1"), p, k + "qkv")
@@ -89,7 +89,7 @@ def encode(c, p, ts, drop=None):
             a = clip(a)
         q, key, v = a.reshape(b, n, 3, h, d // h).transpose(2, 0, 3, 1, 4)
         scores = j.matmul(q, j.swapaxes(key, -1, -2), preferred_element_type=fp) * ((d // h) ** -0.5)
-        attn = jax.nn.softmax(scores + bias[i], axis=-1).astype(bf)
+        attn = jax.nn.softmax(j.where(valid_keys, scores + bias[i], -j.inf), axis=-1).astype(bf)
         x = x + layer((attn @ v).transpose(0, 2, 1, 3).reshape(b, n, d), p, k + "output")
         x = x + mlp(norm(x, p, k + "norm2"), p, k + "ffn")
     x = norm(x, p, "norm")
@@ -162,7 +162,7 @@ def mm(a, b):
 
 
 def decode(p, ctx, g):
-    ix, act, ok, ids, target, coef, paths = g
+    ix, act, ok, ids, target, coef, blocks, paths = g
     entities, records = ctx[0][ix], ctx[1][ix]
     a = act.astype(fp)
     ids = ids.astype(j.int32)
@@ -209,6 +209,22 @@ def decode(p, ctx, g):
     extra = ((scalar(a, p, local + "action") + code) * query * p[local + "interaction"].astype(fp)).sum(
         -1
     )
+    # 空间注意力与候选逐项独立。恢复原位置后再按完整前缀做 softmax 和熵监督。
+    block_rows = blocks // (a.shape[1] // 16)
+    extra = extra.reshape(-1, 16)
+    spatial = spatial_score(
+        p, entities[..., 48:66].astype(fp)[block_rows], a.reshape(-1, 16, a.shape[-1])[blocks],
+        query.reshape(-1, 16, query.shape[-1])[blocks], extra[blocks],
+    )
+    extra = extra.at[blocks].set(
+        spatial, indices_are_sorted=True, unique_indices=True
+    ).reshape(score.shape)
+    lp = j.where(ok, jax.nn.log_softmax(j.where(ok, score + extra, -j.inf), -1), 0)
+    return -((target * lp).sum(-1) * coef[:, 0]).sum(), -((j.exp(lp) * lp).sum(-1) * coef[:, 1]).sum()
+
+
+def spatial_score(p, entities, a, query, extra):
+    local = "local_policy."
     coord = j.round(a[..., 2:6] * 13).astype(j.int32)
     use = a[..., 6:10] > 0.5
     x = j.where(use[..., 0], coord[..., 0], coord[..., 3])
@@ -217,20 +233,20 @@ def decode(p, ctx, g):
     end = j.round(a[..., 26:28] * 13).astype(j.int32)
     x = j.where(path, end[..., 0], x)
     y = j.where(path, end[..., 1], y)
-    xy = entities[..., 64:66].astype(j.int32)
+    xy = entities[..., 16:18].astype(j.int32)
     dx = (xy[:, None, :, 0] - x[..., None]) * (use[..., 0] | use[..., 3] | path)[..., None]
     dy = (j.abs(xy[:, None, :, 1]) - y[..., None]) * (use[..., 1] | use[..., 2] | path)[..., None]
     dy = j.where((xy[:, 1, 1] == 13)[:, None, None], -dy, dy)
     delta = j.clip(dx, -8, 8) + 8 + 17 * (j.clip(dy, -12, 12) + 12)
     rel = p[local + "relative.weight"][delta].astype(fp)
-    keys, values = j.split(entities[..., 48:64].astype(fp), 2, -1)
+    keys, values = j.split(entities[..., :16], 2, -1)
     q, gate = j.split(query, 2, -1)
     logits = (mm(q, keys.transpose(0, 2, 1)) + (gate[:, :, None] * rel[..., 1:]).sum(-1)) * (
         8**-0.5
     ) + rel[..., 0]
     active = (a[..., 6:10] > 0.5).any(-1)
-    occupied = entities[:, None, :, 64] > 0
-    neutral = occupied & (entities[:, None, :, 65] < 0)
+    occupied = entities[:, None, :, 16] > 0
+    neutral = occupied & (entities[:, None, :, 17] < 0)
     visible = occupied & (~neutral | path[..., None])
     low = j.finfo(fp).min
     weights = jax.nn.softmax(j.where(visible, logits, low), -1) * visible
@@ -239,9 +255,7 @@ def decode(p, ctx, g):
     extra = extra + (context * readout).sum(-1) * (active | path)
     other = j.pad(j.where(neutral, logits, low), ((0, 0), (0, 0), (0, 1)))
     across = mm(jax.nn.softmax(other, -1)[..., :-1], values) * (1 + gate)
-    extra = extra + (across * p[local + "neutral_readout"].astype(fp)).sum(-1) * (active & ~path)
-    lp = j.where(ok, jax.nn.log_softmax(j.where(ok, score + extra, -j.inf), -1), 0)
-    return -((target * lp).sum(-1) * coef[:, 0]).sum(), -((j.exp(lp) * lp).sum(-1) * coef[:, 1]).sum()
+    return extra + (across * p[local + "neutral_readout"].astype(fp)).sum(-1) * (active & ~path)
 
 
 def huber(d):

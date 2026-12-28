@@ -55,14 +55,6 @@ def record_capacity(count, n):
     return capacity(count, 256 if n >= 128 else 48)
 
 
-def sparse_inputs(index, links, b, n):
-    count = capacity(len(index), b * 128)
-    # 原生层已按目标跨度计算偏移。空项使用互异的越界下标，TPU 按 drop 规则忽略。
-    ids = torch.arange(b * n * n, b * n * n + count, dtype=torch.int32)
-    ids[: len(index)].copy_(index)
-    return ids, padded(links, count, links.shape[1])
-
-
 def inference_shape(entities, records):
     # 与 Rust 取队逻辑保持一致。中等长度推理只增加一种尺寸，学习批维持原来的编译缓存。
     if 64 < entities <= 96 and records <= 128:
@@ -79,10 +71,32 @@ class InferenceInputs(PackedInputs):
         self.limit = limit
 
     def prepare(self, batch):
+        from .network import as_np
+
         b = next((s for s in (8, 24, 48, 64, 96) if batch.count <= s < self.limit), self.limit)
         n, m = inference_shape(batch.desc.n, batch.desc.m)
-        ts, _ = self._pack(batch, padded=(b, n, m))
-        return ts[:4] + tuple(t.int() for t in ts[4:7]) + (ts[7],) + sparse_inputs(*ts[8:], b, n)
+        count = batch.desc.links
+        links = capacity(count, b * 128)
+        key = b, n, m, links
+        slot = batch.slot
+        views = self.views[slot]
+        if key not in views:
+            # 扩容时 _allocate 会清空这个槽的所有旧视图。固定形状不再逐批转换十个张量。
+            _, buffers, _, tensors, _, _ = self._allocate(slot, (*key, False), index_dtype=torch.int32)
+            views[key] = buffers, tuple(map(as_np, tensors))
+        buffers, args = views[key]
+        pool = batch.owner()
+        pool.check(pool.lib.hc_pool_pack_tpu(pool.handle, slot, buffers, len(buffers), b, n, m))
+        return args
+
+
+def spatial_blocks(act, minimum):
+    # 只跳过整块都不参与空间读出的候选。补位取互异的空块，回写不需要原子累加。
+    active = ((act[..., 6:10] > 0.5).any(-1) | (act[..., 28] > 0.5)).numpy()
+    used = active.reshape(-1, 16).any(1)
+    size = min(len(used), capacity(int(used.sum()), minimum))
+    used[np.flatnonzero(~used)[: size - used.sum()]] = True
+    return torch.from_numpy(np.flatnonzero(used).astype(np.int32))
 
 
 def _options(rows, count, width):
@@ -110,13 +124,15 @@ def _options(rows, count, width):
     mask[len(rows) :, 0] = True
     paths = padded(path, capacity(len(path), max(128, count) if width == 16 else 128), 4)
     paths[len(path) :, 0] = -1
+    act = padded(act, count, width, act.shape[-1])
     return (
         torch.from_numpy(ix),
-        padded(act, count, width, act.shape[-1]),
+        act,
         mask,
         padded(ids, count, width, ids.shape[-1]),
         torch.from_numpy(target),
         torch.from_numpy(coeff),
+        spatial_blocks(act, max(1, count // 4) if width == 16 else 2 * count),
         paths,
     )
 

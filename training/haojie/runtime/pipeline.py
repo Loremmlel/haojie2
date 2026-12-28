@@ -124,13 +124,13 @@ class Coordinator:
         if trainer.stats["updates"] - trainer.published < config.publish_updates:
             return
         # 限制同时在途的未归档临时版本数，避免多版本碎片化打碎拼批并触发 GPU 权重抖动。
-        # TPU 缩减并发时，旧根会陆续从等待队列入场。仅在有空槽时为已保留的旧版留额，
-        # 新发布的临时版仍受原有数量限制，所有临时版合计最多占一半推理槽。
-        reserved = 0
+        # TPU 上少量长搜根可能跨过多次发布。仅在有空槽时允许多个旧版继续常驻，
+        # 缩并发时另计等待恢复已占用的版本，所有临时版合计最多占一半推理槽。
+        limit = 3
         if (config.device == "tpu"
                 and trainer.stats.get("model_cache", {}).get("active", 0) < config.inference_model_limit):
-            reserved = trainer.stats.get("pinned_restore_versions", 0)
-        temp_limit = min(3 + reserved, max(2, config.inference_model_limit // 2))
+            limit = max(limit, min(6, config.wave_slots)) + trainer.stats.get("pinned_restore_versions", 0)
+        temp_limit = min(limit, max(2, config.inference_model_limit // 2))
         if trainer.stats.get("live_temp_versions", 0) < temp_limit:
             trainer.publish()
 
@@ -682,8 +682,11 @@ def run(trainer, *, backend_factory=None):
         raise
     finally:
         thread.join()
-        pool.close()
         del trainer.remote
         for sig, handler in previous.items():
             signal.signal(sig, handler)
-        backend.close(trainer.stats)
+        # TPU 提交线程可能仍在借用原生请求槽。错误退出时也要先等待它们结束。
+        try:
+            backend.close(trainer.stats)
+        finally:
+            pool.close()

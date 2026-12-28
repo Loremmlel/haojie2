@@ -32,11 +32,11 @@ fn bf16(src: &[f32], dst: &mut [u16]) {
         *out = (bits.wrapping_add(0x7fff + ((bits >> 16) & 1)) >> 16) as u16;
     }
 }
-fn ids(src: &[i32], dst: &mut [i64]) {
+fn ids<I: From<i32> + Copy>(src: &[i32], dst: &mut [I]) {
     let (dst, padding) = dst.split_at_mut(src.len());
-    padding.fill(0);
+    padding.fill(I::from(0));
     for (to, &from) in dst.iter_mut().zip(src) {
-        *to = i64::from(from);
+        *to = I::from(from);
     }
 }
 #[inline]
@@ -242,10 +242,37 @@ pub unsafe extern "C" fn hc_pool_pack_padded(
     n: usize,
     m: usize,
 ) -> i32 {
+    unsafe { pack::<i64>(pool, slot, buffers, len, n, m, None) }
+}
+
+/// # Safety
+/// 缓冲区与 hc_pool_pack 相同，整数列改为 i32。包含完整的填充行和稀疏条目容量。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hc_pool_pack_tpu(
+    pool: *const Pool,
+    slot: usize,
+    buffers: *mut Buffer,
+    len: usize,
+    rows: usize,
+    n: usize,
+    m: usize,
+) -> i32 {
+    unsafe { pack::<i32>(pool, slot, buffers, len, n, m, Some(rows)) }
+}
+
+unsafe fn pack<I: From<i32> + TryFrom<usize> + Copy>(
+    pool: *const Pool,
+    slot: usize,
+    buffers: *mut Buffer,
+    len: usize,
+    n: usize,
+    m: usize,
+    padded_rows: Option<usize>,
+) -> i32 {
     checked(unsafe { pool_ref(pool) }, 0, |pool| {
         let requests = pool.request_batch(slot)?.lock().unwrap();
         let batch = Batch::describe(&requests)?;
-        let (n, m) = if n == 0 && m == 0 {
+        let (n, m) = if n == 0 && m == 0 && padded_rows.is_none() {
             (batch.n, batch.m)
         } else {
             if n < batch.n || m < batch.m {
@@ -253,10 +280,12 @@ pub unsafe extern "C" fn hc_pool_pack_padded(
             }
             (n, m)
         };
-        if n.max(m).checked_mul(128).is_none()
+        let rows = padded_rows.unwrap_or(requests.len());
+        if rows < requests.len()
+            || n.max(m).checked_mul(128).is_none()
             || n.checked_mul(n)
                 .and_then(|pairs| pairs.checked_mul(GEOMETRY))
-                .and_then(|stride| stride.checked_mul(requests.len()))
+                .and_then(|stride| stride.checked_mul(rows))
                 .is_none()
         {
             return Err("拼批跨度溢出".into());
@@ -267,12 +296,25 @@ pub unsafe extern "C" fn hc_pool_pack_padded(
         let out = unsafe { output(buffers, len)? };
         let (out, sparse) = out.split_at_mut(8);
         let (indices, values) = sparse.split_at_mut(1);
-        let indices = indices[0].row::<i64>(0, batch.links)?;
-        let values = values[0].row::<u16>(0, batch.links * LINKS)?;
+        let capacity = padded_rows.map_or(batch.links, |_| indices[0].len);
+        let pairs = rows * n * n;
+        if capacity < batch.links
+            || capacity.checked_mul(LINKS).is_none()
+            || pairs.checked_add(capacity).is_none()
+        {
+            return Err("拼批关系容量不足或下标越界".into());
+        }
+        let indices = indices[0].row::<I>(0, capacity)?;
+        let values = values[0].row::<u16>(0, capacity * LINKS)?;
+        // 稀疏填充使用严格递增的越界下标，设备 scatter 按 drop 规则跳过。
+        for (i, dst) in indices[batch.links..].iter_mut().enumerate() {
+            *dst = I::try_from(pairs + i).map_err(|_| "填充关系下标溢出")?;
+        }
+        values[batch.links * LINKS..].fill(0);
         let mut links = indices.iter_mut().zip(values.as_chunks_mut::<LINKS>().0);
         let (out, geometry) = out.split_at_mut(7);
         let width = n * n * GEOMETRY;
-        let geometry = geometry[0].row::<u16>(0, requests.len() * width)?;
+        let geometry = geometry[0].row::<u16>(0, rows * width)?;
         let mut fields = |mut inline: Option<&mut [u16]>| -> Result<(), String> {
             for (i, item) in requests.iter().enumerate() {
                 let bundle = &item.request.bundle;
@@ -290,20 +332,33 @@ pub unsafe extern "C" fn hc_pool_pack_padded(
                 ] {
                     bf16(source, out[buf].row::<u16>(i, max * 128)?);
                     mask(out[mask_buf].row::<u8>(i, max)?, rows);
-                    ids(categories, out[id_buf].row::<i64>(i, max * 3)?);
+                    ids(categories, out[id_buf].row::<I>(i, max * 3)?);
                 }
-                ids(&bundle.owners, out[4].row::<i64>(i, m)?);
+                ids(&bundle.owners, out[4].row::<I>(i, m)?);
                 for &(row_idx, col_idx, features) in &item.relations.links {
                     let (offset, row) = links.next().ok_or("指向关系过多")?;
-                    *offset = ((i * n + row_idx as usize) * n + col_idx as usize) as i64;
+                    *offset = I::try_from((i * n + row_idx as usize) * n + col_idx as usize)
+                        .map_err(|_| "指向关系下标溢出")?;
                     row.copy_from_slice(&features);
                 }
                 if let Some(dst) = inline.as_mut() {
                     fill_geometry(item, n, &mut dst[i * width..(i + 1) * width]);
                 }
             }
+            for i in requests.len()..rows {
+                out[0].row::<u16>(i, n * 128)?.fill(0);
+                let mask = out[1].row::<u8>(i, n)?;
+                mask.fill(0);
+                mask[0] = 1;
+                out[2].row::<u16>(i, m * 128)?.fill(0);
+                out[3].row::<u8>(i, m)?.fill(0);
+                out[4].row::<I>(i, m)?.fill(I::from(0));
+                out[5].row::<I>(i, n * 3)?.fill(I::from(0));
+                out[6].row::<I>(i, m * 3)?.fill(I::from(0));
+            }
             Ok(())
         };
+        geometry[requests.len() * width..].fill(0);
         // 大局的几何表远大于其余输入。分成两段独占切片拷贝，与状态和稀疏关系转换重叠。
         if pool.config.tpu && requests.len() >= 16 && n >= 96 {
             let half = requests.len().div_ceil(2);
@@ -438,6 +493,55 @@ mod tests {
             unsafe { input(buffers[1].data.cast::<u8>(), n) }.unwrap()[0],
             1
         );
+        if padded {
+            // 各行添加一条非空关系，再让 i32 接口写入带脏数据的末行与稀疏尾部。
+            for item in pool.requests[1].lock().unwrap().iter_mut() {
+                item.relations.links.push((0, 1, [3; LINKS]));
+            }
+            let rows = count + 1;
+            let mut sizes = strides.map(|s| s * rows);
+            sizes[8] = rows;
+            sizes[9] = rows * LINKS;
+            let mut storage: Vec<_> = sizes
+                .iter()
+                .zip([2, 1, 2, 1, 4, 4, 4, 2, 4, 2])
+                .map(|(&s, w)| vec![u64::MAX; (s * w).div_ceil(8)])
+                .collect();
+            let mut compact: Vec<_> = storage
+                .iter_mut()
+                .zip(sizes)
+                .map(|(s, len)| Buffer {
+                    data: s.as_mut_ptr().cast(),
+                    len,
+                })
+                .collect();
+            assert_eq!(
+                unsafe { hc_pool_pack_tpu(&pool, 1, compact.as_mut_ptr(), len, rows, n, m) },
+                1
+            );
+            for col in [4, 5, 6] {
+                let expected = buffers[col].row::<i64>(0, strides[col] * count).unwrap();
+                let result = compact[col].row::<i32>(0, sizes[col]).unwrap();
+                assert!(
+                    expected
+                        .iter()
+                        .zip(result.iter())
+                        .all(|(&a, &b)| a == b as i64)
+                );
+                assert!(result[expected.len()..].iter().all(|&v| v == 0));
+            }
+            let indices = compact[8].row::<i32>(0, rows).unwrap();
+            assert_eq!(indices[count - 1] as usize, (count - 1) * n * n + 1);
+            assert_eq!(indices[count] as usize, rows * n * n);
+            let values = compact[9].row::<u16>(0, sizes[9]).unwrap();
+            assert!(values[..count * LINKS].iter().all(|&x| x == 3));
+            assert!(values[count * LINKS..].iter().all(|&x| x == 0));
+            let mask = compact[1].row::<u8>(count, n).unwrap();
+            assert_eq!(mask[0], 1);
+            assert!(mask[1..].iter().all(|&x| x == 0));
+            let tail = compact[7].row::<u16>(count, strides[7]).unwrap();
+            assert!(tail.iter().all(|&x| x == 0));
+        }
     }
 
     #[test]
@@ -476,21 +580,9 @@ mod tests {
             let desc = Batch::describe(&make(count)).unwrap();
             assert_eq!(desc.graph_b, expected);
         }
-        let small = super::super::batching::Plan::new(
-            1,
-            64,
-            128,
-            super::super::Take::Wait,
-            true,
-        );
+        let small = super::super::batching::Plan::new(1, 64, 128, super::super::Take::Wait, true);
         assert_eq!(small.threshold, 32);
-        let large = super::super::batching::Plan::new(
-            1,
-            256,
-            640,
-            super::super::Take::Wait,
-            true,
-        );
+        let large = super::super::batching::Plan::new(1, 256, 640, super::super::Take::Wait, true);
         assert_eq!(large.threshold, 256);
         assert!(graphable(GRAPH_MAX_N, GRAPH_MAX_M));
         assert!(!graphable(GRAPH_MAX_N + 1, 0));

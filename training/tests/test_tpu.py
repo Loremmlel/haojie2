@@ -1,5 +1,6 @@
 """TPU 拼批和 v9 兼容。安装 JAX 时也可在 CPU 上验证公式，不伪装设备探测。"""
 
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import replace
 import importlib.util
 from pathlib import Path
@@ -10,11 +11,11 @@ from unittest.mock import Mock, patch
 import numpy as np
 import torch
 
-from training.haojie.backends.jax_tpu import JaxExecutor, Pending, _dispatch
+from training.haojie.backends.jax_tpu import JaxExecutor, Pending, PendingDispatch, _dispatch
 from training.haojie.backends.jax_tpu.batch import (
     InferenceInputs,
     entity_capacity,
-    sparse_inputs,
+    spatial_blocks,
     pad_states,
     prepare,
     participates,
@@ -94,6 +95,67 @@ class TestTpu(unittest.TestCase):
             t.publish.assert_not_called()
             ex.pending_versions.clear()
             self.assertEqual(ex.report()["pinned_restore_versions"], 0)
+            t.config = replace(cfg, device="tpu", wave_slots=8)
+            t.stats.update(ex.report(), updates=54530)
+            coordinator.maybe_publish()
+            t.publish.assert_called_once_with()
+            t.publish.reset_mock()
+            t.stats["live_temp_versions"] = 6
+            coordinator.maybe_publish()
+            t.publish.assert_not_called()
+
+    def test_submission_does_not_release_slot_before_device_completion(self):
+        future = Future()
+        pending = PendingDispatch(future)
+        self.assertFalse(pending.query())
+        event = Mock()
+        event.is_ready.side_effect = [False, True]
+        future.set_result((event, 17))
+        self.assertFalse(pending.query())
+        pending.synchronize()
+        event.block_until_ready.assert_called_once_with()
+        self.assertTrue(pending.query())
+        failed = Future()
+        failed.set_exception(RuntimeError("拼批失败"))
+        with self.assertRaisesRegex(RuntimeError, "拼批失败"):
+            PendingDispatch(failed).query()
+
+    def test_queued_inference_keeps_original_parameters_and_head(self):
+        from collections import Counter
+        from contextlib import nullcontext
+        from types import SimpleNamespace
+        from training.haojie.backends import jax_tpu
+        from training.haojie.model import ModelConfig
+
+        head = SimpleNamespace(version=7)
+        model = SimpleNamespace(config=ModelConfig(), _frozen_head=head, params=object())
+        params = model.params
+        owner = Mock(stats=Counter())
+        owner.inference_model.return_value = model
+        owner.profile.enabled = False
+        owner.profile.stage.return_value = nullcontext()
+        owner._count_batch.return_value = ("published", 0)
+        args = np.zeros((8, 32, 128)), None, np.zeros((8, 48, 128))
+        owner.packed_inputs.prepare.return_value = args
+        future = Future()
+        owner.dispatchers.submit.return_value = future
+        batch = Mock(count=1, desc=SimpleNamespace(version=7, boundaries=0))
+        forward = Mock()
+        forward.return_value.__array__ = lambda *args, **kwargs: np.ones((8, 4), np.float32)
+        with (
+            patch.object(jax_tpu, "_parameters", lambda slot: slot.params),
+            patch.object(jax_tpu, "_compiled", return_value=forward),
+        ):
+            event, finish = jax_tpu.infer_batch(owner, batch, asynchronous=True)
+        # 任务排队期间，主线程把同一模型槽换成了另一个版本。
+        model.params, model._frozen_head = object(), SimpleNamespace(version=8)
+        self.assertFalse(event.query())
+        future.set_result(owner.dispatchers.submit.call_args.args[0]())
+        event.synchronize()
+        finish()
+        forward.assert_called_once_with(params, args)
+        self.assertIs(batch.reply.call_args.args[1], head)
+        self.assertEqual(batch.reply.call_args.kwargs["padded"], (32, 48))
 
     def test_async_learning_keeps_snapshot_behind_result_validation(self):
         local = Local(Mock())
@@ -133,7 +195,9 @@ class TestTpu(unittest.TestCase):
         ]:
             self.assertEqual(inference_shape(*pair), expected)
 
+    @unittest.skipUnless(importlib.util.find_spec("jax"), "未安装 JAX")
     def test_native_padded_pack_matches_dense_with_reused_slot(self):
+        from training.haojie.backends.jax_tpu.network import expand_relations, as_np
         from training.tests.test_pipeline import feedback
 
         cfg = tiny_trainer_config(device="tpu")
@@ -146,9 +210,11 @@ class TestTpu(unittest.TestCase):
                 for _ in range(2):
                     direct.host[batch.slot].fill_(255)
                     ts = direct.prepare(batch)
-                    compact = ts[:8] + (ts[8][: batch.desc.links].long(), ts[9][: batch.desc.links])
-                    for src, dst in zip(expected, PackedInputs.expand(compact), strict=True):
-                        torch.testing.assert_close(src, dst, rtol=0, atol=0)
+                    self.assertTrue(np.all(np.diff(ts[8]) > 0))
+                    self.assertTrue(np.all(ts[9][batch.desc.links:] == 0))
+                    dense = ts[:7] + (np.asarray(expand_relations(*ts[7:])),)
+                    for src, dst in zip(expected, dense, strict=True):
+                        np.testing.assert_array_equal(as_np(src), dst)
                 feedback(batch)
 
     def test_padded_reply_skips_both_padding_regions(self):
@@ -183,7 +249,8 @@ class TestTpu(unittest.TestCase):
             direct.host[0].fill_(93)
             with self.assertRaisesRegex(RuntimeError, "拼批跨度小于实际输入"):
                 with pool.take_requests(8, wait_ms=3000, published=17) as batch:
-                    direct._pack(batch, padded=(8, 1, 0))
+                    _, buffers, *_ = direct._allocate(0, (8, 1, 0, 0, False), index_dtype=torch.int32)
+                    pool.check(pool.lib.hc_pool_pack_tpu(pool.handle, batch.slot, buffers, 10, 8, 1, 0))
             self.assertTrue(torch.all(direct.host[0] == 93))
 
     @unittest.skipUnless(importlib.util.find_spec("jax"), "未安装 JAX")
@@ -197,7 +264,9 @@ class TestTpu(unittest.TestCase):
             links = torch.full((len(positions), 8), 0.25, dtype=torch.bfloat16)
             compact = (geom, idx, links)
             expected = PackedInputs.expand((None,) * 7 + compact)[-1]
-            padded = (geom,) + sparse_inputs(idx, links, 2, 8)
+            offsets = torch.arange(128, 384, dtype=torch.int32)
+            offsets[:len(idx)] = idx
+            padded = (geom, offsets, torch.nn.functional.pad(links, (0, 0, 0, 256 - len(idx))))
             self.assertTrue(torch.all(torch.diff(padded[1]) > 0))
             result = expand_relations(*put(padded))
             np.testing.assert_array_equal(
@@ -232,13 +301,24 @@ class TestTpu(unittest.TestCase):
             hw = detect_hardware(device="tpu")
         name, cfg = select_profile(replace(hw, vcpus=44, ram_gib=176))
         self.assertEqual((name, hw.gpu_name), ("tpu-v6e", "Cloud TPU v6e"))
-        self.assertEqual((cfg["workers"], cfg["games_per_worker"], cfg["wave_slots"]), (40, 12, 4))
+        self.assertEqual((cfg["workers"], cfg["games_per_worker"], cfg["wave_slots"]), (40, 12, 8))
         self.assertEqual(cfg["save_seconds"], 300)
         self.assertGreaterEqual(cfg["replay_games"], cfg["workers"] * cfg["games_per_worker"])
         self.assertEqual(cfg["replay_mib"], 60 * 1024)
         _, smaller = select_profile(replace(hw, vcpus=44, ram_gib=64))
         self.assertEqual(smaller["replay_mib"], int(64 * 1024 * 0.35))
-        self.assertEqual((cfg["inference_batch"], cfg["batch"]), (48, 64))
+        self.assertEqual((cfg["inference_batch"], cfg["batch"]), (64, 64))
+
+    def test_spatial_blocks_cover_partial_rows_paths_and_overflow(self):
+        a = torch.zeros((3, 128, 32), dtype=torch.bfloat16)
+        self.assertEqual(spatial_blocks(a, 2).tolist(), [0, 1])
+        a[1, 127, 28] = 1
+        a[2, 0, 6] = 1
+        self.assertEqual(spatial_blocks(a, 2).tolist(), [15, 16])
+        a[0, 17, 9] = 1
+        self.assertEqual(spatial_blocks(a, 2).tolist(), [0, 1, 15, 16])
+        a[:, :, 7] = 1
+        self.assertEqual(spatial_blocks(a, 2).tolist(), list(range(24)))
 
     def test_ragged_options_and_units(self):
         cfg = tiny_trainer_config(batch=2)
@@ -378,7 +458,11 @@ class TestTpu(unittest.TestCase):
 
             previous, steps = other.learner.state, other.learner.steps.copy()
             invalid = jax.device_put(np.array([np.nan], np.float32))
-            with patch.object(other.learner, "step", return_value=(None, invalid)):
+            with (
+                ThreadPoolExecutor(1) as worker,
+                patch.object(other, "learn_worker", worker, create=True),
+                patch.object(other.learner, "step", return_value=(None, invalid)),
+            ):
                 with self.assertRaisesRegex(FloatingPointError, "非有限"):
                     other.update(mixture)
             self.assertIs(other.learner.state, previous)

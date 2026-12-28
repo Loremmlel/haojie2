@@ -134,11 +134,10 @@ class PackedInputs:
         rows, board = self._pack(batch, with_board=True, spatial=spatial)
         return self.expand(rows), board
 
-    def _pack(self, batch, *, with_board=False, spatial=True, padded=None):
+    def _pack(self, batch, *, with_board=False, spatial=True):
         b, d, slot = batch.count, batch.desc, batch.slot
         links = 1 << max(0, d.links - 1).bit_length() if d.links else 0
-        shape = padded or (b, d.n, d.m)
-        key = (*shape, links, with_board)
+        key = (b, d.n, d.m, links, with_board)
         pool = batch.owner()
         cached = self.views[slot].get(key)
         if cached is None:
@@ -148,15 +147,7 @@ class PackedInputs:
                     self.views[slot].pop(next(iter(self.views[slot])))
                 self.views[slot][key] = cached
         host, buffers, device, tensors, source, board = cached
-        if padded is None:
-            pool.check(pool.lib.hc_pool_pack(pool.handle, slot, buffers, len(buffers)))
-        else:
-            # TPU 使用固定形状。原生层直接按目标跨度写入和清零，末尾的空局由主机补齐。
-            pool.check(pool.lib.hc_pool_pack_padded(pool.handle, slot, buffers, len(buffers), *shape[1:]))
-            if b < shape[0]:
-                for t in tensors[:8]:
-                    t[b:].zero_()
-                tensors[1][b:, 0] = True
+        pool.check(pool.lib.hc_pool_pack(pool.handle, slot, buffers, len(buffers)))
         if source is not None:
             states, ids, mask, features = source
             features.fill(states, ids, mask, spatial=spatial)
@@ -165,12 +156,13 @@ class PackedInputs:
         rows = tensors[:8] + (tensors[8][:d.links], tensors[9][:d.links])
         return rows, board
 
-    def _allocate(self, slot, key):
+    def _allocate(self, slot, key, *, index_dtype=None):
         import torch
 
         b, n, m, links, with_board = key
+        key = (*key, index_dtype)
         if key not in self.layout:
-            bf, mask, ids = torch.bfloat16, torch.bool, torch.long
+            bf, mask, ids = torch.bfloat16, torch.bool, index_dtype or torch.long
             layout = (
                 (bf, (b, n, 128)),
                 (mask, (b, n)),
@@ -360,9 +352,9 @@ class NativePool:
         }
         values = asdict(config) if not isinstance(config, dict) else dict(config)
         if values.get("device") == "tpu":
-            if not hasattr(self.lib, "hc_pool_pack_padded") or not hasattr(self.lib, "hc_pool_reply_padded"):
+            if not hasattr(self.lib, "hc_pool_pack_tpu") or not hasattr(self.lib, "hc_pool_reply_padded"):
                 raise RuntimeError("当前原生库缺少 TPU 定长拼批或回填接口，请重建 Rust 原生库")
-            signatures["pack_padded"] = (signatures["pack"][0] + [C.c_size_t, C.c_size_t], C.c_int32)
+            signatures["pack_tpu"] = (signatures["pack"][0] + [C.c_size_t] * 3, C.c_int32)
             signatures["reply_padded"] = (signatures["reply_states"][0][:-1] + [C.c_size_t, C.c_size_t], C.c_int32)
         for name, (args, result) in signatures.items():
             function = getattr(self.lib, "hc_pool_" + name)
