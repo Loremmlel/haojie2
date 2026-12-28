@@ -196,6 +196,7 @@ class TestTpu(unittest.TestCase):
         name, cfg = select_profile(replace(hw, vcpus=44, ram_gib=176))
         self.assertEqual((name, hw.gpu_name), ("tpu-v6e", "Cloud TPU v6e"))
         self.assertEqual((cfg["workers"], cfg["games_per_worker"], cfg["wave_slots"]), (40, 12, 4))
+        self.assertEqual(cfg["save_seconds"], 300)
         self.assertGreaterEqual(cfg["replay_games"], cfg["workers"] * cfg["games_per_worker"])
         self.assertEqual(cfg["replay_mib"], 32768)
         self.assertEqual((cfg["inference_batch"], cfg["batch"]), (48, 64))

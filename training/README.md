@@ -127,7 +127,7 @@ export JAX_PLATFORMS=tpu TORCH_DEVICE_BACKEND_AUTOLOAD=0
 python -B -u -m training.haojie run \
   --directory /mnt/haojie/runs/haojie-28m-colab --resume --device tpu \
   --hardware-preset auto \
-  --backup-root gs://my-private-bucket/runs --backup-interval 10 --save-seconds 90
+  --backup-root gs://my-private-bucket/runs --backup-interval 10 --save-seconds 300
 ```
 
 - 新机器使用相同的目录名、桶与前缀，工作目录留空，重跑同一条命令。已有本地保存点会核对云端代号，发现不同来源或其他写者已前进时停止，保留两边的数据。换回 GPU 用相应的 PyTorch 环境和 `--device cuda`（含 ROCm）或 `--device xpu`，可加 `--hardware-preset auto` 调整并发。启用云备份的 GPU 环境需要 `python -m pip install 'google-cloud-storage>=3,<4' 'backports.zstd>=1,<2; python_version < "3.14"'`。单纯读取解包后的本地 v9 保存点仍只需原有依赖。
@@ -136,6 +136,8 @@ python -B -u -m training.haojie run \
 - 本地按 `--save-seconds` 保存，文件替换成功立即通知后台上传。`--backup-interval` 控制兜底检查和失败重试间隔。按版本增量上传历史模型，压缩检查点、日志和评测记录，最后用[代号前置条件](https://docs.cloud.google.com/storage/docs/request-preconditions)更新 `运行名/latest.json`。保留最近两个快照，正常停止等待最后一次上传。Spot 强制回收后从最后成功发布的一代继续，进程内回放按原有机制重建。存储桶自身的软删除、版本和保留策略也会影响费用。
 - 云端快照内的检查点优先用 Zstandard 压缩，旧版普通 ZIP 同样能恢复。自动恢复会解包并合并独立备份的历史权重。需要单个可携带文件时，在恢复好的目录上执行 `python -B -m training.haojie export-run --directory /mnt/haojie/runs/haojie-28m-colab --output handoff.zip`，检查点在 `run/checkpoint.pt`，源码在包内同级目录。
 - 单芯片 TPU 使用云备份且未指定 `JAX_COMPILATION_CACHE_DIR` 时，复用训练目录下的 `.jax-cache/`。v6e 在本地和云端都用独立的 `v6e/` 子目录，换代时复用同一份模型与优化器，分别编译并保存各自的执行程序。启动时从云端 `jax-cache/` 补齐缺失的 JIT 缓存文件，保存点发布成功后再上传新编译的文件。需要列出对象的权限。缓存读取失败时可重新编译，显式指定缓存路径时由用户管理。只允许可信写者修改它，[编译缓存](https://docs.jax.dev/en/latest/persistent_compilation_cache.html)包含可执行代码。
+
+单芯片 v6e 的 44 vCPU 预设使用 40 个搜索线程，每线程 12 局，推理批量上限 48、四个在途推理槽，学习批量 64。恢复大并发存档时，超出 480 局的部分按原有顺序排队，随空位逐一接入。历史对手按每 64 次抽选轮换 4 个版本，已开局仍沿用各自的对手。切换到本版须同时重建原生库，见[长局对照](../docs/ai/history/TPU.md#计算并发与新权重发布)。
 
 Spot 实例回收后可用[单芯片 v6e 补机入口](spot/README.md)检查项目内的同名节点、价格与可恢复存档。默认暂停，需显式限定时长和次数才可申请。手动停训或转回其他设备前先暂停补机。
 

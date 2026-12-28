@@ -522,7 +522,7 @@ def select_profile(
     base = hardware_preset(resolved, hw, clamp_to_host=True)
     if include_session_defaults:
         base.update(
-            save_seconds=90 if hw.backend == "tpu" else 600,
+            save_seconds={"tpu-v5e": 90, "tpu-v6e": 300}.get(resolved, 600),
             evaluation_seconds=0,
             history_evaluation_games=0,
         )

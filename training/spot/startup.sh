@@ -37,7 +37,7 @@ cd release
 export PYTHONPATH="$PWD"
 exec python -B -u -m training.haojie run --device tpu --hardware-preset auto \
     --directory "/mnt/haojie/runs/$4" --resume --backup-root "$3" \
-    --save-seconds 90 --backup-interval 10
+    --save-seconds 300 --backup-interval 10
 TRAIN
 )
 # 异常退出后冷却一分钟，同一小时内含首次启动最多三次，正常停训不重启。

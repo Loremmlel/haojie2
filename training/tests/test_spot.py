@@ -127,6 +127,7 @@ class SpotTests(unittest.TestCase):
             "--resume",
             "--device tpu",
             "--hardware-preset auto",
+            "--save-seconds 300 --backup-interval 10",
             "gs://sample-haojie/runs",
             CFG.run,
         ):
