@@ -88,10 +88,10 @@ class StorageTests(unittest.TestCase):
 
     def test_replay_counts_distinct_plies_and_actual_value_mass(self):
         pool = Replay()
-        for i in range(4):
+        for i, outcome in enumerate((1, 2, "draw", 1)):
             writer = GameBuffer(dict(id=i, opponent="self"))
             for step in (1, 1, 5):
-                pool.add(sample(writer, step, winner=1 if step == 5 else None))
+                pool.add(sample(writer, step, winner=outcome if step == 5 else None))
         rng = np.random.default_rng(3)
         for _ in range(3):
             pool.batch(4, rng, balance=True)
@@ -101,6 +101,8 @@ class StorageTests(unittest.TestCase):
                          (12, 4, 8, 4))
         self.assertEqual(s["terminal_mass"], 3.)
         self.assertEqual(s["terminal_game_mass_sq"], 4 * .75 ** 2)
+        self.assertEqual(s["terminal_p1_score"], 2.5)
+        self.assertEqual(s["terminal_p1_mass"], 2.5 * .75)
 
     def test_replay_spread_keeps_offsets_masks_and_latest(self):
         writer = GameBuffer(dict(id=2, opponent="self"))
