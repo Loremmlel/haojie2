@@ -470,6 +470,16 @@ mod tests {
         assert!(target.upgrade().is_none());
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn resumed_effect_clock_and_search_sum_are_exact() {
+        // 对应 Python 交给 hc_pool_control 的浮点文本。永久时刻必须保留其特殊值。
+        let wire = br#"{"until":9007199254740991.0,"total":0.18443608283996582}"#;
+        let restored: Value = serde_json::from_slice(wire).unwrap();
+        assert_eq!(restored["until"].as_f64(), Some(9_007_199_254_740_991.0));
+        assert_eq!(restored["total"].as_f64(), Some(0.18443608283996582));
+    }
+
     #[test]
     fn empty_buffers_slots_and_null_handles_have_defined_results() {
         unsafe {
