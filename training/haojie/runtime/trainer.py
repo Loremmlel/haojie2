@@ -151,6 +151,8 @@ class Trainer:
             config.width, config.layers, config.heads = arch.width, arch.layers, arch.heads
             config.validate()
         # 老档从建局流跳跃派生独立回放流，不推进原状态。此后两个流分别保存与恢复。
+        # 续训保留已开局的监控历史。单看结束步号无法识别本次才生成的开局。
+        self.run_first_game = self.next_game
         self.replay_rng = np.random.Generator(self.rng.bit_generator.jumped())
         if resume and "replay_rng" in saved:
             self.replay_rng.bit_generator.state = saved["replay_rng"]
@@ -526,6 +528,7 @@ class Trainer:
             replay_bytes=self.replay.bytes,
             replay_games=len(self.replay.games),
             replay_terminal_queue=len(self.replay.terminals),
+            run_first_game=self.run_first_game,
             replay_limit_bytes=self.replay.max_bytes,
             replay_credit=self.credit,
             replay_by_phase=self.replay.by_phase,

@@ -596,12 +596,14 @@ class StorageTests(unittest.TestCase):
         self.assertEqual(Config.fresh().replay_spread, 1)
         with tempfile.TemporaryDirectory() as tmp:
             old = Trainer(tmp, tiny_trainer_config(), initial_weights=Network(tiny_config()).state_dict())
+            old.next_game = 73
             payload = old.checkpoint_snapshot({}, tiny_snapshot())
             del payload["config"]["replay_spread"]
             old.write_checkpoint(payload)
             before = (Path(tmp) / "checkpoint.pt").read_bytes()
             resumed = Trainer(tmp, {}, resume=True)
             self.assertTrue(resumed.replay.replay_spread)
+            self.assertEqual(resumed.run_first_game, 73)
             self.assertEqual(resumed.replay_rng.bit_generator.state, payload["replay_rng"])
             self.assertEqual(resumed.stats["updates"], payload["stats"]["updates"])
             self.assertFalse(resumed.replay.games)
