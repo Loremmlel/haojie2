@@ -470,6 +470,30 @@ class TestTpu(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "容量"):
             collate_states([empty_bundle(4)], "cpu", shape=(1, 3, 0))
 
+    def test_unit_coefficients_only_count_live_attackers_and_opponents(self):
+        from training.haojie.runtime.compute import unit_objective
+
+        cfg = tiny_trainer_config(batch=8)
+        states = [empty_bundle(8), empty_bundle(12), empty_bundle(4)]
+        rows = []
+        for i, state in enumerate(states):
+            target = np.full((len(state[0]), 2), -1., np.float32)
+            if i != 2:
+                state[0][3:8, 2] = [1., 1., -1., -1., 1.]
+                target[3:7] = 0.
+                # 两个有效来源打到同一敌人，忽略负零、友军目标和缺标签的来源。
+                state[3][3, 5:7, 7] = [1., -0.]
+                state[3][4, 4:6, 7] = [1., 1.]
+                state[3][7, 6, 7] = 1.
+                state[3][5, 6, 7] = 1.
+            rows.append(replace(sample(), state=state, decisions=[], unit_targets=target))
+        (ts, _, _, units, _), _, _ = prepare(rows, cfg)
+        valid = units[:, :, 0] >= 0
+        errors = torch.zeros_like(units[:, :, 2], requires_grad=True)
+        unit_objective(errors, valid, ts[0][..., 2], ts[7][..., 7]).backward()
+        torch.testing.assert_close(units[:, :, 2], errors.grad)
+        self.assertTrue((prepare(rows[-1:], cfg)[0][3][:, :, 2] == 0).all())
+
     def test_ragged_options_and_units(self):
         cfg = tiny_trainer_config(batch=2)
         rows = [sample(True), sample(True), sample(count=129)]

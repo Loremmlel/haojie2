@@ -32,6 +32,17 @@ class ProbePairsTests(unittest.TestCase):
     def test_same_seeds_native_cpu_and_no_output_files(self):
         self.check_mirrors("cpu")
 
+    def test_tpu_routes_frozen_models_to_jax(self):
+        with (
+            patch("training.tests.probe_pairs.device_for_bf16", side_effect=AssertionError("TPU 不经 PyTorch")),
+            patch("training.tests.probe_pairs.load") as load,
+            patch("training.tests.probe_pairs.play_frozen_pairs", return_value=[]) as play,
+            redirect_stdout(io.StringIO()),
+        ):
+            main(["--reference", "old.pt", "--candidates", "new.pt", "--seeds", "1", "2", "--device", "tpu"])
+        self.assertEqual([c.args[1] for c in load.call_args_list], ["tpu", "tpu"])
+        self.assertEqual(play.call_args.args[2], "tpu")
+
     @unittest.skipUnless(hasattr(torch, "xpu") and torch.xpu.is_available(), "需要 Intel XPU")
     def test_xpu_mirrors_use_the_selected_device_without_writing_weights(self):
         self.check_mirrors("xpu")

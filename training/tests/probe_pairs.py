@@ -54,7 +54,8 @@ def main(argv=None):
     budget = dict(simulations=args.simulations, depth=args.depth, max_commands=args.max_commands,
                   value_temperature=args.value_temperature)
     Config(device=args.device, seconds=args.seconds, **budget).validate()
-    device = device_for_bf16(args.device)
+    # TPU 冻结槽在 CPU 上载入，由 FrozenNetworks 验证 JAX 单芯片和原生 BF16。
+    device = "tpu" if args.device == "tpu" else device_for_bf16(args.device)
     fixtures = [dict(difficulty="reference", pair=i, seed=seed, learner=side, left=0, right=1)
                 for i, seed in enumerate(args.seeds) for side in (1, 2)]
     reference = load(args.reference, device)
@@ -67,7 +68,8 @@ def main(argv=None):
         rows = []
         for fixture, result in play_frozen_pairs(
             [load(path, device), reference], fixtures, device,
-            seconds=args.seconds or float("inf"), **budget
+            seconds=args.seconds or float("inf"), parallel_games=192 if device == "tpu" else 16,
+            **budget
         ):
             result.pop("commands", None)
             rows.append({**fixture, **result})
