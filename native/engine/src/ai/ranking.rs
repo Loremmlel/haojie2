@@ -270,7 +270,15 @@ pub fn point_rank(
                 .unwrap_or("1".into())
         };
         let raw = ghost(s, &kind, owner, 0., p, c);
-        let actor = u.unwrap_or(&raw);
+        // 复活和小屋移动的是新棋子的预览，施术者仍在原格。候选排序早于正式落位校验。
+        let actor = if matches!(id, "revive" | "hut-spawn") {
+            if geometry::cell_iter(&raw, p).any(|q| !geometry::inside(q)) {
+                return f64::NEG_INFINITY;
+            }
+            &raw
+        } else {
+            u.unwrap_or(&raw)
+        };
         let mut moved = actor.fork();
         moved.x = p.x;
         moved.y = p.y;
@@ -379,4 +387,38 @@ pub fn point_rank(
         return value;
     }
     u.map_or(0., |u| -geometry::distance(p, u.at()))
+}
+
+#[cfg(test)]
+#[test]
+fn revival_previews_use_the_spawned_footprint_near_the_boundary() {
+    use super::{candidates, settings::Difficulty};
+    use crate::runtime::{place_unit, play_state};
+    use serde_json::json;
+    use std::rc::Rc;
+
+    let (c, mut s) = play_state(37);
+    s.active = 2;
+    s.ply = 6.;
+    s.turns[2] = 3.;
+    place_unit(&mut s, "u19", 2, 4., 10., "hero", &c).size = 2.;
+    place_unit(&mut s, "24", 2, 6., 13., "victim", &c);
+    let carrier = place_unit(&mut s, "1", 1, 7., 12., "carrier", &c);
+    carrier.effects.push(
+        serde_json::from_value(json!({"type":"convert","from":5.,"until":9.,"owner":1})).unwrap(),
+    );
+    // 复活落点包含底线。策反路径让预评分实际进入遮挡计算，不能将 2×2 施术者移出棋盘。
+    for kind in [1, 5] {
+        s.deaths = Rc::new(vec![Rc::new(json!({
+            "id":"old","kind":kind,"owner":2,"ply":4,"revived":false
+        }))]);
+        let before = crate::canonical::bytes(&s);
+        let groups = candidates::groups(&s, Difficulty::Hard, false, &c).unwrap();
+        assert!(groups.iter().any(|g| {
+            g.commands
+                .iter()
+                .any(|cmd| cmd.death_id.as_deref() == Some("old"))
+        }));
+        assert_eq!(crate::canonical::bytes(&s), before);
+    }
 }

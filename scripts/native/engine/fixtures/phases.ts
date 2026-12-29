@@ -12,6 +12,21 @@ export function completeFixtures(): { name: string; job: Job }[] {
   const cases: { name: string; job: Job }[] = [];
   const push = (name: string, state: GameState, probes: Command[]) =>
     cases.push({ name: `complete-${name}`, job: { state, probes } });
+  for (const kind of [1, 5] as const) {
+    const s = fixture();
+    s.active = 2;
+    s.ply = 6;
+    s.turns[2] = 3;
+    const mage = add(s, 'u19', 2, 4, 10);
+    mage.size = 2;
+    add(s, 24, 2, 6, 13);
+    add(s, 1, 1, 7, 12).effects.push({ type: 'convert', from: 5, until: 9, owner: 1 });
+    s.deaths.push({ id: 'old', kind, owner: 2, ply: 4, revived: false });
+    push(`revive-edge-${kind}`, s, [
+      { type: 'skill', unitId: mage.id, deathId: 'old', x: 7, y: 13 },
+      { type: 'skill', unitId: mage.id, deathId: 'old', x: 5, y: 13 },
+    ]);
+  }
   for (const k of [5, 6, 7, 14, 19, 21, 'u6', 'u7', 'u14', 'u19', 'u21', 'u23', 'u24'] as Kind[]) {
     for (const mode of ['native', 'inherited', 'frozen', 'protected', 'last-life']) {
       const s = fixture(),
