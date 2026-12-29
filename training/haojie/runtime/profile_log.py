@@ -119,7 +119,8 @@ def _metrics(counters, every):
         else:
             group, name, field = key
             row = rows[group].setdefault(name, {"ms": 0} if group in ("rust", "host", "stream") else {})
-            row[field] = round(value, 3)
+            # 回放系数和平方和是可加的原始统计量，单行贡献可能只有 1/256。
+            row[field] = value if group == "replay_by_phase" else round(value, 3)
     _batch_metrics(rows["batch"], histograms, every)
     return rows
 
@@ -162,6 +163,7 @@ class ProfileLog:
                 inference_every=every,
                 rust_every=native.get("every", int(bool(native.get("enabled")))),
                 end_updates=stats["updates"],
+                run_first_game=stats.get("run_first_game"),
                 # 水位、轮转队列与未消费额度取区间末值，不对相邻快照做差。
                 replay={k: stats[k] for k in (
                     "replay_bytes", "replay_limit_bytes", "replay_games", "replay_terminal_queue", "replay_credit"
