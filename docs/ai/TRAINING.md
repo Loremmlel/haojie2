@@ -158,6 +158,8 @@ v9.4.3 在同一筛选轮内提前提交已确定候选的状态编码。搜索�
 
 按阶段查看一号方得分时，`terminal_p1_score / terminal_games` 对已采到真值的不同对局等权，`terminal_p1_mass / terminal_mass` 按实际终局损失系数加权。和局计半分，分母为零时留空。两者的差距可揭示片段数和抽取频率引入的偏差。
 
+启用性能日志时，`profile.jsonl` 的每个区间保存 `run_first_game`，即使下一次续训替换了 `status.json`，仍能查回原来的建局边界。`replay_by_phase` 是分阶段的区间增量。按同一个 `session` 从起点累加 `terminal_mass` 与 `terminal_game_mass_sq` 再算有效局数。平方和的区间差包含同一局早前的抽取，不能用单个区间的差值直接算该区间有效局数。
+
 按半回合分组的策略目标熵 H、根策略 KL、深搜 V 与回传 Q 的 Brier 和校准曲线，用 `python -B -m training.tests.probe_phases <运行目录>/value-monitor.jsonl` 读取。真值校准限完整自然完局并在各阶段按局等权。训练中的历史对手按冻结版本分开，未知结果单列。旧日志缺失的策略熵留空。`observed_p1` 为该阶段有深搜记录的对局中一号方的实际平均得分，V、Q 的 `mean_p1` 先按作决策的一方换算为一号方视角，再按局平均。
 
 续训时，在途局可以带着完整的旧开局记录恢复，即使 `start_step = 1` 也可能早于本次启动。只评价本次新开的局时，给 `probe_phases` 加上 `--from-game N`，N 取本次 `status.json` 中的 `run_first_game`。旧局计入 `excluded.before_game`。只按 `--from-update` 筛选的是完局时点。短时间内先结束的新局偏短，比较棋力仍需独立的同种子换边对局。

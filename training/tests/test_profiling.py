@@ -167,6 +167,28 @@ class ProfilingTests(unittest.TestCase):
             self.assertEqual(rows[-1]["updates"], 3)
             self.assertEqual(rows[-2]["seconds"], 1)
 
+    def test_replay_origin_and_small_masses_survive_log_rotation(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            log = ProfileLog(root, {"updates": 10})
+            phase = {"terminal": 1, "terminal_mass": 1 / 16, "terminal_game_mass_sq": 1 / 256}
+            stats = dict(updates=11, run_first_game=11317, replay_by_phase={"1-10": phase})
+            log.snapshot(stats, 5, "running")
+            # 同局再次抽到后，平方和增量等于新旧累计值之差。
+            phase.update(terminal=2, terminal_mass=2 / 16, terminal_game_mass_sq=4 / 256)
+            stats["updates"] = 12
+            log.snapshot(stats, 35, "saved")
+            ProfileLog(root, {"updates": 12}).snapshot(
+                dict(updates=13, run_first_game=11700), 1, "saved"
+            )
+            rows = [json.loads(line) for line in log.path.read_text().splitlines()]
+            self.assertEqual([r["run_first_game"] for r in rows], [11317, 11317, 11700])
+            self.assertEqual(rows[-1]["replay_by_phase"], {})
+            first, second = [r["replay_by_phase"]["1-10"] for r in rows[:2]]
+            self.assertEqual(first["terminal_game_mass_sq"], 1 / 256)
+            self.assertEqual(second["terminal_game_mass_sq"], 3 / 256)
+            self.assertEqual({k: first[k] + second[k] for k in phase}, phase)
+
     def test_profile_write_failure_is_visible_and_nonfatal(self):
         with tempfile.TemporaryDirectory() as tmp:
             log = ProfileLog(Path(tmp), {})
