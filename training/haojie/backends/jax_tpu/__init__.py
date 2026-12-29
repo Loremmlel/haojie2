@@ -40,10 +40,13 @@ def check_device():
 @lru_cache(maxsize=8)
 def _compiled(architecture):
     import jax
-    from .network import infer
+    from .network import infer, unpack_inputs
 
     config = ModelConfig(*architecture)
-    return jax.jit(lambda params, ts: infer(config, params, ts))
+    return jax.jit(
+        lambda params, ts, layout: infer(config, params, unpack_inputs(ts, layout) if layout else ts),
+        static_argnums=(2,),
+    )
 
 
 def _parameters(model):
@@ -57,7 +60,7 @@ def _parameters(model):
 def _dispatch(model, ts):
     from .network import as_np
 
-    result = _compiled(astuple(model.config))(_parameters(model), tuple(map(as_np, ts)))
+    result = _compiled(astuple(model.config))(_parameters(model), tuple(map(as_np, ts)), None)
     result.copy_to_host_async()
     return result, ts[0].shape[1]
 
@@ -100,11 +103,11 @@ def infer_batch(owner, batch, *, asynchronous=False):
 
     def submit():
         begin = time.perf_counter()
-        tensors = owner.packed_inputs.prepare(batch)
+        tensors, layout = owner.packed_inputs.prepare(batch)
         packed = time.perf_counter()
-        result = forward(params, tensors)
+        result = forward(params, tensors, layout)
         result.copy_to_host_async()
-        return result, tensors[0].shape[:2], tensors[2].shape[1], begin, packed, time.perf_counter()
+        return result, layout[0][1][:2], layout[2][1][1], begin, packed, time.perf_counter()
 
     workers = getattr(owner, "dispatchers", None)
     future = workers.submit(submit) if asynchronous and workers is not None else None

@@ -75,7 +75,7 @@ PROFILE_SPECS = (
     dict(
         id="tpu-v5e",
         label="Cloud TPU v5e（单芯片）",
-        summary="JAX · 8 线程 × 28 局，推理批 48，学习批 64",
+        summary="JAX · 24 vCPU、48 GB 主机使用 16 线程 × 24 局，推理批 48，学习批 64，八槽",
     ),
     dict(
         id="home-6g",
@@ -255,14 +255,20 @@ def hardware_preset(
     vcpus = max(1, int(hw.vcpus))
     if resolved in ("tpu-v5e", "tpu-v6e"):
         v6 = resolved == "tpu-v6e"
+        full_v5 = not v6 and vcpus >= 24 and hw.ram_gib >= 44
         # 给协调器、JAX 主线程和几何表拼批留出执行空间。回放局数须能容纳所有在途局。
-        workers = min(40, max(1, vcpus - 4)) if v6 else min(8, max(1, vcpus - 2))
+        if v6:
+            workers, games = min(40, max(1, vcpus - 4)), 12
+        elif full_v5:
+            workers, games = 16, 24
+        else:
+            workers, games = min(8, max(1, vcpus - 2)), 28
         base = dict(
             workers=workers,
-            games_per_worker=12 if v6 else 28,
+            games_per_worker=games,
             inference_batch=64 if v6 else 48,
             batch=64,
-            wave_slots=8 if v6 else 2,
+            wave_slots=8,
             record_window=4,
             inference_model_limit=48 if v6 else 24,
             max_graphs=72,
@@ -270,7 +276,8 @@ def hardware_preset(
             weights_cache_mib=8192 if v6 else 4096,
             replay_games=2048 if v6 else 512,
             replay_mib=61440 if v6 else 12288,
-            replay_compress=0,
+            # 仍按未压缩的 BF16 字节淘汰，给在途局和保存快照留出主存。
+            replay_compress=2 if full_v5 else 0,
             opponent_window=4,
         )
     elif resolved == "home-6g":

@@ -216,7 +216,8 @@ class TestTpu(unittest.TestCase):
         owner.profile.stage.return_value = nullcontext()
         owner._count_batch.return_value = ("published", 0)
         args = np.zeros((8, 32, 128)), None, np.zeros((8, 48, 128))
-        owner.packed_inputs.prepare.return_value = args
+        layout = ((None, (8, 32, 128), 0), None, (None, (8, 48, 128), 0))
+        owner.packed_inputs.prepare.return_value = args, layout
         future = Future()
         owner.dispatchers.submit.return_value = future
         batch = Mock(count=1, desc=SimpleNamespace(version=7, boundaries=0))
@@ -233,7 +234,7 @@ class TestTpu(unittest.TestCase):
         future.set_result(owner.dispatchers.submit.call_args.args[0]())
         event.synchronize()
         finish()
-        forward.assert_called_once_with(params, args)
+        forward.assert_called_once_with(params, args, layout)
         self.assertIs(batch.reply.call_args.args[1], head)
         self.assertEqual(batch.reply.call_args.kwargs["padded"], (32, 48))
 
@@ -276,8 +277,32 @@ class TestTpu(unittest.TestCase):
             self.assertEqual(inference_shape(*pair), expected)
 
     @unittest.skipUnless(importlib.util.find_spec("jax"), "未安装 JAX")
+    def test_segmented_inputs_preserve_bits_for_partial_and_large_buckets(self):
+        import jax
+        from training.haojie.backends.jax_tpu.batch import segmented_inputs
+        from training.haojie.backends.jax_tpu.network import as_np, unpack_inputs
+
+        pool = InferenceInputs(64, 2)
+        rng = np.random.default_rng(927)
+        for b, n, m in ((7, 32, 48), (8, 96, 128), (24, 144, 256)):
+            v = pool._allocate(1, (b, n, m, b * 128, False), index_dtype=torch.int32)
+            host, rows = v[0], tuple(map(as_np, v[3]))
+            raw = host.numpy()
+            raw[:] = rng.integers(256, size=raw.shape, dtype=np.uint8)
+            for i in (1, 3):
+                rows[i][...] = rng.integers(2, size=rows[i].shape).astype(bool)
+            parts, layout = segmented_inputs(host, rows)
+            self.assertTrue(all(np.shares_memory(p, raw) for p in parts))
+            restored = jax.jit(unpack_inputs, static_argnums=(1,))(parts, layout)
+            for got, expected in zip(restored, rows, strict=True):
+                self.assertEqual((got.dtype, got.shape), (expected.dtype, expected.shape))
+                self.assertEqual(np.asarray(got).tobytes(), expected.tobytes())
+            with self.assertRaisesRegex(ValueError, "紧邻"):
+                segmented_inputs(host, rows[1:])
+
+    @unittest.skipUnless(importlib.util.find_spec("jax"), "未安装 JAX")
     def test_native_padded_pack_matches_dense_with_reused_slot(self):
-        from training.haojie.backends.jax_tpu.network import expand_relations, as_np
+        from training.haojie.backends.jax_tpu.network import expand_relations, as_np, unpack_inputs
         from training.tests.test_pipeline import feedback
 
         cfg = tiny_trainer_config(device="tpu")
@@ -289,7 +314,8 @@ class TestTpu(unittest.TestCase):
                 expected = pad_states(plain.pack(batch), 8)
                 for _ in range(2):
                     direct.host[batch.slot].fill_(255)
-                    ts = direct.prepare(batch)
+                    parts, layout = direct.prepare(batch)
+                    ts = tuple(map(np.asarray, unpack_inputs(parts, layout)))
                     self.assertTrue(np.all(np.diff(ts[8]) > 0))
                     self.assertTrue(np.all(ts[9][batch.desc.links:] == 0))
                     dense = ts[:7] + (np.asarray(expand_relations(*ts[7:])),)
@@ -357,10 +383,16 @@ class TestTpu(unittest.TestCase):
     def test_detect_tpu_without_initializing_accelerator(self, _generation):
         with patch("training.haojie.runtime.presets.os.path.exists", return_value=True):
             hw = detect_hardware(device="tpu")
-        profile, config = select_profile(hw)
+        profile, config = select_profile(replace(hw, vcpus=24, ram_gib=47))
         self.assertEqual((hw.backend, profile), ("tpu", "tpu-v5e"))
         self.assertEqual((config["batch"], config["inference_batch"]), (64, 48))
-        self.assertEqual((config["games_per_worker"], config["wave_slots"]), (28, 2))
+        self.assertEqual((config["workers"], config["games_per_worker"], config["wave_slots"]), (16, 24, 8))
+        self.assertEqual((config["replay_mib"], config["replay_compress"]), (12288, 2))
+        self.assertGreaterEqual(config["replay_games"], config["workers"] * config["games_per_worker"])
+        for cores, gib in ((12, 47), (24, 40), (24, 24)):
+            _, small = select_profile(replace(hw, vcpus=cores, ram_gib=gib))
+            self.assertEqual((small["workers"], small["games_per_worker"], small["wave_slots"]), (8, 28, 8))
+            self.assertEqual(small["replay_compress"], int(gib < 28))
         self.assertEqual(config["save_seconds"], 90)
         with patch("training.haojie.runtime.presets.os.path.exists", return_value=False):
             with self.assertRaisesRegex(RuntimeError, "TPU"):
@@ -385,6 +417,7 @@ class TestTpu(unittest.TestCase):
         self.assertEqual(cfg["save_seconds"], 300)
         self.assertGreaterEqual(cfg["replay_games"], cfg["workers"] * cfg["games_per_worker"])
         self.assertEqual(cfg["replay_mib"], 60 * 1024)
+        self.assertEqual(cfg["replay_compress"], 0)
         _, smaller = select_profile(replace(hw, vcpus=44, ram_gib=64))
         self.assertEqual(smaller["replay_mib"], int(64 * 1024 * 0.35))
         self.assertEqual((cfg["inference_batch"], cfg["batch"]), (64, 64))

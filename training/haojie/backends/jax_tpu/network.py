@@ -146,6 +146,31 @@ def expand_relations(geometry, indices, links):
     return j.concatenate((geometry, sparse.reshape(b, n, n, -1)), axis=-1)
 
 
+def unpack_inputs(ts, layout):
+    # 索引和 BF16 均按位恢复。
+    head, geometry, tail = ts
+    x = head.ravel()
+    offset = 0
+    arrays = []
+    for i, (dtype, shape, words) in enumerate(layout):
+        if i == 7:
+            x = tail.ravel()
+            offset = 0
+            arrays.append(geometry)
+            continue
+        end = offset + words
+        v = x[offset:end]
+        if dtype == j.bool_:
+            v = lax.bitcast_convert_type(v, j.uint8) != 0
+        elif dtype == ml_dtypes.bfloat16:
+            v = lax.bitcast_convert_type(v, j.bfloat16)
+        elif dtype != j.int32:
+            raise ValueError(f"TPU 输入包含意外的类型 {dtype}")
+        arrays.append(v.reshape(shape))
+        offset = end
+    return tuple(arrays)
+
+
 def infer(c, p, ts):
     if len(ts) == 10:
         ts = ts[:7] + (expand_relations(*ts[7:]),)

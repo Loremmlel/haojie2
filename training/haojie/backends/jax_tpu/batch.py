@@ -63,6 +63,26 @@ def inference_shape(entities, records):
     return n, record_capacity(records, n)
 
 
+def segmented_inputs(host, arrays):
+    # 主机保持原始位。最大的一块几何矩阵独立上传，以免触发整块设备重排。
+    def segment(x):
+        words = x.view(np.int32)
+        return words.reshape(-1, 128) if words.size % 128 == 0 else words
+
+    raw = host.numpy()
+    offset = raw.ctypes.data
+    layout = []
+    for x in arrays:
+        if x.ctypes.data != offset or x.nbytes % 4:
+            raise ValueError("TPU 输入在波槽内须紧邻且按 32 位对齐")
+        layout.append((x.dtype, x.shape, x.nbytes // 4))
+        offset += x.nbytes
+    geometry = arrays[7]
+    start = geometry.ctypes.data - raw.ctypes.data
+    end = start + geometry.nbytes
+    return (segment(raw[:start]), geometry, segment(raw[end:])), tuple(layout)
+
+
 class InferenceInputs(PackedInputs):
     """原生输入按波槽借用，回包完成前不覆盖。"""
 
@@ -82,8 +102,9 @@ class InferenceInputs(PackedInputs):
         views = self.views[slot]
         if key not in views:
             # 扩容时 _allocate 会清空这个槽的所有旧视图。固定形状不再逐批转换十个张量。
-            _, buffers, _, tensors, _, _ = self._allocate(slot, (*key, False), index_dtype=torch.int32)
-            views[key] = buffers, tuple(map(as_np, tensors))
+            host, buffers, _, tensors, _, _ = self._allocate(slot, (*key, False), index_dtype=torch.int32)
+            arrays = tuple(map(as_np, tensors))
+            views[key] = buffers, segmented_inputs(host, arrays)
         buffers, args = views[key]
         pool = batch.owner()
         pool.check(pool.lib.hc_pool_pack_tpu(pool.handle, slot, buffers, len(buffers), b, n, m))
