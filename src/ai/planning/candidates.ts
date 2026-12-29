@@ -9,6 +9,7 @@ import {
   createPlacementQuery,
   deploymentRows,
   cells,
+  inside,
   distance,
   equal,
   neighbors,
@@ -207,8 +208,10 @@ function pointRank(s: GamePosition, a: ActionSpec, c: Command, p: Point, u?: Uni
     a.id === 'hut-spawn'
   ) {
     const k = s.hands[s.active].find((v) => v.id === c.cardId)?.kind;
+    // 复活和小屋预览落点的棋子，不能把施术者的体型投影到该格。
+    const spawn = a.id === 'revive' || a.id === 'hut-spawn';
     const ghost =
-      u ??
+      (spawn ? undefined : u) ??
       template(
         a.id === 'hut-spawn'
           ? 20
@@ -219,6 +222,7 @@ function pointRank(s: GamePosition, a: ActionSpec, c: Command, p: Point, u?: Uni
         0,
         p,
       );
+    if (spawn && !cells(ghost).every(inside)) return -Infinity;
     let value =
       placementValue(s, ghost, p) +
       baseCoverValue(s, { ...ghost, ...p }) +

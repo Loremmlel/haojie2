@@ -19,6 +19,7 @@ import { completeFixtures } from '../fixtures/rules/phases';
 import { preparationFixtures } from '../fixtures/rules/preparation';
 import { nativeClient } from './client';
 import { validateResidentProtocol } from './resident';
+import { add, fixture } from '../helpers';
 
 const difficulties = ['easy', 'medium', 'hard', 'extreme'] as const;
 const executable = resolve(
@@ -178,6 +179,30 @@ test('原生开发协议、历史网络输入及 WASM 跨端结果', async (t) =
     assert.equal(checked, 629);
     assert.equal(prefixes, 19545);
     assert.equal(relationValues, 301104);
+  });
+  await t.test('大体型复活施术者在底线策反路径附近的落点预览', async () => {
+    for (const kind of [1, 5] as const) {
+      const s = fixture();
+      s.active = 2;
+      s.ply = 6;
+      s.turns[2] = 3;
+      add(s, 'u19', 2, 4, 10).size = 2;
+      add(s, 24, 2, 6, 13);
+      add(s, 1, 1, 7, 12).effects.push({ type: 'convert', from: 5, until: 9, owner: 1 });
+      s.deaths.push({ id: 'old', kind, owner: 2, ply: 4, revived: false });
+      const observation = observe(s, 2);
+      for (const difficulty of difficulties) {
+        const left = [...iterateCandidateGroups(imagined(observation), difficulty)].map((g) => ({
+          family: g.family,
+          keep: g.keep,
+          priority: g.priority ?? null,
+          commands: g.commands,
+        }));
+        assert.ok(left.some((g) => g.commands.some((cmd) => cmd.deathId === 'old')));
+        const right = await client.request({ op: 'classic-candidates', observation, difficulty });
+        assert.deepEqual(right, left, `${kind} ${difficulty}`);
+      }
+    }
   });
   await t.test('两粒种子四档连续搜索，预算和缓存计划与原生训练对手相同', async () => {
     let checked = 0;
