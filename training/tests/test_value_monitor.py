@@ -66,6 +66,9 @@ class ValueMonitorTests(unittest.TestCase):
         self.assertEqual(phase["v"]["brier"], .5)
         self.assertEqual(phase["v"]["ece"], .5)
         self.assertEqual(phase["q"]["brier"], (.25**2 + .5**2) / 2)
+        self.assertEqual(phase["observed_p1"], .5)
+        self.assertEqual(phase["v"]["mean_p1"], 1.)
+        self.assertEqual(phase["q"]["mean_p1"], .625)
         self.assertNotIn("policy", phase)
 
     def test_actor_flip_and_paired_roots(self):

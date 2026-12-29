@@ -15,10 +15,12 @@ def calibration(roots, winner, counts, bins):
     weight = 1 / len(roots)
     counts["games"] += 1
     counts["roots"] += len(roots)
+    counts["observed_p1"] += .5 if winner == "draw" else float(winner == 1)
     for root in roots:
         y = outcome(root, winner)
         for key in ("v", "q"):
             p = (1 + root[key]) * .5
+            counts[key + "_p1"] += weight * (p if root["actor"] == 1 else 1 - p)
             counts[key] += weight * (p - y) ** 2
             bucket = bins[key][min(9, int(p * 10))]
             bucket["mass"] += weight
@@ -38,9 +40,11 @@ def summarize(counts, bins):
         if n := c["games"]:
             row["games"] = n
             row["roots"] = c["roots"]
+            row["observed_p1"] = c["observed_p1"] / n
             for key in ("v", "q"):
                 buckets = bins[k][key]
                 row[key] = dict(
+                    mean_p1=c[key + "_p1"] / n,
                     brier=c[key] / n,
                     ece=sum(abs(b["observed"] - b["prediction"]) for b in buckets.values()) / n,
                     bins={

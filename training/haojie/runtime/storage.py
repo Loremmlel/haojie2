@@ -762,7 +762,8 @@ class Replay:
                     self.by_phase[key] = dict(supervised=0, policy=0, terminal=0,
                                               consistency=0, bootstrap=0, value_weight=0.,
                                               terminal_games=0, terminal_plies=0, final_four=0,
-                                              terminal_mass=0., terminal_game_mass_sq=0.)
+                                              terminal_mass=0., terminal_game_mass_sq=0.,
+                                              terminal_p1_score=0., terminal_p1_mass=0.)
                 stats = self.by_phase[key]
                 stats["supervised"] += 1
                 stats["policy"] += int(bool(decisions) and sample.policy_weight > 0)
@@ -773,18 +774,23 @@ class Replay:
                 if terminal and not course:
                     # 仅随已完成对局留在内存。分开统计重复抽取、不同局和不同半回合。
                     seen = game.setdefault("terminal_phases", {}).setdefault(key, dict(plies=set(), mass=0.))
-                    stats["terminal_games"] += int(not seen["plies"])
+                    # 按局和按实际监督系数分别统计一号方胜分，避免把同局多行当成不同终局。
+                    p1 = .5 if winner == "draw" else float(winner == 1)
+                    if not seen["plies"]:
+                        stats["terminal_games"] += 1
+                        stats["terminal_p1_score"] += p1
                     stats["terminal_plies"] += int(ply not in seen["plies"])
                     stats["final_four"] += int(ply >= timeline[-1][0] - 3)
                     seen["plies"].add(ply)
-                    terminal_phases.append((stats, seen, weight))
+                    terminal_phases.append((stats, seen, weight, p1))
             result.append(sample)
         if terminal_phases:
             # 真值项在批内按有标签行数归一，课程行参与分母。平方和仅用于整段进程累计。
             count = sum(s.terminal for s in result)
-            for stats, seen, weight in terminal_phases:
+            for stats, seen, weight, p1 in terminal_phases:
                 mass = weight / count
                 stats["terminal_mass"] += mass
+                stats["terminal_p1_mass"] += mass * p1
                 stats["terminal_game_mass_sq"] += mass * (2 * seen["mass"] + mass)
                 seen["mass"] += mass
         return result
