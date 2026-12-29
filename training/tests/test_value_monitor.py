@@ -60,7 +60,11 @@ class ValueMonitorTests(unittest.TestCase):
         self.meta = GameBuffer(dict(id=8, opponent="self")).metadata
         self.observe(2, 2, -1., 0.)
         self.finish(2)
-        rows = map(json.loads, self.monitor.log.read_text(encoding="utf8").splitlines())
+        rows = list(map(json.loads, self.monitor.log.read_text(encoding="utf8").splitlines()))
+        recent = analyze(rows, from_game=8)
+        self.assertEqual(recent["excluded"], {"before_game": 1})
+        opening = recent["sources"]["full"]["1-10"]
+        self.assertEqual((opening["games"], opening["observed_p1"], opening["v"]["brier"]), (1, 0., 1.))
         phase = analyze(rows)["sources"]["full"]["1-10"]
         self.assertEqual((phase["games"], phase["roots"]), (2, 3))
         self.assertEqual(phase["v"]["brier"], .5)

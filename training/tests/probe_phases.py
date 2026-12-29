@@ -56,7 +56,7 @@ def summarize(counts, bins):
     return report
 
 
-def analyze(rows):
+def analyze(rows, *, from_game=0):
     counts = defaultdict(lambda: defaultdict(Counter))
     def empty_bins():
         return {key: defaultdict(Counter) for key in ("v", "q")}
@@ -64,6 +64,9 @@ def analyze(rows):
     bins = defaultdict(lambda: defaultdict(empty_bins))
     excluded, opponents = Counter(), defaultdict(Counter)
     for row in rows:
+        if from_game and row["game"] < from_game:
+            excluded["before_game"] += 1
+            continue
         if row["partial"] or row["start_step"] != 1:
             excluded["partial"] += 1
             continue
@@ -106,11 +109,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("log", type=Path)
     parser.add_argument("--from-update", type=int, default=0)
+    parser.add_argument("--from-game", type=int, default=0, help="只统计指定局号及以后的新局，可用 status.json 的 run_first_game")
     parser.add_argument("--version", default=TRAINING_VERSION)
     args = parser.parse_args()
     with args.log.open(encoding="utf-8") as f:
         rows = (r for r in map(json.loads, f) if r["updates"] >= args.from_update)
-        report = analyze(branch(rows, args.version))
+        report = analyze(branch(rows, args.version), from_game=args.from_game)
     print(json.dumps(report, ensure_ascii=False, allow_nan=False, indent=2))
 
 
