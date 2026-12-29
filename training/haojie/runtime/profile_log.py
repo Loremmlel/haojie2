@@ -158,6 +158,10 @@ class ProfileLog:
                 inference_every=every,
                 rust_every=native.get("every", int(bool(native.get("enabled")))),
                 end_updates=stats["updates"],
+                # 水位、轮转队列与未消费额度取区间末值，不对相邻快照做差。
+                replay={k: stats[k] for k in (
+                    "replay_bytes", "replay_limit_bytes", "replay_games", "replay_terminal_queue", "replay_credit"
+                ) if k in stats},
             )
             self.latest = dict(
                 **metadata, seconds=round(seconds, 3), **_metrics(current - self.previous, every)

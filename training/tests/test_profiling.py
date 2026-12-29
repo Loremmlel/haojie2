@@ -122,6 +122,7 @@ class ProfilingTests(unittest.TestCase):
             worker = {"phases": {"decoder": dict(calls=7, exclusive_ns=1500000)}}
             stats.update(
                 updates=510, commands=3100, inference_queue_seconds=8.5,
+                replay_terminal_queue=26,
                 profile_native={"workers": [worker, worker], "every": 17, "batching": {"calls": 10}},
                 profile_gpu={"stream_stages": {"forward": dict(count=2, stream_elapsed_seconds=.01)}},
                 inference_mix={"published": dict(batches=5, requests=90)},
@@ -137,11 +138,14 @@ class ProfilingTests(unittest.TestCase):
             self.assertEqual(first["graph"]["switches"], 3)
             self.assertEqual(first["updates"], 10)
             self.assertEqual(first["inference_queue_seconds"], .5)
+            self.assertEqual(first["replay"], dict(replay_terminal_queue=26))
+            stats["replay_terminal_queue"] = 2
             with patch("time.perf_counter", return_value=2.5), patch("time.time", return_value=10):
                 log.event("publish", 2, 511)
             self.assertIs(log.snapshot(stats, 10, "running")["interval"], first)
             stats["inference_mix"]["published"].update(batches=8, requests=120)
             second = log.snapshot(stats, 35, "running")
+            self.assertEqual(second["interval"]["replay"], dict(replay_terminal_queue=2))
             self.assertEqual(second["interval"]["batch"]["published"], dict(batches=3, requests=30))
             self.assertEqual(second["interval"]["rust"], {})
             total = second["cumulative"]
