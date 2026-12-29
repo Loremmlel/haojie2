@@ -533,6 +533,7 @@ class Trainer:
             published=self.published,
             replay_bytes=self.replay.bytes,
             replay_games=len(self.replay.games),
+            replay_terminal_queue=len(self.replay.terminals),
             replay_limit_bytes=self.replay.max_bytes,
             replay_credit=self.credit,
             replay_by_phase=self.replay.by_phase,

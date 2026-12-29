@@ -151,6 +151,8 @@ v9.4.3 在同一筛选轮内提前提交已确定候选的状态编码。搜索�
 
 切换 TPU 硬件预设时保留淘汰策略。见[两种模型在不同容量下的实测对照](history/TPU-2026-12-29.md#满池后还剩哪些真值)。
 
+状态和性能日志的 `replay_terminal_queue` 表示仍待轮转的自然终局数，`replay_credit` 表示尚未用于更新的额度。两项均取快照时的值。检查积压时，结合 `learning.jsonl` 的 `terminal_samples` 增量与区间秒数。若单批终局席位已经用满，更新放慢仍会使单位时间内用到的真值减少。
+
 按阶段查看一号方得分时，`terminal_p1_score / terminal_games` 对已采到真值的不同对局等权，`terminal_p1_mass / terminal_mass` 按实际终局损失系数加权。和局计半分，分母为零时留空。两者的差距可揭示片段数和抽取频率引入的偏差。
 
 按半回合分组的策略目标熵 H、根策略 KL、深搜 V 与回传 Q 的 Brier 和校准曲线，用 `python -B -m training.tests.probe_phases <运行目录>/value-monitor.jsonl` 读取。真值校准限完整自然完局并在各阶段按局等权。训练中的历史对手按冻结版本分开，未知结果单列。旧日志缺失的策略熵留空。 `observed_p1` 为该阶段有深搜记录的对局中一号方的实际平均得分，V、Q 的 `mean_p1` 先按作决策的一方换算为一号方视角，再按局平均。
