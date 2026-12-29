@@ -4,6 +4,7 @@ import copy
 import gc
 import os
 import unittest
+import warnings
 from unittest.mock import Mock, patch
 
 import numpy as np
@@ -491,7 +492,11 @@ class ModelTests(unittest.TestCase):
         ).backward()
         self.assertGreater(a.model.blocks[0].qkv.weight.grad.abs().sum().item(), 0)
         self.assertEqual(x[0].dtype, torch.bfloat16)
-        a.update([row])
+        # 原生回放的内部比较可以直接携带只读策略目标。
+        target.setflags(write=False)
+        with warnings.catch_warnings():
+            warnings.filterwarnings("error", message="The given NumPy array is not writable")
+            a.update([row])
         self.assertTrue((a.master["norm.weight"] != 1).any())
         self.assertEqual(
             a.optimizer.state[a.master["norm.weight"]]["exp_avg_sq"].dtype,
