@@ -24,6 +24,10 @@ serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 sha2 = "0.10"
 
+# 原生训练恢复的 JSON 包含永久效果时刻和搜索树累计值，须逐位读回。
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+serde_json = { version = "1", features = ["float_roundtrip"] }
+
 [build-dependencies]
 sha2 = "0.10"
 
