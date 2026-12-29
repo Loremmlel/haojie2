@@ -1123,6 +1123,49 @@ mod wave_tests {
     }
 
     #[test]
+    fn tpu_fills_free_rows_without_expanding_the_oldest_bucket_or_rebinding_others() {
+        let at = Instant::now();
+        let mut plan = batching::Plan::new(9, 48, 96, Take::Wait, true);
+        plan.tpu = true;
+        let mut queue = Queues::default();
+        for id in 0..14 {
+            let version = match id {
+                1 => 7,
+                3 | 9 => 9,
+                _ => -1,
+            };
+            let mut item = queued(id, version, at + Duration::from_micros(id));
+            let input = Arc::get_mut(&mut item.request.bundle).unwrap();
+            input.relation_shape[0] = if id == 0 || id == 3 {
+                90
+            } else if id == 2 {
+                128
+            } else {
+                58
+            };
+            input.owners = vec![0; if id == 5 { 257 } else { 60 }];
+            queue.requests.entry(version).or_default().push_back(item);
+        }
+        let mut held = vec![];
+        queue.take_group(&plan, 9, 13, &mut held);
+        assert_eq!(
+            held.iter().map(|r| r.id).collect::<Vec<_>>(),
+            [0, 3, 4, 6, 7, 8, 9, 10]
+        );
+        assert!(held.iter().all(|row| row.model == 9));
+        assert_eq!(queue.requests[&7][0].id, 1);
+        assert_eq!(
+            queue.requests[&-1].iter().map(|r| r.id).collect::<Vec<_>>(),
+            [2, 5, 11, 12, 13]
+        );
+        assert!(queue.requests[&-1].iter().all(|r| r.model == -1));
+        held.clear();
+        queue.take_group(&plan, 9, 2, &mut held);
+        assert_eq!(held.iter().map(|r| r.id).collect::<Vec<_>>(), [2, 11]);
+        assert_eq!(queue.requests[&-1][0].id, 5);
+    }
+
+    #[test]
     fn tpu_medium_batch_defers_either_overflow_without_binding() {
         let start = Instant::now();
         let mut plan = batching::Plan::new(8, 48, 48, Take::Wait, true);

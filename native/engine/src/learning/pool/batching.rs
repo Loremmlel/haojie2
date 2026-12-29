@@ -313,6 +313,26 @@ impl Queues {
             }
             held.push(row);
         }
+        // 同一版本的队首桶未满时，把能装入原图的较短行放到已有的填充位置。
+        // 仍先送最早的一行，不跨版本，也不拓宽实体或记录跨度。
+        if group_tpu && !deferred.is_empty() && !held.is_empty() && held.len() < count {
+            let padded = [8, 24, 48, 64, 96]
+                .into_iter()
+                .find(|&n| n >= held.len())
+                .unwrap_or(count)
+                .min(count);
+            if padded > held.len() {
+                let (n, m) = held.iter().fold((0, 0), |(n, m), item| {
+                    let input = &item.request.bundle;
+                    (n.max(input.relation_shape[0]), m.max(input.owners.len()))
+                });
+                let fits = |item: &mut RequestEnvelope| {
+                    let input = &item.request.bundle;
+                    input.relation_shape[0] <= n && input.owners.len() <= m
+                };
+                held.extend(deferred.extract_if(.., fits).take(padded - held.len()));
+            }
+        }
         for row in deferred.into_iter().rev() {
             self.requests.entry(row.model).or_default().push_front(row);
         }
