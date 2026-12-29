@@ -161,6 +161,7 @@ class Trainer:
             max_bytes=config.replay_mib * 1024**2,
             contributions=self.stats.get("replay_sources"),
             consistency_weight=config.consistency_weight,
+            spread=bool(config.replay_spread),
         )
         self.stats["replay_sources"] = self.replay.contributions
 
@@ -525,6 +526,7 @@ class Trainer:
             replay_bytes=self.replay.bytes,
             replay_games=len(self.replay.games),
             replay_limit_bytes=self.replay.max_bytes,
+            replay_by_phase=self.replay.by_phase,
             config=asdict(self.config),
             curriculum=self.curriculum(),
             **extra,

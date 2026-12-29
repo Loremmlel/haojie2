@@ -82,6 +82,8 @@ class Config:
     history_updates: int = 8192
     replay_games: int = 256
     replay_mib: int = 2048
+    # 旧快照未保存此项时也在重建空池后启用。显式 0 保留时间顺序裁剪。
+    replay_spread: int = 1
     chunk_commands: int = 8
     warmup: int = 1
     warmup_games: int = 32
@@ -140,6 +142,8 @@ class Config:
             raise ValueError("一致性系数须在 0 到 0.2 内")
         if self.deep_value_mix > 1:
             raise ValueError("深搜回传混合比例须在 0 到 1 内")
+        if self.replay_spread not in (0, 1):
+            raise ValueError("replay_spread 仅支持 0 先进先出或 1 分散保留")
         if not 1 <= self.value_temperature <= 2:
             raise ValueError("叶估值温度须在 1 到 2 内")
         if not 0.01 <= self.evaluation_share <= 1:

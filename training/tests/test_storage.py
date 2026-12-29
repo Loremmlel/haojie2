@@ -40,7 +40,7 @@ def sample(writer, step=1, winner=None):
 class StorageTests(unittest.TestCase):
     def test_terminal_masks_follow_trim_and_keep_draw_order(self):
         writer = GameBuffer(dict(id=9))
-        replay = Replay()
+        replay = Replay(spread=False)
         for i in range(16):
             writer.sample(empty_bundle(), [], 1, i, version=i, decision=i % 3 == 0)
             writer.transition(dict(ply=i, winner=1 if i == 15 else None, metrics=[0.] * 4))
@@ -70,10 +70,110 @@ class StorageTests(unittest.TestCase):
         replay._release(0)
         self.assertFalse(replay.terminal_masks)
 
+    def test_replay_phases_track_draws_and_separate_truth_from_bootstrap(self):
+        writer = GameBuffer(dict(id=3, opponent="self"))
+        replay = Replay(games=[sample(writer, step=10)])
+        replay.batch(1, np.random.default_rng(13))
+        self.assertEqual(replay.by_phase["1-10"]["policy"], 1)
+        writer.metadata.update(status="truncated", soft_target=dict(actor=1, ply=10,
+                                                                   wdl=[.8, .1, .1], weight=.25))
+        replay.batch(1, np.random.default_rng(17))
+        terminal = GameBuffer(dict(id=4, opponent="self"))
+        replay.add(sample(terminal, step=61, winner=2))
+        replay.batch(4, np.random.default_rng(37), balance=True)
+        self.assertEqual(replay.by_phase["61+"]["terminal"], 1)
+        opening = replay.by_phase["1-10"]
+        self.assertEqual((opening["terminal"], opening["bootstrap"], opening["supervised"]), (0, 4, 5))
+        self.assertEqual(opening["value_weight"], 1.)
+
+    def test_replay_counts_distinct_plies_and_actual_value_mass(self):
+        pool = Replay()
+        for i in range(4):
+            writer = GameBuffer(dict(id=i, opponent="self"))
+            for step in (1, 1, 5):
+                pool.add(sample(writer, step, winner=1 if step == 5 else None))
+        rng = np.random.default_rng(3)
+        for _ in range(3):
+            pool.batch(4, rng, balance=True)
+        # 四个终局，每批轮转各一行。首轮过完三个位置后每局的半回合仍只有两个。
+        s = pool.by_phase["1-10"]
+        self.assertEqual((s["terminal"], s["terminal_games"], s["terminal_plies"], s["final_four"]),
+                         (12, 4, 8, 4))
+        self.assertEqual(s["terminal_mass"], 3.)
+        self.assertEqual(s["terminal_game_mass_sq"], 4 * .75 ** 2)
+
+    def test_replay_spread_keeps_offsets_masks_and_latest(self):
+        writer = GameBuffer(dict(id=2, opponent="self"))
+        pool = Replay(spread=True)
+        for i in range(1, 9):
+            if i % 2:
+                sample(writer, step=i)
+            else:
+                writer.sample(empty_bundle(), [], 1, i, decision=True)
+                writer.transition(dict(ply=i, winner=1 if i == 8 else None, metrics=[0.] * 4))
+                writer.flush()
+            writer.data["chunks"][-1]["versions"][0] = i
+            pool.add(writer.data)
+        g = writer.data
+        pool.start_single_pass(g)
+        rng = np.random.default_rng(417)
+        seen = pool.batch(1, rng)[0].version
+        for removed in (1, 3, 4):
+            pool.max_bytes = pool.bytes - 1
+            pool.add(g)
+            self.assertTrue(all(c["versions"][0] != removed for c in g["chunks"]))
+            self.assertLessEqual(pool.bytes, pool.max_bytes)
+        self.assertEqual([c["versions"][0] for c in g["chunks"]], [2, 5, 6, 7, 8])
+        rows, policies = pool.offsets[id(g)]
+        self.assertEqual(np.diff(rows).tolist(), [1] * 5)
+        self.assertEqual(np.diff(policies).tolist(), [0, 1, 0, 1, 0])
+        self.assertEqual(pool.terminal_masks[id(g)][0].tolist(),
+                         [i != seen for i in (2, 5, 6, 7, 8)])
+        remaining = {2, 5, 6, 7, 8} - {seen}
+        self.assertEqual({pool.batch(1, rng)[0].version for _ in range(len(remaining))}, remaining)
+        self.assertEqual(pool.bytes, 0)
+
+        for kind in ("endgame", "course", "warmup", None):
+            writer = GameBuffer(dict(id=0, **({kind: True} if kind else {})))
+            pool = Replay(spread=True)
+            for i in (1, 2, 7):
+                pool.add(sample(writer, step=i))
+            pool.max_bytes = pool.bytes - 1
+            pool.add(writer.data)
+            self.assertEqual(writer.data["chunks"][0]["plies"][0], 2 if kind else 1)
+            pool.max_bytes = pool.bytes - 1
+            pool.add(writer.data)
+            self.assertEqual([c["plies"][0] for c in writer.data["chunks"]], [7])
+
+    def test_replay_spread_covers_midgame_and_yields_to_final_four(self):
+        for game_id in (0, 1):
+            pool = Replay(spread=True)
+            writer = GameBuffer(dict(id=game_id))
+            for ply in (1, 11, 12, 21, 32, 38, 39, 40, 41):
+                pool.add(sample(writer, step=ply))
+            g = writer.data
+            # 先淘汰序号 1、3，再轮到 2。序号 5 和 7 同为奇数，属于收官段而留下。
+            for expected in ([1, 12, 21, 32, 38, 39, 40, 41],
+                             [1, 12, 32, 38, 39, 40, 41],
+                             [1, 32, 38, 39, 40, 41]):
+                pool.max_bytes = pool.bytes - 1
+                pool.add(g)
+                self.assertEqual([c["plies"][0] for c in g["chunks"]], expected)
+                for ends in pool.offsets[id(g)]:
+                    self.assertEqual(np.diff(ends).tolist(), [1] * len(expected))
+            self.assertEqual([c["steps"][0] for c in g["chunks"]], [0, 4, 5, 6, 7, 8])
+            pool.max_bytes *= 2
+            pool.add(sample(writer, step=50))
+            self.assertEqual(pool.offsets[id(g)][0][-1] - pool.offsets[id(g)][0][0], 7)
+            pool.discard(g)
+            self.assertFalse(pool.retention)
+        with self.assertRaisesRegex(ValueError, "replay_spread"):
+            Config(replay_spread=2).validate()
+
     def test_replay_offsets_keep_sample_order_after_trim_and_append(self):
         # 各片段策略行数不同，中间和开头允许整段没有策略。
         writer = GameBuffer(dict(id=4, opponent="self"))
-        replay = Replay()
+        replay = Replay(spread=False)
         for step in range(7):
             if step in (0, 3, 5):
                 writer.sample(empty_bundle(), [], 1, step, slow=False)
@@ -485,6 +585,30 @@ class StorageTests(unittest.TestCase):
         replay.max_bytes = live["bytes"]
         replay.add(live)
         self.assertFalse(replay.terminals)
+
+    def test_retention_default_migrates_missing_config_and_respects_explicit_fifo(self):
+        from training.haojie.runtime.config import resume_settings
+        from training.haojie.web.settings import validate
+
+        self.assertTrue(Replay().replay_spread)
+        self.assertEqual(Config.fresh().replay_spread, 1)
+        with tempfile.TemporaryDirectory() as tmp:
+            old = Trainer(tmp, tiny_trainer_config(), initial_weights=Network(tiny_config()).state_dict())
+            payload = old.checkpoint_snapshot({}, tiny_snapshot())
+            del payload["config"]["replay_spread"]
+            old.write_checkpoint(payload)
+            before = (Path(tmp) / "checkpoint.pt").read_bytes()
+            resumed = Trainer(tmp, {}, resume=True)
+            self.assertTrue(resumed.replay.replay_spread)
+            self.assertEqual(resumed.replay_rng.bit_generator.state, payload["replay_rng"])
+            self.assertEqual(resumed.stats["updates"], payload["stats"]["updates"])
+            self.assertFalse(resumed.replay.games)
+            self.assertEqual(validate({}, resume_settings(payload))["replay_spread"], 1)
+            fifo = Trainer(tmp, {"replay_spread": 0}, resume=True)
+            self.assertFalse(fifo.replay.replay_spread)
+            self.assertEqual((Path(tmp) / "checkpoint.pt").read_bytes(), before)
+            fifo.write_checkpoint(fifo.checkpoint_snapshot({}, tiny_snapshot()))
+            self.assertFalse(Trainer(tmp, {}, resume=True).replay.replay_spread)
 
     def test_cli_resume_loads_once_and_only_overrides_current_options(self):
         from training.haojie.__main__ import main

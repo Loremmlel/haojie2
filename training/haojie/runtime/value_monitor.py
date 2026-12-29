@@ -8,6 +8,16 @@ from .config import Config, SEARCH_VERSION, TRAINING_VERSION
 CONSISTENCY_TARGET = "uniform_1_6_conditional_t2"
 
 
+def phase(ply):
+    if ply <= 10:
+        return "1-10"
+    if ply <= 20:
+        return "11-20"
+    if ply <= 40:
+        return "21-40"
+    return "41-60" if ply <= 60 else "61+"
+
+
 def _mean(values):
     values = [v for v in values if v is not None]
     return sum(values) / len(values) if values else None
@@ -82,6 +92,14 @@ class ValueMonitor:
         turn = m["plies"].setdefault(ply, [0, 0.])
         turn[0] += 1
         turn[1] += p
+        if "policy_target_entropy" in row:
+            # 旧档从首个同时提供两项指标的位置开始，不拿缺失记录填零。
+            stats = m.setdefault("policy", {}).setdefault(
+                phase(ply), dict(positions=0, target_entropy_sum=0., kl_sum=0.)
+            )
+            stats["positions"] += 1
+            stats["target_entropy_sum"] += row["policy_target_entropy"]
+            stats["kl_sum"] += row["policy_kl"]
         if record.get("deep") and row.get("simulations", 0) > 0:
             q = row["root_return_sum"] / row["simulations"]
             first = ply not in meta["predictions"]
@@ -119,6 +137,8 @@ class ValueMonitor:
                       steps=meta["steps"], truncation=meta.get("truncation"),
                       plies=[[p, count, total/count] for p, (count, total) in m["plies"].items()],
                       returns=m["deep"])
+        if "policy" in m:
+            detail["policy_by_phase"] = m["policy"]
         if kind == "history":
             # 对手整局冻结，学习方逐根绑定的版本仍由 returns 记录。旧记录缺失时留空。
             detail.update(learner=game.get("learner"), opponent_version=game.get("version"))
