@@ -3,7 +3,7 @@ use super::{
     Pool,
     ffi::{checked, output, pool_ref, span},
 };
-use crate::learning::encoding::RELATION_WIDTH;
+use crate::learning::encoding::{GEOMETRY, LINKS, RELATION_WIDTH};
 use std::ffi::c_void;
 
 #[repr(C)]
@@ -46,8 +46,6 @@ fn bf16_8(src: &[f32; 8]) -> [u16; 8] {
         (bits.wrapping_add(0x7fff + ((bits >> 16) & 1)) >> 16) as u16
     })
 }
-const GEOMETRY: usize = 8;
-const LINKS: usize = RELATION_WIDTH - GEOMETRY;
 // 放宽图桶尺寸上限以覆盖中后期大盘面，并与合批器的离群剥离共享同一边界。
 pub(super) const GRAPH_MAX_N: usize = 160;
 pub(super) const GRAPH_MAX_M: usize = 768;
@@ -64,23 +62,15 @@ pub(super) struct Relations {
 pub(super) fn relations(b: &super::Bundle) -> Relations {
     let _scope = super::timing::scope(super::Phase::PackRelations);
     let n = b.relation_shape[0];
-    let pairs = b.relations.as_chunks::<RELATION_WIDTH>().0;
-    let mut geometry = Vec::with_capacity(pairs.len() * GEOMETRY);
-    let mut links = Vec::with_capacity(n * 2);
-    for (i, src) in pairs.iter().enumerate() {
-        let geom: &[f32; GEOMETRY] = src[..GEOMETRY].try_into().unwrap();
-        geometry.extend_from_slice(&bf16_8(geom));
-        let tail: &[f32; LINKS] = src[GEOMETRY..].try_into().unwrap();
-        // 掩去符号位再按位 OR：+0.0 / -0.0 均为 0，任意非零值/NaN 均非零，与 x != 0.0 完全等价。
-        let nonzero = tail
-            .iter()
-            .fold(0u32, |acc, &x| acc | (x.to_bits() & 0x7fff_ffff));
-        if nonzero != 0 {
-            let row = (i / n) as u32;
-            let col = (i - row as usize * n) as u32;
-            links.push((row, col, bf16_8(tail)));
-        }
-    }
+    let src = b.relations.geometry().as_flattened();
+    let mut geometry = vec![0; src.len()];
+    bf16(src, &mut geometry);
+    let links = b
+        .relations
+        .links()
+        .iter()
+        .map(|(&i, channels)| ((i / n) as u32, (i % n) as u32, bf16_8(channels)))
+        .collect();
     Relations { geometry, links }
 }
 fn mask(dst: &mut [u8], rows: usize) {
@@ -122,7 +112,7 @@ impl Batch {
                 || b.state_ids.len() != n * 3
                 || b.record_ids.len() != m * 3
                 || b.relation_shape != [n, RELATION_WIDTH]
-                || b.relations.len() != n * n * RELATION_WIDTH
+                || b.relations.geometry().len() != n * n
                 || item.relations.geometry.len() != n * n * GEOMETRY
                 || item.model != batch.version
             {
@@ -596,7 +586,10 @@ mod tests {
                 owners: vec![0; m],
                 state_ids: vec![0; n * 3],
                 record_ids: vec![0; m * 3],
-                relations: vec![0.0; n * n * RELATION_WIDTH],
+                relations: crate::learning::encoding::Relations::new(
+                    vec![[0.; GEOMETRY]; n * n],
+                    Default::default(),
+                ),
                 relation_shape: [n, RELATION_WIDTH],
             });
             RequestEnvelope {

@@ -52,7 +52,7 @@ impl CArray {
             Array::Relations(b) => {
                 let [columns, channels] = b.relation_shape;
                 floats(
-                    &b.relations,
+                    b.relations.dense(),
                     &[b.states.len() / STATE_WIDTH, columns, channels],
                 )
             }
@@ -417,12 +417,17 @@ fn replay_views(batch: &mut RecordBatch, views: &mut [CArray]) -> Result<(), Str
         match column {
             Array::States(b) => Some(&b.states),
             Array::Records(b) => Some(&b.records),
-            Array::Relations(b) => Some(&b.relations),
+            Array::Relations(b) => Some(b.relations.dense()),
             Array::Features(o, _) => Some(&o.features),
             _ => None,
         }
     }
-    let count = batch.arrays.iter().filter_map(features).map(<[_]>::len).sum();
+    let count = batch
+        .arrays
+        .iter()
+        .filter_map(features)
+        .map(<[_]>::len)
+        .sum();
     batch.features.resize(count, 0);
     let mut remaining = batch.features.as_mut_slice();
     for (column, view) in batch.arrays.iter().zip(views) {
@@ -524,13 +529,24 @@ mod tests {
             pool::records::{Record, policy_arrays},
             search::Supervision,
         };
+        let mut states = vec![1.; STATE_WIDTH];
+        // 正好在两个 BF16 数中点时舍入到偶数，负数与负零也要按位保留。
+        states[..4].copy_from_slice(&[
+            f32::from_bits(0x3f80_8000),
+            f32::from_bits(0x3f81_8000),
+            f32::from_bits(0xbf81_8001),
+            -0.,
+        ]);
         let bundle = Arc::new(Bundle {
-            states: vec![1.; STATE_WIDTH],
+            states,
             records: vec![],
             owners: vec![],
             state_ids: vec![0; 3],
             record_ids: vec![],
-            relations: vec![2.; RELATION_WIDTH],
+            relations: crate::learning::encoding::Relations::new(
+                vec![[2.; 8]],
+                [(0, [2.; 8])].into(),
+            ),
             relation_shape: [1, RELATION_WIDTH],
         });
         let labels = [Supervision {
@@ -560,12 +576,19 @@ mod tests {
         replay_views(&mut batch, &mut views).unwrap();
         for (i, v) in views.iter().enumerate() {
             let source = CArray::from_array(&batch.arrays[i]);
-            assert_eq!((v.len, v.ndim, v.shape), (source.len, source.ndim, source.shape));
+            assert_eq!(
+                (v.len, v.ndim, v.shape),
+                (source.len, source.ndim, source.shape)
+            );
             if matches!(i % 10, 0 | 1 | 3 | 6) {
                 assert_eq!(v.integer, 2);
-                let before = unsafe { input(source.data.cast::<f32>(), source.len) }.unwrap();
                 let after = unsafe { input(v.data.cast::<u16>(), v.len) }.unwrap();
-                assert!(before.iter().zip(after).all(|(a, b)| a.to_bits() >> 16 == u32::from(*b)));
+                match i % 10 {
+                    0 => assert_eq!(&after[..4], &[0x3f80, 0x3f82, 0xbf82, 0x8000]),
+                    1 => assert!(after.is_empty()),
+                    3 => assert!(after.iter().all(|v| *v == 0x4000)),
+                    _ => assert!(after.iter().all(|v| *v == 0x3f80)),
+                }
             } else {
                 assert_eq!((v.integer, v.data), (source.integer, source.data));
             }
@@ -578,7 +601,7 @@ mod tests {
         let states = Arc::downgrade(&bundle);
         let options = Arc::downgrade(&labels[0].options);
         let target = Arc::downgrade(&labels[0].target);
-        let relation_ptr = bundle.relations.as_ptr();
+        let relation_ptr = bundle.relations.dense().as_ptr();
         let id_ptr = labels[0].options.ids.as_ptr();
         let target_ptr = labels[0].target.as_ptr();
         drop((bundle, labels));
