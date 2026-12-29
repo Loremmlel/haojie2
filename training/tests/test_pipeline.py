@@ -252,6 +252,7 @@ class PipelineTests(unittest.TestCase):
                                         if at(e["command"]) != point))
                     self.assertGreater(sample["policy_kl"], 0.)
                     self.assertGreater(sample["policy_tv"], 0.)
+                    self.assertAlmostEqual(sample["policy_target_entropy"], 0.)
                     for _, target, _ in sample["decisions"]:
                         self.assertEqual(float(target.max()), 1.)
 

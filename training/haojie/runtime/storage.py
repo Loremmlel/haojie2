@@ -385,10 +385,12 @@ class Replay:
 
     def __init__(
         self, capacity=256, games=None, max_bytes=2 * 1024**3, contributions=None,
-        consistency_weight=0.05
+        consistency_weight=0.05, spread=bool(Config.replay_spread)
     ):
         self.capacity = capacity
         self.consistency_weight = consistency_weight
+        self.replay_spread = spread
+        self.retention = {}
         self.max_bytes = max_bytes
         self.games = []
         # 每局两个片段前缀和，仅保存计数，既不持有样本数组也不进入检查点。
@@ -409,6 +411,30 @@ class Replay:
         for game in games or []:
             Replay.add(self, game)
 
+    def _rank_chunks(self, data, count):
+        game = data["metadata"]["game"]
+        if (not isinstance(game.get("id"), int)
+                or game.get("warmup") or game.get("course") or game.get("endgame")):
+            return
+        # 在前 16 段内轮换起点。同一对先后手用相同偏移，不取用训练或对弈随机数。
+        start = -(game["id"] // 2 % 16)
+        index, ranks = self.retention.get(id(data), (start, []))
+        for i in range(index, index + count):
+            # 最低有效位把旧片段按间距 2、4、8……逐层减半。起点在最后一层。
+            ranks.append(i & -i or math.inf)
+        self.retention[id(data)] = index + count, ranks
+
+    def _spread_slot(self, data):
+        ranks = self.retention[id(data)][1]
+        chunks = data["chunks"]
+        # 保留覆盖最后四个半回合的片段，和收官抽样使用同一跨度。
+        # 预算连这段也放不下时仍从最老一段裁起。每层并列也先裁旧段。
+        tail = chunks[-1]["plies"][-1] - 3
+        stop = bisect_left(chunks, tail, key=lambda c: c["plies"][-1])
+        slot = ranks.index(min(ranks[:stop])) if stop else 0
+        ranks.pop(slot)
+        return slot
+
     def add(self, game):
         if game["metadata"].get("format") != GameBuffer.format:
             raise ValueError("回放格式不兼容，请使用 v9 轨迹")
@@ -422,6 +448,8 @@ class Replay:
         if id(game) not in self.offsets:
             self.games.append(game)
             self.offsets[id(game)] = rows, policies
+        if self.replay_spread and appended:
+            self._rank_chunks(game, len(appended))
         for chunk in appended:
             rows.append(rows[-1] + len(chunk["actors"]))
             policies.append(policies[-1] + len(chunk["policy_rows"]))
@@ -432,7 +460,7 @@ class Replay:
         while len(self.games) > self.capacity:
             self._release(0)
         while self.bytes > self.max_bytes:
-            # 优先按最老片段滑动裁剪最胖的长局，保留后段局面等待终局胜负标签。
+            # 先选占用最大的可裁剪长局。并列时优先最早入池的局。
             fattest = max(
                 (g for g in self.games if len(g["chunks"]) > 1),
                 key=lambda g: g["bytes"],
@@ -441,14 +469,25 @@ class Replay:
             if fattest is None:
                 self._release(0)
             else:
-                chunk = fattest["chunks"].pop(0)
+                chunks = fattest["chunks"]
+                slot = self._spread_slot(fattest) if id(fattest) in self.retention else 0
+                chunk = chunks.pop(slot)
                 dropped = _chunk_bytes(chunk)
+                rows, policies = self.offsets[id(fattest)]
                 if id(fattest) in self.terminal_masks:
+                    start = rows[slot] - rows[0]
+                    stop = start + len(chunk["actors"])
                     self.terminal_masks[id(fattest)] = tuple(
-                        mask[len(chunk["actors"]):] for mask in self.terminal_masks[id(fattest)]
+                        np.concatenate((mask[:start], mask[stop:])) if slot else mask[stop:]
+                        for mask in self.terminal_masks[id(fattest)]
                     )
-                for ends in self.offsets[id(fattest)]:
-                    ends.pop(0)
+                for ends in (rows, policies):
+                    if slot:
+                        # 只平移被裁片段前的累计量，后续所有差值保持不变。
+                        delta = ends[slot + 1] - ends[slot]
+                        for j in range(slot):
+                            ends[j] += delta
+                    ends.pop(slot)
                 fattest["bytes"] -= dropped
                 self.bytes -= dropped
                 if "terminal_cap" in fattest:
@@ -469,6 +508,7 @@ class Replay:
     def _release(self, index):
         game = self.games.pop(index)
         del self.offsets[id(game)]
+        self.retention.pop(id(game), None)
         self.terminal_masks.pop(id(game), None)
         self.terminals.pop(id(game), None)
         self.bytes -= game["bytes"]
@@ -527,6 +567,7 @@ class Replay:
     def batch(self, size, rng, *, balance=False, course_fraction=0., deep_value_mix=Config.deep_value_mix):
         result = []
         course_draws = 0
+        terminal_phases = []
         # 真值只从轮转席进入，避免普通抽样再次抽中同一终局。另留四分之一批给在途策略。
         policy = []
         counts = [0]
@@ -719,7 +760,9 @@ class Replay:
                 key = phase(ply)
                 if key not in self.by_phase:
                     self.by_phase[key] = dict(supervised=0, policy=0, terminal=0,
-                                              consistency=0, bootstrap=0, value_weight=0.)
+                                              consistency=0, bootstrap=0, value_weight=0.,
+                                              terminal_games=0, terminal_plies=0, final_four=0,
+                                              terminal_mass=0., terminal_game_mass_sq=0.)
                 stats = self.by_phase[key]
                 stats["supervised"] += 1
                 stats["policy"] += int(bool(decisions) and sample.policy_weight > 0)
@@ -727,7 +770,23 @@ class Replay:
                 stats["consistency"] += int(consistency)
                 stats["bootstrap"] += int(soft is not None)
                 stats["value_weight"] += weight
+                if terminal and not course:
+                    # 仅随已完成对局留在内存。分开统计重复抽取、不同局和不同半回合。
+                    seen = game.setdefault("terminal_phases", {}).setdefault(key, dict(plies=set(), mass=0.))
+                    stats["terminal_games"] += int(not seen["plies"])
+                    stats["terminal_plies"] += int(ply not in seen["plies"])
+                    stats["final_four"] += int(ply >= timeline[-1][0] - 3)
+                    seen["plies"].add(ply)
+                    terminal_phases.append((stats, seen, weight))
             result.append(sample)
+        if terminal_phases:
+            # 真值项在批内按有标签行数归一，课程行参与分母。平方和仅用于整段进程累计。
+            count = sum(s.terminal for s in result)
+            for stats, seen, weight in terminal_phases:
+                mass = weight / count
+                stats["terminal_mass"] += mass
+                stats["terminal_game_mass_sq"] += mass * (2 * seen["mass"] + mass)
+                seen["mass"] += mass
         return result
 
 

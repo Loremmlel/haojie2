@@ -126,6 +126,8 @@ class Config:
     frozen_capacity: int = 144
     weights_cache_mib: int = 256
     replay_compress: int = 1
+    # 旧快照未保存此项时也在重建空池后启用。显式 0 保留时间顺序裁剪。
+    replay_spread: int = 1
     opponent_window: int = 0
     sample_reuse: float = 2
     publish_updates: int = 128
@@ -210,6 +212,8 @@ class Config:
             raise ValueError("warmup 和 lr_decay 使用 1 开启或 0 关闭")
         if self.replay_compress not in (0, 1, 2):
             raise ValueError("replay_compress 仅支持 0 原始、1 全量压缩、2 关系压缩")
+        if self.replay_spread not in (0, 1):
+            raise ValueError("replay_spread 仅支持 0 先进先出或 1 分散保留")
         if not 2 <= self.wave_slots <= 8:
             raise ValueError("wave_slots 须在 2 到 8 内")
         if not 1 <= self.record_window <= 8:

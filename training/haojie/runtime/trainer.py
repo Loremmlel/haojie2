@@ -159,6 +159,7 @@ class Trainer:
             max_bytes=config.replay_mib * 1024**2,
             contributions=self.stats.get("replay_sources"),
             consistency_weight=config.consistency_weight,
+            spread=bool(config.replay_spread),
         )
         self.stats["replay_sources"] = self.replay.contributions
         if resume and self.checkpoint_ready:

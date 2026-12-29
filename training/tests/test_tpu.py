@@ -422,6 +422,21 @@ class TestTpu(unittest.TestCase):
         self.assertEqual(smaller["replay_mib"], int(64 * 1024 * 0.35))
         self.assertEqual((cfg["inference_batch"], cfg["batch"]), (64, 64))
 
+    def test_tpu_presets_do_not_override_replay_retention_on_resume(self):
+        from training.haojie.runtime.config import Config
+        from training.haojie.runtime.presets import HARDWARE_PRESET_FIELDS
+
+        self.assertNotIn("replay_spread", HARDWARE_PRESET_FIELDS)
+        for generation, cpus, ram in (("v5e", 24, 47), ("v6e", 44, 176)):
+            with (
+                patch("training.haojie.runtime.presets.tpu_generation", return_value=generation),
+                patch("training.haojie.runtime.presets.os.path.exists", return_value=True),
+            ):
+                hw = replace(detect_hardware(device="tpu"), vcpus=cpus, ram_gib=ram)
+            _, preset = select_profile(hw, include_session_defaults=False)
+            self.assertEqual(replace(Config.fresh(), **preset).replay_spread, 1)
+            self.assertEqual(replace(Config(replay_spread=0), **preset).replay_spread, 0)
+
     def test_spatial_blocks_cover_partial_rows_paths_and_overflow(self):
         a = torch.zeros((3, 128, 32), dtype=torch.bfloat16)
         self.assertEqual(spatial_blocks(a, 2).tolist(), [0, 1])
