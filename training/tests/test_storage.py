@@ -10,7 +10,7 @@ import unittest
 import weakref
 import zipfile
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 import torch
@@ -19,6 +19,7 @@ from training.haojie.runtime.config import Config
 from training.haojie.model import Network
 from training.haojie.native import ACTION_FEATURES, RELATION_WIDTH
 from training.haojie.transfer import export_run
+from training.haojie.runtime.codec import zstd
 from training.haojie.runtime.storage import CheckpointPickle, GameBuffer, Replay, Weights, atomic_json
 from training.haojie.runtime.trainer import Trainer
 from training.tests.helpers import empty_bundle, equal_tree, tiny_config, tiny_snapshot, tiny_trainer_config
@@ -38,6 +39,93 @@ def sample(writer, step=1, winner=None):
 
 
 class StorageTests(unittest.TestCase):
+    @unittest.skipIf(zstd is None, "关系压缩需要 Zstandard")
+    def test_relation_storage_preserves_bits_eviction_and_rng(self):
+        from training.haojie.runtime.storage import unpack_state
+
+        writers = [GameBuffer(dict(id=1, opponent="self"), compress=mode) for mode in (0, 2)]
+        pools = [Replay(max_bytes=200000) for _ in writers]
+        for step in range(12):
+            bundle = empty_bundle(26 + step % 2 * 8)
+            bundle[3][:, :, 0] = step / 17.
+            bundle[3][1, 3, 9] = -0.
+            bundle[3][-1, 0, 15] = 3.125
+            for writer, pool in zip(writers, pools, strict=True):
+                writer.sample(bundle, [], 1, step + 1, version=step)
+                writer.transition(dict(ply=step + 1, metrics=[0.] * 4, winner=1 if step == 11 else None))
+                if step % 2:
+                    pool.add(writer.flush())
+            if step % 2:
+                a, b = [w.data["chunks"][-1] for w in writers]
+                self.assertEqual((a["relations"].dtype, b["relations"].dtype), (np.uint16, np.int8))
+                self.assertLess(b["relations"].nbytes, a["relations"].nbytes)
+                for i in range(2):
+                    for x, y in zip(unpack_state(a, i), unpack_state(b, i), strict=True):
+                        np.testing.assert_array_equal(x, y)
+                self.assertEqual(pools[0].bytes, pools[1].bytes)
+        before, after = [[int(c["steps"][0]) for c in w.data["chunks"]] for w in writers]
+        self.assertTrue(before and before[0] > 0)
+        self.assertEqual(before, after)
+        rngs = [np.random.default_rng(42) for _ in pools]
+        batches = [p.batch(5, rng) for p, rng in zip(pools, rngs, strict=True)]
+        self.assertEqual([s.version for s in batches[0]], [s.version for s in batches[1]])
+        self.assertEqual(rngs[0].bit_generator.state, rngs[1].bit_generator.state)
+
+    @patch("training.haojie.runtime.storage.zstd", None)
+    def test_relation_compression_requires_codec_only_when_selected(self):
+        GameBuffer({}, compress=0)
+        GameBuffer({}, compress=1)
+        with self.assertRaisesRegex(RuntimeError, "backports.zstd"):
+            GameBuffer({}, compress=2)
+
+    def test_replay_phases_track_draws_and_separate_truth_from_bootstrap(self):
+        writer = GameBuffer(dict(id=3, opponent="self"))
+        replay = Replay(games=[sample(writer, step=10)])
+        replay.batch(1, np.random.default_rng(13))
+        self.assertEqual(replay.by_phase["1-10"]["policy"], 1)
+        writer.metadata.update(status="truncated", soft_target=dict(actor=1, ply=10,
+                                                                   wdl=[.8, .1, .1], weight=.25))
+        replay.batch(1, np.random.default_rng(17))
+        terminal = GameBuffer(dict(id=4, opponent="self"))
+        replay.add(sample(terminal, step=61, winner=2))
+        replay.batch(4, np.random.default_rng(37), balance=True)
+        self.assertEqual(replay.by_phase["61+"]["terminal"], 1)
+        opening = replay.by_phase["1-10"]
+        self.assertEqual((opening["terminal"], opening["bootstrap"], opening["supervised"]), (0, 4, 5))
+        self.assertEqual(opening["value_weight"], 1.)
+
+    def test_save_registers_each_tail_before_another_lane_can_evict_it(self):
+        from training.haojie.runtime.pipeline import Coordinator
+
+        with tempfile.TemporaryDirectory() as tmp:
+            trainer = Trainer(tmp, tiny_trainer_config(games_per_worker=2, replay_games=1))
+            pool = Mock()
+            pool.take_records.return_value = []
+            pool.barrier.return_value = {"ready": True}
+            pool.snapshot.side_effect = lambda: [{"lane": 0}, {"lane": 1}]
+            coordinator = Coordinator(trainer, pool, 0.)
+            self.addCleanup(coordinator.checkpoint_writer.shutdown)
+            coordinator.native_stats = Mock()
+            coordinator.local.call = Mock(return_value=dict(tiny_snapshot(), stats={}))
+            trainer.write_checkpoint = Mock(return_value=0.)
+            first, last = GameBuffer(dict(id=1)), GameBuffer(dict(id=2))
+            coordinator.writers = {0: first, 1: last}
+            # 第二局已有入池片段。第一局入池会淘汰旧段，第二局的尾段仍必须单独入池。
+            trainer.event(dict(type="data", data=sample(last)))
+            for writer in (first, last):
+                writer.sample(empty_bundle(), [], 1, 2)
+                writer.transition(dict(ply=2, metrics=[0.] * 4, winner=None))
+            coordinator.save(background=True)
+            coordinator.save()
+            replay = trainer.replay
+            self.assertIs(replay.games[0], last.data)
+            tail, = last.data["chunks"]
+            self.assertEqual(tail["plies"].tolist(), [2])
+            self.assertEqual(replay.bytes, last.data["bytes"])
+            self.assertGreater(replay.bytes, 0)
+            self.assertEqual(trainer.stats["samples"], 3)
+            self.assertEqual(trainer.credit, 3 * trainer.config.sample_reuse)
+
     def test_checkpoint_builtin_fast_path_preserves_torch_storage_and_types(self):
         shared = torch.arange(18, dtype=torch.float32)
         plain = {0: [dict(step=2**99, name="测试", flags=(True, None, 1.25, b"data"))]}

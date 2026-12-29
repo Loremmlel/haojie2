@@ -496,12 +496,20 @@ def _aligned(size):
     return ((int(size) + 7) // 8) * 8
 
 
-def collate_states(items, device, pinned=False, profile=None, scope="states"):
+def collate_states(items, device, pinned=False, profile=None, scope="states", *, shape=None, index_dtype=torch.long):
     with profile.stage(scope + ".collate_cpu") if profile else nullcontext():
         b = len(items)
         ns = np.array([len(item[0]) for item in items])
         ms = np.array([len(item[1]) for item in items])
-        n, m = _aligned(ns.max()), _aligned(ms.max())
+        if shape is None:
+            n, m = _aligned(ns.max()), _aligned(ms.max())
+        else:
+            b, n, m = shape
+            if b < len(items) or n < ns.max() or m < ms.max():
+                raise ValueError("状态批容量小于实际输入")
+            # 定长空行只开放全局槽，索引仍按每条真实记录自己的长度检查。
+            ns = np.pad(ns, (0, b - len(items)), constant_values=1)
+            ms = np.pad(ms, (0, b - len(items)))
         dtype = (
             np.uint16
             if any(item[j].dtype == np.uint16 for item in items for j in (0, 1, 3))
@@ -524,9 +532,9 @@ def collate_states(items, device, pinned=False, profile=None, scope="states"):
             (np.arange(n) < ns[:, None], torch.bool),
             (records, torch.bfloat16),
             (np.arange(m) < ms[:, None], torch.bool),
-            (owners, torch.long),
-            (entity_ids, torch.long),
-            (record_ids, torch.long),
+            (owners, index_dtype),
+            (entity_ids, index_dtype),
+            (record_ids, index_dtype),
             (relations, torch.bfloat16),
         ),
         device,

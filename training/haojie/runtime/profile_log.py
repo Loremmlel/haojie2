@@ -24,9 +24,13 @@ def append_sample(path, record):
 def _counters(stats):
     # 只保留标量，避免在协调线程上复制各工作线程的完整直方图。
     counters = Counter()
-    for key in ("commands", "updates", "trained_samples", "inference_queue_seconds"):
+    for key in ("commands", "samples", "policy_positions", "updates", "trained_samples",
+                "supervised_samples", "completed", "truncated", "inference_queue_seconds"):
         counters[key] = stats.get(key, 0)
     observations = stats.get("profile_gpu", {}).get("observations", {})
+    for phase, values in stats.get("replay_by_phase", {}).items():
+        for name, value in values.items():
+            counters["replay_by_phase", phase, name] = value
     for group, row in stats.get("inference_mix", {}).items():
         for key in ("batches", "requests"):
             counters["batch", group, key] = row[key]
@@ -102,7 +106,8 @@ def _batch_metrics(groups, histograms, every):
 
 def _metrics(counters, every):
     """区间和整次启动共用计数口径。分位数与占比从所选范围的原始计数计算。"""
-    rows = {"rust": {}, "host": {}, "stream": {}, "batch": {}, "graph": {}, "queue": {}}
+    rows = {"rust": {}, "host": {}, "stream": {}, "batch": {}, "graph": {}, "queue": {},
+            "replay_by_phase": {}}
     histograms = {}
     for key, value in counters.items():
         if isinstance(key, str):
@@ -113,7 +118,7 @@ def _metrics(counters, every):
             rows[key[0]][key[1]] = round(value, 6)
         else:
             group, name, field = key
-            row = rows[group].setdefault(name, {} if group == "batch" else {"ms": 0})
+            row = rows[group].setdefault(name, {"ms": 0} if group in ("rust", "host", "stream") else {})
             row[field] = round(value, 3)
     _batch_metrics(rows["batch"], histograms, every)
     return rows
@@ -157,6 +162,10 @@ class ProfileLog:
                 inference_every=every,
                 rust_every=native.get("every", int(bool(native.get("enabled")))),
                 end_updates=stats["updates"],
+                # 水位和未消费信用用区间末值，不能像累计计数一样做差。
+                replay={k: stats[k] for k in (
+                    "replay_bytes", "replay_limit_bytes", "replay_games", "replay_credit"
+                ) if k in stats},
             )
             self.latest = dict(
                 **metadata, seconds=round(seconds, 3), **_metrics(current - self.previous, every)

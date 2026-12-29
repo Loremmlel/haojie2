@@ -82,7 +82,7 @@ class Coordinator:
             self.writers[lane] = GameBuffer(
                 game,
                 restored["buffer"] if restored else None,
-                compress=bool(self.trainer.config.replay_compress),
+                compress=self.trainer.config.replay_compress,
             )
             opening = None
             if restored is None and game.get("course"):
@@ -180,6 +180,12 @@ class Coordinator:
         print(f"局 {game} 已隔离，{report['reason']}，{filename}", flush=True)
         trainer.replay.discard(writer.data)
 
+    def flush_replay(self, writer):
+        # 回放与写入器共用片段。下一局入池前必须登记尾段，否则淘汰会清掉尚未记账的数据。
+        data = writer.flush()
+        self.trainer.event({"type": "data", "data": data})
+        return data
+
     def consume(self, records):
         trainer, config = self.trainer, self.trainer.config
         # take_records 已复制所有数组，工作线程可以继续，终局 lane 仍由协调器负责再分配。
@@ -269,7 +275,7 @@ class Coordinator:
                 writer.metadata["status"] = "truncated"
                 writer.metadata["truncation"] = record["truncation"]
             if done:
-                trainer.event({"type": "data", "data": writer.flush()})
+                self.flush_replay(writer)
                 trainer.event(
                     dict(
                         type="done",
@@ -282,7 +288,7 @@ class Coordinator:
                 )
                 ended.append(lane)
             elif writer.metadata["steps"] % config.chunk_commands == 0:
-                trainer.event({"type": "data", "data": writer.flush()})
+                self.flush_replay(writer)
         for lane in ended:
             del self.active[lane]
             del self.writers[lane]
@@ -418,7 +424,7 @@ class Coordinator:
         for value in self.pool.snapshot():
             lane = value["lane"]
             writer = self.writers[lane]
-            value["buffer"] = writer.flush()
+            value["buffer"] = self.flush_replay(writer)
             value["lane"] = lane % self.trainer.config.games_per_worker
             snapshots[lane // self.trainer.config.games_per_worker].append(value)
         if self.pending:
@@ -451,6 +457,8 @@ class Coordinator:
     def run(self):
         trainer, config = self.trainer, self.trainer.config
         self.thread_id = threading.get_native_id()
+        # 每次收完记录才会确认、补交学习。TPU 高并发积压时也要及时归还调度权。
+        record_limit = 16 if config.device == "tpu" else max(64, config.workers * config.record_window * 2)
         last_status = last_save = time.perf_counter()
         try:
             for lane in self.lane_order[: trainer.active_limit]:
@@ -529,10 +537,7 @@ class Coordinator:
                     if batch:
                         self.local.learn(batch)
                 with self.profile.stage("coordinator.receive_records"):
-                    records = self.pool.take_records(
-                        max_records=max(64, config.workers * config.record_window * 2),
-                        wait_ms=100,
-                    )
+                    records = self.pool.take_records(max_records=record_limit, wait_ms=100)
                 if records:
                     with self.profile.stage("coordinator.record_io"):
                         self.consume(records)

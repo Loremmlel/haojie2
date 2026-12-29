@@ -208,8 +208,8 @@ class Config:
             raise ValueError("horizon_scenarios 须在 1 到 8 内")
         if self.warmup not in (0, 1) or self.lr_decay not in (0, 1):
             raise ValueError("warmup 和 lr_decay 使用 1 开启或 0 关闭")
-        if self.replay_compress not in (0, 1):
-            raise ValueError("replay_compress 使用 1 开启压缩或 0 关闭")
+        if self.replay_compress not in (0, 1, 2):
+            raise ValueError("replay_compress 仅支持 0 原始、1 全量压缩、2 关系压缩")
         if not 2 <= self.wave_slots <= 8:
             raise ValueError("wave_slots 须在 2 到 8 内")
         if not 1 <= self.record_window <= 8:

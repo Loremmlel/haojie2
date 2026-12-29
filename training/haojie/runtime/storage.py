@@ -16,8 +16,9 @@ from dataclasses import dataclass
 import numpy as np
 import torch
 from ..native import ACTION_FEATURES, RELATION_WIDTH
+from .codec import zstd
 from .config import Config
-from .value_monitor import record_teacher
+from .value_monitor import phase, record_teacher
 
 
 def _array_storage(array):
@@ -83,10 +84,20 @@ def atomic_json(path, value):
 
 
 def bf16_bits(array):
+    if array.dtype == np.uint16:
+        return array
     return torch.from_numpy(array).to(torch.bfloat16).view(torch.uint16).numpy()
 
 
 def _pack_bf16_steps(arrays, *, compress=True):
+    if compress == 2:
+        # 只压缩关系，int8 区别于历史 zlib 的 uint8 和未压缩的 uint16。
+        pieces = [bf16_bits(a).ravel() for a in arrays]
+        blobs = [zstd.compress(a, level=-1) for a in pieces]
+        offsets = np.cumsum([0] + [len(b) for b in blobs], dtype=np.int64)
+        if offsets[-1] < sum(p.nbytes for p in pieces):
+            return np.frombuffer(b"".join(blobs), dtype=np.int8), offsets
+        arrays, compress = pieces, False
     if not compress:
         # 高内存环境下跳过 zlib，直接按步连续存放 BF16 位模式，抽样零拷贝切片。
         pieces = [bf16_bits(a).ravel() for a in arrays]
@@ -103,7 +114,8 @@ def _pack_bf16_steps(arrays, *, compress=True):
 def _unpack_bf16_step(packed, offsets, index, shape):
     if packed.dtype == np.uint16:
         return packed[offsets[index] : offsets[index + 1]].reshape(shape)
-    raw = zlib.decompress(packed[offsets[index] : offsets[index + 1]])
+    codec = zstd if packed.dtype == np.int8 else zlib
+    raw = codec.decompress(packed[offsets[index] : offsets[index + 1]])
     return np.frombuffer(bytearray(raw), dtype=np.uint16).reshape(shape)
 
 
@@ -123,7 +135,13 @@ def unpack_state(chunk, i):
 
 
 def _chunk_bytes(chunk):
-    return sum(a.nbytes for a in chunk.values())
+    size = sum(a.nbytes for a in chunk.values())
+    relations = chunk["relations"]
+    if relations.dtype == np.int8:
+        # 沿用原始 BF16 的淘汰顺序和容量。稀疏局面压缩得更多，不能因此延长抽样寿命。
+        n = np.diff(chunk["state_offsets"])
+        size += int(n @ n) * RELATION_WIDTH * 2 - relations.nbytes
+    return size
 
 
 @dataclass(slots=True)
@@ -162,7 +180,9 @@ class GameBuffer:
 
     def __init__(self, game, previous=None, *, compress=True):
         self.game = game
-        self.compress = bool(compress)
+        if compress == 2 and zstd is None:
+            raise RuntimeError("关系压缩需要 backports.zstd 或 Python 3.14+，可用 --replay-compress 0 存原始数据")
+        self.compress = compress
         self.samples = []
         self.data = (
             previous
@@ -241,8 +261,8 @@ class GameBuffer:
             options, targets, weights = (
                 zip(*all_decisions) if all_decisions else ((), (), ())
             )
-            packed_states, state_blob_offsets = _pack_bf16_steps(states, compress=self.compress)
-            packed_records, record_blob_offsets = _pack_bf16_steps(records, compress=self.compress)
+            packed_states, state_blob_offsets = _pack_bf16_steps(states, compress=self.compress == 1)
+            packed_records, record_blob_offsets = _pack_bf16_steps(records, compress=self.compress == 1)
             packed_relations, relation_blob_offsets = _pack_bf16_steps(relations, compress=self.compress)
             chunk = dict(
                 states=packed_states,
@@ -377,6 +397,7 @@ class Replay:
         # 与 games 共用同一份压缩轨迹，按终局到达次序轮换。只在内存中持有。
         self.terminals = OrderedDict()
         self.bytes = 0
+        self.by_phase = {}
         self.contributions = (
             contributions
             if contributions is not None
@@ -694,6 +715,18 @@ class Replay:
                     chunk["sampled_sources"][i] |= bit
                 totals["draws"] += 1
                 totals["value_weight"] += weight
+                # 与内存回放同时重建。只统计真正有监督的抽取，分开真值和两类软目标。
+                key = phase(ply)
+                if key not in self.by_phase:
+                    self.by_phase[key] = dict(supervised=0, policy=0, terminal=0,
+                                              consistency=0, bootstrap=0, value_weight=0.)
+                stats = self.by_phase[key]
+                stats["supervised"] += 1
+                stats["policy"] += int(bool(decisions) and sample.policy_weight > 0)
+                stats["terminal"] += int(terminal and not course)
+                stats["consistency"] += int(consistency)
+                stats["bootstrap"] += int(soft is not None)
+                stats["value_weight"] += weight
             result.append(sample)
         return result
 

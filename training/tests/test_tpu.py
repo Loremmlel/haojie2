@@ -59,6 +59,86 @@ def sample(path=False, *, count=2):
 
 
 class TestTpu(unittest.TestCase):
+    def test_backlog_allows_learning_before_the_entire_window_is_consumed(self):
+        import time
+        from training.haojie.runtime.pipeline import Coordinator
+        from training.haojie.runtime.trainer import Trainer
+
+        with tempfile.TemporaryDirectory() as tmp, patch("builtins.print"):
+            cfg = tiny_trainer_config(device="tpu", workers=40, games_per_worker=12,
+                                      record_window=4, batch=64, warmup=0)
+            trainer = Trainer(tmp, cfg)
+            trainer.description = {}
+            trainer.status = Mock()
+            trainer.training_batch = Mock(return_value=[None] * cfg.batch)
+            pool = Mock()
+            owner = Coordinator(trainer, pool, time.perf_counter())
+            owner.save = Mock()
+            owner.fill = owner.active.setdefault
+            seen, updates = [], []
+
+            def take(*, max_records, wait_ms):
+                return list(range(len(seen), min(320, len(seen) + max_records)))
+
+            def consume(records):
+                seen.extend(records)
+                trainer.credit += len(records)
+                trainer.stop_requested = len(seen) == 320
+
+            def learn(batch):
+                updates.append(len(seen))
+                owner.local.completed.append(dict(stats={}, samples=len(batch)))
+
+            pool.take_records.side_effect = take
+            owner.consume = consume
+            owner.local.learn = learn
+            owner.run()
+            self.assertIsNone(owner.error)
+            self.assertEqual(seen, list(range(320)))
+            self.assertEqual(updates, [64, 128, 192, 256])
+            self.assertEqual(trainer.credit, 64)
+
+    def test_replay_views_own_data_and_match_original_chunks(self):
+        from training.haojie.native import Environment
+        from training.haojie.runtime.storage import GameBuffer
+        from training.tests.test_pipeline import command
+
+        with Environment(713) as env:
+            view = env.call("observe")
+        view.update(phase="play", summonSlots=0)
+        view["hands"]["1"] = [{"id": "choice", "kind": 11}]
+        game = dict(id=0, seed=713, learner=1, opponent="self", ply_limit=200, endgame=True)
+        cfg = tiny_trainer_config(device="tpu", simulations=16, deep_fraction=1.)
+
+        def collect(packed):
+            with NativePool(dict(vars(cfg), training_batches=True)) as pool:
+                self.assertTrue(pool.replay_views)
+                pool.replay_views = packed
+                pool.assign(0, game, opening=view)
+                records = [command(pool, value=None) for _ in range(5)]
+            # 原生批次与线程池均已释放，之下才读取、拼接及压缩数组。
+            self.assertTrue(records[0]["sample"]["decisions"])
+            row = records[0]["sample"]
+            targets = [(p[p > 0].astype(np.float64), w) for _, p, w in row["decisions"]]
+            entropy = -sum(w * (p @ np.log(p)) for p, w in targets) / sum(w for _, w in targets)
+            self.assertAlmostEqual(row["policy_target_entropy"], entropy)
+            return records
+
+        def chunk(records, compress):
+            writer = GameBuffer(game, compress=compress)
+            for r in records:
+                row = r["sample"]
+                writer.sample(row["bundle"], row["decisions"], row["actor"], row["ply"],
+                              unit_ids=row["unit_ids"], wdl=row["wdl"], slow=row["slow"])
+                writer.transition(r["info"])
+            return writer.flush()
+
+        ref, packed = collect(False), collect(True)
+        self.assertEqual([r["command"] for r in ref], [r["command"] for r in packed])
+        self.assertEqual(packed[0]["sample"]["bundle"][0].dtype, np.uint16)
+        for compress in (False, True):
+            equal_tree(chunk(ref, compress), chunk(packed, compress), exact=True)
+
     def test_queued_roots_do_not_stall_tpu_publication_when_slots_are_free(self):
         from types import SimpleNamespace
         from training.haojie.runtime.pipeline import Coordinator
@@ -319,6 +399,28 @@ class TestTpu(unittest.TestCase):
         self.assertEqual(spatial_blocks(a, 2).tolist(), [0, 1, 15, 16])
         a[:, :, 7] = 1
         self.assertEqual(spatial_blocks(a, 2).tolist(), list(range(24)))
+
+    def test_learning_bucket_matches_padding_and_checks_each_owner(self):
+        from training.haojie.runtime.storage import bf16_bits
+
+        cfg = tiny_trainer_config(batch=8)
+        for n, m in ((3, 0), (33, 49), (65, 151), (129, 257)):
+            with self.subTest(entities=n, records=m):
+                s, _, _, g, si, _ = empty_bundle(n)
+                s[-1, 31] = .125
+                g[-1, 1, 7] = 1
+                state = (bf16_bits(s), np.zeros((m, 128), np.uint16),
+                         np.full(m, n - 1, np.int32), bf16_bits(g), si, np.zeros((m, 3), np.int32))
+                rows = [sample(), replace(sample(), state=state, decisions=[])]
+                expected = pad_states(collate_states([r.state for r in rows], "cpu"), 9)
+                actual = prepare(rows, cfg)[0][0]
+                equal_tree(actual, expected, exact=True)
+                if m:
+                    state[2][0] = n
+                    with self.assertRaisesRegex(ValueError, "所属实体索引越界"):
+                        prepare(rows, cfg)
+        with self.assertRaisesRegex(ValueError, "容量"):
+            collate_states([empty_bundle(4)], "cpu", shape=(1, 3, 0))
 
     def test_ragged_options_and_units(self):
         cfg = tiny_trainer_config(batch=2)

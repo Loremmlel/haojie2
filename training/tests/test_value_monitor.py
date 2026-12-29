@@ -32,6 +32,42 @@ class ValueMonitorTests(unittest.TestCase):
         self.meta["winner"] = winner
         self.monitor.finish(self.meta, 28)
 
+    def test_policy_by_phase_uses_only_joint_measurements(self):
+        from training.tests.probe_phases import analyze
+
+        self.observe(1, 4, .5)
+        for i, ply in enumerate([10, 10, 11, 21, 41, 61], 1):
+            row = dict(actor=1, ply=ply, wdl=[.25, .5, .25], policy_target_entropy=.5 * i,
+                       policy_kl=.125 * i)
+            self.monitor.observe(self.meta, dict(sample=row, steps=i + 1))
+        self.finish(None)
+        record = json.loads((self.path / "value-monitor.jsonl").read_text(encoding="utf8"))
+        policy = record["policy_by_phase"]
+        self.assertEqual(list(policy), ["1-10", "11-20", "21-40", "41-60", "61+"])
+        self.assertEqual(policy["1-10"], dict(positions=2, target_entropy_sum=1.5, kl_sum=.375))
+        self.assertIsNone(record["brier"])
+        report = analyze([record])["sources"]["full"]["1-10"]
+        self.assertNotIn("v", report)
+        self.assertEqual(report["truncated_positions"], 3)
+        self.assertEqual(report["policy"]["cross_entropy"], .9375)
+
+    def test_phase_calibration_weights_games_and_respects_actor(self):
+        from training.tests.probe_phases import analyze
+
+        self.observe(1, 2, 1., .5)
+        self.observe(2, 2, -1., -.5)
+        self.finish(1)
+        self.meta = GameBuffer(dict(id=8, opponent="self")).metadata
+        self.observe(2, 2, -1., 0.)
+        self.finish(2)
+        rows = map(json.loads, self.monitor.log.read_text(encoding="utf8").splitlines())
+        phase = analyze(rows)["sources"]["full"]["1-10"]
+        self.assertEqual((phase["games"], phase["roots"]), (2, 3))
+        self.assertEqual(phase["v"]["brier"], .5)
+        self.assertEqual(phase["v"]["ece"], .5)
+        self.assertEqual(phase["q"]["brier"], (.25**2 + .5**2) / 2)
+        self.assertNotIn("policy", phase)
+
     def test_actor_flip_and_paired_roots(self):
         self.observe(1, 9, -1., .5)
         self.observe(2, 9, -1., 0.)  # 反应换决策方，不是新的回合首根。

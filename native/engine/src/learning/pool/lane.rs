@@ -453,6 +453,18 @@ impl Lane {
                 let den = decisions.iter().map(|r| r.weight).sum::<f64>();
                 row["policy_kl"] =
                     json!(decisions.iter().map(|r| r.weight * r.kl).sum::<f64>() / den);
+                // 与 KL 共用步内前缀权重。交叉熵等于目标熵加上目标到冻结先验的 KL。
+                let entropy: f64 = decisions
+                    .iter()
+                    .map(|r| {
+                        let h = r.target.iter().filter(|&&t| t > 0.).fold(0., |h, &t| {
+                            let t = f64::from(t);
+                            h - t * t.ln()
+                        });
+                        r.weight * h
+                    })
+                    .sum();
+                row["policy_target_entropy"] = json!(entropy / den);
                 row["policy_tv"] =
                     json!(decisions.iter().map(|r| r.weight * r.tv).sum::<f64>() / den);
             }

@@ -412,7 +412,6 @@ class Trainer:
             compact[index] = []
             for lane in lanes:
                 data = lane["buffer"]
-                self.event({"type": "data", "data": data})
                 # 时间线、公开起点、回合血量和预测都只增删或替换整行。价值累计量会就地更新。
                 meta = data["metadata"]
                 frozen_meta = {
@@ -534,11 +533,13 @@ class Trainer:
             replay_bytes=self.replay.bytes,
             replay_games=len(self.replay.games),
             replay_limit_bytes=self.replay.max_bytes,
+            replay_credit=self.credit,
+            replay_by_phase=self.replay.by_phase,
             config=asdict(self.config),
             curriculum=self.curriculum(),
             **extra,
         )
         if self.profile_log:
-            value["runtime_profile"] = self.profile_log.snapshot(self.stats, elapsed, status)
+            value["runtime_profile"] = self.profile_log.snapshot(value, elapsed, status)
         atomic_json(self.directory / "status.json", value)
         print(json.dumps(value), flush=True)

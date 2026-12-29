@@ -57,6 +57,7 @@ pub(super) fn policy_arrays(
 pub(super) struct RecordBatch {
     pub metadata: Vec<u8>,
     pub arrays: Vec<Array>,
+    pub features: Vec<u16>,
     pub count: usize,
 }
 
@@ -91,6 +92,7 @@ impl RecordBatch {
             count: metadata.len(),
             metadata: serde_json::to_vec(&metadata).map_err(|e| e.to_string())?,
             arrays,
+            features: Vec::new(),
         })
     }
 }

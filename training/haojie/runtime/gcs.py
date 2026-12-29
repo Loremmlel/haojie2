@@ -13,15 +13,8 @@ from uuid import uuid4
 import zipfile
 
 from .backup import DriveBackupMirror, checkpoint_status, evaluation_files
+from .codec import zstd
 from .presets import tpu_generation
-
-try:
-    if sys.version_info >= (3, 14):
-        from compression import zstd
-    else:
-        from backports import zstd
-except ImportError:
-    zstd = None
 
 COMPRESSED = "checkpoint.pt.zst"
 MODEL = re.compile(r"model-\d+\.pt")

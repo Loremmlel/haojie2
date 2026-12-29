@@ -138,12 +138,14 @@ def _options(rows, count, width):
 
 
 def prepare(rows, cfg):
-    ts = collate_states([r.state for r in rows], CPU)
-    has_records = bool(ts[2].shape[1])
     # 对内部证明额外预留 1/8，不让这些比较改变原价值监督。
     b = max(len(rows), cfg.batch + cfg.batch // 8)
-    ts = pad_states(ts, b)
-    n = ts[0].shape[1]
+    # 一次写入学习桶。避免先填实际尺寸的关系矩阵，再清零、复制整个定长批。
+    states = [r.state for r in rows]
+    n = entity_capacity(max(len(s[0]) for s in states))
+    records = max(len(s[1]) for s in states)
+    m = record_capacity(records, n)
+    ts = collate_states(states, CPU, shape=(b, n, m), index_dtype=torch.int32)
     dropout = F.dropout(torch.ones((len(rows), cfg.value_width), dtype=torch.bfloat16), 0.1)
     labels = np.zeros((b, 10), np.float32)
     units = np.full((b, n, 3), -1.0, np.float32)
@@ -177,7 +179,7 @@ def prepare(rows, cfg):
             width = 16 if k <= 16 else capacity(k, 128)
             scale = r.policy_weight / max(norm[i], 1e-12) / count
             groups.setdefault(width, []).append((i, options, target, weight * scale, not r.proven))
-    if has_records or "policy" in enabled:
+    if records or "policy" in enabled:
         enabled.add("records")
     if (labels[:, 3] > 0).any():
         enabled.add("value")

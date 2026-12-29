@@ -24,7 +24,7 @@ impl Buffer {
         Ok(unsafe { std::slice::from_raw_parts_mut(self.data.cast::<T>().add(offset), stride) })
     }
 }
-fn bf16(src: &[f32], dst: &mut [u16]) {
+pub(super) fn bf16(src: &[f32], dst: &mut [u16]) {
     let (dst, padding) = dst.split_at_mut(src.len());
     padding.fill(0);
     for (&v, out) in src.iter().zip(dst) {
