@@ -152,6 +152,8 @@ struct Queues {
     requests: indexmap::IndexMap<i64, VecDeque<RequestEnvelope>>,
     // 只提示单版本图槽的复用机会，不参与根版本绑定。
     frozen_reuse: Option<i64>,
+    // 混合 CUDA 图的八个固定权重槽。只记录上次提交的行号，不决定取哪些请求。
+    frozen_rows: [Option<i64>; 8],
     wake_requests: bool,
     batching: batching::Report,
 }
@@ -722,8 +724,9 @@ impl Pool {
             } else {
                 live
             };
-            let plan =
+            let mut plan =
                 batching::Plan::new(published, maximum, live, mode, self.config.training_batches);
+            plan.graph_batches = self.config.frozen_groups;
             let (selected, batch_deadline) = queues.select(&plan, now, deadline);
             if flush || selected.is_some() || queues.wake_requests || now >= deadline {
                 if let Some((version, n)) = selected {
@@ -742,6 +745,9 @@ impl Pool {
                         .sum()
                 };
                 queues.wake_requests = false;
+                if self.config.frozen_groups {
+                    slot.reuse_frozen_rows(&mut queues.frozen_rows);
+                }
                 drop(queues);
                 slot.seal()?;
                 self.shared
@@ -1053,6 +1059,47 @@ mod wave_tests {
     }
 
     #[test]
+    fn mixed_frozen_rows_reuse_weights_but_deliver_in_original_order() {
+        let now = Instant::now();
+        let mut previous = [None; 8];
+        // 由两个在途波次交错使用同一组 CUDA 行槽，回包顺序可与提交顺序相反。
+        let mut slots = [RequestSlot::default(), RequestSlot::default()];
+        let first = [5, 7, 7, 6, 9, 2, 4, 8];
+        let second = [6, 5, 7, 7];
+        for (slot, versions) in slots.iter_mut().zip([first.as_slice(), second.as_slice()]) {
+            let rows = slot.vacant().unwrap();
+            for (i, &version) in versions.iter().enumerate() {
+                rows.push(queued(i as u64, version, now));
+            }
+            slot.reuse_frozen_rows(&mut previous);
+            slot.seal().unwrap();
+            let (desc, rows) = slot.view().unwrap();
+            assert_eq!(desc.version, packing::MIXED_FROZEN);
+            for (i, row) in rows.iter().enumerate() {
+                assert_eq!(row.model, first[i]);
+                assert_eq!(row.model, versions[row.id as usize]);
+            }
+        }
+        assert_eq!(previous, first.map(Some));
+        for slot in slots.iter_mut().rev() {
+            let order = slot.reply_order.unwrap();
+            slot.reply(|_, rows| {
+                for (i, &index) in order[..rows.len()].iter().enumerate() {
+                    assert_eq!(rows[index].id, i as u64);
+                }
+                Ok(())
+            })
+            .unwrap();
+            slot.release().unwrap();
+            let rows = slot.vacant().unwrap();
+            rows.extend([queued(0, 6, now), queued(1, 6, now)]);
+            slot.reuse_frozen_rows(&mut previous);
+            assert!(slot.reply_order.is_none());
+            assert_eq!(previous, first.map(Some));
+        }
+    }
+
+    #[test]
     fn frozen_groups_keep_fifo_versions_and_leave_new_roots_unbound() {
         use crate::learning::policy::{ENTITY_WIDTH, Head, WEIGHTS, WIDTH};
 
@@ -1108,6 +1155,44 @@ mod wave_tests {
             0
         );
         assert!(pool.requests[0].lock().unwrap().release().is_err());
+    }
+
+    #[test]
+    fn published_graph_keeps_short_rows_only_inside_the_same_bucket() {
+        let now = Instant::now();
+        for (graphs, large, n, m, kept) in [
+            (true, 36, 72, 80, 48),
+            (false, 36, 72, 80, 36),
+            (true, 36, 72, 81, 36),
+            (true, 32, 72, 80, 32),
+            (true, 36, 129, 80, 36),
+        ] {
+            let mut plan = batching::Plan::new(9, 48, 112, Take::Prefetch, true);
+            plan.graph_batches = graphs;
+            let mut q = Queues::default();
+            for i in 0..48 {
+                let key = if i < large { 9 } else { -1 };
+                let mut item = queued(i, key, now + Duration::from_micros(i));
+                let bundle = Arc::get_mut(&mut item.request.bundle).unwrap();
+                bundle.relation_shape[0] = if i < large { n } else { 48 };
+                bundle.owners = vec![0; if i < large { 77 } else { m }];
+                q.requests.entry(key).or_default().push_back(item);
+            }
+            let mut held = vec![];
+            q.take_group(&plan, 9, 48, &mut held);
+            assert_eq!(held.len(), kept);
+            assert!(
+                held.iter()
+                    .enumerate()
+                    .all(|(i, r)| r.id == i as u64 && r.model == 9)
+            );
+            if kept == 48 {
+                assert!(q.requests.is_empty());
+            } else {
+                assert_eq!(q.requests[&-1][0].id, large);
+                assert!(q.requests[&-1].iter().all(|r| r.model == -1));
+            }
+        }
     }
 
     #[test]

@@ -127,6 +127,70 @@ class PipelineTests(unittest.TestCase):
             self.assertFalse(pool.compact_values or pool.graph_indices)
             pool.assign(0, self.game)
 
+    def test_record_backlog_yields_to_learning_and_restores_normal_limit(self):
+        from training.haojie.runtime.pipeline import record_limit
+
+        config = tiny_trainer_config(batch=32, sample_reuse=2)
+        self.assertEqual(record_limit(config, 63), 64)
+        self.assertEqual(record_limit(config, 64), 16)
+        self.assertEqual(record_limit(tiny_trainer_config(batch=1, sample_reuse=4), 2), 1)
+        # 持续满队列，每四条一条慢搜，其余快搜。每轮最多确认一次学习。
+        def drain(limit):
+            remaining, credit = 1024, 256
+            while remaining:
+                count = min(remaining, limit(config, credit))
+                remaining -= count
+                fresh = count * (0.25 + 0.75 * 0.25) * config.sample_reuse
+                credit += fresh - (config.batch if credit >= config.batch else 0)
+            return credit
+
+        self.assertEqual(drain(lambda *_: 64), 640)
+        self.assertLess(drain(record_limit), 3 * config.batch)
+
+    def test_replay_batch_survives_release_and_matches_fp32_records(self):
+        from training.haojie.runtime.storage import GameBuffer
+
+        with Environment(713) as env:
+            view = env.call("observe")
+        view.update(phase="play", summonSlots=0)
+        view["hands"]["1"] = [{"id": "choice", "kind": 11}]
+        game = dict(self.game, endgame=True)
+        settings = dict(vars(self.config), training_batches=True, simulations=16, deep_fraction=1.)
+        with NativePool(settings, audit=True) as audit:
+            self.assertFalse(audit.replay_views)
+
+        def collect(packed):
+            with NativePool(settings) as pool:
+                self.assertTrue(pool.replay_views)
+                pool.replay_views = packed
+                pool.assign(0, game, opening=view)
+                return [command(pool, value=None) for _ in range(5)]
+
+        def pack(records):
+            writer = GameBuffer(game)
+            for record in records:
+                row = record["sample"]
+                writer.sample(row["bundle"], row["decisions"], row["actor"], row["ply"],
+                              unit_ids=row["unit_ids"], wdl=row["wdl"], slow=row["slow"])
+                writer.transition(record["info"])
+            return writer.flush()
+
+        # 退出原生池后才访问数组。交替使用两种输入也必须得到相同的 BF16 位。
+        plain, packed = collect(False), collect(True)
+        self.assertEqual([r["command"] for r in plain], [r["command"] for r in packed])
+        self.assertTrue(any(r["sample"]["decisions"] for r in packed))
+        for record in packed:
+            sample = record["sample"]
+            for i, array in enumerate(sample["bundle"]):
+                self.assertEqual(array.dtype, np.uint16 if i in (0, 1, 3) else np.int32)
+            for (features, ids, paths), target, _ in sample["decisions"]:
+                self.assertEqual((features.dtype, ids.dtype, paths.dtype, target.dtype),
+                                 (np.uint16, np.int32, np.int32, np.float32))
+        expected = pack(plain)
+        equal_tree(pack(packed), expected, exact=True)
+        mixed = [items[i % 2] for i, items in enumerate(zip(plain, packed, strict=True))]
+        equal_tree(pack(mixed), expected, exact=True)
+
     def test_empty_root_reports_game_and_prefix_without_fabricating_a_result(self):
         with Environment(713) as env:
             view = env.call("observe")

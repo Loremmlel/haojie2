@@ -60,6 +60,8 @@ def atomic_json(path, value):
 
 
 def bf16_bits(array):
+    if array.dtype == np.uint16:
+        return array
     return torch.from_numpy(array).to(torch.bfloat16).view(torch.uint16).numpy()
 
 
@@ -231,7 +233,7 @@ class GameBuffer:
                 option_offsets=offsets([o[0] for o in options]),
                 path_offsets=offsets([o[2] for o in options]),
                 options=(
-                    bf16_bits(np.concatenate([o[0] for o in options]))
+                    np.concatenate([bf16_bits(o[0]) for o in options])
                     if options
                     else np.empty((0, ACTION_FEATURES), np.uint16)
                 ),

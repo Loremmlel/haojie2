@@ -231,12 +231,8 @@ class Inference:
         graphs = self.row_graphs
         stream = torch.cuda.current_stream(self.device)
         stream.wait_event(graphs.consumed)
-        heads = []
-        for row, version in enumerate(versions):
-            # 驻留槽可能少于版本数，必须在下一次查找前把权重复制到行槽并持有策略头。
-            model, head = self.frozen_model(version)
-            graphs.bind(row, version, model)
-            heads.append(head)
+        # 主驻留槽可能少于版本数。每次查找都先完成本行的权重和策略头绑定。
+        heads = [graphs.bind(row, version, self.frozen_model) for row, version in enumerate(versions)]
         graphs.weights_ready.record(stream)
         return heads
 

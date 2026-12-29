@@ -28,7 +28,7 @@ fn bf16_bits(v: f32) -> u16 {
     let bits = v.to_bits();
     (bits.wrapping_add(0x7fff + ((bits >> 16) & 1)) >> 16) as u16
 }
-fn bf16(src: &[f32], dst: &mut [u16]) {
+pub(super) fn bf16(src: &[f32], dst: &mut [u16]) {
     let (dst, padding) = dst.split_at_mut(src.len());
     padding.fill(0);
     for (&v, out) in src.iter().zip(dst) {
@@ -84,6 +84,13 @@ pub(super) struct Batch {
     pub links: usize,
 }
 
+pub(super) fn graph_rows(count: usize) -> usize {
+    [4, 8, 12, 16, 24, 32, 48, 64]
+        .into_iter()
+        .find(|&v| v >= count)
+        .unwrap_or(0)
+}
+
 // -1 仅表示排队时尚未绑定的新根，-2 表示每行已经绑定的多版本批。
 pub(super) const MIXED_FROZEN: i64 = -2;
 
@@ -124,10 +131,7 @@ impl Batch {
         }
         batch.n = batch.n.next_multiple_of(8);
         batch.m = batch.m.next_multiple_of(8);
-        batch.graph_b = [4, 8, 12, 16, 24, 32, 48, 64]
-            .into_iter()
-            .find(|&v| v >= items.len())
-            .unwrap_or(0);
+        batch.graph_b = graph_rows(items.len());
         batch.graph_n = if batch.n <= 32 {
             batch.n
         } else {
@@ -149,6 +153,7 @@ impl Batch {
 pub(super) struct RequestSlot {
     rows: Vec<RequestEnvelope>,
     sealed: Option<Sealed>,
+    pub(super) reply_order: Option<[usize; 8]>,
 }
 
 struct Sealed {
@@ -162,6 +167,33 @@ impl RequestSlot {
             return Err("前一请求批次尚未释放".into());
         }
         Ok(&mut self.rows)
+    }
+
+    // 已选中的混合批只重排行，不拆组、不等待。先保留命中，再交换尚未命中的行。
+    // 新根绑定和动作头按矩阵下标读取。回包按原出队顺序交还，保留各线程的唤醒顺序。
+    pub fn reuse_frozen_rows(&mut self, previous: &mut [Option<i64>; 8]) {
+        let rows = &mut self.rows;
+        if !(2..=8).contains(&rows.len()) || rows.iter().all(|r| r.model == rows[0].model) {
+            return;
+        }
+        let mut original = [0, 1, 2, 3, 4, 5, 6, 7];
+        for i in 0..rows.len() {
+            if previous[i].is_none() || previous[i] == Some(rows[i].model) {
+                continue;
+            }
+            if let Some(j) = (0..rows.len())
+                .find(|&j| previous[i] == Some(rows[j].model) && previous[j] != previous[i])
+            {
+                rows.swap(i, j);
+                original.swap(i, j);
+            }
+        }
+        let mut order = [0; 8];
+        for (i, row) in rows.iter().enumerate() {
+            order[original[i]] = i;
+            previous[i] = Some(row.model);
+        }
+        self.reply_order = Some(order);
     }
 
     pub fn seal(&mut self) -> Result<(), String> {
@@ -201,6 +233,7 @@ impl RequestSlot {
             return Err("未回应的神经请求不可释放".into());
         }
         self.sealed = None;
+        self.reply_order = None;
         self.rows.clear();
         Ok(())
     }

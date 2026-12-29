@@ -1,5 +1,5 @@
 //! 优先在同版本内拼批。已绑定的冻结小批可按行并行执行，未绑定的新根只在出队时取得发布号。
-use super::{Queues, RequestEnvelope, Take};
+use super::{Queues, RequestEnvelope, Take, packing};
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
@@ -113,6 +113,7 @@ pub(super) struct Plan {
     pub(super) threshold: usize,
     mode: Take,
     training: bool,
+    pub(super) graph_batches: bool,
 }
 
 impl Plan {
@@ -133,6 +134,7 @@ impl Plan {
             },
             mode,
             training: training && mode != Take::Drain,
+            graph_batches: false,
         }
     }
 }
@@ -243,9 +245,27 @@ impl Queues {
             let n = held.iter().filter(|r| small(r)).count();
             if n >= MIN_SMALL && count - n >= MIN_LARGE {
                 let first = small(&held[0]);
-                let rest: Vec<_> = held.extract_if(.., |r| small(r) != first).collect();
-                for row in rest.into_iter().rev() {
-                    self.requests.entry(row.model).or_default().push_front(row);
+                // 只填发布版大局图本就要执行的空行。记录跨度不增加，不能整组放下则仍按原顺序退队。
+                let fits =
+                    plan.graph_batches && !first && packing::graph_rows(count - n) >= count && {
+                        let records = held
+                            .iter()
+                            .filter(|r| !small(r))
+                            .map(|r| r.request.bundle.owners.len())
+                            .max()
+                            .unwrap()
+                            .next_multiple_of(8);
+                        records <= 512
+                            && held.iter().all(|r| {
+                                r.request.bundle.relation_shape[0] <= 128
+                                    && r.request.bundle.owners.len() <= records
+                            })
+                    };
+                if !fits {
+                    let rest: Vec<_> = held.extract_if(.., |r| small(r) != first).collect();
+                    for row in rest.into_iter().rev() {
+                        self.requests.entry(row.model).or_default().push_front(row);
+                    }
                 }
             }
         }

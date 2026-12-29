@@ -670,11 +670,15 @@ class ModelTests(unittest.TestCase):
         for i, model in enumerate(models):
             model.value[-1].bias[i] += 4
         graphs = FrozenRows(models[0])
+
+        def load(version):
+            return models[version], Mock(version=version)
+
         gen = torch.Generator(device="cuda").manual_seed(633)
         for order in ((0, 1, 0, 2), (2, 2, 1), (1, 0, 2, 1)):
             tensors = graph_inputs(gen, len(order), 16, 8, mark_records=True)
             for i, version in enumerate(order):
-                graphs.bind(i, version, models[version])
+                graphs.bind(i, version, load)
             graphs.weights_ready.record()
             key = (4, 16, 16)
             if not graphs.buckets:
@@ -685,6 +689,32 @@ class ModelTests(unittest.TestCase):
                 for actual, expected in ((values, v), (wdl, p), (entities, e), (records, r)):
                     torch.testing.assert_close(actual[i], expected[0], atol=.01, rtol=.01)
         self.assertEqual(graphs.stats.counts["reuse"], 2)
+
+    def test_frozen_rows_keep_heads_after_shared_model_eviction(self):
+        from training.haojie.runtime.state_graph import FrozenRows
+
+        # 复用同一个来源槽，不需要显卡就能核对换入次数及两批独立的策略头。
+        graphs = FrozenRows.__new__(FrozenRows)
+        graphs.models = [Mock(_flat=torch.zeros(3, dtype=torch.bfloat16)) for _ in range(2)]
+        graphs.heads, graphs.switches = [None, None], 0
+        source = Mock(_flat=torch.zeros_like(graphs.models[0]._flat))
+        calls = []
+
+        def load(version):
+            calls.append(version)
+            source._flat.fill_(version)
+            return source, Mock(version=version)
+
+        batch = [graphs.bind(i, v, load) for i, v in enumerate((7, 9))]
+        self.assertIs(graphs.bind(0, 7, load), batch[0])
+        self.assertEqual(graphs.models[0]._flat.tolist(), [7] * 3)
+        self.assertEqual(graphs.bind(1, 11, load).version, 11)
+        self.assertEqual(graphs.models[1]._flat.tolist(), [11] * 3)
+        self.assertEqual([h.version for h in batch], [7, 9])
+        self.assertEqual((calls, graphs.switches), ([7, 9, 11], 3))
+        with self.assertRaisesRegex(ValueError, "版本"):
+            graphs.bind(1, 12, lambda _: (source, batch[0]))
+        self.assertEqual(graphs.heads[1].version, 11)
 
     def test_state_graphs_match_eager_across_padded_buckets_and_publish(self):
         if not torch.cuda.is_available():

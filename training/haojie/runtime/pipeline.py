@@ -23,6 +23,13 @@ from .trainer import DEFAULT_STEP_LIMIT
 from .profile_log import ProfileLog
 
 
+def record_limit(config, credit):
+    # 学习回执到达前仍含在途批的额度。再积一批时，缩短两次检查回执之间的记录处理。
+    if credit < 2 * config.batch:
+        return 64
+    return min(64, max(1, int(config.batch / max(1, config.sample_reuse))))
+
+
 class Coordinator:
     def __init__(self, trainer, pool, started):
         self.trainer, self.pool, self.started = trainer, pool, started
@@ -555,7 +562,9 @@ class Coordinator:
                     if batch:
                         self.local.learn(batch)
                 with self.profile.stage("coordinator.receive_records"):
-                    records = self.pool.take_records(wait_ms=100)
+                    records = self.pool.take_records(
+                        max_records=record_limit(config, trainer.credit), wait_ms=100
+                    )
                 if records:
                     with self.profile.stage("coordinator.record_io"):
                         self.consume(records)

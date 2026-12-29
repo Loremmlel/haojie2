@@ -205,6 +205,7 @@ pub unsafe extern "C" fn hc_pool_reply_versions(
 ) -> i32 {
     checked(unsafe { pool_ref(pool) }, 0, |pool| {
         let mut slot = pool.request_batch(slot)?.lock().unwrap();
+        let order = slot.reply_order;
         let work = slot.reply(|desc, held| {
             // 只信任槽内请求的边界标记，混合批仍要求完整策略上下文。
             let stride = if desc.boundaries == held.len() && len == 4 * held.len() {
@@ -231,7 +232,10 @@ pub unsafe extern "C" fn hc_pool_reply_versions(
             };
             let cost =
                 (n as f64 + (n * n) as f64 / 1536. + m as f64 / 24.) * b as f64 / held.len() as f64;
-            for (i, (item, raw)) in held.iter().zip(data.chunks_exact(stride)).enumerate() {
+            for position in 0..held.len() {
+                let i = order.as_ref().map_or(position, |rows| rows[position]);
+                let item = &held[i];
+                let raw = &data[i * stride..(i + 1) * stride];
                 let head = &unsafe { input(heads[if mixed { i } else { 0 }], 1)? }[0];
                 if item.model != head.version {
                     return Err("冻结头版本或推理矩阵尺寸错误".into());
@@ -330,6 +334,56 @@ pub unsafe extern "C" fn hc_pool_record_array(
     })
 }
 
+fn replay_views(batch: &mut RecordBatch, views: &mut [CArray]) -> Result<(), String> {
+    if views.len() != batch.arrays.len() {
+        return Err("回放数组数量不匹配".into());
+    }
+    // 训练回放只存状态与动作特征的 BF16 位。目标分布、权重和所有索引保持原精度。
+    fn features(column: &Array) -> Option<&[f32]> {
+        match column {
+            Array::States(b) => Some(&b.states),
+            Array::Records(b) => Some(&b.records),
+            Array::Relations(b) => Some(b.relations.dense()),
+            Array::Features(o, _) => Some(&o.features),
+            _ => None,
+        }
+    }
+    let count = batch
+        .arrays
+        .iter()
+        .filter_map(features)
+        .map(<[_]>::len)
+        .sum();
+    batch.features.resize(count, 0);
+    let mut remaining = batch.features.as_mut_slice();
+    for (column, view) in batch.arrays.iter().zip(views) {
+        *view = CArray::from_array(column);
+        if let Some(values) = features(column) {
+            let (dst, tail) = remaining.split_at_mut(values.len());
+            super::packing::bf16(values, dst);
+            view.data = dst.as_ptr().cast();
+            view.integer = 2;
+            remaining = tail;
+        }
+    }
+    Ok(())
+}
+
+/// # Safety
+/// 调用方独占记录批次，out 是已初始化的 count 个描述符。释放批次前须复制各列。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hc_pool_replay_views(
+    pool: *const Pool,
+    out: *mut CArray,
+    count: usize,
+) -> i32 {
+    checked(unsafe { pool_ref(pool) }, 0, |pool| {
+        let mut batch = pool.records.lock().unwrap();
+        replay_views(&mut batch, unsafe { output(out, count)? })?;
+        Ok(1)
+    })
+}
+
 /// # Safety
 /// pool 存活；Python 已取得所需数组的所有权，随后才可让lane继续。
 #[unsafe(no_mangle)]
@@ -401,8 +455,16 @@ mod tests {
             pool::records::{Record, policy_arrays},
             search::Supervision,
         };
+        let mut states = vec![1.; STATE_WIDTH];
+        // 正好在两个 BF16 数中点时舍入到偶数，负数与负零也要按位保留。
+        states[..4].copy_from_slice(&[
+            f32::from_bits(0x3f80_8000),
+            f32::from_bits(0x3f81_8000),
+            f32::from_bits(0xbf81_8001),
+            -0.,
+        ]);
         let bundle = Arc::new(Bundle {
-            states: vec![1.; STATE_WIDTH],
+            states,
             records: vec![],
             owners: vec![],
             state_ids: vec![0; 3],
@@ -434,7 +496,29 @@ mod tests {
                 arrays,
             }
         };
-        let batch = RecordBatch::assemble(vec![row(), row()]).unwrap();
+        let mut batch = RecordBatch::assemble(vec![row(), row()]).unwrap();
+        let mut views = [CArray::default(); 40];
+        assert!(replay_views(&mut batch, &mut views[..39]).is_err());
+        replay_views(&mut batch, &mut views).unwrap();
+        for (i, v) in views.iter().enumerate() {
+            let source = CArray::from_array(&batch.arrays[i]);
+            assert_eq!(
+                (v.len, v.ndim, v.shape),
+                (source.len, source.ndim, source.shape)
+            );
+            if matches!(i % 10, 0 | 1 | 3 | 6) {
+                assert_eq!(v.integer, 2);
+                let after = unsafe { input(v.data.cast::<u16>(), v.len) }.unwrap();
+                match i % 10 {
+                    0 => assert_eq!(&after[..4], &[0x3f80, 0x3f82, 0xbf82, 0x8000]),
+                    1 => assert!(after.is_empty()),
+                    3 => assert!(after.iter().all(|v| *v == 0x4000)),
+                    _ => assert!(after.iter().all(|v| *v == 0x3f80)),
+                }
+            } else {
+                assert_eq!((v.integer, v.data), (source.integer, source.data));
+            }
+        }
         let meta: Value = serde_json::from_slice(&batch.metadata).unwrap();
         assert_eq!(meta[1]["sample"]["bundle"], json!([20, 21, 22, 23, 24, 25]));
         let decision = &meta[1]["comparison"]["decisions"][0];

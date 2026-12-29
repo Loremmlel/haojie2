@@ -42,6 +42,12 @@ class ArrayView(C.Structure):
         )
         return value.reshape(shape).copy()
 
+    def replay_array(self):
+        # 独立的只读字节保留到入池拼接。释放原生批次或其他局压缩时不再引用它的内存。
+        dtype = (np.float32, np.int32, np.uint16)[self.integer]
+        data = C.string_at(self.data, self.length * np.dtype(dtype).itemsize)
+        return np.frombuffer(data, dtype).reshape(tuple(self.shape[: self.ndim]))
+
 
 class BatchDescription(C.Structure):
     _fields_ = [("version", C.c_int64)] + [
@@ -307,6 +313,12 @@ class NativePool:
             "wake": ([C.c_void_p], None),
             "close": ([C.c_void_p], None),
         }
+        values = asdict(config) if not isinstance(config, dict) else dict(config)
+        self.replay_views = (
+            bool(values.get("training_batches")) and not audit and hasattr(self.lib, "hc_pool_replay_views")
+        )
+        if self.replay_views:
+            signatures["replay_views"] = ([C.c_void_p, C.POINTER(ArrayView), C.c_size_t], C.c_int32)
         if hasattr(self.lib, "hc_pool_frozen_versions"):
             signatures["frozen_versions"] = (
                 [C.c_void_p, C.c_size_t, C.POINTER(C.c_int64), C.c_size_t], C.c_int32
@@ -318,7 +330,6 @@ class NativePool:
         for name, (args, result) in signatures.items():
             function = getattr(self.lib, "hc_pool_" + name)
             function.argtypes, function.restype = args, result
-        values = asdict(config) if not isinstance(config, dict) else dict(config)
         values.update(audit=audit, record_window=record_window)
         data = json.dumps(values, separators=(",", ":")).encode()
         self.handle = self.lib.hc_pool_new(data, len(data))
@@ -427,7 +438,17 @@ class NativePool:
                 )
             )
 
+            views = None
+            if self.replay_views:
+                # 每行六个状态数组，每个前缀另有特征、索引、路径和目标。一次交接整个记录批。
+                size = sum(6 + 4 * len(sample["decisions"]) for r in records
+                           for key in ("sample", "comparison") if (sample := r.get(key)))
+                views = (ArrayView * size)()
+                self.check(self.lib.hc_pool_replay_views(self.handle, views, size))
+
             def array(index):
+                if views is not None:
+                    return views[index].replay_array()
                 view = ArrayView()
                 self.check(
                     self.lib.hc_pool_record_array(self.handle, index, C.byref(view))

@@ -223,14 +223,20 @@ class FrozenRows(StateGraphs):
         # 每行保留原网络的 BF16 算子和舍入顺序。填充行也必须有完整、有限的权重。
         self.models = [self.model] + [frozen_slot(self.model, initialized=True) for _ in range(7)]
         self.streams = [torch.cuda.Stream(device=self.device) for _ in self.models]
-        self.versions = [None] * len(self.models)
+        self.heads = [None] * len(self.models)
         self.switches = 0
 
-    def bind(self, row, version, model):
-        if self.versions[row] != version:
+    def bind(self, row, version, load):
+        # 行槽已持有独立权重和只读头，命中时不必再把已淘汰的版本装回公共驻留槽。
+        head = self.heads[row]
+        if head is None or head.version != version:
+            model, head = load(version)
+            if head.version != version:
+                raise ValueError("冻结行与策略头版本不符")
             self.models[row]._flat.copy_(model._flat, non_blocking=True)
-            self.versions[row] = version
+            self.heads[row] = head
             self.switches += 1
+        return head
 
     def forward(self, *inputs):
         # 用事件把分叉和汇合一并捕获进同一张图，不让子流越过上载或读回边界。
