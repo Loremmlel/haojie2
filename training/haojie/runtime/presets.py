@@ -25,7 +25,7 @@ class HardwareInfo:
     backend: str = "cuda"
 
 
-# 硬件运行预设只覆写并发、推理批、图槽与内存缓存参数，
+# 各设备共用的并发、批量、图槽与缓存参数。
 # 换卡续训或切换预设时不会改动模型架构、搜索策略、学习率与随机种子。
 HARDWARE_PRESET_FIELDS = (
     "workers",
@@ -43,6 +43,8 @@ HARDWARE_PRESET_FIELDS = (
     "replay_mib",
     "opponent_window",
 )
+# 只有实测过的高并发 v5e 额外调整学习权重的发布频率。
+ALL_HARDWARE_PRESET_FIELDS = HARDWARE_PRESET_FIELDS + ("publish_updates",)
 
 
 MODEL_28M_PRESET = dict(
@@ -75,7 +77,7 @@ PROFILE_SPECS = (
     dict(
         id="tpu-v5e",
         label="Cloud TPU v5e（单芯片）",
-        summary="JAX · 24 vCPU、48 GB 主机使用 16 线程 × 24 局，推理批 48，学习批 64，八槽",
+        summary="JAX · 24 vCPU、48 GB 主机使用 16 线程 × 24 局，推理批 48，学习批 64，八槽，每 512 步发布",
     ),
     dict(
         id="home-6g",
@@ -280,6 +282,8 @@ def hardware_preset(
             replay_compress=2 if full_v5 else 0,
             opponent_window=4,
         )
+        if full_v5:
+            base["publish_updates"] = 512
     elif resolved == "home-6g":
         workers = max(1, min(8, vcpus - 2 if vcpus >= 6 else vcpus))
         games_per_worker = _fit_games_per_worker(workers, 64, minimum=4)
@@ -560,7 +564,9 @@ def preset_catalog(hw: HardwareInfo | None = None) -> dict:
             vcpus=hw.vcpus,
             ram_gib=round(hw.ram_gib, 1),
         ),
-        hardware_fields=list(HARDWARE_PRESET_FIELDS),
+        hardware_fields=list(next(
+            (p["config"] for p in presets if p["recommended"]), HARDWARE_PRESET_FIELDS
+        )),
         recommended_preset=recommended,
         presets=presets,
     )

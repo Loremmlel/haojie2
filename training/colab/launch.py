@@ -17,7 +17,7 @@ if str(REPO_ROOT) not in sys.path:
 from training.haojie.runtime.backup import DriveBackupMirror, atomic_copy as _atomic_copy
 from training.haojie.runtime.gcs import is_gcs
 from training.haojie.runtime.presets import (
-    HARDWARE_PRESET_FIELDS,
+    ALL_HARDWARE_PRESET_FIELDS,
     MODEL_28M_PRESET,
     PROFILE_CHOICES,
     PROFILE_NAMES,
@@ -45,7 +45,7 @@ def build_command(
         cmd.append("--resume")
     explicit = {token.split("=", 1)[0] for token in extra if token.startswith("--")}
     merged = (
-        {k: v for k, v in profile_args.items() if k not in HARDWARE_PRESET_FIELDS}
+        {k: v for k, v in profile_args.items() if k not in ALL_HARDWARE_PRESET_FIELDS}
         if (resume and keep_saved_hardware)
         else dict(profile_args)
     )
