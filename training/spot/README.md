@@ -1,4 +1,4 @@
-# 单芯片 v6e Spot 补机
+# 单芯片 v6e / v5e Spot 补机
 
 控制器每次只核对一次。它自己不常驻、不循环、不创建定时任务。可以在有权限的电脑上运行命令，也可以将同一入口部署为需要身份验证的 Cloud Run 服务。**初始状态暂停**。控制对象在 `gs://桶名/control/项目/节点.json`，与存档及启动包分开。
 
@@ -63,3 +63,5 @@ gcloud run deploy haojie-spot --source training/spot --project "$HAOJIE_PROJECT"
 按 [Cloud Scheduler 调用私有 Cloud Run](https://docs.cloud.google.com/run/docs/triggering/using-scheduler) 配置时，可每 15 分钟向服务地址加 `/check` 发一次空的 POST。OIDC 受众为服务根地址，调用账号仅需本服务的 `roles/run.invoker`。开关、项目、区、启动命令均不从 HTTP 请求读取。先保持暂停，确认匿名请求被拒绝、有权调用返回 `paused`，再按需要限次授权。需要用服务账号核对价格、归档和备份时，向 `/status` 发送已认证的 POST，只读查询不会申请资源。不要把服务公开到互联网或向请求体放入密钥。
 
 本地故障演练使用 `python -B -m unittest training.tests.test_spot training.tests.test_gcs`，不访问真实云资源。
+
+可选的 v5e 候选（HAOJIE_V5E_CEILING，默认 0 即不启用）与 v6e 共用同一个控制对象、剩余开机次数和节点名，按实时公开价格轮转。v5e 单芯片使用 v5litepod-1 / v5e-ubuntu-2204，自动硬件预设，90 秒保存；v6e 保持 300 秒保存。两个机型使用同一正式恢复点及当前发布包，均由 IAM 管理 cloud-platform scope，价格超过各自限价的区不申请。

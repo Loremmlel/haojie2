@@ -327,3 +327,28 @@ class CloudTests(unittest.TestCase):
         rate["tiers"][0]["listPrice"]["nanos"] = 0
         with self.assertRaises(ValueError):
             spot.hourly_price(data)
+
+from dataclasses import replace as dc_replace
+
+class DualTests(unittest.TestCase):
+    def test_dual_rotation_and_cap(self):
+        c=FakeCloud();c.cfg=dc_replace(c.cfg,v5e_ceiling=Decimal(".40"))
+        c.prices.return_value={"us-central1-a":Decimal(".377295"),"us-west1-c":Decimal(".377295"),"us-south1-a":Decimal(".8496"),"us-west4-a":Decimal(".624793"),"us-central1-b":Decimal(".631353"),"us-south1-ai1b":Decimal(".414931")}
+        c.state["ceiling"]=".65"
+        for expected in ("us-central1-a","us-west1-c","us-south1-ai1b","us-central1-b"):
+            result=spot.check(c,apply=True)
+            self.assertEqual(result["zone"],expected)
+            node=c.created[-1][1]
+            self.assertEqual(node["acceleratorType"],"v5litepod-1" if expected in spot.V5_ZONES else "v6e-1")
+            self.assertEqual(node["runtimeVersion"],"v5e-ubuntu-2204" if expected in spot.V5_ZONES else "v6e-ubuntu-2204")
+            self.assertIn("--save-seconds 90" if expected in spot.V5_ZONES else "--save-seconds 300",node["metadata"]["startup-script"])
+            self.assertEqual(node["schedulingConfig"],{"spot":True})
+            self.assertEqual(c.state["remaining"],1)
+            c.get.return_value={"done":True,"error":{"code":8}}
+            self.assertEqual(spot.check(c,apply=True)["status"],"no-capacity")
+            self.assertEqual(c.state["remaining"],2)
+    def test_no_dual_launch(self):
+        c=FakeCloud();c.cfg=dc_replace(c.cfg,v5e_ceiling=Decimal(".40"))
+        c.nodes.return_value=[dict(name=NODE,state="READY",acceleratorType="v5litepod-1")]
+        self.assertEqual(spot.check(c,apply=True)["status"],"occupied");self.assertEqual(c.created,[])
+

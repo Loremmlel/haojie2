@@ -21,6 +21,13 @@ ZONES = {
     "us-east5-a": "7270-1ACC-32F4",
     "us-east5-b": "7270-1ACC-32F4",
 }
+# v5e public North American zones. Pricing SKU coverage verified against Billing API.
+V5_ZONES = {
+    "us-central1-a": "A9FF-6143-F24B",
+    "us-west1-c": "A9FF-6143-F24B",
+    "us-south1-a": "8382-A5B0-C94F",
+    "us-west4-a": "462B-8A80-23FF",
+}
 TPU_API = "https://tpu.googleapis.com/v2/"
 PRICE_API = "https://cloudbilling.googleapis.com/v2beta/skus/"
 
@@ -34,6 +41,7 @@ class Settings:
     run: str = "haojie-28m-colab"
     environment: str = "archive/v5e-20261227.tar.zst"
     release: str = "archive/colab-tpu-v6e-20261228-pipeline.tar.gz"
+    v5e_ceiling: Decimal = Decimal("0")
 
     @classmethod
     def from_env(cls):
@@ -46,9 +54,12 @@ class Settings:
             os.environ.get("HAOJIE_RUN", cls.run),
             os.environ.get("HAOJIE_ENVIRONMENT", cls.environment),
             os.environ.get("HAOJIE_RELEASE", cls.release),
+            Decimal(os.environ.get("HAOJIE_V5E_CEILING", "0")),
         )
 
     def __post_init__(self):
+        if not self.v5e_ceiling.is_finite() or self.v5e_ceiling < 0:
+            raise ValueError("invalid v5e ceiling")
         for value in (self.project, self.node, self.bucket, self.run):
             if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", value):
                 raise ValueError("项目、节点、桶或训练名无效")
@@ -87,19 +98,22 @@ def hourly_price(data):
     return cost
 
 
-def node_spec(cfg, ticket, artifacts):
+def node_spec(cfg, ticket, artifacts, zone=None):
     bucket = f"gs://{cfg.bucket}"
     args = [f"{bucket}/{key}#{generation}" for key, generation in artifacts]
     args.extend([f"{bucket}/runs", cfg.run])
     script = Path(__file__).with_name("startup.sh").read_text(encoding="utf-8")
+    v5 = zone in V5_ZONES
+    if v5:
+        script = script.replace("--save-seconds 300", "--save-seconds 90")
     return {
-        "acceleratorType": "v6e-1",
-        "runtimeVersion": "v6e-ubuntu-2204",
+        "acceleratorType": "v5litepod-1" if v5 else "v6e-1",
+        "runtimeVersion": "v5e-ubuntu-2204" if v5 else "v6e-ubuntu-2204",
         "schedulingConfig": {"spot": True},
         "networkConfig": {"enableExternalIps": True},
         "serviceAccount": {
             "email": cfg.account,
-            "scope": ["https://www.googleapis.com/auth/devstorage.read_write"],
+            "scope": ["https://www.googleapis.com/auth/cloud-platform"],
         },
         "labels": {"haojie-ticket": ticket},
         "metadata": {
@@ -179,7 +193,7 @@ class Cloud:
     def preempted(self, original):
         # 项目内实测，Spot 回收用内部删除事件，人工删除走公开的 DeleteNode。
         zone, since = original["zone"], original["since"]
-        if zone not in ZONES or not re.fullmatch(r"[0-9T:.Z-]+", since):
+        if zone not in (ZONES | V5_ZONES) or not re.fullmatch(r"[0-9T:.Z-]+", since):
             raise ValueError("原机区域或创建时间无效")
         path = f"/locations/{zone}/nodes/{self.cfg.node}"
         response = self.http.post(
@@ -201,11 +215,12 @@ class Cloud:
         return bool(response.json().get("entries"))
 
     def prices(self):
+        zones = ZONES | (V5_ZONES if self.cfg.v5e_ceiling else {})
         rates = {
             sku: hourly_price(self.get(PRICE_API + sku + "/price", currencyCode="USD"))
-            for sku in dict.fromkeys(ZONES.values())
+            for sku in dict.fromkeys(zones.values())
         }
-        return {zone: rates[sku] for zone, sku in ZONES.items()}
+        return {zone: rates[sku] for zone, sku in zones.items()}
 
     def backup_age(self):
         head = self.bucket.get_blob(f"runs/{self.cfg.run}/latest.json", timeout=10)
@@ -260,6 +275,7 @@ def check(cloud, *, apply=False):
         expires=state.get("expires"),
         remaining=state.get("remaining", 0),
         ceiling=state.get("ceiling"),
+        v5e_ceiling=str(cfg.v5e_ceiling),
         pending=state.get("pending"),
         inputs=cloud.inputs(),
         prices=cloud.prices(),
@@ -288,7 +304,8 @@ def decide(cloud, state, generation, *, preview=None):
         ):
             cloud.write(dict(state, pending=None, cursor=0), generation)
         result = dict(
-            status="occupied", node=node["name"], state=node["state"], health=node.get("health")
+            status="occupied", node=node["name"], state=node["state"], health=node.get("health"),
+            accelerator=node.get("acceleratorType")
         )
         if node["state"] == "READY":
             # 健康的 TPU 也可能早已停训。只报告存档滞后，不删机、不切区另起写者。
@@ -325,18 +342,22 @@ def decide(cloud, state, generation, *, preview=None):
     ):
         return dict(status="awaiting-preemption")
     prices = cloud.prices() if apply else preview["prices"]
-    zones = [z for z in sorted(prices, key=prices.get) if prices[z] <= Decimal(state["ceiling"])]
+    zones = [
+        z for z in sorted(prices, key=prices.get)
+        if prices[z] <= (cfg.v5e_ceiling if z in V5_ZONES else Decimal(state["ceiling"]))
+    ]
     if not zones:
         return dict(status="over-price")
     index = state["cursor"] % len(zones)
     zone = zones[index]
+    accelerator = "v5litepod-1" if zone in V5_ZONES else "v6e-1"
     if not apply:
-        return dict(status="would-create", zone=zone, usd=str(prices[zone]))
+        return dict(status="would-create", zone=zone, usd=str(prices[zone]), accelerator=accelerator)
     ticket = uuid4().hex
-    spec = node_spec(cfg, ticket, cloud.inputs())
+    spec = node_spec(cfg, ticket, cloud.inputs(), zone)
     if state["expires"] is not None and time.time() >= state["expires"]:
         return dict(status="limit")
-    claim = dict(zone=zone, ticket=ticket)
+    claim = dict(zone=zone, ticket=ticket, accelerator=accelerator)
     reserved = dict(state, pending=claim, remaining=state["remaining"] - 1, cursor=index + 1)
     generation = cloud.write(reserved, generation)
     operation = cloud.create(zone, spec)
@@ -347,7 +368,7 @@ def decide(cloud, state, generation, *, preview=None):
         current, generation = cloud.read(cfg.key)
         if current.get("pending") == claim:
             cloud.write(dict(current, pending=dict(claim, operation=operation)), generation)
-    return dict(status="requested", zone=zone, operation=operation, usd=str(prices[zone]))
+    return dict(status="requested", zone=zone, operation=operation, usd=str(prices[zone]), accelerator=accelerator)
 
 
 def application(environ, start_response):
@@ -421,7 +442,7 @@ def main():
                     args.starts != 1
                     or len(nodes) != 1
                     or nodes[0]["state"] != "READY"
-                    or nodes[0]["acceleratorType"] != "v6e-1"
+                    or nodes[0]["acceleratorType"] not in ("v6e-1", "v5litepod-1")
                     or not nodes[0].get("schedulingConfig", {}).get("spot")
                 ):
                     parser.error("需要唯一就绪的 v6e-1 Spot 且只允许一次补机")
