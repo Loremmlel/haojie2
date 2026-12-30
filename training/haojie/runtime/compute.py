@@ -401,8 +401,10 @@ class Compute(Inference):
                 host_target = torch.zeros(
                     options[1].shape, dtype=torch.float32, pin_memory=pinned
                 )
-                for i, d in enumerate(decisions):
-                    host_target[i, : len(d[2])].copy_(torch.from_numpy(d[2]))
+                # 直接填入可写缓冲，避免把只读的原生目标包装成可写张量。
+                target_rows = host_target.numpy()
+                for i, (_, _, visits, _) in enumerate(decisions):
+                    target_rows[i, : len(visits)] = visits
                 target = host_target.to(self.device, non_blocking=pinned)
                 weight = torch.tensor(
                     [d[3] for d in decisions], dtype=torch.float32, pin_memory=pinned
