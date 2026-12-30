@@ -417,7 +417,7 @@ class TestTpu(unittest.TestCase):
         self.assertEqual((name, hw.gpu_name), ("tpu-v6e", "Cloud TPU v6e"))
         self.assertEqual((cfg["workers"], cfg["games_per_worker"], cfg["wave_slots"]), (40, 12, 8))
         self.assertEqual(cfg["save_seconds"], 300)
-        self.assertNotIn("publish_updates", cfg)
+        self.assertEqual(cfg["publish_updates"], 512)
         self.assertGreaterEqual(cfg["replay_games"], cfg["workers"] * cfg["games_per_worker"])
         self.assertEqual(cfg["replay_mib"], 60 * 1024)
         self.assertEqual(cfg["replay_compress"], 0)
@@ -425,23 +425,26 @@ class TestTpu(unittest.TestCase):
         self.assertEqual(smaller["replay_mib"], int(64 * 1024 * 0.35))
         self.assertEqual((cfg["inference_batch"], cfg["batch"]), (64, 64))
 
-    def test_v5e_publish_cadence_can_be_overridden_or_kept_on_resume(self):
+    def test_tpu_publish_cadence_can_be_overridden_or_kept_on_resume(self):
         from training.colab.launch import build_command
         from training.haojie.runtime.presets import HardwareInfo, preset_catalog
 
-        hw = HardwareInfo("Cloud TPU v5e", 16, True, 24, 47, "tpu")
-        _, preset = select_profile(hw, include_session_defaults=False)
-        self.assertEqual(preset["publish_updates"], 512)
-        self.assertIn("publish_updates", preset_catalog(hw)["hardware_fields"])
-        for keep, extra, expected in (
-            (False, [], ["512"]),
-            (False, ["--publish-updates", "128"], ["128"]),
-            (True, [], []),
+        for hw in (
+            HardwareInfo("Cloud TPU v5e", 16, True, 24, 47, "tpu"),
+            HardwareInfo("Cloud TPU v6e", 32, True, 44, 176, "tpu"),
         ):
-            cmd = build_command(
-                "python", Path("trial"), preset, resume=True, extra=extra, keep_saved_hardware=keep
-            )
-            self.assertEqual([cmd[i + 1] for i, arg in enumerate(cmd) if arg == "--publish-updates"], expected)
+            _, preset = select_profile(hw, include_session_defaults=False)
+            self.assertEqual(preset["publish_updates"], 512)
+            self.assertIn("publish_updates", preset_catalog(hw)["hardware_fields"])
+            for keep, extra, expected in (
+                (False, [], ["512"]),
+                (False, ["--publish-updates", "128"], ["128"]),
+                (True, [], []),
+            ):
+                cmd = build_command(
+                    "python", Path("trial"), preset, resume=True, extra=extra, keep_saved_hardware=keep
+                )
+                self.assertEqual([cmd[i + 1] for i, arg in enumerate(cmd) if arg == "--publish-updates"], expected)
 
     def test_tpu_presets_do_not_override_replay_retention_on_resume(self):
         from training.haojie.runtime.config import Config

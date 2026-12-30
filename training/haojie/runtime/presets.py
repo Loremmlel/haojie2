@@ -43,7 +43,7 @@ HARDWARE_PRESET_FIELDS = (
     "replay_mib",
     "opponent_window",
 )
-# 只有实测过的高并发 v5e 额外调整学习权重的发布频率。
+# 高并发 TPU 预设同时控制学习权重的发布频率。
 ALL_HARDWARE_PRESET_FIELDS = HARDWARE_PRESET_FIELDS + ("publish_updates",)
 
 
@@ -72,7 +72,7 @@ PROFILE_SPECS = (
     dict(
         id="tpu-v6e",
         label="Cloud TPU v6e（单芯片）",
-        summary="JAX · 40 线程 × 12 局，推理批 64，学习批 64，八槽",
+        summary="JAX · 40 线程 × 12 局，推理批 64，学习批 64，八槽，每 512 步发布",
     ),
     dict(
         id="tpu-v5e",
@@ -282,7 +282,7 @@ def hardware_preset(
             replay_compress=2 if full_v5 else 0,
             opponent_window=4,
         )
-        if full_v5:
+        if v6 or full_v5:
             base["publish_updates"] = 512
     elif resolved == "home-6g":
         workers = max(1, min(8, vcpus - 2 if vcpus >= 6 else vcpus))
