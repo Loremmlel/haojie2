@@ -395,7 +395,7 @@ class TestTpu(unittest.TestCase):
             self.assertEqual((small["workers"], small["games_per_worker"], small["wave_slots"]), (8, 28, 8))
             self.assertEqual(small["replay_compress"], int(gib < 28))
             self.assertNotIn("publish_updates", small)
-        self.assertEqual(config["save_seconds"], 90)
+        self.assertEqual(config["save_seconds"], 300)
         with patch("training.haojie.runtime.presets.os.path.exists", return_value=False):
             with self.assertRaisesRegex(RuntimeError, "TPU"):
                 select_profile(detect_hardware(device="tpu"))

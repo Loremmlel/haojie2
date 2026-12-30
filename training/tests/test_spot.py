@@ -341,7 +341,7 @@ class DualTests(unittest.TestCase):
             node=c.created[-1][1]
             self.assertEqual(node["acceleratorType"],"v5litepod-1" if expected in spot.V5_ZONES else "v6e-1")
             self.assertEqual(node["runtimeVersion"],"v5e-ubuntu-2204" if expected in spot.V5_ZONES else "v6e-ubuntu-2204")
-            self.assertIn("--save-seconds 90" if expected in spot.V5_ZONES else "--save-seconds 300",node["metadata"]["startup-script"])
+            self.assertIn("--save-seconds 300",node["metadata"]["startup-script"])
             self.assertEqual(node["schedulingConfig"],{"spot":True})
             self.assertEqual(c.state["remaining"],1)
             c.get.return_value={"done":True,"error":{"code":8}}

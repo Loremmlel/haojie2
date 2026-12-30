@@ -104,8 +104,6 @@ def node_spec(cfg, ticket, artifacts, zone=None):
     args.extend([f"{bucket}/runs", cfg.run])
     script = Path(__file__).with_name("startup.sh").read_text(encoding="utf-8")
     v5 = zone in V5_ZONES
-    if v5:
-        script = script.replace("--save-seconds 300", "--save-seconds 90")
     return {
         "acceleratorType": "v5litepod-1" if v5 else "v6e-1",
         "runtimeVersion": "v5e-ubuntu-2204" if v5 else "v6e-ubuntu-2204",

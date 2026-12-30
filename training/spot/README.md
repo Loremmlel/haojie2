@@ -64,4 +64,4 @@ gcloud run deploy haojie-spot --source training/spot --project "$HAOJIE_PROJECT"
 
 本地故障演练使用 `python -B -m unittest training.tests.test_spot training.tests.test_gcs`，不访问真实云资源。
 
-可选的 v5e 候选（HAOJIE_V5E_CEILING，默认 0 即不启用）与 v6e 共用同一个控制对象、剩余开机次数和节点名，按实时公开价格轮转。v5e 单芯片使用 v5litepod-1 / v5e-ubuntu-2204，自动硬件预设，90 秒保存；v6e 保持 300 秒保存。两个机型使用同一正式恢复点及当前发布包，均由 IAM 管理 cloud-platform scope，价格超过各自限价的区不申请。
+可选的 v5e 候选（HAOJIE_V5E_CEILING，默认 0 即不启用）与 v6e 共用同一个控制对象、剩余开机次数和节点名，按实时公开价格轮转。v5e 单芯片使用 v5litepod-1 / v5e-ubuntu-2204，自动硬件预设，v5e、v6e 均每 300 秒保存。两个机型使用同一正式恢复点及当前发布包，均由 IAM 管理 cloud-platform scope，价格超过各自限价的区不申请。
