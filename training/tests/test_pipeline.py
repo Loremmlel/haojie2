@@ -87,6 +87,84 @@ class PipelineTests(unittest.TestCase):
             ):
                 command(pool)
 
+    def test_tpu_prefetch_reserves_actual_rows_and_confirms_only_learned_labels(self):
+        from training.haojie.runtime.pipeline import Coordinator
+
+        with tempfile.TemporaryDirectory() as directory:
+            trainer = Trainer(directory, tiny_trainer_config(warmup=0, batch=8))
+            coord = Coordinator(trainer, Mock(), time.monotonic())
+            self.addCleanup(coord.checkpoint_writer.shutdown)
+            terminal = trainer.replay.contributions["terminal"]
+
+            def draw():
+                terminal["positions"] += 1
+                # 首批含额外比较，不能只按学习批量预留额度。
+                return [terminal["positions"]] * (9 if terminal["positions"] == 1 else 8)
+
+            trainer.training_batch = Mock(side_effect=draw)
+            trainer.credit = 100
+            coord.schedule_learning()
+            coord.schedule_learning()
+            self.assertEqual(trainer.training_batch.call_count, 1)
+            trainer.config.device = "tpu"
+            trainer.warmup_active = True
+            coord.schedule_learning()
+            trainer.warmup_active = False
+            trainer.config.updates = 1
+            coord.schedule_learning()
+            trainer.config.updates = 2
+            trainer.credit = 16
+            coord.schedule_learning()
+            self.assertEqual(trainer.training_batch.call_count, 1)
+            trainer.credit = 17
+            coord.schedule_learning()
+            coord.schedule_learning()
+            self.assertEqual(trainer.training_batch.call_count, 2)
+            self.assertEqual(coord.local.commands.qsize(), 1)
+            for step, size, credit in ((1, 9, 8), (2, 8, 0)):
+                op, payload, future = coord.local.commands.get_nowait()
+                self.assertEqual((op, payload["batch"]), ("learn", [step] * size))
+                future.set_result(dict(samples=size, stats=dict(updates=step)))
+                coord.complete_learning()
+                self.assertEqual(trainer.credit, credit)
+                self.assertEqual(trainer.stats["learned_terminal_positions"], step)
+            self.assertIsNone(coord.prepared_learning)
+            self.assertFalse(coord.local.learning)
+
+    def test_tpu_prefetch_drains_before_snapshot_or_hot_change(self):
+        from training.haojie.runtime.pipeline import Coordinator
+
+        with tempfile.TemporaryDirectory() as directory:
+            trainer = Trainer(directory, tiny_trainer_config(warmup=0, batch=8))
+            trainer.config.device = "tpu"
+            coord = Coordinator(trainer, Mock(), time.monotonic())
+            self.addCleanup(coord.checkpoint_writer.shutdown)
+            trainer.credit = 64
+            trainer.training_batch = Mock(return_value=[1] * 8)
+            submit = coord.local.learn
+            calls = []
+
+            def finish(batch):
+                submit(batch)
+                _, _, future = coord.local.commands.get_nowait()
+                calls.append(trainer.config.temperature)
+                future.set_result(dict(samples=len(batch), stats=dict(updates=len(calls))))
+
+            coord.local.learn = finish
+            for hot in (False, True):
+                coord.schedule_learning()
+                coord.schedule_learning()
+                self.assertIsNotNone(coord.prepared_learning)
+                if hot:
+                    coord.hot.put({"temperature": 0.75})
+                    coord.apply_controls()
+                else:
+                    coord.complete_learning(block=True)
+                self.assertIsNone(coord.prepared_learning)
+                self.assertFalse(coord.local.learning)
+            self.assertEqual((calls, trainer.stats["updates"], trainer.credit), ([1.] * 4, 4, 32))
+            self.assertEqual(trainer.config.temperature, 0.75)
+
     def test_blocked_training_lane_releases_replay_and_accepts_next_game(self):
         from training.haojie.runtime.pipeline import Coordinator
         from training.haojie.runtime.storage import GameBuffer

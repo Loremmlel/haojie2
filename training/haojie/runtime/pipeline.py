@@ -46,6 +46,8 @@ class Coordinator:
         ]
         self.finished = threading.Event()
         self.hot = SimpleQueue()
+        self.prepared_learning = None
+        self.submitted_rows = 0
         self.error = None
         self.gpu_failure = None
         self.thread_id = None
@@ -134,16 +136,54 @@ class Coordinator:
         if trainer.stats.get("live_temp_versions", 0) < temp_limit:
             trainer.publish()
 
+    def submit_learning(self, batch):
+        self.local.learn(batch)
+        self.submitted_rows = len(batch)
+
+    def schedule_learning(self):
+        trainer = self.trainer
+        cfg = trainer.config
+        if self.prepared_learning is not None or trainer.credit < cfg.batch:
+            return
+        pending = self.local.learning
+        if pending:
+            # 在途额度尚未扣除，上一批可能包含额外的内部比较。只提前抽取已挣到的一批。
+            if (cfg.device != "tpu" or trainer.warmup_active
+                    or trainer.credit < self.submitted_rows + cfg.batch
+                    or cfg.updates and trainer.stats["updates"] - self.initial["updates"] + 2 > cfg.updates):
+                return
+            positions = trainer.replay.contributions["terminal"]["positions"]
+        with self.profile.stage("coordinator.replay_batch"):
+            batch = trainer.training_batch()
+        if not batch:
+            return
+        if pending:
+            self.prepared_learning = (batch, positions)
+            self.profile.observe("coordinator.prefetched_rows", len(batch))
+        else:
+            self.submit_learning(batch)
+
     def complete_learning(self, block=False):
         self.local.collect(block)
         trainer = self.trainer
         while self.local.completed:
             result = self.local.completed.popleft()
             trainer.stats.update(result["stats"])
-            trainer.stats["learned_terminal_positions"] = trainer.replay.contributions["terminal"]["positions"]
+            # 后一批已被抽取但尚未学习。回执只确认该批抽取前的终局去重数。
+            trainer.stats["learned_terminal_positions"] = (
+                self.prepared_learning[1] if self.prepared_learning is not None
+                else trainer.replay.contributions["terminal"]["positions"]
+            )
             trainer.credit = max(0, trainer.credit - result["samples"])
             self.maybe_publish()
         self.advance_curriculum()
+        if self.prepared_learning is not None and not self.local.learning:
+            batch, _ = self.prepared_learning
+            self.prepared_learning = None
+            self.submit_learning(batch)
+            if block:
+                # 保存或热调前先结清已抽取的批次。此处不再抽样，最多补一次回执。
+                self.complete_learning(block=True)
 
     def advance_curriculum(self):
         trainer = self.trainer
@@ -316,6 +356,8 @@ class Coordinator:
             if not isinstance(changes, dict) or set(changes) - HOT_FIELDS:
                 raise ValueError("仅能在线修改标记为热调的参数")
             replace(self.trainer.config, **changes).validate()
+            if self.prepared_learning is not None:
+                self.complete_learning(block=True)
             for key in ("learning_rate", "inference_model_limit"):
                 if key in changes:
                     self.local.call(key, value=changes[key])
@@ -531,11 +573,7 @@ class Coordinator:
                 for lane in self.lane_order[: trainer.active_limit]:
                     if lane not in self.active:
                         self.fill(lane)
-                if not self.local.learning and trainer.credit >= config.batch:
-                    with self.profile.stage("coordinator.replay_batch"):
-                        batch = trainer.training_batch()
-                    if batch:
-                        self.local.learn(batch)
+                self.schedule_learning()
                 with self.profile.stage("coordinator.receive_records"):
                     records = self.pool.take_records(max_records=record_limit, wait_ms=100)
                 if records:
